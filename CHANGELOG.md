@@ -7,7 +7,7 @@ All notable changes to `marine-extremes` are documented in this file.
 ### Added
 - Remote-server workflow for users who only have an SSH terminal and an SFTP client (for example Xshell + FileZilla): the agent generates a one-time `setup_marine_extremes.sh` bootstrap and a `config.yaml` config file, and the user runs `marine-extremes-run config.yaml` (or `python -m marine_extremes.run config.yaml`) without editing Python code. Documented in both READMEs and `skills/marine-extremes/SKILL.md`.
 - YAML/JSON config loader (`marine_extremes.config`) and CLI entry point (`marine-extremes-run`) for users who only edit config files. Supports all `detect()` parameters including baseline (fixed/detrended/moving/threshold/external), mask (aux/exclude_value/exclude_range/valid_range), output formats, precision, and memory limits.
-- Full example config at `examples/config_full.yaml` (200 lines) with detailed inline comments for every parameter, organized by necessity: required → common → advanced → rarely used.
+- Full example config at `examples/config_full.yaml` (195 lines) with bilingual (Chinese/English) inline comments for every parameter, organized by necessity: required → common → advanced → rarely used.
 
 ## [0.1.3] - 2026-11-29
 
