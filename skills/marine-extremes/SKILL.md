@@ -121,7 +121,8 @@ res = mx.detect(
 - **Reopen saved output**: `res = mx.open("outputs/oisst_mhw.nc")` (use `with mx.open(...) as res:` or call `res.close()` when done)
 - **Date columns rule**: `date_start`/`date_peak`/`date_end` normalize to midnight `datetime64[ns]` (`1678..2261` Gregorian; extract years via `.dt.year`, never `.str[:4]`), `datetime64[s]` out of range, or ISO strings for non-Gregorian `cftime`.
 - **Filter small/medium tables**: `res.events.filter(event_type="mhw", min_duration=5, min_category=2)`
-- **Climatology only**: `clim_ds = mx.compute_climatology(data, var=..., baseline=...)`
+- **Climatology only**: `clim_ds = mx.compute_climatology(data, var=..., baseline=..., mask=...)`
+- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`.
 
 ## Baselines & Compatibility Presets
 
@@ -144,7 +145,7 @@ res = mx.detect(
    - Single-science-variable files with CF bounds/ancillary vars (CMIP6 `tos`, OSTIA, ERA5 SST) work cleanly with `var=None` and `time_dim="auto"`.
 2. **Kelvin vs. Celsius (`lower_bound` safety)**:
    - **OSTIA** (`units="kelvin"`) and **ERA5** (`units="K"`) store Kelvin! Passing `lower_bound=-1.8` on Kelvin triggers a `UserWarning`. Either convert `da = da - 273.15` (and update `da.attrs["units"] = "degC"`) or pass `lower_bound=271.35`.
-   - Sea-ice edge guard: pass `min_valid_fraction=0.5`, `max_pad_length=2`, and `lower_bound=-1.8, bound_policy="flag"` (or `"mask"` / `"floor"`).
+   - All-NaN land pixels are skipped automatically; with `mask=None`, valid ocean data remain unaltered. When sea-ice masking is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array) and pass it to `mx.detect(..., mask=...)`. The generic controls `min_valid_fraction`, `max_pad_length`, and `lower_bound` (`bound_policy="flag" | "mask" | "floor"`) also apply.
 3. **Large grids & multi-agency timestamps**:
    - Pass `out=...` and `memory_limit="4GB"` or `"8GB"` for low-memory (`< 3.1 GB` RSS) tiled streaming, or `memory_limit="10GB"` (`>= 2.3x` raw uncompressed array size) on ~4 GB inputs for single-pass pre-read.
    - Never call `res.events.to_pandas()` on huge global catalogs just to compute totals or check one point; use `res.summary()`, `res.events.sel(...)`, `res.events.count_map()`, or `res.events.iter_chunks()`.
@@ -153,4 +154,4 @@ res = mx.detect(
    - `int_max`, `int_mean`, `int_cum`, `int_*_rel_thresh`, gridded `intensity_ts` / `intensity_low_ts`, and gridded `daily_category_ts` / `event_category_ts` (`-1` to `-4`, with `CATEGORY_MISSING = -128` via `missing_value_code`) are **negative** for `"low"` events (`intensity_high_ts` holds `>= 0` high events).
    - `int_std`, `int_var`, `rate_onset`, `rate_decline`, and event-table `category_max` (`1` to `4`) remain **non-negative magnitudes**; sort ascending when ranking the strongest low events.
 5. **Scope**:
-   - `marine-extremes` performs point-wise 1D-4D extreme detection and single-file CSR persistence. It does not perform 3D/4D spatial connected-component object tracking or vertical ocean heat content integration.
+   - `marine-extremes` performs point-wise 1D-4D extreme detection and single-file CSR persistence, skipping all-NaN land pixels automatically. It applies no implicit sea-ice masking when `mask=None` (use `mx.build_mask(...)` with dataset-specific sea-ice variables or explicit values before `mx.detect(..., mask=...)`), and does not include 3D/4D spatial connected-component object tracking or vertical ocean heat content integration.

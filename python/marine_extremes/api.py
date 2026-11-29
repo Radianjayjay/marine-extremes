@@ -32,6 +32,7 @@ from marine_extremes.io_formats import (
     create_result_sink,
     resolve_out_format,
 )
+from marine_extremes.masking import normalize_mask
 from marine_extremes.result import DetectResult
 from marine_extremes.streaming import (
     estimate_max_tile_pixels,
@@ -146,6 +147,7 @@ def compute_climatology(
     window_half_width: int | None = None,
     smooth_width: int | None = None,
     min_valid_fraction: float = 0.0,
+    mask: xr.DataArray | np.ndarray | None = None,
     compat: str | CompatProfile = "standard",
     calendar: str | None = None,
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
@@ -176,6 +178,7 @@ def compute_climatology(
             data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton
         )
     try:
+        opened.mask = normalize_mask(mask, opened, squeeze_singleton=squeeze_singleton)
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
         return run_climatology_only(
@@ -217,6 +220,7 @@ def detect(
     min_valid_fraction: float = 0.0,
     lower_bound: float | None = None,
     bound_policy: Literal["flag", "mask", "floor"] = "flag",
+    mask: xr.DataArray | np.ndarray | None = None,
     compat: str | CompatProfile = "standard",
     calendar: str | None = None,
     return_clim: bool = True,
@@ -263,6 +267,7 @@ def detect(
     prepared = None
     sink = None
     try:
+        opened.mask = normalize_mask(mask, opened, squeeze_singleton=squeeze_singleton)
         warn_if_units_mismatch(opened.da, lower_bound, stacklevel=3)
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         cal_full = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
@@ -330,8 +335,10 @@ def detect(
         max_tile = estimate_max_tile_pixels(mem_bytes, prepared.n_clim_eff, int(cal_det.years.size), **budget_kw)
 
         # Single-pass sequential pre-read avoids rescanning file-backed inputs (e.g. time=UNLIMITED NetCDF) per tile.
+        # Skip pre-read when a time-varying mask is active so mask evaluation stays tile-bounded under memory_limit.
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
-        if opened.closers and opened.spatial_dims and total_pixels > max_tile:
+        has_time_mask = opened.mask is not None and opened.time_dim in opened.mask.dims
+        if opened.closers and opened.spatial_dims and total_pixels > max_tile and not has_time_mask:
             raw_itemsize = np.dtype(opened.da.dtype).itemsize
             per_step_bytes = tile_dtype.itemsize if raw_itemsize == tile_dtype.itemsize else raw_itemsize + tile_dtype.itemsize
             peak_in_bytes = total_pixels * int(opened.da.sizes[opened.time_dim]) * per_step_bytes

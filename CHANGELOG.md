@@ -2,6 +2,16 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.3] - 2026-11-29
+
+### Added
+- `mx.build_mask(...)`, an explicit masking helper that returns a lazy boolean mask (`True` = keep). It accepts a direct boolean array (with `invert_mask`), an auxiliary variable such as sea-ice concentration (`aux` with `aux_max`/`aux_min` and an explicit `aux_nan_as_valid`), and value or range rules (`exclude_value`, `atol`, `exclude_range`, `valid_range`). `scope="step"` masks single time steps and `scope="pixel"` masks whole pixels, with `max_excluded_fraction` as the tolerance.
+- `mask=` argument on `mx.detect()` and `mx.compute_climatology()`. The default `None` keeps valid ocean data untouched and skips only all-NaN land pixels. Static spatial masks skip `False` pixels in `0 ms`; time-varying or Dask-backed masks evaluate lazily tile by tile within `memory_limit`.
+- Unit, streaming, Dask, alignment, and OISST Arctic-box regression tests in `tests/test_masking.py`, plus a full-global OISST v2.1 check (`16,071 x 181 x 360`) covering unmasked runs, pixel-level sea-ice masking, 4 GB step-level streaming, `compat="m_mhw"`, and combined ROI + value-range masking.
+
+### Changed
+- Replaced the Tasman Sea subset timings with a pure full-global six-tool benchmark on NOAA OISST v2.1 (`marine-extremes`, `heatwave3`, `mhw-detect`, `marineHeatWaves.py`, `xmhw`, MATLAB R2025b `m_mhw1.0`) and refreshed the bilingual benchmark figures, `README.md`, `README.zh-CN.md`, and `skills/marine-extremes/SKILL.md`.
+
 ## [0.1.2] - 2026-11-28
 
 ### Added

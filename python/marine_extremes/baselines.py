@@ -205,6 +205,10 @@ def _open_and_validate_clim_source(
                 f"External clim_data calendar '{cal_c.calendar}' (year_len={cal_c.year_len}) "
                 f"is incompatible with data calendar '{ctx.cal_full.calendar}' (year_len={ctx.cal_full.year_len})."
             )
+        if ctx.opened.mask is not None and ctx.opened.time_dim not in ctx.opened.mask.dims:
+            from marine_extremes.masking import normalize_mask
+
+            ext.mask = normalize_mask(ctx.opened.mask, ext, squeeze_singleton=ctx.squeeze_singleton)
         return ext, cal_c
     except BaseException:
         ext.close()
@@ -469,18 +473,18 @@ class _PreparedFixed(PreparedBaseline):
         preloaded_clim: np.ndarray | None = None
         if self._union_slice is not None:
             u0 = self._union_slice.start
-            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, self._union_slice, dtype=ctx.tile_dtype)
+            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, self._union_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
             det_tile = full_tile[:, ctx.det_slice.start - u0 : ctx.det_slice.stop - u0]
             preloaded_clim = full_tile[:, self._clim_slice.start - u0 : self._clim_slice.stop - u0]
             active_mask = np.any(np.isfinite(det_tile), axis=1)
             if self.want_clim_out:
                 active_mask |= np.any(np.isfinite(preloaded_clim), axis=1)
         else:
-            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype)
+            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
             active_mask = np.any(np.isfinite(det_tile), axis=1)
             if self.want_clim_out:
                 src = self._ext_opened if self._ext_opened is not None else ctx.opened
-                preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype)
+                preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype, mask=src.mask)
                 active_mask |= np.any(np.isfinite(preloaded_clim), axis=1)
 
         active_local = np.flatnonzero(active_mask).astype(np.int64)
@@ -489,7 +493,7 @@ class _PreparedFixed(PreparedBaseline):
 
         if preloaded_clim is None:
             src = self._ext_opened if self._ext_opened is not None else ctx.opened
-            preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype)
+            preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype, mask=src.mask)
         clim_act = np.ascontiguousarray(preloaded_clim[active_local], dtype=ctx.tile_dtype)
         det_act = (
             clim_act
@@ -559,7 +563,7 @@ class _PreparedDetrended(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype)
+        full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
         det_tile = full_tile[:, ctx.det_slice]
         active_mask = np.any(np.isfinite(det_tile), axis=1)
         if self.want_clim_out or self.want_trend_out:
@@ -634,17 +638,17 @@ class _PreparedMoving(PreparedBaseline):
         ctx = self.ctx
         preloaded_clim: np.ndarray | None = None
         if self._ext_opened is None:
-            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype)
+            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
             det_tile = full_tile[:, ctx.det_slice]
             preloaded_clim = full_tile
             active_mask = np.any(np.isfinite(det_tile), axis=1)
             if self.want_clim_out:
                 active_mask |= np.any(np.isfinite(full_tile), axis=1)
         else:
-            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype)
+            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
             active_mask = np.any(np.isfinite(det_tile), axis=1)
             if self.want_clim_out:
-                preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype)
+                preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype, mask=self._ext_opened.mask)
                 active_mask |= np.any(np.isfinite(preloaded_clim), axis=1)
 
         active_local = np.flatnonzero(active_mask).astype(np.int64)
@@ -653,7 +657,7 @@ class _PreparedMoving(PreparedBaseline):
 
         if preloaded_clim is None:
             assert self._ext_opened is not None
-            preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype)
+            preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype, mask=self._ext_opened.mask)
         clim_act = np.ascontiguousarray(preloaded_clim[active_local], dtype=ctx.tile_dtype)
         det_act = (
             clim_act
@@ -812,7 +816,7 @@ class _PreparedFixedThreshold(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype)
+        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
         active_local = np.flatnonzero(np.any(np.isfinite(det_tile), axis=1)).astype(np.int64)
         if active_local.size == 0:
             return active_local, None
@@ -922,7 +926,7 @@ class _PreparedExternalClimatology(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype)
+        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
         active_local = np.flatnonzero(np.any(np.isfinite(det_tile), axis=1)).astype(np.int64)
         if active_local.size == 0:
             return active_local, None
@@ -1060,7 +1064,7 @@ def run_climatology_only(
         hi_out = np.full_like(seas_out, np.nan)
         lo_out = np.full_like(seas_out, np.nan)
         for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
-            tile_vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, dtype=tile_dtype)
+            tile_vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, dtype=tile_dtype, mask=opened.mask)
             active_mask = np.any(np.isfinite(tile_vals), axis=1)
             if not np.any(active_mask):
                 continue
@@ -1123,7 +1127,7 @@ def run_climatology_only(
 
     for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
         t_slice = None if is_detrended else clim_slice
-        vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, t_slice, dtype=tile_dtype)
+        vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, t_slice, dtype=tile_dtype, mask=opened.mask)
         active_mask = np.any(np.isfinite(vals), axis=1)
         if not np.any(active_mask):
             continue

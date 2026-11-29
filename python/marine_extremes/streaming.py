@@ -65,6 +65,7 @@ class OpenedInput:
     spatial_shape: tuple[int, ...]
     spatial_coords: dict[str, np.ndarray]
     closers: list[Any]
+    mask: xr.DataArray | None = None
 
     def close(self) -> None:
         """Close any underlying file/Dataset handles opened for this input."""
@@ -378,20 +379,59 @@ def estimate_max_tile_pixels(
     return max(1, int(memory_limit_bytes // bytes_per_pixel))
 
 
+def _extract_tile_mask(
+    mask: xr.DataArray,
+    tile: SpatialTile,
+    spatial_dims: tuple[str, ...],
+    time_dim: str,
+    time_slice: slice | np.ndarray | None,
+    n_time: int,
+) -> np.ndarray:
+    """Evaluate only the requested spatial tile (and time slice) of a lazy bool mask."""
+    has_time = time_dim in mask.dims
+    sel: dict[str, Any] = {d: tile.isel_dict[d] for d in spatial_dims if d in mask.dims}
+    if has_time and time_slice is not None:
+        sel[time_dim] = time_slice
+    m_sub = mask.isel(sel)
+    sp_present = [d for d in spatial_dims if d in m_sub.dims]
+    tr_dims = [*sp_present, time_dim] if has_time else sp_present
+    m_arr = np.asarray(m_sub.transpose(*tr_dims).values, dtype=bool)
+    shape_with_ones = tuple(tile.tile_shape[i] if d in sp_present else 1 for i, d in enumerate(spatial_dims))
+    if has_time:
+        bcast = np.broadcast_to(m_arr.reshape((*shape_with_ones, n_time)), (*tile.tile_shape, n_time))
+        return bcast.reshape(tile.n_pixels, n_time)
+    bcast = np.broadcast_to(m_arr.reshape(shape_with_ones), tile.tile_shape)
+    return bcast.reshape(tile.n_pixels)
+
+
 def load_tile_as_pixels_x_time(
     da: xr.DataArray,
     tile: SpatialTile,
     time_dim: str,
     time_slice: slice | np.ndarray | None = None,
     dtype: np.dtype | type = np.float64,
+    mask: xr.DataArray | None = None,
 ) -> np.ndarray:
     """Read one rectangular spatial tile and return C-contiguous ``(n_pixels, n_time)``."""
+    spatial_dims = tuple(d for d in da.dims if d != time_dim)
     sel: dict[str, Any] = dict(tile.isel_dict)
     if time_slice is not None:
         sel[time_dim] = time_slice
     sub = da.isel(sel)
-    spatial_dims = tuple(d for d in sub.dims if d != time_dim)
+    n_time = int(sub.sizes[time_dim])
+
+    m_flat: np.ndarray | None = None
+    if mask is not None:
+        m_flat = _extract_tile_mask(mask, tile, spatial_dims, time_dim, time_slice, n_time)
+        if not np.any(m_flat):
+            return np.full((tile.n_pixels, n_time), np.nan, dtype=dtype)
+
     ordered = sub.transpose(*spatial_dims, time_dim)
     arr = np.asarray(ordered.values, dtype=dtype)
-    n_time = int(ordered.sizes[time_dim])
-    return np.ascontiguousarray(arr.reshape(tile.n_pixels, n_time), dtype=dtype)
+    out = np.ascontiguousarray(arr.reshape(tile.n_pixels, n_time), dtype=dtype)
+    if m_flat is not None and not np.all(m_flat):
+        if m_flat.ndim == 1:
+            out[~m_flat, :] = np.nan
+        else:
+            out[~m_flat] = np.nan
+    return out

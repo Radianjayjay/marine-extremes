@@ -23,7 +23,8 @@ See [docs/marine_extremes_overview.html](https://github.com/Radianjayjay/marine-
 - Five baseline definitions. Supports `FixedBaseline` (including external `clim_data`), `DetrendedBaseline` (linear or quadratic OLS detrending), `MovingBaseline` (sliding multi-year window with `clamp` or `shrink` boundaries), `FixedThreshold`, and `ExternalClimatology`.
 - Multi-calendar and monthly support. Handles Gregorian and CMIP6 `cftime` calendars (`standard`, `proleptic_gregorian`, `noleap`/`365_day`, `360_day`, `all_leap`/`366_day`) as well as `freq="monthly"` detection (Jacox et al., 2020).
 - Explicit cross-tool compatibility profiles. Choose `compat="standard"`, `"m_mhw"`, `"m_mhw_python"`, `"oliver"`, or `"heatwaveR"` to match the quantile rule, threshold inequality, Feb 29 handling, and variance `ddof` of a reference tool.
-- Edge and sea-ice safeguards. Includes detection-only `max_pad_length`, `min_valid_fraction` filtering (without NaN bleed during circular smoothing), `truncated_start`/`truncated_end` flags, and `lower_bound` handling (`flag`, `mask`, or `floor` with zero-division protection).
+- Missing-data and physical-bound safeguards. Includes detection-only `max_pad_length`, `min_valid_fraction` filtering (without NaN bleed during circular smoothing), `truncated_start`/`truncated_end` flags, and optional `lower_bound` handling (`flag`, `mask`, or `floor` with zero-division protection). All-NaN land pixels are skipped automatically. Sea-ice, QC, and ROI masking are opt-in through `mx.build_mask(...)` and the `mask=` argument.
+- Explicit masking helper. `mx.build_mask(...)` builds a lazy boolean mask from a direct boolean array, an auxiliary variable such as sea-ice concentration, or value/range rules, with `scope="step"` or `scope="pixel"`. The result feeds `mask=` in `mx.detect(...)` and `mx.compute_climatology(...)`.
 - CF-aware input resolution. Built-in CF metadata resolver (with optional `cf-xarray` support) infers non-`time` dimensions (`valid_time`, `time_counter`, `ocean_time`), skips `*_bnds`/`grid_mapping`/`ancillary_variables`, matches `standard_name` and marine aliases, and warns on Kelvin vs. Celsius `lower_bound` mismatches.
 - AI agent skill and MCP server. Ships an Agent Skill ([skills/marine-extremes/SKILL.md](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) with four tools: `inspect_dataset`, `detect_extremes`, `query_events`, and `summarize_result`.
 
@@ -183,28 +184,36 @@ If a desktop client does not inherit your Conda/virtualenv `PATH`, point directl
 
 ## Benchmarks and verification
 
-![marine-extremes v0.1.2 speed, peak memory, and scalability](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)
+![marine-extremes pure full-global 6-tool speed, peak memory, and scalability](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)
 
 ![marine-extremes cross-tool numerical accuracy and event parity](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_en.png)
 
-Measured on NOAA OISST v2.1 daily SST (1982-2025, 16,071 daily steps, 42,602 active ocean cells, 1982-2011 baseline) on Linux (Intel Core i9-10920X, 12C/24T @ 3.5 GHz, 30 GiB RAM) using isolated subprocesses (`perf_counter` wall time and `/usr/bin/time -v` peak RSS). Peer versions: `heatwave3 1.5.0` (24 threads, `roundClm=False`), MATLAB R2025b `m_mhw1.0` (`detectc.m`), `mhw-detect 0.2.3` (Numba `0.68.1`), `ecjoliver/marineHeatWaves.py` (patched for NumPy 2), and `xmhw`.
+All speed, memory, and event-count benchmarks below run directly on the unsubsetted full-global NOAA OISST v2.1 grid (`1982-2025`, `16,071 x 181 x 360 = 65,160` cells, `1982-2011` baseline), keeping all `42,602` active ocean cells and `22,558` all-NaN land cells (`34.6%`). `marine-extremes` skips all-NaN land cells automatically in `0 ms` and leaves valid ocean observations unaltered; sea-ice masking is opt-in through `mx.build_mask(...)` because sea-ice definitions differ across variables (SST, salinity, dissolved oxygen, and others) and datasets. Measured on Linux (Intel Core i9-10920X, 12C/24T @ 3.5 GHz, 30 GiB RAM) using isolated subprocesses (`perf_counter` wall time, `/usr/bin/time -v` Peak RSS, `/proc/*/smaps_rollup` PSS for fork CoW pools, and a `20.0 GB` process-tree RSS guard to prevent host OOM crashes).
 
-With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`. The `<= 0.008 °C` differences sit inside the `±15`-day smoothing halo around Jan 1 and Feb 29 because both wrap `1982-01-01` directly to `2011-12-31` in a `366 x n_years` matrix and interpolate non-leap Feb 29 before taking the `±5`-day window.
+With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`; `<= 0.008 °C` differences occur only in the `±15`-day smoothing halo around Jan 1 and Feb 29 where those tools wrap `1982-01-01` directly to `2011-12-31` in a `366 x n_years` matrix. Against MATLAB `m_mhw1.0`, `marineHeatWaves.py`, and `mhw-detect`, `compat` profiles reproduce 100% of events to `~1e-14 °C` on shared cells.
 
-### v0.1.2 vs. v0.1.0 summary
+### Pure full-global 6-tool comparison (OISST `16,071 x 181 x 360`)
 
-| Workload (OISST 1982-2025, `16071 x 181 x 360`) | `v0.1.0` | `v0.1.2` | Notes |
+| Tool | Global Wall Time | Peak RAM (RSS / PSS) | Global Events | Land Handling & Notes |
+| --- | --- | --- | --- | --- |
+| **`marine-extremes` (MHW)** | **`25.87 s`** (RAM `8GB`) / `32.21 s` (`.nc 10GB`) | `2.92 GB` / `8.14 GB` (`1.63 GB` @ `4GB`) | `4,381,833` | Skips `22,558` all-NaN land cells in `0 ms`; keeps ocean grid unaltered (optional `lower_bound`) |
+| **`marine-extremes` (Both, 1-pass)** | **`26.57 s`** (RAM `8GB`) / `35.26 s` (`.pq 4GB`) / `44.75 s` (`.nc 10GB`) | `3.68 GB` / `1.60 GB` / `8.14 GB` (`1.86 GB` @ `4GB`) | `7,554,466` (`4.38M` MHW + `3.17M` MCS) | Single-pass MHW + MCS; bounded `<4 GB` streaming in `.parquet`/`.nc` without dropping cold waters |
+| `heatwave3 1.5.0` (24T, `roundClm=False`) | `82.53 s` (MHW) / `156.48 s` (2-pass Both) | `16.10 GB` (`daily="also"` OOM at `74.8 s`, `20.03 GB`) | `4,382,187` MHW / `3,172,768` MCS | Skips all-NaN land; exceeds 20 GB guard (`>30 GiB` host OOM) when enabling `daily="also"` |
+| `mhw-detect 0.2.3` (Python + Numba) | `416.66 s` (`8.83 s` cut + `407.83 s` 24c engine); CLI crashed (`3.5 s`); 1c >`120 s` (`3/42` tiles) | `12.89 GB` (cut `7.21 GB`) | `3,617,560` MHW (`-17.4%`) | Upstream CLI fails on `Cut_` (`FileNotFoundError`) and rejects `0-360` lon; `detect.py:148` sets `SST < 0 °C` to `NaN`, dropping ~764k cold-ocean MHWs |
+| `ecjoliver/marineHeatWaves.py` (Python 1D) | `478.58 s` (24c fork CoW); 1c >`120 s` timeout (`1,000/42,602` cells, ~82 min est.) | `8.65 GB` PSS (CoW); `27.44 GB` OOM (`10.5 s` naive `Pool`) | `4,382,680` MHW | Single-pixel 1D only; caller must manually filter land cells and arrange multiprocessing |
+| `xmhw 1.0.0` (xarray + Dask `30x60`) | `>600.28 s` timeout | `2.89 GB` | Incomplete | Skips NaN; Dask scheduler did not complete within `600 s` |
+| MATLAB R2025b `m_mhw1.0` (`detectc.m`) | OOM killed at `79.09 s` | `>20.27 GB` (needs `>24.5 GB` double grids) | Failed | Unconditional double `mhw_ts`/`category_ts` allocations exceed 30 GiB RAM |
+
+### Global output modes and advanced baselines (`marine-extremes`)
+
+| Global Workload (`OISST_1982_2025_r360x180.nc`) | Wall Time | Peak RSS | Events / Notes |
 | --- | --- | --- | --- |
-| Global 1° MHW `.nc` (`8GB` / `4GB` / `10GB`) | `45.0 s (3.83 GB)` / `48.1 s (2.32 GB)` | `42.5 s (2.72 GB)` / `44.9 s (1.72 GB)` / **`36.8 s`** | `10GB` triggers single-pass pre-read (-18% vs `0.1.0`) |
-| Global 1° MHW+MCS 1-pass `.nc` (`8GB` / `4GB` / `10GB`) | `56.2 s (4.40 GB)` / `57.5 s (2.70 GB)` | `54.8 s (3.06 GB)` / `56.2 s (1.96 GB)` / **`46.2 s`** | 26-30% lower streaming Peak RSS (`7,554,466` events) |
-| Global 1° MHW+MCS (`RAM 8GB` / `Parquet 4GB`) | `28.5 s (4.72 GB)` / `36.2 s (2.33 GB)` | `29.2 s (3.76 GB)` / `39.0 s (1.69 GB)` | 20-27% lower Peak RSS (`both_pq`: `808 MB`) |
-| Global 1° Full Daily MHW `.nc` (`4GB`, `float32`) | `88.8 s (2.79 GB, 1 int. grid)` | **`83.8 s (2.31 GB)`** (`1.19 GB` file) | Faster despite 2 intensity grids + CF attrs |
-| Global 1° Full Daily MHW+MCS (`4GB` / `10GB clim32`) | `99.3 s (3.05 GB, 1 int. grid)` | `141.1 s (2.45 GB)` / **`118.8 s`** (`1.77 GB`) | Writes 3 intensity grids (`ts`, `high_ts`, `low_ts`) |
-| Global 1° Detrended linear `.nc` (`8GB` / `10GB`) | `57.3 s (3.48 GB)` | `57.6 s (2.61 GB)` / **`47.8 s`** (`901 MB`) | `10GB` pre-read cuts runtime by 17% |
-| Global 1° MovingBaseline 31-yr (`.nc`, `8GB` / `10GB`) | `145.9 s (3.74 GB)` | `143.2 s (2.43 GB)` / **`133.5 s`** (`607 MB`) | 35% lower streaming RSS |
-| Global 1° MovingBaseline 11-yr 4D `clim32` + Daily (`10GB`) | N/A | **`213.4 s`** (`.zarr`) / `234.3 s` (`.nc`) | `1993-2025` full 4D `clim` + 3 split daily grids |
-| Regional Tasman Sea (`635 cells`, MHW `.nc` / Both `.nc`) | `1.70 s` / `1.82 s` | **`1.57 s (0.42 GB)`** / **`1.72 s (0.43 GB)`** | `f32` vs `f64` bit-exact `115,243 / 115,243` (`0.0 °C`) |
-| Synthetic `bench_global_scale.py` (`7,500 cells x 40 yr`) | `2.31 s` / `2.65 s` / `14.70 s` | `2.34 s` / `2.70 s` / `14.70 s` | Fixed / Linear Detrend / 31-yr Moving |
+| Full Daily MHW `.nc` (`4GB`, `float32`) | **`80.92 s`** | `2.15 GB` | `4,381,833` MHWs + `intensity_ts` / `intensity_high_ts` / daily category grids |
+| Full Daily MHW+MCS `.nc` / `.zarr` (`10GB`, `clim32`) | **`114.20 s`** / `135.64 s` | `8.14 GB` | `7,554,466` events + 3 split intensity grids + category grids |
+| `DetrendedBaseline("linear")` MHW+MCS (`.nc`, `10GB`) | **`45.80 s`** | `8.14 GB` | `7,271,958` events (`3,594,714` MHW + `3,677,244` MCS) |
+| `MovingBaseline(31)` MHW+MCS (`.nc`, `10GB`) | **`131.32 s`** | `8.17 GB` | `7,063,567` events (`3,599,000` MHW + `3,464,567` MCS) |
+| `MovingBaseline(11)` 4D `clim32` + Daily (`.zarr` / `.nc`, `10GB`) | **`206.39 s`** / `231.14 s` | `8.15 GB` | `1993-2025` full 4D `clim` + 3 split daily grids (`5,895,487` events) |
+| Synthetic `bench_global_scale.py` (`7,500 cells x 40 yr`) | **`2.30 s` / `2.71 s` / `14.68 s`** | In-RAM | Fixed / Linear Detrend / 31-yr Moving (est. `0.25°` OISST: `214.5 s` / `253.3 s` / `1,369.9 s`) |
 
 ### Feature comparison
 
@@ -212,7 +221,7 @@ With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`. The `<
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Core engine | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
 | Single-pass MHW + MCS | Yes | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No |
-| Memory-bounded streaming | Yes (`memory_limit`) | Partial (~16 GB global) | No (in-RAM) | No (1D) | No (1D) | Dask (slow) | Manual `mhw-cut` |
+| Memory-bounded streaming | Yes (`memory_limit`) | Partial (`16.1 GB`, OOM daily) | No (`>24.5 GB` global OOM) | No (1D) | No (1D) | Dask (`>600 s` timeout) | Manual `mhw-cut` (CLI bugs) |
 | Grid dimensions | 1D-4D | 3D-4D | 3D | 1D | 1D | 3D | 3D |
 | Baselines | Fixed / Linear / Quad / Moving / Ext | Fixed / Linear | Fixed / Ext | Fixed | Fixed / Ext | Fixed | Fixed / Ext |
 | CMIP6 calendars & monthly | Yes (`cftime` + monthly) | Gregorian | Gregorian | Gregorian | `Ly` approx | Partial | Gregorian |
@@ -238,7 +247,7 @@ Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`
 
 ## Detection parameters
 
-`mx.detect(data, **kwargs)` accepts the arguments below. `mx.compute_climatology(...)` accepts the subset covering input selection, `baseline`, percentiles, smoothing, `compat`, `calendar`, `working_dtype`, and `memory_limit`, and returns an `xr.Dataset` without detecting events.
+`mx.detect(data, **kwargs)` accepts the arguments below. `mx.compute_climatology(...)` accepts the subset covering input selection, `baseline`, percentiles, smoothing, `mask`, `compat`, `calendar`, `working_dtype`, and `memory_limit`, and returns an `xr.Dataset` without detecting events.
 
 ### Input, time, and dimension options
 
@@ -277,6 +286,25 @@ For `"low"` (`"mcs"`, low pH, low oxygen, low salinity) events, intensity column
 | `min_valid_fraction` | `0.0` | Minimum finite sample fraction (`0.0` to `1.0`) required in a DOY pool to compute climatology and thresholds (for example `0.5` near seasonal sea ice). Sparse DOYs become `NaN` without leaking into neighbors during circular smoothing. |
 | `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
 | `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where `clim <= lb + 1e-9` or `thresh <= lb + 1e-9`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
+| `mask` | `None` | Optional boolean mask (`numpy.ndarray` or `xr.DataArray`, `True=keep`, `False=exclude`), also accepted by `compute_climatology(...)`. Default `None` applies no extra masking (only all-NaN land pixels are skipped automatically); static spatial masks skip `False` pixels in `0 ms`, and time-varying or Dask-backed masks are applied lazily tile-by-tile within `memory_limit`. |
+
+### Optional explicit masking (`mx.build_mask`)
+
+By default (`mask=None`), `marine-extremes` leaves all finite ocean observations untouched and skips only all-NaN land pixels. When a dataset requires sea-ice removal, QC filtering, or ROI masking, build a lazy boolean mask explicitly with `mx.build_mask(...)` before calling `mx.detect(..., mask=...)`:
+
+```python
+import xarray as xr
+import marine_extremes as mx
+
+with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
+    sst = ds["sst"].isel(zlev=0)
+    # 1. Auxiliary sea-ice concentration (OISST stores ice=NaN over ice-free ocean, so aux_nan_as_valid=True)
+    ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_nan_as_valid=True)
+    # 2. Or exclude custom SST values/ranges across whole grid cells (e.g., frozen -1.8 degC steps)
+    val_mask = mx.build_mask(sst, exclude_value=-1.8, scope="pixel", max_excluded_fraction=0.05)
+    # 3. Or pass mask= directly (including any inverted boolean exclusion flag) and run detect(..., mask=...)
+    res = mx.detect(sst, event="both", mask=ice_mask, out="oisst_ice_free.nc")
+```
 
 ### Returned grids, precision, memory, and output options
 
@@ -387,7 +415,7 @@ marine-extremes/
 │   ├── baseline.rs                   # OLS detrending, WindowPlan, MovingSchedule, circular smoothing
 │   └── detect.rs                     # Padding, threshold scan, transitive gap merge, metrics & categories
 ├── python/marine_extremes/           # Python orchestration & persistence modules
-│   ├── __init__.py                   # Public exports (detect, compute_climatology, open, baselines)
+│   ├── __init__.py                   # Public exports (detect, compute_climatology, build_mask, open, baselines)
 │   ├── api.py                        # Public entry points (detect, compute_climatology)
 │   ├── baselines.py                  # Baseline specifications & PreparedBaseline adapters
 │   ├── calendar.py                   # Unified Gregorian/cftime encoding, period slicing & date/CF-time codecs
@@ -395,6 +423,7 @@ marine-extremes/
 │   ├── cf.py                         # Built-in lightweight CF resolver & optional cf-xarray support
 │   ├── compat.py                     # Cross-tool compatibility presets
 │   ├── io_formats.py                 # OutputSpec, ResultSink seam & 8 single-file format adapters
+│   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask) & input mask normalization
 │   ├── mcp_server.py                 # Optional stdio MCP server (4 tools for AI clients)
 │   ├── result.py                     # DetectResult container (save, to_mat, open, to_dataset)
 │   └── streaming.py                  # Multi-file glob reader, singleton squeeze & memory tiling
@@ -410,7 +439,7 @@ marine-extremes/
 
 ## Scope
 
-`marine-extremes` handles point-wise 1D-4D extreme event detection and single-target output. It does not include 3D/4D spatial connected-component object tracking, vertical ocean heat content integration, or vertical subtype classification.
+`marine-extremes` handles point-wise 1D-4D extreme event detection and single-target output. It skips all-NaN land pixels automatically and applies no built-in sea-ice masking when `mask=None`. To remove sea ice, apply QC, or restrict to a region of interest, build a mask with `mx.build_mask(...)` and pass `mask=...` into `detect` / `compute_climatology`. The package does not include 3D/4D spatial connected-component object tracking, vertical ocean heat content integration, or vertical subtype classification.
 
 ## Development and testing
 
@@ -452,13 +481,13 @@ Bug fixes, calendar or I/O adapters, parity tests, and documentation edits are w
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.2) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.3) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.2},
+  version   = {0.1.3},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

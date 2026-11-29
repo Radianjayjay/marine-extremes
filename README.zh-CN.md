@@ -23,7 +23,8 @@
 - 五类基线定义。内置 `FixedBaseline`（支持外置 `clim_data` 跨情景基准）、`DetrendedBaseline`（线性或二次 OLS 去趋势）、`MovingBaseline`（滑动多年窗口，支持 `clamp`/`shrink` 边界）、`FixedThreshold` 和 `ExternalClimatology`。
 - CMIP6 多日历与月尺度模式。支持公历及 `cftime` 日历（`standard`、`proleptic_gregorian`、`noleap`/`365_day`、`360_day`、`all_leap`/`366_day`），以及 `freq="monthly"` 月尺度检测（Jacox et al., 2020）。
 - 显式跨工具兼容预设。通过 `compat="standard"`、`"m_mhw"`、`"m_mhw_python"`、`"oliver"` 或 `"heatwaveR"` 指定分位数规则、阈值不等号、2 月 29 日处理与方差 `ddof`，逐项对齐参考工具。
-- 边缘与海冰区保护。支持仅用于检测阶段的 `max_pad_length` 短缺测插值、`min_valid_fraction` 海冰边缘过滤（循环平滑不渗入 NaN）、`truncated_start`/`truncated_end` 截断标记，以及 `lower_bound`（`flag`/`mask`/`floor` 及除零保护）。
+- 缺测与物理下界保护。支持仅用于检测阶段的 `max_pad_length` 短缺测插值、`min_valid_fraction` 稀疏样本过滤（循环平滑不渗入 NaN）、`truncated_start`/`truncated_end` 截断标记以及可选 `lower_bound` 处理（`flag`/`mask`/`floor` 及除零保护）；全 NaN 陆地格点自动跳过。
+- 显式掩膜构造器。`mx.build_mask(...)` 可从布尔数组、海冰密集度等辅助变量或数值区间规则构造惰性布尔掩膜，支持 `scope="step"` 与 `scope="pixel"`，结果直接传入 `mx.detect(...)` 与 `mx.compute_climatology(...)` 的 `mask=` 参数。
 - CF 元数据自动识别。内置轻量 CF 解析器（可选接入 `cf-xarray`），自动推断非 `time` 维度（如 `valid_time`、`time_counter`、`ocean_time`），跳过 `*_bnds`/`grid_mapping`/`ancillary_variables`，支持 `standard_name` 与海洋别名选参，并在开尔文/摄氏度与 `lower_bound` 冲突时发出提醒。
 - AI Agent Skill 与 MCP 服务。附带 Agent Skill（[skills/marine-extremes/SKILL.md](skills/marine-extremes/SKILL.md)）和可选本地 stdio MCP 服务（`marine-extremes-mcp`），提供 `inspect_dataset`、`detect_extremes`、`query_events` 与 `summarize_result` 四个工具。
 
@@ -183,28 +184,36 @@ pip install "marine-extremes[io,mcp]"
 
 ## 性能与精度验证
 
-![marine-extremes v0.1.2 速度、峰值内存与扩展性对比](docs/figures/benchmark_perf_zh.png)
+![marine-extremes 纯全球 6 工具性能、峰值内存与扩展性对比](docs/figures/benchmark_perf_zh.png)
 
 ![marine-extremes 跨工具数值精度与逐事件一致性验证](docs/figures/benchmark_accuracy_zh.png)
 
-上述测试基于 NOAA OISST v2.1 逐日海温（1982–2025，16,071 天，42,602 海洋格点，基准期 1982–2011），在 Linux（Intel Core i9-10920X，12 核 24 线程 @ 3.5 GHz，30 GiB 内存）下以独立子进程实测，运行时间取 `perf_counter`，峰值内存由 `/usr/bin/time -v` 采集。参测工具版本：`heatwave3 1.5.0`（24 线程，`roundClm=False`）、MATLAB R2025b `m_mhw1.0`（`detectc.m`）、`mhw-detect 0.2.3`（Numba `0.68.1`）、`ecjoliver/marineHeatWaves.py`（修补 NumPy 2 兼容性后运行）及 `xmhw`。
+以下耗时、峰值内存与事件数实测均直接运行于未裁剪的完整全球 NOAA OISST v2.1 网格（1982-2025 年，`16,071 × 181 × 360 = 65,160` 格点，1982-2011 年基准期），完整保留全部 `42,602` 个有效海洋像元与 `22,558` 个全 NaN 陆地像元（占 `34.6%`）。`marine-extremes` 自动跳过全 NaN 陆地像元，不改动有效海洋数值；去海冰、质控过滤和 ROI 裁剪通过 `mx.build_mask(...)` 按数据集自行定义，因为海温、盐度、溶解氧等变量对海冰的定义各不相同。测试环境为 Linux（Intel Core i9-10920X，12 核 24 线程 @ 3.5 GHz，30 GiB 内存），所有工具均在独立子进程中测得 `perf_counter` 墙钟耗时、`/usr/bin/time -v` 峰值 RSS（fork CoW 多进程池同步统计 `/proc/*/smaps_rollup` 物理 PSS），并设置 `20.0 GB` 进程树内存熔断保护以防主机 OOM 崩溃。
 
-与 `heatwave3`、`xmhw` 相比，全年 290–300 天的气候态差值为 `0.0 °C`；`<= 0.008 °C` 的差异只出现在 1 月 1 日与 2 月 29 日前后 `±15` 天的平滑边界区，原因是二者将气候态严格截取为 `366 × n_years` 矩阵直接首尾环绕，并在取 `±5` 天窗口前插入平年 2 月 29 日。
+与 `heatwave3`、`xmhw` 相比，全年 290-300 天的气候态差值为 `0.0 °C`；`<= 0.008 °C` 的差异只出现在 1 月 1 日与 2 月 29 日前后 `±15` 天的平滑边界区，原因是二者将气候态严格截取为 `366 × n_years` 矩阵直接首尾环绕，并在取 `±5` 天窗口前插入平年 2 月 29 日。与 MATLAB `m_mhw1.0`、`marineHeatWaves.py` 及 `mhw-detect` 对比时，启用对应 `compat` 预设在共享像元上可逐事件 `100%` 对齐，数值误差约 `1e-14 °C`。
 
-### v0.1.2 与 v0.1.0 实测对比
+### 纯全球 6 工具同场实测（OISST `16,071 × 181 × 360`）
 
-| 测试场景（OISST 1982–2025，`16071 × 181 × 360`） | `v0.1.0` | `v0.1.2` | 说明 |
+| 工具 | 全球耗时 | 峰值内存（RSS / PSS） | 全局事件数 | 陆地处理与实测说明 |
+| --- | --- | --- | --- | --- |
+| **`marine-extremes`（单尾 MHW）** | **`25.87 s`**（RAM `8GB`）/ `32.21 s`（`.nc 10GB`） | `2.92 GB` / `8.14 GB`（`4GB` 仅 `1.63 GB`） | `4,381,833` | `0 ms` 跳过 `22,558` 全 NaN 陆地格点；不改写有效海洋数值（`lower_bound` 仅按需可选） |
+| **`marine-extremes`（单遍 Both）** | **`26.57 s`**（RAM `8GB`）/ `35.26 s`（`.pq 4GB`）/ `44.75 s`（`.nc 10GB`） | `3.68 GB` / `1.60 GB` / `8.14 GB`（`4GB` 仅 `1.86 GB`） | `7,554,466`（`4.38M` MHW + `3.17M` MCS） | 单遍同步 MHW+MCS；`.parquet`/`.nc` 流式运行稳控 `<4 GB`，不丢弃冷水域 |
+| `heatwave3 1.5.0`（24 线程，`roundClm=False`） | `82.53 s`（MHW）/ `156.48 s`（两遍 Both） | `16.10 GB`（含逐日 `daily="also"` 在 `74.8 s` 达 `20.03 GB` 触发 OOM 熔断） | `4,382,187` MHW / `3,172,768` MCS | 自动跳过全 NaN 陆地；开启逐日输出会突破 `20 GB` 保护并冲破 30 GiB 主机内存 |
+| `mhw-detect 0.2.3`（Python + Numba） | 绕过 CLI 跑 `42` 块瓦片 `416.66 s`（`cut 8.83 s + 407.83 s`）；官方 CLI `3.5 s` 崩溃；单核 `120 s` 仅完成 `3/42` 块 | `12.89 GB`（切块 `7.21 GB`） | `3,617,560` MHW（漏检 `17.4%`） | 原生 CLI 因 `Cut_` 路径前缀未创建而 `FileNotFoundError`，`-g` 拒绝 `0-360` 经度；`detect.py:148` 直接将 `SST < 0 °C` 置 `NaN`，丢失约 `76.4` 万条冷海热浪 |
+| `ecjoliver/marineHeatWaves.py`（Python 1D） | `478.58 s`（fork CoW 24 核）；原生单核 `120 s` 仅算完 `1,000/42,602` 格点（约需 `82 min`） | `8.65 GB` PSS（CoW）；常规 `Pool(24)` 复制参数在 `10.5 s` 冲至 `27.44 GB` 触发 OOM 熔断 | `4,382,680` MHW | 仅支持单点 1D，需要用户自行过滤陆地格点并编写多进程并行 |
+| `xmhw 1.0.0`（xarray + Dask `30×60`） | `>600.28 s` 超时未完成 | `2.89 GB` | 未完成 | 自动跳过 NaN，Dask 在 `600 s` 内未完成全量计算 |
+| MATLAB R2025b `m_mhw1.0`（`detectc.m`） | 运行至 `79.09 s` 触发 `20 GB` OOM 熔断 | `>20.27 GB`（完整双精度矩阵需 `>24.5 GB`） | 失败 | 无条件分配全网格双精度 `mhw_ts`/`category_ts` 超过 30 GiB 主机内存 |
+
+### 全球模式与进阶基线实测（`marine-extremes`）
+
+| 全球实测场景（`OISST_1982_2025_r360x180.nc`） | 运行耗时 | 峰值 RSS | 事件数与行为说明 |
 | --- | --- | --- | --- |
-| 全球 1° 单尾 MHW `.nc`（`8GB` / `4GB` / `10GB`） | `45.0 s (3.83 GB)` / `48.1 s (2.32 GB)` | `42.5 s (2.72 GB)` / `44.9 s (1.72 GB)` / **`36.8 s`** | `10GB` 触发单遍顺序预读（较 `0.1.0` 快 18%） |
-| 全球 1° 单遍 MHW+MCS `.nc`（`8GB` / `4GB` / `10GB`） | `56.2 s (4.40 GB)` / `57.5 s (2.70 GB)` | `54.8 s (3.06 GB)` / `56.2 s (1.96 GB)` / **`46.2 s`** | 流式峰值内存降 26–30%（`7,554,466` 条事件） |
-| 全球 1° MHW+MCS（`内存 8GB` / `Parquet 4GB`） | `28.5 s (4.72 GB)` / `36.2 s (2.33 GB)` | `29.2 s (3.76 GB)` / `39.0 s (1.69 GB)` | 峰值内存降 20–27%（`.parquet` 体积 `808 MB`） |
-| 全球 1° MHW 完整逐日场 `.nc`（`4GB`，`float32`） | `88.8 s (2.79 GB，1 套强度)` | **`83.8 s (2.31 GB)`**（`1.19 GB` 文件） | 输出 2 套强度场 + CF 属性仍提速 5.6% |
-| 全球 1° MHW+MCS 完整逐日场（`4GB` / `10GB clim32`） | `99.3 s (3.05 GB，1 套强度)` | `141.1 s (2.45 GB)` / **`118.8 s`**（`1.77 GB`） | 现同时写出 3 套强度场（`ts`、`high_ts`、`low_ts`） |
-| 全球 1° 线性去趋势 `.nc`（`8GB` / `10GB`） | `57.3 s (3.48 GB)` | `57.6 s (2.61 GB)` / **`47.8 s`**（`901 MB`） | `10GB` 单遍预读提速 17% |
-| 全球 1° 31 年滑动基线（`.nc`，`8GB` / `10GB`） | `145.9 s (3.74 GB)` | `143.2 s (2.43 GB)` / **`133.5 s`**（`607 MB`） | 流式峰值内存降 35% |
-| 全球 1° 11 年滑动 4D `clim32` + 逐日场（`10GB`） | — | **`213.4 s`**（`.zarr`）/ `234.3 s`（`.nc`） | `1993–2025` 含 4D 气候态与 3 套分方向逐日场 |
-| 塔斯曼海区域（`635 格点`，MHW `.nc` / Both `.nc`） | `1.70 s` / `1.82 s` | **`1.57 s (0.42 GB)`** / **`1.72 s (0.43 GB)`** | `f32` 与 `f64` 逐事件完全一致（`115,243` 条，`0.0 °C`） |
-| 合成基准 `bench_global_scale.py`（`7,500 格点 × 40 年`） | `2.31 s` / `2.65 s` / `14.70 s` | `2.34 s` / `2.70 s` / `14.70 s` | 固定基线 / 线性去趋势 / 31 年滑动 |
+| 全球 1° MHW 完整逐日场 `.nc`（`4GB`，`float32`） | **`80.92 s`** | `2.15 GB` | `4,381,833` 条 MHW + 强度与逐日等级场 |
+| 全球 1° MHW+MCS 完整逐日场 `.nc` / `.zarr`（`10GB`，`clim32`） | **`114.20 s`** / `135.64 s` | `8.14 GB` | `7,554,466` 条事件 + 3 套分方向逐日强度与等级场 |
+| `DetrendedBaseline("linear")` 双尾 `.nc`（`10GB`） | **`45.80 s`** | `8.14 GB` | `7,271,958` 条事件（`3,594,714` MHW + `3,677,244` MCS） |
+| `MovingBaseline(31)` 双尾 `.nc`（`10GB`） | **`131.32 s`** | `8.17 GB` | `7,063,567` 条事件（`3,599,000` MHW + `3,464,567` MCS） |
+| `MovingBaseline(11)` 4D `clim32` + 逐日场 `.zarr` / `.nc`（`10GB`） | **`206.39 s`** / `231.14 s` | `8.15 GB` | `1993-2025` 含 4D 气候态与 3 套分方向逐日场（`5,895,487` 条事件） |
+| 合成基准 `bench_global_scale.py`（`7,500 格点 × 40 年`） | **`2.30 s` / `2.71 s` / `14.68 s`** | 全内存 | 固定基线 / 线性去趋势 / 31 年滑动（`0.25°` 估算 `214.5 s` / `253.3 s` / `1,369.9 s`） |
 
 ### 功能对比
 
@@ -212,7 +221,7 @@ pip install "marine-extremes[io,mcp]"
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 核心引擎 | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
 | 单遍同步 MHW + MCS | 支持 | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否 |
-| 内存有界流式分块 | 支持（`memory_limit`） | 部分（全球 ~16 GB） | 否（全内存） | 否（仅 1D） | 否（仅 1D） | Dask（偏慢） | 手动 `mhw-cut` |
+| 内存有界流式分块 | 支持（`memory_limit`） | 部分（`16.1 GB`，逐日 OOM） | 否（全内存 `>24.5 GB` OOM） | 否（仅 1D） | 否（仅 1D） | Dask（`>600 s` 超时） | 手动 `mhw-cut`（CLI 缺陷） |
 | 网格维度 | 1D-4D | 3D-4D | 仅 3D | 仅 1D | 仅 1D | 3D | 3D |
 | 基线支持 | 固定 / 线性 / 二次 / 滑动 / 外部 | 固定 / 线性 | 固定 / 外部 | 固定 | 固定 / 外部 | 固定 | 固定 / 外部 |
 | CMIP6 多日历与月尺度 | 支持（`cftime` + 月尺度） | 公历 | 公历 | 公历 | `Ly` 近似 | 部分 | 公历 |
@@ -238,7 +247,7 @@ pip install "marine-extremes[io,mcp]"
 
 ## 检测参数说明
 
-下面列出 `mx.detect(data, **kwargs)` 的全部参数。`mx.compute_climatology(...)` 接受其中输入选择、`baseline`、分位数、平滑窗、`compat`、`calendar`、`working_dtype` 与 `memory_limit` 参数，只输出气候态数据集，不做事件检测。
+下面列出 `mx.detect(data, **kwargs)` 的全部参数。`mx.compute_climatology(...)` 接受其中输入选择、`baseline`、分位数、平滑窗、`mask`、`compat`、`calendar`、`working_dtype` 与 `memory_limit` 参数，只输出气候态数据集，不做事件检测。
 
 ### 输入、时间与维度参数
 
@@ -277,6 +286,25 @@ pip install "marine-extremes[io,mcp]"
 | `min_valid_fraction` | `0.0` | 某日序取样窗内要求的最少有效像元比例（`0.0` 至 `1.0`，海冰边缘常用如 `0.5`）。低于阈值时该日气候态与阈值记为 `NaN`，且循环平滑阶段不会向邻日扩散 `NaN`。 |
 | `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位看起来是开尔文而阈值像摄氏度，会自动发出 `UserWarning`。 |
 | `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 将 `clim <= lb + 1e-9` 或 `thresh <= lb + 1e-9` 的步长按缺测跳过；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
+| `mask` | `None` | 可选布尔掩膜（`numpy.ndarray` 或 `xr.DataArray`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外裁剪（仅自动跳过全 NaN 陆地格点）；静态空间掩膜会在 `0 ms` 内跳过 `False` 像元，时变或 Dask 分块掩膜严格受 `memory_limit` 约束按瓦片惰性求值。 |
+
+### 可选显式掩膜与海冰预处理（`mx.build_mask`）
+
+默认（`mask=None`）下，`marine-extremes` 不改动任何有效海洋观测值，仅自动跳过全 NaN 陆地格点。如需去除海冰、做质控 QC 过滤或划定 ROI 区域，可显式调用 `mx.build_mask(...)` 构造惰性布尔掩膜后传给 `mx.detect(..., mask=...)`：
+
+```python
+import xarray as xr
+import marine_extremes as mx
+
+with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
+    sst = ds["sst"].isel(zlev=0)
+    # 1. 按专门海冰变量筛选（OISST 无冰开阔海面 ice 为 NaN，必须显式传 aux_nan_as_valid=True）
+    ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_nan_as_valid=True)
+    # 2. 或按自定义数值/区间屏蔽整像元或单日（例如屏蔽接近冰点 -1.8 degC 的步长）
+    val_mask = mx.build_mask(sst, exclude_value=-1.8, scope="pixel", max_excluded_fraction=0.05)
+    # 3. 也可直接传入已有布尔掩膜（若 True 表示剔除，加 invert_mask=True），再传入 detect(..., mask=...)
+    res = mx.detect(sst, event="both", mask=ice_mask, out="oisst_ice_free.nc")
+```
 
 ### 输出控制、精度、内存与落盘参数
 
@@ -387,7 +415,7 @@ marine-extremes/
 │   ├── baseline.rs                   # OLS 去趋势、WindowPlan、MovingSchedule 与循环平滑
 │   └── detect.rs                     # 短缺测插值、阈值扫描、传递合并间隙、事件指标与分级
 ├── python/marine_extremes/           # Python 编排与单文件持久化层
-│   ├── __init__.py                   # 公共导出接口（detect、compute_climatology、open、各类基线）
+│   ├── __init__.py                   # 公共导出接口（detect、compute_climatology、build_mask、open、各类基线）
 │   ├── api.py                        # 高层入口（detect、compute_climatology）
 │   ├── baselines.py                  # 基线规格定义与 PreparedBaseline 执行适配器
 │   ├── calendar.py                   # 公历/cftime 统一编码、时段切片与日期/CF 时间编解码
@@ -395,6 +423,7 @@ marine-extremes/
 │   ├── cf.py                         # 内置轻量 CF 解析与可选 cf-xarray 支持
 │   ├── compat.py                     # 跨工具数值兼容预设
 │   ├── io_formats.py                 # OutputSpec、ResultSink 抽象与 8 套单文件格式适配器
+│   ├── masking.py                    # 显式惰性布尔掩膜构造器（build_mask）与输入掩膜校验适配
 │   ├── mcp_server.py                 # 可选本地 stdio MCP 服务（4 个 AI 工具接口）
 │   ├── result.py                     # DetectResult 结果容器（save、to_mat、open、to_dataset）
 │   └── streaming.py                  # 多文件通配符懒加载、单维压缩与内存分块
@@ -410,7 +439,7 @@ marine-extremes/
 
 ## 适用范围
 
-`marine-extremes` 负责逐格点 1D-4D 海洋极端事件检测与单文件持久化，不包含 3D/4D 空间连通体目标追踪、垂向海洋热含量积分或自动垂向模态分类。
+`marine-extremes` 负责逐格点 1D-4D 海洋极端事件检测与单文件持久化，自动跳过全 NaN 陆地格点。默认 `mask=None` 时不做去海冰裁剪；如需去除海冰、做质控过滤或划定研究区域，用 `mx.build_mask(...)` 构造掩膜后传入 `detect` / `compute_climatology` 的 `mask=` 参数。本包不包含 3D/4D 空间连通体目标追踪、垂向海洋热含量积分或自动垂向模态分类。
 
 ## 开发与测试
 
@@ -452,13 +481,13 @@ python benchmarks/bench_global_scale.py
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.2) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.3) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.2},
+  version   = {0.1.3},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},
