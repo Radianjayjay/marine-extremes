@@ -45,7 +45,7 @@ keywords:
   - xarray
   - netcdf
 license: MIT
-version: "0.1.5"
+version: "0.1.6"
 date-released: "2026-11-29"
 contact:
   - family-names: "Ren"

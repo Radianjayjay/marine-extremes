@@ -134,7 +134,7 @@ Once installed, talk to your agent in plain language without memorizing paramete
 
 > "Use `marine-extremes` (https://github.com/Radianjayjay/marine-extremes) to detect MHWs and MCSs from my SST file (or yearly NetCDF folder) at `data/sst_*.nc`, and save the output as `.nc` (or `.zarr` / `.mat` / `.npz`) under `outputs/`. Read the project README first."
 
-You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory_limit` in your prompt. The skill inspects dataset headers and host hardware in one quick pass (without running slow trial detections first), then asks the remaining settings as popup multiple-choice questions (a numbered chat list when popups are unavailable): variable, event direction, climatology baseline and period, `compat` preset, and output path. One final popup asks whether you want advanced settings (mask, physical bounds, precision, `memory_limit`, detection span); most users answer no. The answers go into one `config.yaml`, and detection runs with `marine-extremes-run config.yaml`. To change anything later, edit that single file and re-run. For long gridded runs the agent launches in the background, checks startup, and asks whether to set up periodic progress check-ins; if you already specified all choices or asked for defaults, it runs immediately.
+You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory_limit` in your prompt. The skill inspects dataset headers and host hardware in one quick pass (without running slow trial detections first), then asks the remaining settings as popup multiple-choice questions (a numbered chat list when popups are unavailable). The first popup asks how the job runs — the agent runs it for you, or prepares `config.yaml` and paste-ready commands for you to upload yourself — and where: the current node, an SSH compute node, or a PBS/Slurm job. The next popups cover the science settings: variable, event span (full record or a sub-period), event direction, climatology baseline and period, `compat` preset, and output path. One final popup asks whether you want advanced settings (mask, physical bounds, precision, `memory_limit`); most users answer no. The answers go into one `config.yaml`, and detection runs with `marine-extremes-run config.yaml`. To change anything later, edit that single file and re-run. For long gridded runs the agent launches in the background, checks startup, and asks whether to set up periodic progress check-ins; if you already specified all choices or asked for defaults, it runs immediately.
 
 If you have not installed the skill file yet, you can still send a short plain-language request and point the agent to the package:
 
@@ -347,7 +347,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, cgroup-aware), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. |
 | `out` | `None` | Destination path for single-target output (`.nc`, `.mat`, `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`). `None` keeps results in memory as a `DetectResult`. |
 | `out_format` | `None` | Explicit format override when `out` lacks a standard suffix: `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`, `"mat5"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), or `"csv"`. |
-| `mat_layout` | `"v73"` | Layout used when writing `.mat`: `"v73"` streams HDF5 v7.3 with no 2 GB cap and O(1) lazy CSR lookup; `"detectc"` writes a buffered v5 `m_mhw1.0` cell layout with a 2 GB limit check. |
+| `mat_layout` | `"v73"` | Layout used when writing `.mat`: `"v73"` streams HDF5 v7.3 with no 2 GB cap and O(1) lazy CSR lookup; `"detectc"` writes a buffered v5 `m_mhw1.0` cell layout of any size (warns above MATLAB's 2 GB v5 loading limit). |
 
 ## Baselines
 
@@ -380,7 +380,7 @@ Setting `out="path"` (or calling `res.save("path")`, `res.to_mat("path")`, or `r
 | `out=None` (in-memory) | `DetectResult` holding gridded `xr.DataArray` fields and an in-memory `EventCatalog`; suited to 1D series or small grids. | In-memory | Python (`res.events.to_pandas()`, `res.to_dataset()`) |
 | `.nc` / `.nc4` / `.cdf` (`"netcdf"`) | Recommended default for gridded runs: root group holds grids, coordinates, and run attributes; `/events` group holds the event catalog and CSR `grid_offsets`. | Streaming write + O(1) lazy `sel()`/`isel()` | `xarray.open_dataset`, MATLAB `ncread`, CDO, Panoply |
 | `.mat` (`"mat"`, `mat_layout="v73"`) | HDF5-backed MATLAB v7.3 file storing grids, `events` struct (`Nx1` column vectors), `grid_offsets`, and coordinates without the 2 GB file limit. | Streaming write + O(1) lazy `sel()`/`isel()` | MATLAB `load()` / `matfile()`, `h5py` |
-| `.mat` (`"mat_detectc"`, `mat_layout="detectc"`) | Buffered MATLAB v5 `m_mhw1.0` layout containing `MHW{i,j}` cell arrays plus `mclim`, `m90`, `m10`, `mhw_ts`, and `category_ts` (guarded against the 2 GB v5 limit). | Buffered v5 | MATLAB `m_mhw1.0` scripts, `scipy.io.loadmat` |
+| `.mat` (`"mat_detectc"`, `mat_layout="detectc"`) | Buffered MATLAB v5 `m_mhw1.0` layout containing `MHW{i,j}` cell arrays plus `mclim`, `m90`, `m10`, `mhw_ts`, and `category_ts` (no size cap; warns above MATLAB's 2 GB v5 loading limit). | Buffered v5 | MATLAB `m_mhw1.0` scripts, `scipy.io.loadmat` |
 | `.zarr` (`"zarr"`) | Single Zarr v3 directory store with zstd-compressed gridded arrays at root, `/events` subgroup, and CSR `grid_offsets`. | Streaming write + O(1) lazy `sel()`/`isel()` | `xarray.open_zarr(..., consolidated=False)`, `zarr` |
 | `.npz` (`"npz"`) | Compressed NumPy archive containing gridded arrays, event columns, `grid_offsets`, and JSON metadata. | Buffered | `numpy.load()` |
 | `.parquet` / `.pq` (`"parquet"`) | Event catalog only (no gridded time series); embeds CSR `grid_offsets` and spatial coordinates in Parquet schema metadata. | Streaming write + O(1) lazy `sel()`/`isel()` | Pandas, Polars, DuckDB, PyArrow, R Arrow |
@@ -515,13 +515,13 @@ Bug fixes, calendar or I/O adapters, parity tests, and documentation edits are w
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.5) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.6) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.5},
+  version   = {0.1.6},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

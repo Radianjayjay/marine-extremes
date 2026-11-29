@@ -2,6 +2,13 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.6] - 2026-11-29
+
+### Changed
+- Skill wizard now asks the execution mode first, before any science question: who runs the job (agent directly vs. GUI-only users uploading `config.yaml` and pasting commands) and where (service node, SSH compute node, PBS `qsub`, Slurm `sbatch`, or spatial-shard job array). A detected scheduler is always offered; the wizard never silently defaults to the service node on a scheduler machine. README (EN/ZH) and MCP server instructions describe the same flow.
+- Wizard popup order refined: the event span (`detect_period`, full record vs. sub-period) moved from the advanced follow-ups into the main data-and-detection round; the climatology popup lists the 11-year centered moving baseline before the 30/31-year one; the output popup order is `.nc`, `.mat` (v73), `.mat` (detectc), `.zarr`, `.npz`. The final advanced-settings popup points users to the fully commented bilingual `config.yaml` for complete manual control.
+- MATLAB v5 `detectc` output no longer refuses large results: the ~1.8 GB estimated-size errors are removed and files of any size are written. A `UserWarning` is issued above MATLAB's 2 GB v5 loading limit (scipy is unaffected). `.mat` output defaults to v7.3 everywhere (`detect()`, `to_mat()`, MCP, config), unchanged.
+
 ## [0.1.5] - 2026-11-29
 
 Identical to the intended 0.1.4 plus pre-release review hardening (shared output-overlap guard for CLI/MCP config runs, `compat: "custom"` metadata, spatial-mask + time-varying-aux fix, corrected config comments, macOS RSS units). 0.1.4 wheels were published to PyPI from an intermediate commit before the review fixes landed and PyPI filenames are immutable, so the complete release ships as 0.1.5. Use 0.1.5.

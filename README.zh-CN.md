@@ -134,7 +134,7 @@ curl -fsSL https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/s
 
 > “请使用 Python 库 `marine-extremes`（项目主页 https://github.com/Radianjayjay/marine-extremes ，先读一下 README），帮我识别 MHW 和 MCS。我的 SST 文件（或按年拆分的 nc 文件夹）在 `data/sst_*.nc`，输出为 `.nc`（或 `.zarr` / `.mat` / `.npz`）文件保存到 `outputs/`。”
 
-发送之后，Agent 会先快速读取文件头与宿主环境（不做耗时试跑），再用弹窗选择题（无弹窗则用编号列表）逐项确认剩余设置：变量、检测方向、气候态基线与时段、兼容口径（`compat`）、输出路径。最后一个弹窗问你是否需要设置高级选项（掩膜、物理下界、精度、`memory_limit`、检测时段），大多数情况选否即可。所有答案写进一个 `config.yaml`，用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
+发送之后，Agent 会先快速读取文件头与宿主环境（不做耗时试跑），再用弹窗选择题（无弹窗则用编号列表）逐项确认剩余设置。第一个弹窗先问运行方式——由 Agent 替你运行，还是生成 `config.yaml` 和可粘贴命令由你自己上传执行——以及在哪运行：当前节点、SSH 计算节点，还是 PBS/Slurm 作业。随后的弹窗确认科学设置：变量、事件时间范围（全部年份或某一时段）、检测方向、气候态基线与时段、兼容口径（`compat`）、输出路径。最后一个弹窗问你是否需要设置高级选项（掩膜、物理下界、精度、`memory_limit`），大多数情况选否即可。所有答案写进一个 `config.yaml`，用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
 
 如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先查数据再问你：
 
@@ -347,7 +347,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `memory_limit` | `"auto"` | 空间分块估算的内存上限：`"auto"`（自适应取可用内存的 80%，容器内感知 cgroup 限额）、整数字节数或字符串（如 `"512MB"`、`"4GB"`、`"8GiB"`）。 |
 | `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 返回纯内存 `DetectResult`；传入路径后按空间瓦片边算边写，不落地散落文件。 |
 | `out_format` | `None` | 路径不含标准后缀或需要显式指定格式时的覆盖值：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`、`"mat5"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`。 |
-| `mat_layout` | `"v73"` | `.mat` 布局方式：`"v73"` 为流式 HDF5 v7.3（无 2 GB 上限，支持 O(1) CSR 懒查表）；`"detectc"` 为兼容 MATLAB `m_mhw1.0` 的缓冲 v5 元胞结构（受 2 GB 上限约束）。 |
+| `mat_layout` | `"v73"` | `.mat` 布局方式：`"v73"` 为流式 HDF5 v7.3（无 2 GB 上限，支持 O(1) CSR 懒查表）；`"detectc"` 为兼容 MATLAB `m_mhw1.0` 的缓冲 v5 元胞结构（不限大小，超过 MATLAB v5 的 2 GB 读取上限时给出警告）。 |
 
 ## 基线类型
 
@@ -380,7 +380,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `out=None`（内存返回） | 返回 `DetectResult`，直接持有格点 `xr.DataArray` 与内存 `EventCatalog`，适合 1D 站点或小网格。 | 纯内存 | Python（`res.events.to_pandas()`、`res.to_dataset()`） |
 | `.nc` / `.nc4` / `.cdf`（`"netcdf"`） | 格点数据推荐默认格式：根组存格点场、坐标与全局属性，`/events` 子组存事件表与 CSR `grid_offsets`。 | 流式写入 + O(1) 懒切片 | `xarray.open_dataset`、MATLAB `ncread`、CDO、Panoply |
 | `.mat`（`"mat"`，`mat_layout="v73"`） | HDF5 格式 MATLAB v7.3 文件，含格点场、`events` 列向量结构体、`grid_offsets` 与坐标，无 2 GB 上限。 | 流式写入 + O(1) 懒切片 | MATLAB `load()` / `matfile()`、`h5py` |
-| `.mat`（`"mat_detectc"`，`mat_layout="detectc"`） | 兼容 MATLAB `m_mhw1.0` 的 v5 文件，包含 `MHW{i,j}` 元胞数组及 `mclim`、`m90`、`m10`、`mhw_ts`、`category_ts`（带 2 GB 限制检查）。 | 缓冲写入 v5 | MATLAB `m_mhw1.0` 脚本、`scipy.io.loadmat` |
+| `.mat`（`"mat_detectc"`，`mat_layout="detectc"`） | 兼容 MATLAB `m_mhw1.0` 的 v5 文件，包含 `MHW{i,j}` 元胞数组及 `mclim`、`m90`、`m10`、`mhw_ts`、`category_ts`（不限大小，超过 MATLAB v5 的 2 GB 读取上限时给出警告）。 | 缓冲写入 v5 | MATLAB `m_mhw1.0` 脚本、`scipy.io.loadmat` |
 | `.zarr`（`"zarr"`） | 单个 Zarr v3 存储目录：根组为 zstd 压缩分块格点场，`/events` 子组存事件表与 `grid_offsets`。 | 流式写入 + O(1) 懒切片 | `xarray.open_zarr(..., consolidated=False)`、`zarr` |
 | `.npz`（`"npz"`） | 压缩 NumPy 归档文件，包含格点数组、事件列、CSR `grid_offsets` 与 JSON 元数据。 | 缓冲写入 | `numpy.load()` |
 | `.parquet` / `.pq`（`"parquet"`） | 仅存事件表（不保存格点场）；在 Parquet schema 元数据中嵌入 `grid_offsets` 与空间坐标。 | 流式写入 + O(1) 懒切片 | Pandas、Polars、DuckDB、PyArrow、R Arrow |
@@ -515,13 +515,13 @@ python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.5) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.6) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.5},
+  version   = {0.1.6},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

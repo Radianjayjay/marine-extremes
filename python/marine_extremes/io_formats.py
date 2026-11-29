@@ -1680,10 +1680,12 @@ def _build_detectc_cell(
     ndim = len(spatial_shape)
 
     est_bytes = n_events * (10 + ndim) * 8 + n_pixels * 64 + extra_grid_bytes
-    if est_bytes > 1_800_000_000:
-        raise ValueError(
-            f"Estimated MAT v5 size (~{est_bytes / 1e9:.2f} GB) approaches MATLAB v5's 2 GB limit. "
-            "Use mat_layout='v73' (MATLAB v7.3 HDF5, no 2 GB limit) or '.nc' instead."
+    if est_bytes > 2_000_000_000:
+        warnings.warn(
+            f"Estimated MAT v5 size (~{est_bytes / 1e9:.2f} GB) exceeds MATLAB's 2 GB v5 limit; "
+            "MATLAB may fail to load this file. Use mat_layout='v73' or '.nc' for large results.",
+            UserWarning,
+            stacklevel=3,
         )
 
     col_names = (
@@ -1760,7 +1762,7 @@ def _table_from_detectc_mat(
 
 class _MatDetectcWriter(_BufferedGridWriter):
     def __init__(self, path: Path, spec: OutputSpec) -> None:
-        super().__init__(path, spec, max_bytes=1_800_000_000)
+        super().__init__(path, spec)
 
     def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
         import scipy.io as sio

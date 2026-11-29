@@ -43,6 +43,8 @@ out: outputs/oisst_mhw_mcs.nc
 # Options 可选值:
 #   v73     HDF5-based, scipy/h5py readable | 基于 HDF5，scipy/h5py 可读
 #   detectc MATLAB v5 cell, m_mhw compatible | MATLAB v5 cell，兼容 m_mhw
+#   detectc has no size cap; warns above MATLAB's 2 GB v5 loading limit
+#   detectc 不限大小；超过 MATLAB v5 的 2 GB 读取上限时给出警告
 # mat_layout: v73
 
 
