@@ -2,7 +2,11 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
-## [0.1.4] - 2026-11-29
+## [0.1.5] - 2026-11-29
+
+Identical to the intended 0.1.4 plus pre-release review hardening (shared output-overlap guard for CLI/MCP config runs, `compat: "custom"` metadata, spatial-mask + time-varying-aux fix, corrected config comments, macOS RSS units). 0.1.4 wheels were published to PyPI from an intermediate commit before the review fixes landed and PyPI filenames are immutable, so the complete release ships as 0.1.5. Use 0.1.5.
+
+## [0.1.4] - 2026-11-29 (superseded by 0.1.5)
 
 ### Added
 - `memory_limit="auto"` (now the default for `detect()`, `compute_climatology()`, MCP, and `config.yaml`): budgets 80% of currently available RAM, cgroup-aware on Linux, floored at 512 MiB. Fixed values like `"4GB"` still work.
