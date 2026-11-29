@@ -92,12 +92,12 @@ Write `setup_marine_extremes.sh` into the local output directory and ask the use
 
 ### Round 2: generate the run script and paste-ready commands
 
-After the wizard resolves parameters, write a self-contained `run_detect.py` that fills every `mx.detect(...)` argument explicitly, prints a startup banner (package version, input path, grid shape, chosen baseline), and writes progress/heartbeat lines into `run.log`. Keep inputs and outputs on server-side absolute paths; do not assume the script runs next to the data.
+After the wizard resolves parameters, write a `config.yaml` with all settings, and tell the user to run `marine-extremes-run config.yaml` (or `python -m marine_extremes.run config.yaml`). The CLI reads the config, resolves baseline/mask, and calls `mx.detect(...)`. Do NOT ask users to edit Python code; all parameters belong in the config file.
 
 Return a short numbered instruction card the user can follow without editing anything:
 
-1. Upload `run_detect.py` with the SFTP client to `<server_work_dir>/`.
-2. Paste `cd <server_work_dir> && nohup <python_path> -u run_detect.py > run.log 2>&1 < /dev/null &` into the SSH terminal (or `qsub run_detect.pbs` / `sbatch run_detect.slurm` when a scheduler was chosen; generate that job file too).
+1. Upload `config.yaml` with the SFTP client to `<server_work_dir>/`.
+2. Paste `cd <server_work_dir> && nohup marine-extremes-run config.yaml > run.log 2>&1 < /dev/null &` into the SSH terminal (or `qsub run_detect.pbs` / `sbatch run_detect.slurm` when a scheduler was chosen; generate that job file too).
 3. Paste `tail -f run.log` to watch progress and press `Ctrl+C` to stop watching (this does not stop the job).
 4. When the log reports completion, download `run.log` and the output file with the SFTP client and give them back to the agent.
 

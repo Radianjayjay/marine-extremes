@@ -193,14 +193,16 @@ Tell your local agent something like:
 The agent writes two files for you:
 
 - `setup_marine_extremes.sh`, a one-time bootstrap that finds or creates a Python environment and installs `marine-extremes[io]` (on older HPC systems it pins `pyarrow<21` to avoid a source build).
-- `run_detect.py`, a standalone detection script with your chosen parameters already filled in, plus a `.pbs` / `.slurm` job file if you use a scheduler.
+- `config.yaml`, a config file with your chosen parameters (data path, baseline, mask, output format, etc.).
 
 Your part is four steps:
 
-1. Upload the scripts with your SFTP client.
+1. Upload both files with your SFTP client.
 2. Paste `bash setup_marine_extremes.sh` into the SSH terminal (once).
-3. Paste the launch command the agent gives you, for example `nohup /path/to/python -u run_detect.py > run.log 2>&1 &`, or `qsub run_detect.pbs` / `sbatch run_detect.slurm`.
+3. Paste `marine-extremes-run config.yaml` (or `python -m marine_extremes.run config.yaml`) to run detection, or use `nohup marine-extremes-run config.yaml > run.log 2>&1 &` for long jobs.
 4. When the log reports completion, download the output file and `run.log`, and hand them back to the agent for analysis.
+
+To change parameters later, just edit `config.yaml` and re-run; no need to touch Python code.
 
 If something fails, paste the error from `run.log` back to the agent instead of debugging by hand; it will give you the next command to paste.
 

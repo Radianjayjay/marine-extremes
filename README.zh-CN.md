@@ -193,14 +193,16 @@ pip install "marine-extremes[io,mcp]"
 agent 会为你生成两个文件：
 
 - `setup_marine_extremes.sh`：一次性环境脚本，自动查找或创建 Python 环境并安装 `marine-extremes[io]`（在较老的 HPC 系统上会先固定 `pyarrow<21`，避免触发源码编译）。
-- `run_detect.py`：已填好你所选参数的独立检测脚本；如果你使用 PBS/Slurm 调度器，还会附带 `.pbs` / `.slurm` 作业文件。
+- `config.yaml`：配置文件，包含你选择的参数（数据路径、基线、掩膜、输出格式等）。
 
 你需要做的只有四步：
 
-1. 用文件传输工具把脚本上传到服务器。
+1. 用文件传输工具把这两个文件上传到服务器。
 2. 在 SSH 终端粘贴执行 `bash setup_marine_extremes.sh`（只需一次）。
-3. 粘贴 agent 给出的启动命令，例如 `nohup /path/to/python -u run_detect.py > run.log 2>&1 &`，或 `qsub run_detect.pbs` / `sbatch run_detect.slurm`。
+3. 粘贴 `marine-extremes-run config.yaml`（或 `python -m marine_extremes.run config.yaml`）运行检测；长时间任务用 `nohup marine-extremes-run config.yaml > run.log 2>&1 &`。
 4. 日志提示完成后，把输出文件和 `run.log` 下载回本地，交给 agent 分析。
+
+以后修改参数只需改 `config.yaml` 再重新运行，不用碰 Python 代码。
 
 如果出错，把 `run.log` 里的报错直接贴给 agent，不用自己调试，它会给你下一条要粘贴的命令。
 
