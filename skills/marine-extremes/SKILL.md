@@ -30,7 +30,7 @@ pip install "marine-extremes[io]"        # full NetCDF4, HDF5/MAT, Zarr, cftime,
 
 ## Interactive Parameter Wizard (Default Workflow)
 
-When asked to run detection without explicit parameters, inspect metadata and host capabilities first, then ask unresolved scientific and compute-node settings before running anything heavy.
+When asked to run detection without explicit parameters, inspect metadata and host capabilities first, ask the unresolved settings as popup multiple-choice questions, write one `config.yaml`, and run it. Project README for full parameter reference: https://github.com/Radianjayjay/marine-extremes
 
 ### Step 0: Fast path
 - Skip interactive questioning when the user already specified key settings (`event`, `baseline`, `out`, execution node/scheduler) or explicitly asked to run with defaults.
@@ -42,40 +42,45 @@ Run **one** lightweight read-only check combining dataset headers and host envir
 - **Host check**: `hostname`, `nproc`, `free -h`, `ldd --version | head -n1` (`glibc < 2.28` -> `pyarrow<21`), `command -v sbatch qsub` (plus `sinfo` / `pbsnodes` only if a scheduler is present), and existing Python envs with `marine_extremes`.
 - **Hard rule**: **Do NOT run trial detections, single-cell smoke tests, or timing benchmarks before asking the user.** Do not ask the user for values already uniquely known from the file or prompt.
 
-### Step 2: Ask missing settings and compute target (max 2 short rounds)
-Use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity / T3 Code, `request_user_input` in Codex); if unavailable, send one compact numbered choice list in chat and wait. Put the recommended option first.
+### Step 2: Ask missing settings as popup questions, then write config.yaml
+Use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity / T3 Code, `request_user_input` in Codex) so each question appears as a popup; if unavailable, send one compact numbered choice list in chat and wait. Put the recommended option first. One popup per setting group, skip items already known. Every answer maps to a key in `config.yaml` (bilingual template: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml); after the questions, write that single file and run `marine-extremes-run config.yaml`. Do not generate a Python run script for config-expressible settings.
 
-**Round 1: Scientific definition and climatology** (skip items already known):
+**Popup round 1: data and detection** (skip items already known):
 1. `var` *(only if multiple science variables exist)*: list discovered science variables with units and shapes.
 2. `event`: Uses variable-neutral names `"high"` / `"low"` because `marine-extremes` supports temperature, salinity, pH/acidity, dissolved oxygen, CO2/pCO2, and chlorophyll:
    - `"both"` `(Recommended)`: high + low extremes in one pass (MHW + MCS for temperature).
    - `"high"` (`"mhw"` alias): upper-tail events (MHWs, high salinity, high pCO2).
    - `"low"` (`"mcs"` alias): lower-tail events (MCSs, low salinity, low-pH acidification, low-O2 hypoxia).
 3. `baseline` (climatology type):
-   - 30-year fixed climatology `(Recommended)`: `mx.FixedBaseline("1982-01-01", "2011-12-31")` (or the dataset's first 30 years if `1982-2011` is not covered; classic Hobday 2016)
-   - 30/31-year centered moving climatology: `mx.MovingBaseline(window_years=31, center=True, boundary="clamp")` (symmetric `±15` yr; use `window_years=30` if strict 30-year width is preferred)
-   - 11-year centered moving climatology: `mx.MovingBaseline(window_years=11, center=True, boundary="clamp")`
-   - Detrended climatology: `mx.DetrendedBaseline(method="linear", ...)` (or `"quadratic"`)
-   - Fixed threshold or precomputed climatology: `mx.FixedThreshold(...)` / `mx.ExternalClimatology(...)`
+   - 30-year fixed climatology `(Recommended)`: `kind: fixed`, `start: "1982-01-01"`, `end: "2011-12-31"` (or the dataset's first 30 years if `1982-2011` is not covered; classic Hobday 2016)
+   - 30/31-year centered moving climatology: `kind: moving`, `window_years: 31`, `center: true`, `boundary: clamp` (symmetric `±15` yr; use `window_years: 30` if strict 30-year width is preferred)
+   - 11-year centered moving climatology: `kind: moving`, `window_years: 11`
+   - Detrended climatology: `kind: detrended`, `method: linear` (or `quadratic`)
+   - Fixed threshold or precomputed climatology: `kind: threshold` / `kind: external`
    *(Ask a quick follow-up for `boundary` `"clamp"` vs `"shrink"`, custom `(start, end)`, or `"linear"` vs `"quadratic"` only when unresolved.)*
-4. `compat`: `"standard"` (Hobday 2016/2018, Recommended), `"m_mhw"` (MATLAB `m_mhw1.0`), `"oliver"` (`marineHeatWaves.py`), or `"heatwaveR"` (R `heatwaveR` / C++ `heatwave3`).
 
-**Round 2: Bounds, precision, output, and execution node** (skip items already given):
-1. `lower_bound` and `bound_policy` *(adapt for Step 1 units and variable type)*:
-   - Celsius SST: `lower_bound=-1.8, bound_policy="flag"` `(Recommended)`, `"mask"` / `"floor"`, or `lower_bound=None`.
-   - Kelvin SST (OSTIA/ERA5): convert `da = da - 273.15` (`da.attrs["units"] = "degC"`) and pass `lower_bound=-1.8, bound_policy="flag"` `(Recommended)`, keep Kelvin with `lower_bound=271.35, bound_policy="flag"`, or `lower_bound=None`.
-   - Non-temperature scalars: `lower_bound=0.0, bound_policy="flag"` (or `"mask"`) for non-negative fields (salinity, dissolved oxygen, chlorophyll), or `lower_bound=None` for pH/CO2 unless a domain cutoff applies.
-2. `out` and `mat_layout`: `.nc` single file `(Recommended)`, `.mat` (`mat_layout="v73"` or `"detectc"`), `.zarr` (fastest for 4D `MovingBaseline` + daily writes), `.parquet` / `.csv` (event table only), or `out=None` (1D/small data only).
-3. `working_dtype`, `clim_dtype`, `intensity_dtype`, daily grids, and `memory_limit`:
-   - Fast & compact `(Recommended)`: `working_dtype="auto", clim_dtype="float32", intensity_dtype="float32"`. Set `memory_limit="10GB"` (or `>= 2.3x` raw uncompressed input size when RAM permits) for single-pass pre-read (`~17%` faster on global 1° OISST), or `"4GB"`/`"8GB"` for low-memory (`< 3.1 GB` RSS) tiled streaming. For `MovingBaseline` + `return_clim=True`, `clim_dtype="float32"` halves the 4D `(..., year, doy)` cube size and write time.
-   - Events + intensity only: add `return_clim=False` (or omit daily grids too with `return_intensity_ts=False, return_daily_category_ts=False`).
-   - Full `float64`: `working_dtype="float64", clim_dtype="float64", intensity_dtype="float64"`
-4. **Execution target / compute node** *(for gridded runs or HPC environments)*:
+**Popup round 2: conventions and output** (skip items already given):
+1. `compat`: `"standard"` (Hobday 2016/2018, Recommended), `"m_mhw"` (MATLAB `m_mhw1.0`), `"m_mhw_python"` (Python port of `m_mhw1.0`), `"oliver"` (`marineHeatWaves.py`), or `"heatwaveR"` (R `heatwaveR` / C++ `heatwave3`).
+2. `out` and `mat_layout`: `.nc` single file `(Recommended)`, `.mat` (`mat_layout: v73` or `detectc`), `.zarr` (fastest for 4D `moving` + daily writes), `.parquet` / `.csv` (event table only).
+3. **Execution target / compute node** *(for gridded runs or HPC environments)*:
    - **Current / service node** `(Recommended on standalone machines or when allowed)`: run in background locally (`nohup ... > run.log 2>&1 &`).
    - **SSH to a compute node**: specify hostname (e.g. `node01`); launch via `ssh <node> "cd <dir> && nohup ... > run.log 2>&1 < /dev/null &"`.
    - **PBS (`qsub`) / Slurm (`sbatch`) single-node Rayon** `(Recommended on HPC clusters)`: `marine-extremes` uses Rayon threads within one node (no MPI), so request `#PBS -l nodes=1:ppn=<N>` or `#SBATCH --nodes=1 --cpus-per-task=<N>` with `RAYON_NUM_THREADS=<N>`.
    - **PBS (`qsub`) / Slurm (`sbatch`) multi-node spatial-shard job array**: split space (e.g. latitude bands or depth slices) across array tasks (`qsub -J`/`-t` or `sbatch --array`), writing per-shard outputs (`part_${TASK_ID}.nc`). Never claim `mx.detect(...)` uses MPI across nodes.
    - **GUI-only remote server (user has only an SSH terminal and SFTP client, e.g. Xshell + FileZilla)**: see **Remote Servers (GUI-Only Users)** below. Generate scripts and paste-ready commands instead of launching remotely.
+
+**Final popup: "Do you need advanced settings?"** Options: No, use defaults `(Recommended)` / Yes. Defaults: `memory_limit: auto` (80% of available RAM), no mask (all-NaN land skipped), no `lower_bound`, float64 storage, daily clim/intensity/category grids on, event-category grid off. Only if Yes, ask the needed items as follow-up popups:
+1. `lower_bound` and `bound_policy` *(adapt for Step 1 units and variable type)*:
+   - Celsius SST: `lower_bound: -1.8, bound_policy: flag` `(Recommended)`, `mask` / `floor`, or omit.
+   - Kelvin SST (OSTIA/ERA5): `lower_bound: 271.35, bound_policy: flag`, or omit.
+   - Non-temperature scalars: `lower_bound: 0` for non-negative fields (salinity, dissolved oxygen, chlorophyll), or omit for pH/CO2 unless a domain cutoff applies.
+2. `mask`: sea-ice/QC aux variable (`aux`, `aux_max`, `aux_nan_as_valid`, `scope`), value rules (`exclude_value`, `exclude_range`, `valid_range`), or an external mask file. See config.yaml section 4.
+3. `working_dtype`, `clim_dtype`, `intensity_dtype`, and return fields:
+   - Fast & compact: `clim_dtype: float32, intensity_dtype: float32`. For `moving` + `return_clim: true`, float32 halves the 4D `(..., year, doy)` cube size and write time.
+   - Events + intensity only: add `return_clim: false` (or omit daily grids too with `return_intensity_ts: false, return_daily_category_ts: false`).
+4. `memory_limit`: keep `auto` `(Recommended)`; set a fixed budget (`"4GB"`, `"8GB"`) only when the run must leave RAM for other jobs, or `"10GB"`+ (`>= 2.3x` raw uncompressed input size) for single-pass pre-read (`~17%` faster on global 1° OISST).
+5. `detect_period` *(only if the user wants events from a sub-span, e.g. 1982-2011 climatology but 2010-2011 events)*.
+6. Percentiles, duration/gap, windows, `calendar`, custom `compat` profile: config.yaml sections 2 and 6.
 
 ## Remote Servers (GUI-Only Users)
 
@@ -90,9 +95,9 @@ Write `setup_marine_extremes.sh` into the local output directory and ask the use
 - Print a verification line (`python -c "import marine_extremes as mx; print(mx.__version__)"`) and the absolute interpreter path so later commands can reuse it.
 - Never `pip install` into the system Python or run as root.
 
-### Round 2: generate the run script and paste-ready commands
+### Round 2: generate config.yaml and paste-ready commands
 
-After the wizard resolves parameters, write a `config.yaml` with all settings, and tell the user to run `marine-extremes-run config.yaml` (or `python -m marine_extremes.run config.yaml`). The CLI reads the config, resolves baseline/mask, and calls `mx.detect(...)`. Do NOT ask users to edit Python code; all parameters belong in the config file.
+After the wizard resolves parameters, write a `config.yaml` with all settings, and tell the user to run `marine-extremes-run config.yaml` (or `python -m marine_extremes.config config.yaml`). The CLI reads the config, resolves baseline/mask, and calls `mx.detect(...)`. Do NOT ask users to edit Python code; all parameters belong in the config file.
 
 Return a short numbered instruction card the user can follow without editing anything:
 
@@ -110,16 +115,17 @@ If the user pastes back an error, classify it before suggesting anything new: mi
 - Prefer one bootstrap + one run script over many small commands; every extra paste is a failure point for this user.
 - If the user already works in a remote desktop (VS Code/Cursor on a VNC session), use the local workflow instead.
 
-### Step 3: Generate script, launch non-blocking, verify startup, and stop
+### Step 3: Write config.yaml, launch non-blocking, verify startup, and stop
+- Write the chosen settings into one `config.yaml` (start from the bilingual template at https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml; uncomment only what differs from defaults). This is the only file the user edits later.
 - If a small 1D/local call finishes in a few seconds, run it directly and report event counts and output paths.
 - For gridded or multi-minute jobs:
-  1. Write a clean standalone script (e.g. `<out_dir>/run_detect.py`) with every inferred and chosen `mx.detect(...)` argument filled explicitly, plus a `.pbs` / `.slurm` job script when using a scheduler.
+  1. Use `marine-extremes-run config.yaml` as the run command, plus a `.pbs` / `.slurm` job script when using a scheduler. Only write a standalone Python script when the task needs logic a config cannot express (custom loops, per-shard math, post-processing).
   2. Launch **non-blocking** (never wait synchronously for `mx.detect(...)` to finish):
-     - Local/service node: `nohup <python> -u run_detect.py > run.log 2>&1 < /dev/null & echo $!`
-     - SSH node: `ssh <node> 'cd <dir> && nohup <python> -u run_detect.py > run.log 2>&1 < /dev/null & echo $!'`
+     - Local/service node: `nohup marine-extremes-run config.yaml > run.log 2>&1 < /dev/null & echo $!`
+     - SSH node: `ssh <node> 'cd <dir> && nohup marine-extremes-run config.yaml > run.log 2>&1 < /dev/null & echo $!'`
      - Scheduler: `qsub run_detect.pbs` or `sbatch run_detect.slurm`
   3. Wait ~2-5 s to confirm startup: check `ps -p <pid>` (or via `ssh`) / `qstat` / `squeue`, and read the first lines of `run.log` to ensure no immediate import, path, or argument error.
-  4. **Stop the agent turn cleanly**: tell the user the job is now running, report the target node, `PID` or `Job ID`, script path, log path, and expected output path, and explicitly ask whether to set up periodic scheduled check-ins (using `/schedule`, `cron`, or host timer tools when supported).
+  4. **Stop the agent turn cleanly**: tell the user the job is now running, report the target node, `PID` or `Job ID`, config path, log path, and expected output path, and explicitly ask whether to set up periodic scheduled check-ins (using `/schedule`, `cron`, or host timer tools when supported).
 
 ## Core Workflow
 
@@ -181,7 +187,7 @@ res = mx.detect(
    - **OSTIA** (`units="kelvin"`) and **ERA5** (`units="K"`) store Kelvin! Passing `lower_bound=-1.8` on Kelvin triggers a `UserWarning`. Either convert `da = da - 273.15` (and update `da.attrs["units"] = "degC"`) or pass `lower_bound=271.35`.
    - All-NaN land pixels are skipped automatically; with `mask=None`, valid ocean data remain unaltered. When sea-ice masking is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array) and pass it to `mx.detect(..., mask=...)`. The generic controls `min_valid_fraction`, `max_pad_length`, and `lower_bound` (`bound_policy="flag" | "mask" | "floor"`) also apply.
 3. **Large grids & multi-agency timestamps**:
-   - Pass `out=...` and `memory_limit="4GB"` or `"8GB"` for low-memory (`< 3.1 GB` RSS) tiled streaming, or `memory_limit="10GB"` (`>= 2.3x` raw uncompressed array size) on ~4 GB inputs for single-pass pre-read.
+   - Pass `out=...`; `memory_limit="auto"` (default) budgets 80% of available RAM. Use `"4GB"`/`"8GB"` when the run must leave RAM for other jobs, or `"10GB"` (`>= 2.3x` raw uncompressed array size) on ~4 GB inputs for single-pass pre-read.
    - Never call `res.events.to_pandas()` on huge global catalogs just to compute totals or check one point; use `res.summary()`, `res.events.sel(...)`, `res.events.count_map()`, or `res.events.iter_chunks()`.
    - `freq="daily"` rejects duplicate calendar days (resample sub-daily inputs to daily first); tz-aware UTC, undecoded CF numeric coords, `YYYYMMDD` integers, and ISO strings all normalize cleanly.
 4. **Low-event sign convention (`"low"` / `"mcs"`, low pH, low O2, low salinity)**:

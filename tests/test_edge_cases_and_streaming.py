@@ -303,3 +303,14 @@ def test_float32_fast_path_and_squeeze_singleton_oisst_layout(tmp_path: Path):
     assert r_det_f32.intensity_ts.dtype == np.float32
     assert len(r_det_f32.events) > 10
 
+
+
+def test_memory_limit_auto():
+    from marine_extremes.streaming import parse_memory_limit
+
+    auto = parse_memory_limit("auto")
+    assert auto >= 512 * 1024**2
+    assert parse_memory_limit("AUTO") == auto or parse_memory_limit("AUTO") >= 512 * 1024**2
+    assert parse_memory_limit("4GB") == 4 * 1000**3
+    with pytest.raises(ValueError):
+        parse_memory_limit("automatic")

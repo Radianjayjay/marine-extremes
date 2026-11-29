@@ -288,10 +288,10 @@ def detect_extremes(
     lower_bound: Annotated[float | None, _Field(description="Physical lower limit in data units (e.g., -1.8 degC / 271.35 K seawater freezing point, 0.0 salinity/O2).")] = None,
     bound_policy: Annotated[Literal["flag", "mask", "floor"], _Field(description="Handling when values reach `lower_bound`: 'flag', 'mask', or 'floor'.")] = "flag",
     compat: Annotated[Literal["standard", "m_mhw", "m_mhw_python", "oliver", "heatwaveR"], _Field(description="Cross-tool numerical convention preset.")] = "standard",
-    memory_limit: Annotated[str, _Field(description="Memory budget (e.g., '4GB' or '8GB' tiled streaming; '10GB' enables single-pass pre-read on ~4 GB inputs).")] = "4GB",
+    memory_limit: Annotated[str, _Field(description="Memory budget ('auto' = 80% of available RAM; or e.g. '4GB', '8GB'; '10GB' enables single-pass pre-read on ~4 GB inputs).")] = "auto",
     working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Working tile precision passed to Rust ('auto' uses compact float32 tiles when applicable).")] = "auto",
     clim_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for clim/thresh grids ('float32' halves 4D MovingBaseline size; prefer .zarr for fastest 4D writes).")] = "float64",
-    intensity_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for Hobday intensity anomaly grids (intensity_ts, intensity_high_ts, intensity_low_ts).")] = "float32",
+    intensity_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for Hobday intensity anomaly grids (intensity_ts, intensity_high_ts, intensity_low_ts).")] = "float64",
     mat_layout: Annotated[Literal["v73", "detectc"], _Field(description="MATLAB .mat layout when `out` ends with .mat ('v73' streams >2 GB with CSR lookup).")] = "v73",
     region: Annotated[dict[str, list[float]] | None, _Field(description="Optional 1D spatial subset mapping dim -> [min, max], e.g. {'lat': [-35, -25], 'lon': [145, 160]}.")] = None,
     sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
@@ -377,6 +377,40 @@ def _filter_events_df(
         if end_key is not None:
             mask &= keys <= end_key
     return df.loc[mask]
+
+
+def run_config(
+    config_path: Annotated[str, _Field(description="Path to a marine-extremes config.yaml (or .json) holding every detect() setting. Template with bilingual comments: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml")],
+    sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
+) -> dict[str, Any]:
+    """Run detection from one config file (same settings as the marine-extremes-run CLI) and return a compact summary."""
+    if int(sample_limit) < 0:
+        raise ValueError(f"sample_limit must be >= 0, got {sample_limit}")
+    from marine_extremes.config import _load_config
+
+    cfg = _load_config(config_path)
+    if cfg.get("out") is not None:
+        input_paths, _ = resolve_input_paths(cfg["data"])
+        _validate_output_path(str(cfg["out"]), input_paths)
+    with _MCP_IO_LOCK:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            res = mx.run_from_config(config_path)
+        try:
+            k = min(int(sample_limit), 50, len(res.events) if res.events is not None else 0)
+            chunk0 = next(res.events.iter_chunks(chunk_rows=k), None) if (res.events is not None and k > 0) else None
+            sample_df = chunk0.slice(0, k).to_pandas() if chunk0 is not None else pd.DataFrame()
+            return {
+                "out_path": str(res.out_path) if res.out_path is not None else None,
+                "n_events": len(res.events) if res.events is not None else 0,
+                "spatial_dims": list(res.events.spatial_dims) if res.events is not None else [],
+                "spatial_shape": list(res.events.spatial_shape) if res.events is not None else [],
+                "metadata": _to_jsonable(res.metadata),
+                "warnings": [str(w.message) for w in caught if issubclass(w.category, UserWarning)],
+                "sample_events": _to_jsonable(sample_df.to_dict(orient="records")),
+            }
+        finally:
+            res.close()
 
 
 def query_events(
@@ -534,10 +568,17 @@ def create_mcp_server() -> Any:
             "gridded category/intensity series are negative (sort ascending to rank strongest), while `int_std`, `int_var`, "
             "`rate_onset`, `rate_decline`, and `category_max` are positive magnitudes. "
             "Use `clim_dtype='float32'` (and `.zarr` for fastest writes) on 4D `MovingBaseline`, and avoid multi-decade "
-            "high-resolution global runs over MCP to prevent client timeouts."
+            "high-resolution global runs over MCP to prevent client timeouts. "
+            "When the user has no explicit parameters, inspect the dataset, then ask settings in short multiple-choice "
+            "rounds (client elicitation/popups if available, otherwise numbered chat questions): variable, event "
+            "direction, baseline and climatology period, compat preset, output path; end with one question on whether "
+            "advanced settings (mask, lower_bound, precision, memory_limit, detect_period) are needed. "
+            "Write the answers into one config.yaml (bilingual template: "
+            "https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) and run it with `run_config`; "
+            "the user can later edit that single file and re-run."
         ),
     )
-    for fn in (inspect_dataset, detect_extremes, query_events, summarize_result):
+    for fn in (inspect_dataset, run_config, detect_extremes, query_events, summarize_result):
         server.tool()(_wrap_tool(fn, tool_error_cls) if tool_error_cls is not None else fn)
     return server
 

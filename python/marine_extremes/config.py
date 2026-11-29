@@ -1,10 +1,10 @@
-"""YAML/JSON config loader for users who only edit a config file, not code."""
+"""YAML/JSON config loader for users who run detection from one config file."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 
@@ -16,24 +16,82 @@ from marine_extremes.baselines import (
     FixedThreshold,
     MovingBaseline,
 )
+from marine_extremes.cf import select_dataset_var
+from marine_extremes.compat import CompatProfile
 from marine_extremes.masking import build_mask
 from marine_extremes.result import DetectResult
+from marine_extremes.streaming import open_path_dataset
+
+_BASELINE_KEYS: dict[str, frozenset[str]] = {
+    "fixed": frozenset({"kind", "start", "end", "clim_data", "clim_time", "clim_var"}),
+    "detrended": frozenset({"kind", "method", "start", "end", "fit_period"}),
+    "moving": frozenset({"kind", "window_years", "center", "boundary", "clim_data", "clim_time", "clim_var"}),
+    "threshold": frozenset({"kind", "threshold_high", "threshold_low", "climatology"}),
+    "external": frozenset({"kind", "seas", "thresh_high", "thresh_low"}),
+}
+
+_MASK_KEYS = frozenset(
+    {
+        "mask",
+        "file",
+        "var",
+        "invert_mask",
+        "aux",
+        "aux_file",
+        "aux_max",
+        "aux_min",
+        "aux_nan_as_valid",
+        "exclude_value",
+        "atol",
+        "exclude_range",
+        "valid_range",
+        "data_var",
+        "scope",
+        "max_excluded_fraction",
+        "time_dim",
+    }
+)
+
+
+def _as_optional_pair(val: Any, name: str) -> tuple[Any, Any] | None:
+    if val is None:
+        return None
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)) and len(val) == 2:
+        return (val[0], val[1])
+    raise ValueError(f"{name} must be a 2-element sequence, got {val!r}.")
 
 
 def _load_config(path: str | Path) -> dict[str, Any]:
     p = Path(path)
     text = p.read_text(encoding="utf-8")
     if p.suffix in (".yaml", ".yml"):
-        return yaml.safe_load(text)
-    if p.suffix == ".json":
-        return json.loads(text)
-    raise ValueError(f"Config must be .yaml, .yml, or .json, got {p.suffix}")
+        loaded = yaml.safe_load(text)
+    elif p.suffix == ".json":
+        loaded = json.loads(text)
+    else:
+        raise ValueError(f"Config must be .yaml, .yml, or .json, got {p.suffix}")
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Config root must be a mapping (key: value), got {type(loaded).__name__}.")
+    return loaded
 
 
-def _parse_baseline(raw: dict[str, Any] | None) -> Any:
+def _parse_baseline(raw: dict[str, Any] | Sequence[Any] | None) -> Any:
     if raw is None:
         return FixedBaseline()
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        start, end = _as_optional_pair(raw, "baseline")  # type: ignore[misc]
+        return FixedBaseline(start=start, end=end)
+    if not isinstance(raw, dict):
+        raise ValueError(f"baseline must be a mapping or 2-element list, got {type(raw).__name__}.")
+
     kind = raw.get("kind", "fixed")
+    allowed = _BASELINE_KEYS.get(kind)
+    if allowed is None:
+        raise ValueError(f"Unknown baseline kind: {kind!r}.")
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ValueError(f"Unknown baseline keys for kind={kind!r}: {unknown}.")
+
     if kind == "fixed":
         return FixedBaseline(
             start=raw.get("start"),
@@ -47,7 +105,7 @@ def _parse_baseline(raw: dict[str, Any] | None) -> Any:
             method=raw.get("method", "linear"),
             start=raw.get("start"),
             end=raw.get("end"),
-            fit_period=raw.get("fit_period"),
+            fit_period=_as_optional_pair(raw.get("fit_period"), "baseline.fit_period"),
         )
     if kind == "moving":
         return MovingBaseline(
@@ -62,81 +120,145 @@ def _parse_baseline(raw: dict[str, Any] | None) -> Any:
         return FixedThreshold(
             threshold_high=raw.get("threshold_high"),
             threshold_low=raw.get("threshold_low"),
-            climatology=raw.get("climatology"),
+            climatology=0.0 if raw.get("climatology") is None else raw["climatology"],
         )
-    if kind == "external":
-        return ExternalClimatology(
-            seas=raw["seas"],
-            thresh_high=raw["thresh_high"],
-            thresh_low=raw["thresh_low"],
-        )
-    raise ValueError(f"Unknown baseline kind: {kind}")
+    if "seas" not in raw or raw["seas"] is None:
+        raise ValueError("baseline.kind='external' requires 'seas'.")
+    return ExternalClimatology(
+        seas=raw["seas"],
+        thresh_high=raw.get("thresh_high"),
+        thresh_low=raw.get("thresh_low"),
+    )
 
 
-def _parse_mask(raw: dict[str, Any] | None, ds: Any, data: Any = None) -> Any:
+def _open_and_select(
+    path: Any,
+    var: str | None,
+    closers: list[Any] | None,
+) -> Any:
+    ds, _ = open_path_dataset(path)
+    if closers is not None:
+        closers.append(ds)
+    return select_dataset_var(ds, var)
+
+
+def _parse_mask(
+    raw: dict[str, Any] | None,
+    ds: Any = None,
+    data: Any = None,
+    *,
+    default_var: str | None = None,
+    closers: list[Any] | None = None,
+) -> Any:
     if raw is None:
         return None
-    aux = raw.get("aux")
-    if aux is not None and isinstance(aux, str):
+    if not isinstance(raw, dict):
+        raise ValueError(f"mask must be a mapping, got {type(raw).__name__}.")
+    unknown = sorted(set(raw) - _MASK_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown mask keys: {unknown}.")
+
+    if raw.get("file") is not None:
+        mask_arr = _open_and_select(raw["file"], raw.get("var"), closers)
+    elif isinstance(raw.get("mask"), str):
         if ds is None:
-            raise ValueError("mask.aux requires a dataset to resolve variable names")
-        aux = ds[aux]
-    # If exclude_value/range/valid_range is used, data must be provided
-    need_data = raw.get("exclude_value") is not None or raw.get("exclude_range") is not None or raw.get("valid_range") is not None
+            raise ValueError("mask variable name requires a dataset to resolve variables.")
+        mask_arr = select_dataset_var(ds, raw["mask"])
+    else:
+        mask_arr = raw.get("mask")
+
+    if raw.get("aux_file") is not None:
+        aux = _open_and_select(raw["aux_file"], raw.get("aux"), closers)
+    elif isinstance(raw.get("aux"), str):
+        if ds is None:
+            raise ValueError("mask.aux requires a dataset to resolve variable names.")
+        aux = select_dataset_var(ds, raw["aux"])
+    else:
+        aux = raw.get("aux")
+
+    need_data = any(raw.get(k) is not None for k in ("exclude_value", "exclude_range", "valid_range"))
     if need_data and data is None:
         if ds is None:
-            raise ValueError("mask with exclude_value/exclude_range/valid_range requires data or dataset")
-        data = ds[raw.get("data_var", "sst")]  # default to sst, or specify data_var
+            raise ValueError("mask with exclude_value/exclude_range/valid_range requires data or dataset.")
+        data = select_dataset_var(ds, raw.get("data_var", default_var))
+
     return build_mask(
         data=data,
+        mask=mask_arr,
+        invert_mask=raw.get("invert_mask", False),
         aux=aux,
         aux_max=raw.get("aux_max"),
         aux_min=raw.get("aux_min"),
         aux_nan_as_valid=raw.get("aux_nan_as_valid"),
         exclude_value=raw.get("exclude_value"),
+        atol=raw.get("atol", 1e-6),
         exclude_range=raw.get("exclude_range"),
         valid_range=raw.get("valid_range"),
         scope=raw.get("scope", "step"),
         max_excluded_fraction=raw.get("max_excluded_fraction", 0.0),
         time_dim=raw.get("time_dim", "auto"),
-        atol=raw.get("atol", 1e-6),
-        invert_mask=raw.get("invert_mask", False),
     )
 
 
 def run_from_config(path: str | Path) -> DetectResult:
-    """Run detection from a YAML/JSON config file.
-
-    All detect() parameters are supported. See example config below.
-    """
+    """Run detection from a YAML or JSON configuration file."""
     cfg = _load_config(path)
+    if "data" not in cfg or cfg["data"] is None:
+        raise ValueError("Config must specify 'data'.")
+
     data = cfg["data"]
     var = cfg.get("var")
-    out = cfg["out"]
+    out = cfg.get("out")
     baseline = _parse_baseline(cfg.get("baseline"))
     mask_cfg = cfg.get("mask")
 
-    ds = None
-    if mask_cfg is not None and isinstance(mask_cfg.get("aux"), str):
-        import xarray as xr
-        ds = xr.open_dataset(data, chunks={})
-    mask = _parse_mask(mask_cfg, ds, data=None) if mask_cfg else None
-
-    # All detect() parameters except data, var, out, baseline, mask
     detect_kwargs = {
-        k: v for k, v in cfg.items()
+        k: v
+        for k, v in cfg.items()
         if k not in ("data", "var", "out", "baseline", "mask")
     }
-    return detect(data, var=var, out=out, baseline=baseline, mask=mask, **detect_kwargs)
+    if "detect_period" in detect_kwargs:
+        detect_kwargs["detect_period"] = _as_optional_pair(
+            detect_kwargs["detect_period"], "detect_period"
+        )
+    if isinstance(detect_kwargs.get("compat"), dict):
+        detect_kwargs["compat"] = CompatProfile(**detect_kwargs["compat"])
+
+    closers: list[Any] = []
+    try:
+        ds = None
+        if isinstance(mask_cfg, dict):
+            needs_input_ds = (
+                (isinstance(mask_cfg.get("aux"), str) and mask_cfg.get("aux_file") is None)
+                or (isinstance(mask_cfg.get("mask"), str) and mask_cfg.get("file") is None)
+                or any(mask_cfg.get(k) is not None for k in ("exclude_value", "exclude_range", "valid_range"))
+            )
+            if needs_input_ds:
+                ds, _ = open_path_dataset(data)
+                closers.append(ds)
+        mask = (
+            _parse_mask(mask_cfg, ds, data=None, default_var=var, closers=closers)
+            if mask_cfg is not None
+            else None
+        )
+        return detect(data, var=var, out=out, baseline=baseline, mask=mask, **detect_kwargs)
+    finally:
+        for obj in closers:
+            try:
+                obj.close()
+            except Exception:
+                pass
 
 
 def main() -> None:
     import sys
+
     if len(sys.argv) < 2:
         print("Usage: marine-extremes-run <config.yaml>")
         sys.exit(1)
-    result = run_from_config(sys.argv[1])
-    print(f"Done: {len(result.events.to_pandas())} events -> {result.out_path}")
+    with run_from_config(sys.argv[1]) as result:
+        dest = result.out_path if result.out_path is not None else "in-memory"
+        print(f"Done: {len(result.events)} events -> {dest}")
 
 
 if __name__ == "__main__":

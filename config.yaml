@@ -1,0 +1,421 @@
+# marine-extremes config
+# marine-extremes 配置文件
+#
+# Edit this file, then run: marine-extremes-run config.yaml
+# 修改本文件后运行: marine-extremes-run config.yaml
+#
+# Commented settings use their defaults; uncomment to change.
+# 注释掉的参数使用默认值，取消注释即生效。
+
+
+# ===== 1. Data & output =====
+# ===== 1. 数据与输出 =====
+
+# Input .nc file, glob, or .zarr directory
+# 输入 .nc 文件、通配符或 .zarr 目录
+# Replace with your file path | 替换为你的文件路径
+data: data/OISST_1982_2025.nc
+
+# Variable name; optional when the file has only one
+# 变量名；文件只有一个变量时可省略
+var: sst
+
+# Output file; the extension picks the format
+# 输出文件；扩展名决定格式
+out: outputs/oisst_mhw_mcs.nc
+
+# Format override, wins over the out extension
+# 格式覆盖，优先于 out 扩展名
+# Default: derived from the out extension | 默认由 out 扩展名决定
+# Options 可选值:
+#   netcdf      single .nc file | 单个 .nc 文件
+#   mat         MATLAB v7.3 (HDF5) | MATLAB v7.3（HDF5）
+#   mat_detectc MATLAB v5 cell, for m_mhw detectc scripts | MATLAB v5 cell，供 m_mhw detectc 脚本读取
+#   zarr        chunked directory store | 分块目录存储
+#   npz         NumPy archive | NumPy 压缩包
+#   parquet     events table, columnar | 事件表，列式存储
+#   feather     events table, Arrow IPC | 事件表，Arrow IPC
+#   csv         events table, plain text | 事件表，纯文本
+# out_format: netcdf
+
+# MAT file layout
+# MAT 文件布局
+# Options 可选值:
+#   v73     HDF5-based, scipy/h5py readable | 基于 HDF5，scipy/h5py 可读
+#   detectc MATLAB v5 cell, m_mhw compatible | MATLAB v5 cell，兼容 m_mhw
+# mat_layout: v73
+
+
+# ===== 2. Detection =====
+# ===== 2. 检测设置 =====
+
+# Which extremes to detect
+# 检测哪类极端事件
+# Options 可选值:
+#   high  marine heatwaves only | 只检测海洋热浪
+#   low   marine cold spells only | 只检测海洋冷事件
+#   both  both in one pass | 一次运行同时检测两者
+event: both
+
+# Report events only in this span; independent of the climatology period
+# 只输出此时段内的事件；与气候态时段独立
+# detect_period: ["2010-01-01", "2011-12-31"]
+
+# Climatology baseline; other kinds in section 3
+# 气候态基线；其他类型见第 3 节
+baseline:
+
+  # Baseline kind 基线类型:
+  #   fixed     one fixed climatology period | 单一固定气候态时段
+  #   detrended remove trend before climatology | 先去趋势再算气候态
+  #   moving    sliding multi-year window | 多年滑动窗口
+  #   threshold fixed physical thresholds | 固定绝对阈值
+  #   external  precomputed climatology files | 外部预计算气候态
+  kind: fixed
+
+  # Climatology period start (date or year)
+  # 气候态起始日期（日期或年份）
+  start: "1982-01-01"
+
+  # Climatology period end (date or year)
+  # 气候态结束日期（日期或年份）
+  end: "2011-12-31"
+
+# Time scale, sets the defaults for duration/gap/windows
+# 时间尺度，决定持续/间隔/窗口的默认值
+# Options 可选值:
+#   daily   daily data, Hobday 2016 defaults | 日数据，Hobday 2016 默认值
+#   monthly monthly data, Jacox 2020 defaults | 月数据，Jacox 2020 默认值
+freq: daily
+
+# MHW threshold percentile (0-1 or 1-100)
+# 热浪阈值分位数（0-1 或 1-100）
+pctile_high: 0.90
+
+# MCS threshold percentile (0-1 or 1-100)
+# 冷事件阈值分位数（0-1 或 1-100）
+pctile_low: 0.10
+
+# Min event length in time steps
+# 事件最短持续步数
+# Daily default 5; for freq: monthly set 1 | 日尺度默认 5；freq 改为 monthly 时请设为 1
+min_duration: 5
+
+# Join events separated by <= this many steps
+# 间隔不超过此步数的事件合并
+# Daily default 2; for freq: monthly set 0 | 日尺度默认 2；freq 改为 monthly 时请设为 0
+max_gap: 2
+
+# Physical floor; commented = off
+# 物理下界；注释状态即不启用
+# Typical values 常用值:
+#   -1.8    seawater temperature, Celsius | 海温，摄氏度
+#   271.35  seawater temperature, Kelvin | 海温，开尔文
+#   0       salinity or dissolved oxygen | 盐度或溶解氧
+# lower_bound: -1.8
+
+# What to do below lower_bound
+# 低于下界数据的处理方式
+# Options 可选值:
+#   flag  keep values, mark events | 保留数值，标记事件
+#   mask  skip steps whose climatology/threshold is at the bound | 剔除气候态或阈值触及下界的时间步
+#   floor clamp values up to the bound | 数值截断到下界
+# bound_policy: flag
+
+# Numerical conventions of other tools
+# 其他工具的数值口径
+# Options 可选值:
+#   standard     Hobday 2016 as published | Hobday 2016 论文口径
+#   m_mhw        MATLAB m_mhw1.0 | MATLAB m_mhw1.0
+#   m_mhw_python Python marineHeatWaves port | Python 版 marineHeatWaves
+#   oliver       ecjoliver/marineHeatWaves | ecjoliver/marineHeatWaves
+#   heatwaveR    R heatwaveR | R heatwaveR
+compat: standard
+
+# Climatology day-of-year half-window (daily default 5)
+# 气候态滑动半窗（日尺度默认 5）
+# window_half_width: 5
+
+# Threshold smoothing width (daily default 31)
+# 阈值平滑窗宽（日尺度默认 31）
+# smooth_width: 31
+
+# Interpolate internal NaN gaps up to this length
+# 内部缺测段插值的最长步数
+# max_pad_length: 0
+
+# Min finite fraction per day-of-year pool (0-1)
+# 每个年积日样本池最低有效比例
+# min_valid_fraction: 0.0
+
+
+# ===== 3. Baseline alternatives =====
+# ===== 3. 其他基线 =====
+# To use one: comment out the baseline block in section 2, uncomment one below.
+# 启用方法：注释掉第 2 节的 baseline 块，取消下方任一示例的注释。
+
+# Detrended: remove trend, then climatology on detrended data
+# 去趋势基线：先去趋势，再对去趋势数据算气候态
+# baseline:
+#
+#   kind: detrended
+#
+#   # Trend model 趋势模型:
+#   #   linear    straight-line trend | 线性趋势
+#   #   quadratic curved trend | 二次曲线趋势
+#   method: linear
+#
+#   # Climatology period, optional
+#   # 气候态时段，可选
+#   start: "1982-01-01"
+#   end: "2011-12-31"
+#
+#   # Trend fit span, optional
+#   # 趋势拟合时段，可选
+#   fit_period: ["1982-01-01", "2025-12-31"]
+
+# Moving: each year uses its own surrounding window
+# 滑动窗口基线：每年用各自邻近年份的窗口
+# baseline:
+#
+#   kind: moving
+#
+#   # Window width in years (e.g. 11, 31)
+#   # 滑动窗年数（如 11、31）
+#   window_years: 31
+#
+#   # Window position 窗口位置:
+#   #   true  centered on each year | 以当年为中心
+#   #   false trailing, past years only | 只用过去年份
+#   center: true
+#
+#   # Edge handling 边界处理:
+#   #   clamp  reuse the nearest full window | 复用最近的完整窗口
+#   #   shrink use fewer years at the edges | 边缘用更少年份
+#   boundary: clamp
+#
+#   # Reference dataset for years outside the input, optional
+#   # 输入时段之外的参考数据集，可选
+#   clim_data: hist.nc
+#   clim_time: null
+#   clim_var: tos
+
+# Fixed physical thresholds, no climatology computed
+# 固定绝对阈值，不计算气候态
+# baseline:
+#
+#   kind: threshold
+#
+#   # Upper threshold (scalar or .nc/array)
+#   # 上阈值（标量或文件/数组）
+#   threshold_high: 29.0
+#
+#   # Lower threshold (scalar or .nc/array)
+#   # 下阈值（标量或文件/数组）
+#   threshold_low: 15.0
+#
+#   # Reference level for intensity (default 0.0)
+#   # 强度参考基准值（默认 0.0）
+#   climatology: 27.0
+
+# External: reuse precomputed climatology and thresholds
+# 外部基线：复用预计算的气候态与阈值
+# baseline:
+#
+#   kind: external
+#
+#   # Precomputed climatology file
+#   # 预计算气候态文件
+#   seas: clim.nc
+#
+#   # Precomputed thresholds
+#   # 预计算阈值
+#   thresh_high: thresh_high.nc
+#   thresh_low: thresh_low.nc
+
+
+# ===== 4. Mask: sea ice / QC / region =====
+# ===== 4. 掩膜：海冰/质控/区域 =====
+# Default: skip all-NaN land pixels only.
+# 默认只跳过全 NaN 陆地格点。
+
+# Option A: auxiliary sea-ice or QC variable
+# 方式 A：辅助海冰/质控变量
+# mask:
+#
+#   # Aux variable in data (or in aux_file)
+#   # 辅助变量名（在 data 或 aux_file 中）
+#   aux: ice
+#
+#   # Separate aux dataset, optional
+#   # 独立辅助变量文件，可选
+#   aux_file: sea_ice.nc
+#
+#   # Exclude where aux > aux_max
+#   # 高于此值剔除
+#   aux_max: 0.15
+#
+#   # Minimum valid aux, optional
+#   # 最小有效辅助值，可选
+#   aux_min: 0.0
+#
+#   # aux = NaN meaning:
+#   #   true  open ocean, keep (OISST) | 视为开阔海洋，保留（OISST）
+#   #   false invalid, drop | 视为无效，剔除
+#   # Required when aux is set | 使用 aux 时必填
+#   aux_nan_as_valid: true
+#
+#   # Mask granularity 屏蔽粒度:
+#   #   step  mask single time steps | 按单个时间步屏蔽
+#   #   pixel mask the whole pixel | 屏蔽整个像元
+#   scope: step
+#
+#   # Allowed excluded fraction when scope=pixel
+#   # scope=pixel 时允许的剔除比例上限
+#   max_excluded_fraction: 0.0
+
+# Option B: value rules or external mask file
+# 方式 B：数值规则或外置掩膜
+# mask:
+#
+#   # Value (or list) to exclude
+#   # 剔除指定数值（可为列表）
+#   exclude_value: -1.8
+#
+#   # Tolerance for exclude_value
+#   # 数值匹配容差
+#   atol: 1.0e-6
+#
+#   # Exclude [low, high]; null = open end
+#   # 剔除区间；null 表示开放端
+#   exclude_range: [-999, -2.0]
+#
+#   # Keep [low, high]; NaN gaps preserved
+#   # 保留有效区间；NaN 缺口保留
+#   valid_range: [-2.0, 40.0]
+#
+#   # Variable for value rules (defaults to var)
+#   # 数值规则作用的变量（默认 var）
+#   data_var: sst
+#
+#   # External boolean mask NetCDF/Zarr
+#   # 外部布尔掩膜文件（NetCDF/Zarr）
+#   file: roi_mask.nc
+#
+#   # Variable inside the mask file
+#   # 掩膜文件中的变量名
+#   var: ocean_mask
+#
+#   # Mask polarity 掩膜极性:
+#   #   false True = keep | True 表示保留
+#   #   true  True = exclude | True 表示剔除
+#   invert_mask: false
+
+
+# ===== 5. Memory, precision & output content =====
+# ===== 5. 内存、精度与输出内容 =====
+
+# Memory budget
+# 内存上限
+# Options 可选值:
+#   auto        80% of available RAM (cgroup-aware) | 自适应取可用内存的 80%（感知容器限额）
+#   "4GB" etc.  fixed budget, set when auto uses too much | 固定上限，auto 占用过多时再设
+#   "10GB"+     enables fast pre-read on ~4 GB inputs | 约 4 GB 输入设 10GB+ 可启用快速预读
+memory_limit: auto
+
+# Compute precision 计算精度:
+#   auto    follow input dtype | 跟随输入数据精度
+#   float32 halve compute memory | 计算内存减半
+#   float64 double precision | 双精度
+# working_dtype: auto
+
+# Climatology storage precision
+# 气候态存储精度
+# Options 可选值:
+#   float64 double precision | 双精度
+#   float32 half the size | 体积减半
+# clim_dtype: float64
+
+# Intensity grid storage precision
+# 强度场存储精度
+# Options 可选值:
+#   float64 double precision | 双精度
+#   float32 half the size | 体积减半
+# intensity_dtype: float64
+
+# Include clim, thresh_high, thresh_low in output
+# 输出气候态与阈值场
+# return_clim: true
+
+# Include daily intensity time series
+# 输出逐日强度序列
+# return_intensity_ts: true
+
+# Include daily category grid (int8, -128 missing)
+# 输出逐日等级场（int8，-128 表示缺测）
+# return_daily_category_ts: true
+
+# Include peak-category filled grid
+# 输出事件峰值等级场
+# return_event_category_ts: false
+
+
+# ===== 6. Advanced =====
+# ===== 6. 高级参数 =====
+
+# Explicit time values (list/array) if not in file
+# 文件无时间坐标时手动提供
+# time: null
+
+# Time dimension name override
+# 时间维度名覆盖
+# time_dim: auto
+
+# Drop length-1 dimensions
+# 压缩长度为 1 的维度
+# Options 可选值:
+#   true       drop all length-1 dims | 压缩全部长度为 1 的维度
+#   zlev       drop this dim only | 只压缩指定维度
+#   [zlev, ...] drop the listed dims | 压缩列出的维度
+# squeeze_singleton: false
+
+# Calendar type; default: auto-detect from file
+# 日历类型；默认自动从文件识别
+# Options 可选值:
+#   standard  mixed Julian/Gregorian | 混合儒略/格里高利历
+#   gregorian proleptic Gregorian | 外推格里高利历
+#   noleap    365 days, no Feb 29 | 365 天，无闰日
+#   360_day   12 x 30 days | 12 个月各 30 天
+#   all_leap  366 days every year | 每年 366 天
+# calendar: standard
+
+# Custom conventions, overrides the compat preset
+# 自定义兼容口径，覆盖 compat 预设
+# compat:
+#
+#   # Quantile method 分位数方法:
+#   #   type7 NumPy/R default | NumPy/R 默认
+#   #   type5 Hazen, MATLAB quantile() | Hazen，MATLAB quantile()
+#   quantile_method: type7
+#
+#   # Exceedance comparison 超阈值比较:
+#   #   true  strict > / < | 严格大于/小于
+#   #   false inclusive >= / <= | 含等号
+#   strict_inequality: true
+#
+#   # Feb 29 handling 闰日处理:
+#   #   interp_59_61     interpolate from DOY 59 and 61 | 由年积日 59 和 61 插值
+#   #   window_direct    include Feb 29 in the window | 闰日直接入窗
+#   #   heatwaver_series heatwaveR series method | heatwaveR 序列法
+#   #   oliver_matrix    oliver matrix method | oliver 矩阵法
+#   feb29_mode: interp_59_61
+#
+#   # Smoothing with NaN 平滑遇 NaN:
+#   #   omit      average finite values | 只对有效值求均值
+#   #   propagate any NaN gives NaN | 遇 NaN 即输出 NaN
+#   smooth_nan_policy: omit
+#
+#   # Variance degrees of freedom 方差自由度:
+#   #   1 sample std | 样本标准差
+#   #   0 population std | 总体标准差
+#   var_ddof: 1

@@ -151,7 +151,7 @@ def compute_climatology(
     compat: str | CompatProfile = "standard",
     calendar: str | None = None,
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
-    memory_limit: str | int = "4GB",
+    memory_limit: str | int = "auto",
 ) -> xr.Dataset:
     """Compute seasonal climatology and upper/lower thresholds without running event detection."""
     base = normalize_baseline(baseline)
@@ -230,7 +230,7 @@ def detect(
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
     clim_dtype: Literal["float64", "float32"] = "float64",
     intensity_dtype: Literal["float64", "float32"] = "float64",
-    memory_limit: str | int = "4GB",
+    memory_limit: str | int = "auto",
     out: str | Path | None = None,
     out_format: OutFormat | str | None = None,
     mat_layout: MatLayout | str = "v73",

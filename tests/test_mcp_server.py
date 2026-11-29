@@ -157,7 +157,7 @@ def test_real_mcp_server_registration_and_missing_dep_error(tmp_path: Path, monk
 
     srv = mcp_server.create_mcp_server()
     tool_map = {t.name: t for t in asyncio.run(srv.list_tools())}
-    assert set(tool_map) == {"inspect_dataset", "detect_extremes", "query_events", "summarize_result"}
+    assert set(tool_map) == {"inspect_dataset", "run_config", "detect_extremes", "query_events", "summarize_result"}
 
     props = (getattr(tool_map["detect_extremes"], "input_schema", None) or tool_map["detect_extremes"].inputSchema)["properties"]
     assert "fixed" in props["baseline_type"]["enum"] and "enum" in props["event"]
@@ -195,7 +195,7 @@ def test_mcp_v1_fastmcp_fallback_and_tool_error(monkeypatch: pytest.MonkeyPatch)
         mp.setitem(sys.modules, "mcp.server.fastmcp.exceptions", exc_mod)
         srv = mcp_server.create_mcp_server()
 
-    assert set(srv.tools) == {"inspect_dataset", "detect_extremes", "query_events", "summarize_result"}
+    assert set(srv.tools) == {"inspect_dataset", "run_config", "detect_extremes", "query_events", "summarize_result"}
     with pytest.raises(_FakeToolError, match="does not exist"):
         srv.tools["inspect_dataset"](path="/nonexistent_fastmcp_test.nc")
 
@@ -217,7 +217,7 @@ def test_mcp_stdio_subprocess_end_to_end(tmp_path: Path):
     async def _run_primary() -> None:
         async with stdio_client(primary) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
-            assert {t.name for t in (await session.list_tools()).tools} == {"inspect_dataset", "detect_extremes", "query_events", "summarize_result"}
+            assert {t.name for t in (await session.list_tools()).tools} == {"inspect_dataset", "run_config", "detect_extremes", "query_events", "summarize_result"}
 
             r_ins = await session.call_tool("inspect_dataset", {"path": str(paths["oisst"])})
             assert not _is_error(r_ins) and json.loads(_extract_tool_text(r_ins))["singleton_dims"] == ["zlev"]
@@ -458,3 +458,31 @@ def test_skill_markdown_frontmatter():
     assert text.startswith("---\n")
     parts = text.split("\n---\n", 1)
     assert len(parts) == 2 and "name: marine-extremes" in parts[0] and "description:" in parts[0]
+
+
+def test_run_config_tool_roundtrip(tmp_path: Path):
+    paths = _write_sample_datasets(tmp_path)
+    out_nc = tmp_path / "cfg_run.nc"
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "data: " + str(paths["oisst"]) + "\n"
+        "var: sst\n"
+        "squeeze_singleton: zlev\n"
+        "out: " + str(out_nc) + "\n"
+        "event: both\n"
+        "baseline:\n  kind: fixed\n",
+        encoding="utf-8",
+    )
+    res = mcp_server.run_config(str(cfg), sample_limit=2)
+    assert out_nc.is_file() and res["n_events"] > 0 and len(res["sample_events"]) == 2
+    assert json.dumps(res, allow_nan=False)
+    with pytest.raises(ValueError, match="sample_limit"):
+        mcp_server.run_config(str(cfg), sample_limit=-1)
+
+
+def test_run_config_rejects_overlapping_output(tmp_path: Path):
+    paths = _write_sample_datasets(tmp_path)
+    cfg = tmp_path / "bad.yaml"
+    cfg.write_text(f"data: {paths['oisst']}\nout: {paths['oisst']}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="overlaps input"):
+        mcp_server.run_config(str(cfg))

@@ -26,7 +26,7 @@ See [docs/marine_extremes_overview.html](https://github.com/Radianjayjay/marine-
 - Missing-data and physical-bound safeguards. Includes detection-only `max_pad_length`, `min_valid_fraction` filtering (without NaN bleed during circular smoothing), `truncated_start`/`truncated_end` flags, and optional `lower_bound` handling (`flag`, `mask`, or `floor` with zero-division protection). All-NaN land pixels are skipped automatically. Sea-ice, QC, and ROI masking are opt-in through `mx.build_mask(...)` and the `mask=` argument.
 - Explicit masking helper. `mx.build_mask(...)` builds a lazy boolean mask from a direct boolean array, an auxiliary variable such as sea-ice concentration, or value/range rules, with `scope="step"` or `scope="pixel"`. The result feeds `mask=` in `mx.detect(...)` and `mx.compute_climatology(...)`.
 - CF-aware input resolution. Built-in CF metadata resolver (with optional `cf-xarray` support) infers non-`time` dimensions (`valid_time`, `time_counter`, `ocean_time`), skips `*_bnds`/`grid_mapping`/`ancillary_variables`, matches `standard_name` and marine aliases, and warns on Kelvin vs. Celsius `lower_bound` mismatches.
-- AI agent skill and MCP server. Ships an Agent Skill ([skills/marine-extremes/SKILL.md](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) with four tools: `inspect_dataset`, `detect_extremes`, `query_events`, and `summarize_result`.
+- AI agent skill and MCP server. Ships an Agent Skill ([skills/marine-extremes/SKILL.md](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) with five tools: `inspect_dataset`, `run_config`, `detect_extremes`, `query_events`, and `summarize_result`.
 
 ## Installation
 
@@ -132,13 +132,13 @@ curl -fsSL https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/s
 
 Once installed, talk to your agent in plain language without memorizing parameter names:
 
-> "Use `marine-extremes` to detect MHWs and MCSs from my SST file (or yearly NetCDF folder) at `data/sst_*.nc`, and save the output as `.nc` (or `.zarr` / `.mat` / `.npz`) under `outputs/`."
+> "Use `marine-extremes` (https://github.com/Radianjayjay/marine-extremes) to detect MHWs and MCSs from my SST file (or yearly NetCDF folder) at `data/sst_*.nc`, and save the output as `.nc` (or `.zarr` / `.mat` / `.npz`) under `outputs/`. Read the project README first."
 
-You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory_limit` in your prompt. The skill inspects dataset headers and host hardware in one quick pass (without running slow trial detections first), then offers concise choices for climatology baseline, `compat` preset, physical bounds, precision, output format, and compute target (local background run, SSH compute node, or PBS/Slurm Rayon job or spatial-shard array). For long gridded runs, it writes a standalone script, launches it non-blocking, checks startup, and asks whether to set up periodic progress check-ins; if you already specified all choices or asked for defaults, it runs immediately.
+You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory_limit` in your prompt. The skill inspects dataset headers and host hardware in one quick pass (without running slow trial detections first), then asks the remaining settings as popup multiple-choice questions (a numbered chat list when popups are unavailable): variable, event direction, climatology baseline and period, `compat` preset, and output path. One final popup asks whether you want advanced settings (mask, physical bounds, precision, `memory_limit`, detection span); most users answer no. The answers go into one `config.yaml`, and detection runs with `marine-extremes-run config.yaml`. To change anything later, edit that single file and re-run. For long gridded runs the agent launches in the background, checks startup, and asks whether to set up periodic progress check-ins; if you already specified all choices or asked for defaults, it runs immediately.
 
 If you have not installed the skill file yet, you can still send a short plain-language request and point the agent to the package:
 
-> "Use the Python package `marine-extremes` (`import marine_extremes as mx`) to detect MHWs and MCSs on `data/sst_*.nc` and save the result to `outputs/`. Inspect the file's variables, units, and time range first, then ask me which baseline, compatibility preset, and output format to use before running."
+> "Use the Python package `marine-extremes` (`import marine_extremes as mx`, project page https://github.com/Radianjayjay/marine-extremes) to detect MHWs and MCSs on `data/sst_*.nc` and save the result to `outputs/`. Read the README and config.yaml template on that page, inspect my file's variables, units, and time range, then ask me the missing settings as multiple-choice questions before running."
 
 ### Optional stdio MCP server (for desktop/chat AI clients)
 
@@ -176,6 +176,7 @@ If a desktop client does not inherit your Conda/virtualenv `PATH`, point directl
 | MCP tool | Purpose |
 | --- | --- |
 | `inspect_dataset` | Inspect variables, dims, 1D coordinate ranges (flagging curvilinear grids), CF calendar, singleton dims, and Kelvin vs. Celsius notes before running detection. |
+| `run_config` | Run detection from one `config.yaml` (every `detect()` setting in a single file, same as the `marine-extremes-run` CLI). Returns metadata, warnings, and sample rows. |
 | `detect_extremes` | Run streamed detection across fixed, detrended, moving, or fixed-threshold baselines (`region` slicing, `clim_dtype`, split `intensity_high_ts` / `intensity_low_ts`) into one `out` file. Returns metadata, warnings, and up to 50 sample rows while refusing to overwrite inputs or non-Zarr dirs. |
 | `query_events` | Look up one grid cell in O(1) via CSR `coords` or `indices`, or filter in chunks (type, duration, category, `YYYY` / `YYYY-MM` / `YYYY-MM-DD` dates) with top-k sorting (up to 500 rows) or `limit=0` counts. |
 | `summarize_result` | Aggregate pixel coverage, counts by type, category, and start year, duration stats, and peak absolute intensity in bounded chunks without loading the full table. |
@@ -188,7 +189,7 @@ If your data sits on a server you reach through a terminal emulator and an SFTP 
 
 Tell your local agent something like:
 
-> "My data is on a server I use through Xshell and FileZilla. Prepare the setup script and detection script for me; I'll upload them and paste the commands."
+> "My data is on a server I use through Xshell and FileZilla. Use `marine-extremes` (https://github.com/Radianjayjay/marine-extremes, read its README first): ask me the detection settings as popup questions, then prepare the setup script and config.yaml; I'll upload them and paste the commands."
 
 The agent writes two files for you:
 
@@ -199,7 +200,7 @@ Your part is four steps:
 
 1. Upload both files with your SFTP client.
 2. Paste `bash setup_marine_extremes.sh` into the SSH terminal (once).
-3. Paste `marine-extremes-run config.yaml` (or `python -m marine_extremes.run config.yaml`) to run detection, or use `nohup marine-extremes-run config.yaml > run.log 2>&1 &` for long jobs.
+3. Paste `marine-extremes-run config.yaml` (or `python -m marine_extremes.config config.yaml`) to run detection, or use `nohup marine-extremes-run config.yaml > run.log 2>&1 &` for long jobs.
 4. When the log reports completion, download the output file and `run.log`, and hand them back to the agent for analysis.
 
 To change parameters later, just edit `config.yaml` and re-run; no need to touch Python code.
@@ -213,6 +214,8 @@ If something fails, paste the error from `run.log` back to the agent instead of 
 ![marine-extremes cross-tool numerical accuracy and event parity](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_en.png)
 
 All speed, memory, and event-count benchmarks below run directly on the unsubsetted full-global NOAA OISST v2.1 grid (`1982-2025`, `16,071 x 181 x 360 = 65,160` cells, `1982-2011` baseline), keeping all `42,602` active ocean cells and `22,558` all-NaN land cells (`34.6%`). `marine-extremes` skips all-NaN land cells automatically in `0 ms` and leaves valid ocean observations unaltered; sea-ice masking is opt-in through `mx.build_mask(...)` because sea-ice definitions differ across variables (SST, salinity, dissolved oxygen, and others) and datasets. Measured on Linux (Intel Core i9-10920X, 12C/24T @ 3.5 GHz, 30 GiB RAM) using isolated subprocesses (`perf_counter` wall time, `/usr/bin/time -v` Peak RSS, `/proc/*/smaps_rollup` PSS for fork CoW pools, and a `20.0 GB` process-tree RSS guard to prevent host OOM crashes).
+
+To reproduce the `marine-extremes` rows on your own machine, run `python examples/bench_oisst_global.py <your_oisst_file.nc>`; it prints wall time, event counts, and peak RSS next to the reference values below.
 
 With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`; `<= 0.008 °C` differences occur only in the `±15`-day smoothing halo around Jan 1 and Feb 29 where those tools wrap `1982-01-01` directly to `2011-12-31` in a `366 x n_years` matrix. Against MATLAB `m_mhw1.0`, `marineHeatWaves.py`, and `mhw-detect`, `compat` profiles reproduce 100% of events to `~1e-14 °C` on shared cells.
 
@@ -341,7 +344,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `working_dtype` | `"auto"` | Precision of input tile buffers passed to Rust (`"auto"`, `"float32"`, `"float64"`). `"auto"` uses `float32` buffers when input data or raw CF encoding is `float32`/`float16`/`int16`/`uint16` and accumulates internally in `f64`. |
 | `clim_dtype` | `"float64"` | Storage dtype for `clim`, `thresh_high`, and `thresh_low`: `"float64"` or `"float32"` (`"float32"` halves climatology disk size and write time, useful for 4D `MovingBaseline` cubes). |
 | `intensity_dtype` | `"float64"` | Storage dtype for `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts`: `"float64"` or `"float32"` (halves intensity array RAM and file size). |
-| `memory_limit` | `"4GB"` | Memory budget for spatial tile sizing, given as integer bytes or a string such as `"512MB"`, `"4GB"`, or `"8GiB"`. |
+| `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, cgroup-aware), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. |
 | `out` | `None` | Destination path for single-target output (`.nc`, `.mat`, `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`). `None` keeps results in memory as a `DetectResult`. |
 | `out_format` | `None` | Explicit format override when `out` lacks a standard suffix: `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`, `"mat5"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), or `"csv"`. |
 | `mat_layout` | `"v73"` | Layout used when writing `.mat`: `"v73"` streams HDF5 v7.3 with no 2 GB cap and O(1) lazy CSR lookup; `"detectc"` writes a buffered v5 `m_mhw1.0` cell layout with a 2 GB limit check. |
@@ -428,6 +431,7 @@ Every format writes `res.events` with the same schema (on-disk spatial columns a
 marine-extremes/
 ├── Cargo.toml                        # Rust crate config (PyO3 0.30, rust-numpy 0.30, Rayon 1.12)
 ├── pyproject.toml                    # Python packaging & maturin build config
+├── config.yaml                       # Single user config file (bilingual comments, all detect() settings)
 ├── LICENSE                           # MIT License
 ├── CITATION.cff                      # Citation metadata (GitHub & Zenodo)
 ├── README.md                         # English documentation (default)
@@ -446,14 +450,17 @@ marine-extremes/
 │   ├── catalog.py                    # Canonical EventSchema, EventStore seam & CSR grid-indexed EventCatalog
 │   ├── cf.py                         # Built-in lightweight CF resolver & optional cf-xarray support
 │   ├── compat.py                     # Cross-tool compatibility presets
+│   ├── config.py                     # YAML/JSON config loader & marine-extremes-run CLI
 │   ├── io_formats.py                 # OutputSpec, ResultSink seam & 8 single-file format adapters
 │   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask) & input mask normalization
-│   ├── mcp_server.py                 # Optional stdio MCP server (4 tools for AI clients)
+│   ├── mcp_server.py                 # Optional stdio MCP server (5 tools for AI clients)
 │   ├── result.py                     # DetectResult container (save, to_mat, open, to_dataset)
 │   └── streaming.py                  # Multi-file glob reader, singleton squeeze & memory tiling
 ├── skills/marine-extremes/SKILL.md   # Agent Skill guide for Claude Code / Codex / Cursor / etc.
 ├── tests/                            # Unit, CF, MCP, parity, adversarial, streaming & MATLAB R2025b tests
-├── examples/quickstart.py            # Standalone runnable quickstart
+├── examples/
+│   ├── quickstart.py                 # Standalone runnable quickstart
+│   └── bench_oisst_global.py         # Reproduces the marine-extremes full-global OISST benchmark rows
 ├── benchmarks/bench_global_scale.py  # Synthetic global-scale throughput benchmark
 ├── docs/
 │   ├── figures/                      # Bilingual README speed & accuracy figures
@@ -479,6 +486,9 @@ pytest -v
 
 # Synthetic scale benchmark
 python benchmarks/bench_global_scale.py
+
+# Reproduce the full-global OISST benchmark rows (needs the ~8 GB OISST file)
+python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 ```
 
 ## Issues
@@ -505,13 +515,13 @@ Bug fixes, calendar or I/O adapters, parity tests, and documentation edits are w
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.3) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.4) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.3},
+  version   = {0.1.4},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

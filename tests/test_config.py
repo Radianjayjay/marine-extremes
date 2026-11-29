@@ -84,7 +84,7 @@ def test_parse_baseline_detrended_with_fit_period():
         "fit_period": ["1982-01-01", "2011-12-31"],
     })
     assert isinstance(b, DetrendedBaseline)
-    assert b.fit_period == ["1982-01-01", "2011-12-31"]
+    assert b.fit_period == ("1982-01-01", "2011-12-31")
 
 
 def test_parse_baseline_moving():
@@ -252,3 +252,20 @@ def test_run_from_config_moving(sample_nc, tmp_path):
     cfg_path.write_text(yaml.dump(cfg))
     result = run_from_config(cfg_path)
     assert len(result.events.to_pandas()) >= 0
+
+
+def test_root_config_covers_all_detect_params():
+    """Every detect() parameter must be settable via the root config.yaml."""
+    import inspect
+
+    from marine_extremes.api import detect
+
+    root = Path(__file__).resolve().parent.parent / "config.yaml"
+    cfg = _load_config(root)
+    commented = set()
+    for line in root.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") and ":" in stripped:
+            commented.add(stripped.lstrip("# ").split(":")[0].strip())
+    missing = set(inspect.signature(detect).parameters) - set(cfg) - commented
+    assert not missing, f"detect() params missing from config.yaml: {sorted(missing)}"

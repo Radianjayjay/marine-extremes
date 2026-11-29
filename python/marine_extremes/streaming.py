@@ -36,7 +36,13 @@ _MEM_UNITS = {
 
 
 def parse_memory_limit(memory_limit: str | int | float) -> int:
-    """Parse a human-readable memory budget (e.g., ``'4GB'``, ``'512MB'``) into bytes."""
+    """Parse a memory budget (``'auto'``, ``'4GB'``, ``'512MB'``, or integer bytes).
+
+    ``'auto'`` uses 80% of currently available RAM (cgroup-aware on Linux),
+    floored at 512 MiB so tiny containers still make progress.
+    """
+    if isinstance(memory_limit, str) and memory_limit.strip().lower() == "auto":
+        return _auto_memory_bytes()
     if isinstance(memory_limit, (int, float)):
         val = int(memory_limit)
         if val <= 0:
@@ -53,6 +59,38 @@ def parse_memory_limit(memory_limit: str | int | float) -> int:
     if out <= 0:
         raise ValueError("memory_limit must be positive")
     return out
+
+
+def _auto_memory_bytes() -> int:
+    available: int | None = None
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    available = int(line.split()[1]) * 1024
+                    break
+    except OSError:
+        pass
+    if available is None:
+        import os
+
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names and "SC_PAGE_SIZE" in os.sysconf_names:
+            try:
+                available = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+            except (OSError, ValueError):
+                available = None
+    if available is None:
+        available = 4 * 1024**3
+    for limit_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(limit_path).read_text(encoding="ascii").strip()
+            if raw != "max":
+                cap = int(raw)
+                if 0 < cap < available:
+                    available = cap
+        except (OSError, ValueError):
+            continue
+    return max(int(available * 0.8), 512 * 1024**2)
 
 
 @dataclass

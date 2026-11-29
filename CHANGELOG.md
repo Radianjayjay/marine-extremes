@@ -2,12 +2,18 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
-## [Unreleased]
+## [0.1.4] - 2026-11-29
 
 ### Added
-- Remote-server workflow for users who only have an SSH terminal and an SFTP client (for example Xshell + FileZilla): the agent generates a one-time `setup_marine_extremes.sh` bootstrap and a `config.yaml` config file, and the user runs `marine-extremes-run config.yaml` (or `python -m marine_extremes.run config.yaml`) without editing Python code. Documented in both READMEs and `skills/marine-extremes/SKILL.md`.
+- `memory_limit="auto"` (now the default for `detect()`, `compute_climatology()`, MCP, and `config.yaml`): budgets 80% of currently available RAM, cgroup-aware on Linux, floored at 512 MiB. Fixed values like `"4GB"` still work.
+- MCP tool `run_config`: run detection from one `config.yaml` (same settings as the `marine-extremes-run` CLI) and return metadata, warnings, and sample rows. Server instructions now direct clients to ask settings as popup multiple-choice rounds ending with an advanced-settings question, then write and run a single config file.
+- `examples/bench_oisst_global.py`: reproduces the marine-extremes rows of the full-global OISST benchmark table (five workloads: events-only MHW / both, full daily both, detrended, 31-yr moving), printing wall time, event counts, and peak RSS next to the README reference values.
+- Remote-server workflow for users who only have an SSH terminal and an SFTP client (for example Xshell + FileZilla): the agent generates a one-time `setup_marine_extremes.sh` bootstrap and a `config.yaml` config file, and the user runs `marine-extremes-run config.yaml` (or `python -m marine_extremes.config config.yaml`) without editing Python code. Documented in both READMEs and `skills/marine-extremes/SKILL.md`.
 - YAML/JSON config loader (`marine_extremes.config`) and CLI entry point (`marine-extremes-run`) for users who only edit config files. Supports all `detect()` parameters including baseline (fixed/detrended/moving/threshold/external), mask (aux/exclude_value/exclude_range/valid_range), output formats, precision, and memory limits.
-- Full example config at `examples/config_full.yaml` (77 lines) with English inline comments, grouped by function: data, detection, baseline, mask, missing data, compatibility, output, precision, advanced.
+- Single root `config.yaml` with bilingual comments on separate lines (English line, then Chinese line above each setting), ordered by necessity: data & output (required), detection (common), baseline alternatives, mask, memory/precision/output content, advanced. Every `detect()` parameter is expressible in this one file; a test guards against drift.
+
+### Changed
+- Skill wizard now asks settings as popup multiple-choice questions (one per setting group), ends with a single "advanced settings?" popup, writes one `config.yaml`, and runs `marine-extremes-run config.yaml` instead of generating a Python run script. README prompts in both languages include the GitHub project URL so agents read the full README before guiding users.
 
 ## [0.1.3] - 2026-11-29
 
