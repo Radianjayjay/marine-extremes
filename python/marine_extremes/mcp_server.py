@@ -69,24 +69,9 @@ def _validate_output_path(out: str, input_paths: Sequence[Path]) -> None:
     """Reject output paths that overlap input datasets or non-Zarr directories."""
     if not isinstance(out, str) or not out.strip():
         raise ValueError("Output path must be a non-empty string.")
-    out_p = Path(out)
-    out_res = out_p.resolve()
-    for in_p in input_paths:
-        in_res = in_p.resolve()
-        if (
-            out_res == in_res
-            or out_res in in_res.parents
-            or in_res in out_res.parents
-            or (out_p.exists() and in_p.exists() and out_p.samefile(in_p))
-        ):
-            raise ValueError(
-                f"Output path '{out}' overlaps input dataset path '{in_p}'; choose a different output path."
-            )
-    if out_p.exists() and out_p.is_dir():
-        if out_p.suffix.lower() != ".zarr":
-            raise ValueError(f"Output path '{out}' is an existing directory.")
-        if not ((out_p / "zarr.json").exists() or (out_p / ".zgroup").exists()):
-            raise ValueError(f"Refusing to overwrite non-Zarr directory '{out}' with Zarr output.")
+    from marine_extremes.streaming import validate_output_path
+
+    validate_output_path(out, input_paths)
 
 
 def inspect_dataset(
@@ -387,12 +372,12 @@ def run_config(
     if int(sample_limit) < 0:
         raise ValueError(f"sample_limit must be >= 0, got {sample_limit}")
     from marine_extremes.config import _load_config
+    from marine_extremes.streaming import resolve_config_input_paths
 
     cfg = _load_config(config_path)
-    if cfg.get("out") is not None:
-        input_paths, _ = resolve_input_paths(cfg["data"])
-        _validate_output_path(str(cfg["out"]), input_paths)
     with _MCP_IO_LOCK:
+        if cfg.get("out") is not None:
+            _validate_output_path(str(cfg["out"]), resolve_config_input_paths(cfg["data"]))
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", UserWarning)
             res = mx.run_from_config(config_path)

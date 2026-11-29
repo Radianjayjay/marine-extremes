@@ -14,6 +14,7 @@ All notable changes to `marine-extremes` are documented in this file.
 
 ### Changed
 - Skill wizard now asks settings as popup multiple-choice questions (one per setting group), ends with a single "advanced settings?" popup, writes one `config.yaml`, and runs `marine-extremes-run config.yaml` instead of generating a Python run script. README prompts in both languages include the GitHub project URL so agents read the full README before guiding users.
+- `run_from_config` and MCP `run_config` reject an `out` path that overlaps the input dataset (shared `streaming.validate_output_path`), preventing a config typo from overwriting input data. Custom `compat` dicts from config are recorded as `compat: "custom"` in result metadata. `build_mask` now accepts a spatial mask combined with a time-varying aux variable without `data=`.
 
 ## [0.1.3] - 2026-11-29
 

@@ -310,7 +310,29 @@ def test_memory_limit_auto():
 
     auto = parse_memory_limit("auto")
     assert auto >= 512 * 1024**2
-    assert parse_memory_limit("AUTO") == auto or parse_memory_limit("AUTO") >= 512 * 1024**2
+    assert parse_memory_limit("AUTO") == parse_memory_limit("auto")
     assert parse_memory_limit("4GB") == 4 * 1000**3
     with pytest.raises(ValueError):
         parse_memory_limit("automatic")
+
+
+def test_memory_limit_auto_meminfo_and_floor(monkeypatch, tmp_path):
+    import builtins
+
+    from marine_extremes import streaming
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       32000000 kB\nMemAvailable:   10000000 kB\n", encoding="ascii")
+    real_open = builtins.open
+
+    def fake_open(file, *args, **kwargs):
+        if str(file) == "/proc/meminfo":
+            return real_open(meminfo, *args, **kwargs)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(streaming.Path, "read_text", lambda self, **kw: (_ for _ in ()).throw(OSError()))
+    assert streaming.parse_memory_limit("auto") == int(10_000_000 * 1024 * 0.8)
+
+    meminfo.write_text("MemAvailable:   1000 kB\n", encoding="ascii")
+    assert streaming.parse_memory_limit("auto") == 512 * 1024**2

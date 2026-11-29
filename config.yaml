@@ -206,12 +206,12 @@ compat: standard
 #
 #   kind: threshold
 #
-#   # Upper threshold (scalar or .nc/array)
-#   # 上阈值（标量或文件/数组）
+#   # Upper threshold (scalar number; file-based thresholds use kind: external)
+#   # 上阈值（标量数值；基于文件的阈值请用 kind: external）
 #   threshold_high: 29.0
 #
-#   # Lower threshold (scalar or .nc/array)
-#   # 下阈值（标量或文件/数组）
+#   # Lower threshold (scalar number)
+#   # 下阈值（标量数值）
 #   threshold_low: 15.0
 #
 #   # Reference level for intensity (default 0.0)
@@ -318,7 +318,7 @@ compat: standard
 # Memory budget
 # 内存上限
 # Options 可选值:
-#   auto        80% of available RAM (cgroup-aware) | 自适应取可用内存的 80%（感知容器限额）
+#   auto        80% of available RAM on Linux (cgroup-aware); 80% of total RAM on macOS/Windows | Linux 取可用内存的 80%（感知容器限额）；macOS/Windows 取总内存的 80%
 #   "4GB" etc.  fixed budget, set when auto uses too much | 固定上限，auto 占用过多时再设
 #   "10GB"+     enables fast pre-read on ~4 GB inputs | 约 4 GB 输入设 10GB+ 可启用快速预读
 memory_limit: auto

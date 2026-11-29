@@ -269,3 +269,56 @@ def test_root_config_covers_all_detect_params():
             commented.add(stripped.lstrip("# ").split(":")[0].strip())
     missing = set(inspect.signature(detect).parameters) - set(cfg) - commented
     assert not missing, f"detect() params missing from config.yaml: {sorted(missing)}"
+
+
+def test_run_from_config_rejects_overlapping_output(sample_nc, tmp_path):
+    path, ds = sample_nc
+    cfg_path = tmp_path / "bad.yaml"
+    cfg_path.write_text(yaml.dump({"data": str(path), "out": str(path)}))
+    with pytest.raises(ValueError, match="overlaps input"):
+        run_from_config(cfg_path)
+
+
+def test_run_from_config_custom_compat_named_custom(sample_nc, tmp_path):
+    path, ds = sample_nc
+    cfg = {
+        "data": str(path),
+        "var": "sst",
+        "event": "high",
+        "baseline": {"kind": "fixed"},
+        "memory_limit": "1GB",
+        "compat": {"quantile_method": "type5", "strict_inequality": False, "var_ddof": 0},
+    }
+    cfg_path = tmp_path / "c.yaml"
+    cfg_path.write_text(yaml.dump(cfg))
+    with run_from_config(cfg_path) as result:
+        assert result.metadata["compat"] == "custom"
+
+
+def test_run_from_config_mask_file_plus_aux_file(sample_nc, tmp_path):
+    path, ds = sample_nc
+    spatial = xr.DataArray(
+        np.ones((5, 5), dtype=bool), dims=["lat", "lon"],
+        coords={"lat": ds.lat, "lon": ds.lon},
+    )
+    spatial[0, 0] = False
+    mask_path = tmp_path / "roi.nc"
+    spatial.to_dataset(name="roi").to_netcdf(mask_path)
+    aux_path = tmp_path / "ice.nc"
+    ds[["ice"]].to_netcdf(aux_path)
+    cfg = {
+        "data": str(path),
+        "var": "sst",
+        "event": "high",
+        "baseline": {"kind": "fixed"},
+        "memory_limit": "1GB",
+        "mask": {
+            "file": str(mask_path), "var": "roi",
+            "aux_file": str(aux_path), "aux": "ice",
+            "aux_max": 0.15, "aux_nan_as_valid": True,
+        },
+    }
+    cfg_path = tmp_path / "c.yaml"
+    cfg_path.write_text(yaml.dump(cfg))
+    with run_from_config(cfg_path) as result:
+        assert len(result.events) >= 0

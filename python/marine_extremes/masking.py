@@ -206,6 +206,11 @@ def build_mask(
 
     conds: list[xr.DataArray | np.ndarray] = []
     ref_da: xr.DataArray | None = data if isinstance(data, xr.DataArray) else None
+    if ref_da is None:
+        # Reference must cover the union of condition dims (e.g. spatial mask + time-varying aux).
+        for cand in (mask, aux):
+            if isinstance(cand, xr.DataArray) and (ref_da is None or len(cand.dims) > len(ref_da.dims)):
+                ref_da = cand
 
     if mask is not None:
         m_arr = _check_bool_array(mask, "mask")

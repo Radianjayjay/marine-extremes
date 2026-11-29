@@ -20,7 +20,7 @@ from marine_extremes.cf import select_dataset_var
 from marine_extremes.compat import CompatProfile
 from marine_extremes.masking import build_mask
 from marine_extremes.result import DetectResult
-from marine_extremes.streaming import open_path_dataset
+from marine_extremes.streaming import open_path_dataset, resolve_config_input_paths, validate_output_path
 
 _BASELINE_KEYS: dict[str, frozenset[str]] = {
     "fixed": frozenset({"kind", "start", "end", "clim_data", "clim_time", "clim_var"}),
@@ -209,6 +209,8 @@ def run_from_config(path: str | Path) -> DetectResult:
     data = cfg["data"]
     var = cfg.get("var")
     out = cfg.get("out")
+    if out is not None:
+        validate_output_path(out, resolve_config_input_paths(data))
     baseline = _parse_baseline(cfg.get("baseline"))
     mask_cfg = cfg.get("mask")
 
@@ -222,7 +224,9 @@ def run_from_config(path: str | Path) -> DetectResult:
             detect_kwargs["detect_period"], "detect_period"
         )
     if isinstance(detect_kwargs.get("compat"), dict):
-        detect_kwargs["compat"] = CompatProfile(**detect_kwargs["compat"])
+        compat_fields = dict(detect_kwargs["compat"])
+        compat_fields.setdefault("name", "custom")
+        detect_kwargs["compat"] = CompatProfile(**compat_fields)
 
     closers: list[Any] = []
     try:
@@ -258,7 +262,8 @@ def main() -> None:
         sys.exit(1)
     with run_from_config(sys.argv[1]) as result:
         dest = result.out_path if result.out_path is not None else "in-memory"
-        print(f"Done: {len(result.events)} events -> {dest}")
+        n_events = len(result.events) if result.events is not None else 0
+        print(f"Done: {n_events} events -> {dest}")
 
 
 if __name__ == "__main__":

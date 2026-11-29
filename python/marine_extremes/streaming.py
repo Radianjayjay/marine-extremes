@@ -39,7 +39,9 @@ def parse_memory_limit(memory_limit: str | int | float) -> int:
     """Parse a memory budget (``'auto'``, ``'4GB'``, ``'512MB'``, or integer bytes).
 
     ``'auto'`` uses 80% of currently available RAM (cgroup-aware on Linux),
-    floored at 512 MiB so tiny containers still make progress.
+    floored at 512 MiB so tiny containers still make progress. On non-Linux
+    hosts without ``/proc/meminfo`` it falls back to 80% of total physical
+    RAM (4 GiB when total RAM cannot be queried).
     """
     if isinstance(memory_limit, str) and memory_limit.strip().lower() == "auto":
         return _auto_memory_bytes()
@@ -91,6 +93,45 @@ def _auto_memory_bytes() -> int:
         except (OSError, ValueError):
             continue
     return max(int(available * 0.8), 512 * 1024**2)
+
+
+def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
+    """Reject output paths that overlap input datasets or non-Zarr directories."""
+    out_str = str(out)
+    if not out_str.strip():
+        raise ValueError("Output path must be a non-empty string.")
+    out_p = Path(out_str)
+    out_res = out_p.resolve()
+    for in_p in input_paths:
+        in_res = Path(in_p).resolve()
+        if (
+            out_res == in_res
+            or out_res in in_res.parents
+            or in_res in out_res.parents
+            or (out_p.exists() and in_p.exists() and out_p.samefile(in_p))
+        ):
+            raise ValueError(
+                f"Output path '{out_str}' overlaps input dataset path '{in_p}'; choose a different output path."
+            )
+    if out_p.exists() and out_p.is_dir():
+        if out_p.suffix.lower() != ".zarr":
+            raise ValueError(f"Output path '{out_str}' is an existing directory.")
+        if not ((out_p / "zarr.json").exists() or (out_p / ".zgroup").exists()):
+            raise ValueError(f"Refusing to overwrite non-Zarr directory '{out_str}' with Zarr output.")
+
+
+def resolve_config_input_paths(data: Any) -> list[Path]:
+    """Resolve a config ``data`` value (path, glob, or sequence of paths) to concrete paths."""
+    if isinstance(data, (str, Path)):
+        paths, _ = resolve_input_paths(data)
+        return paths
+    if isinstance(data, Sequence):
+        resolved: list[Path] = []
+        for item in data:
+            paths, _ = resolve_input_paths(item)
+            resolved.extend(paths)
+        return resolved
+    return []
 
 
 @dataclass

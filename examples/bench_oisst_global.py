@@ -69,7 +69,8 @@ def _run_one(data: str, out: str, kw: dict) -> None:
     t0 = time.perf_counter()
     with mx.detect(data, var="sst", squeeze_singleton="zlev", out=out, **kw) as res:
         dt = time.perf_counter() - t0
-        peak_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
+        maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_gb = maxrss / 1024**3 if sys.platform == "darwin" else maxrss / 1024**2
         print(json.dumps({"seconds": round(dt, 2), "n_events": len(res.events), "peak_rss_gb": round(peak_gb, 2)}))
 
 
