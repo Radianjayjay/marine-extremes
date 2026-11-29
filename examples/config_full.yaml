@@ -1,128 +1,214 @@
+# ============================================================================
 # marine-extremes 完整配置示例
-# 所有参数均为可选，按需填写；未填写的参数使用默认值
+# ============================================================================
+# 所有参数均为可选，按需填写；未填写的参数使用默认值。
+# 每个参数下方有详细说明，包括可选值、默认值和适用场景。
+# ============================================================================
 
 # ========== 输入数据 ==========
-# 数据路径（NetCDF/Zarr 文件或 glob 模式）
+# 数据路径：支持单个文件、多文件通配符、Zarr 目录、xarray 对象等
+# 示例："/data/oisst/OISST_1982_2025.nc"、"data/sst.*.nc"、"/data/oisst.zarr"
 data: /data/oisst/OISST_1982_2025.nc
-# 变量名（多变量文件必填；单变量可省略自动识别）
+
+# 变量名：多变量文件（如含 sst、anom、err、ice 的 OISST）必须指定；
+# 单变量文件可省略自动识别。支持 CF standard_name 或海洋别名（"sst"、"temp"、"salinity" 等）
 var: sst
-# 时间坐标（可选，自动检测）
+
+# 时间坐标：传入原始 numpy.ndarray 时必填；其他情况可省略自动检测
 # time: time
-# 时间维度名（默认 auto，自动识别）
+
+# 时间维度名：默认 "auto" 自动识别（检查 CF axis="T"、standard_name="time"、
+# datetime 类型及常见名 time/valid_time/time_counter/ocean_time/t/date/dates）
 time_dim: auto
-# 是否压缩单维（如 zlev=1）
+
+# 是否压缩单维：False 保留全部维度；True 压缩所有长度为 1 的非时间维；
+# 也可传入维度名（如 "zlev"）或名称列表仅压缩指定维度（长度不为 1 时报错）
 squeeze_singleton: false
 
 # ========== 检测设置 ==========
-# 检测方向：high（热浪）、low（冷浪）、both（双向）
+# 检测方向：
+#   "high"（别名 "mhw"）：高值事件（海洋热浪、高盐、高 pCO2 等）
+#   "low"（别名 "mcs"）：低值事件（海洋冷事件、低盐、低 pH、低氧等）
+#   "both"：单次计算气候态，同时输出高值与低值事件（推荐用于温度）
 event: both
-# 基准期定义
-baseline:
-  kind: fixed          # fixed（固定）/ detrended（去趋势）/ moving（滑动）/ threshold（固定阈值）/ external（外部）
-  start: "1982-01-01"  # 基准期开始
-  end: "2011-12-31"    # 基准期结束
-  # kind: detrended 时可选：
-  # method: linear     # linear（线性）或 quadratic（二次）
-  # fit_period: ["1982-01-01", "2011-12-31"]  # 趋势拟合时段
-  # kind: moving 时可选：
-  # window_years: 31   # 滑动窗口年数
-  # center: true       # 居中（对称 ±15 年）或 false（向前）
-  # boundary: clamp    # clamp（截断）或 shrink（缩窗）
-  # kind: threshold 时可选：
-  # threshold_high: 28.0   # 固定高温阈值
-  # threshold_low: 10.0    # 固定低温阈值
-  # climatology: path/to/clim.nc  # 外部气候态文件
-  # kind: external 时必填：
-  # seas: path/to/seas.nc
-  # thresh_high: path/to/thresh_high.nc
-  # thresh_low: path/to/thresh_low.nc
 
-# 检测时段（可选，默认用全部数据）
+# 气候态基线定义（详见下方"基线类型"说明）
+baseline:
+  kind: fixed          # 基线类型：fixed / detrended / moving / threshold / external
+  start: "1982-01-01"  # 基准期开始日期（fixed/detrended 类型使用）
+  end: "2011-12-31"    # 基准期结束日期（fixed/detrended 类型使用）
+  # --- fixed 类型可选参数 ---
+  # clim_data: path/to/clim.nc   # 外部气候态数据集（跨情景检测用）
+  # clim_time: time              # 外部数据集的时间维度名
+  # clim_var: sst_clim           # 外部数据集的变量名
+  # --- detrended 类型可选参数 ---
+  # method: linear               # linear（线性）或 quadratic（二次）OLS 去趋势
+  # fit_period: ["1982-01-01", "2011-12-31"]  # 趋势拟合时段（默认全时段）
+  # --- moving 类型可选参数 ---
+  # window_years: 31             # 滑动窗口年数（如 11 或 31）
+  # center: true                 # true=对称中心窗（±15 年）；false=向后滑动窗
+  # boundary: clamp              # clamp=边缘保持窗口宽度；shrink=收缩边缘可用年数
+  # --- threshold 类型可选参数 ---
+  # threshold_high: 28.0         # 固定高温阈值（标量或空间网格）
+  # threshold_low: 10.0          # 固定低温阈值
+  # climatology: 0.0             # 基准值（默认 0.0）
+  # --- external 类型必填参数 ---
+  # seas: path/to/seas.nc        # 已算好的季节气候态
+  # thresh_high: path/to/thresh_high.nc  # 高阈值
+  # thresh_low: path/to/thresh_low.nc    # 低阈值
+
+# 检测时段：传入 (start, end) 限定输出事件的连续时段，与基准期相互独立；
+# None 表示对全时段检测
 # detect_period: ["1982-01-01", "2025-12-31"]
 
 # ========== 阈值与平滑 ==========
-# 高温分位数（默认 0.90，即 90 百分位）
+# 高温分位数阈值：支持 [0, 1]（如 0.90）或 (1, 100]（如 90）
+# 仅 event="low" 时忽略
 pctile_high: 0.90
-# 低温分位数（默认 0.10，即 10 百分位）
+
+# 低温分位数阈值：支持 [0, 1] 或 (1, 100]
+# event="both" 时须满足 pctile_low < pctile_high
 pctile_low: 0.10
-# 日序窗口半宽（默认 None，自动按数据长度推断）
+
+# 日序窗口半宽：计算逐日/逐月气候态时，每个年内日序前后取样的半窗宽（±w）
+# None 时 daily 取 5（11 天窗），monthly 取 0；须 >= 0
 # window_half_width: 5
-# 平滑窗口宽度（默认 None，自动推断）
+
+# 平滑窗口宽度：对季节气候态与阈值做跨年循环滑动平均的窗宽
+# None 时 daily 取 31，monthly 取 1（不平滑）；须 >= 1
 # smooth_width: 31
-# 最小事件持续天数（默认 None，自动推断）
+
+# 最小事件持续天数：构成一次事件所需的最少连续超阈值步数
+# None 时 daily 取 5，monthly 取 1；须 >= 1
 # min_duration: 5
-# 最大间隔天数（默认 None，自动推断）
+
+# 最大间隔天数：相邻满足时长事件之间允许传递合并的最大非超阈值间隔步数
+# None 时 daily 取 2，monthly 取 0（不合并）；须 >= 0
 # max_gap: 2
 
 # ========== 缺测与物理下界 ==========
-# 短缺测插值最大长度（默认 0，不插值）
+# 短缺测插值最大长度：仅在事件检测阶段对内部短 NaN 缺测做线性插值的最大步长
+# 不影响气候态估计，也不填充首尾或更长缺测；0 关闭插值
 max_pad_length: 0
-# 最小有效样本比例（默认 0.0，海冰边缘常用 0.5）
+
+# 最小有效样本比例：某日序取样窗内要求的最少有效像元比例（0.0 至 1.0）
+# 海冰边缘常用 0.5；低于阈值时该日气候态与阈值记为 NaN，循环平滑不扩散 NaN
 min_valid_fraction: 0.0
-# 物理下限（如海温冰点 -1.8，盐度 0.0）
+
+# 物理下限：与输入同单位的物理下限（如摄氏度海温冰点 -1.8、开尔文海温 271.35，
+# 或盐度、溶解氧、叶绿素等非负物理量的 0.0）
+# 若单位看起来是开尔文而阈值像摄氏度，会自动发出 UserWarning
 lower_bound: -1.8
-# 下界处理方式：flag（标记）/ mask（掩膜）/ floor（截断）
+
+# 下界处理方式：
+#   "flag"：正常检测，对事件中观测或阈值进入下界 0.05 范围内的记录标记 near_lower_bound=True
+#   "mask"：将 clim <= lb + 1e-9 或 thresh <= lb + 1e-9 的步长按缺测跳过
+#   "floor"：将观测、clim 与阈值统一截断到 lower_bound 以上
 bound_policy: flag
 
 # ========== 掩膜（海冰、QC、ROI）==========
-# 可选：不设置 mask 则只跳过全 NaN 陆地
+# 默认 None：不改动任何有效海洋观测值，仅自动跳过全 NaN 陆地格点
+# 如需去除海冰、做质控过滤或划定 ROI 区域，取消下方注释并填写
 mask:
-  # 辅助变量名（如海冰密集度 ice / siconc）
+  # 辅助变量名（如海冰密集度 ice / siconc），从数据集中读取
   aux: ice
-  # 辅助变量上限（> 此值视为海冰/无效）
+  # 辅助变量上限：> 此值视为海冰/无效
   aux_max: 0.15
-  # 辅助变量下限（< 此值视为无效，可选）
+  # 辅助变量下限：< 此值视为无效（可选）
   # aux_min: 0.0
-  # aux=NaN 是否视为有效（OISST 无冰海面 ice=NaN，必须 true）
+  # aux=NaN 是否视为有效：OISST 无冰开阔海面 ice=NaN，必须 true
   aux_nan_as_valid: true
-  # 排除特定值（如 -1.8 冰点）
+  # 排除特定值（如 -1.8 冰点），需配合 data_var 指定变量
   # exclude_value: -1.8
-  # 排除区间 [low, high]
+  # 排除区间 [low, high]，需配合 data_var 指定变量
   # exclude_range: [-999, -100]
-  # 有效区间 [low, high]
+  # 有效区间 [low, high]，需配合 data_var 指定变量
   # valid_range: [-2, 40]
-  # 作用域：step（单日）或 pixel（整像元）
+  # 用于 exclude_value/exclude_range/valid_range 的变量名（默认 "sst"）
+  # data_var: sst
+  # 作用域：
+  #   "step"：单日掩膜（只屏蔽该时间步）
+  #   "pixel"：整像元掩膜（该像元所有时间步都屏蔽）
   scope: step
-  # pixel 模式下最大排除比例（默认 0.0，即任何排除都剔除整像元）
+  # pixel 模式下最大排除比例：默认 0.0（任何排除都剔除整像元）；
+  # 设为 0.05 表示允许 5% 时间步被排除而不剔除整像元
   # max_excluded_fraction: 0.05
-  # 容差（默认 1e-6）
+  # 容差：exclude_value 匹配的容差（默认 1e-6）
   # atol: 1e-6
-  # 反转掩膜（True=剔除变保留）
+  # 反转掩膜：True 表示输入掩膜中 True=剔除（而非保留）
   # invert_mask: false
 
 # ========== 跨工具兼容 ==========
-# standard（默认 Hobday）/ m_mhw（MATLAB）/ m_mhw_python / oliver / heatwaveR
+# 数值兼容性预设：
+#   "standard"（默认）：Hobday (2016/2018)，Type-7 分位数，> / <，ddof=1
+#   "m_mhw"：MATLAB m_mhw1.0，Type-5 (Hazen) 分位数，>= / <=，ddof=1
+#   "m_mhw_python"：m_mhw Python 移植口径，Type-7，>= / <=，ddof=1
+#   "oliver"：ecjoliver/marineHeatWaves.py，Type-7，> / <，ddof=0
+#   "heatwaveR"：R heatwaveR / C++ heatwave3，Type-7，> / <，ddof=1
 compat: standard
-# 日历类型（默认自动检测）
-# calendar: standard  # standard / proleptic_gregorian / noleap / 365_day / 360_day / all_leap / 366_day
+
+# 日历类型：None 自动读取 cftime 日历或对 datetime64 使用公历
+# 可选："standard"、"gregorian"、"proleptic_gregorian"、"noleap"、"365_day"、
+#       "360_day"、"all_leap"、"366_day"、"julian"
+# calendar: standard
 
 # ========== 输出控制 ==========
-# 输出路径（单文件，支持 .nc / .mat / .zarr / .npz / .parquet / .csv / .feather）
+# 单目标输出路径：支持 .nc / .mat / .zarr / .npz / .parquet / .feather / .csv
+# None 返回纯内存 DetectResult（适合 1D 站点或小网格）
 out: /data/results/mhw_mcs.nc
-# 输出格式（默认按扩展名推断）
-# out_format: nc
-# MATLAB 格式：v73（默认，HDF5）或 detectc（旧版 cell）
+
+# 输出格式覆盖：路径不含标准后缀或需显式指定时使用
+# 可选："netcdf"（"nc"、"nc4"、"netcdf4"）、"mat"（"mat73"、"matlab"）、
+#       "mat_detectc"（"mat_cell"、"detectc"、"mat5"）、"zarr"、"npz"（"numpy"）、
+#       "parquet"（"pq"）、"feather"（"ipc"、"arrow"）、"csv"
+# out_format: netcdf
+
+# MATLAB 布局方式：
+#   "v73"（默认）：流式 HDF5 v7.3，无 2 GB 上限，支持 O(1) CSR 懒查表
+#   "detectc"：兼容 MATLAB m_mhw1.0 的缓冲 v5 元胞结构（受 2 GB 上限约束）
 mat_layout: v73
 
-# 是否返回气候态场（默认 true）
+# 是否输出/写入 clim、thresh_high 与 thresh_low 格点场
+# 需所用基线生成且输出格式支持格点
 return_clim: true
-# 是否返回逐日强度场（默认 true）
+
+# 是否输出逐时间步 Hobday 强度（value - clim，事件外为 0.0，陆地/缺失为 NaN）
+# 输出合并的 intensity_ts，并在启用相应方向时分别输出 intensity_high_ts / intensity_low_ts
+# 设 False 可节省体积
 return_intensity_ts: true
-# 是否返回逐日等级场（默认 true）
+
+# 是否输出 int8 逐日 Hobday (2018) 等级格点 daily_category_ts
+# 高值 +1 至 +4，低值 -1 至 -4，非事件 0，陆地/缺失 -128
 return_daily_category_ts: true
-# 是否返回事件等级场（默认 false）
+
+# 是否输出 int8 格点 event_category_ts
+# 把每次事件的峰值等级（含正负号）填满该事件的全部时间步
 return_event_category_ts: false
 
 # ========== 精度与内存 ==========
-# 工作精度：auto（自动，f32 输入用 f32 快路径）/ float32 / float64
+# 工作精度：传入 Rust 内核的输入瓦片缓冲精度
+#   "auto"（默认）：原始数据为 float32/float16/int16/uint16 时使用 float32 瓦片 + f64 累加
+#   "float32"：强制 float32 瓦片
+#   "float64"：强制 float64 瓦片
 working_dtype: auto
-# 气候态输出精度：float64（默认）/ float32
+
+# 气候态输出精度：clim、thresh_high 与 thresh_low 的存储精度
+#   "float64"（默认）：双精度
+#   "float32"：体积与写入耗时减半，搭配 4D MovingBaseline 尤为明显
 clim_dtype: float64
-# 强度场输出精度：float64（默认）/ float32
+
+# 强度场输出精度：intensity_ts、intensity_high_ts 与 intensity_low_ts 的输出与存储精度
+#   "float64"（默认）：双精度
+#   "float32"：内存与文件体积减半
 intensity_dtype: float64
-# 内存上限（空间分块估算，支持 "512MB" / "4GB" / "8GiB" 或整数字节）
+
+# 内存上限：空间分块估算的内存上限，支持整数字节数或字符串
+# 示例："512MB"、"4GB"、"8GiB"
+# 设为 "10GB"（>= 2.3 倍原始数组大小）可触发单遍顺序预读加速
 memory_limit: 8GB
 
 # ========== 时间频率 ==========
-# daily（默认，逐日）或 monthly（逐月）
+# 时间步长尺度：
+#   "daily"（默认）：逐日，对应 Hobday (2016) 默认参数
+#   "monthly"：逐月，对应 Jacox (2020) 默认参数（window_half_width=0、smooth_width=1、min_duration=1、max_gap=0）
 freq: daily
