@@ -2,6 +2,11 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Remote-server workflow for users who only have an SSH terminal and an SFTP client (for example Xshell + FileZilla): the agent generates a one-time `setup_marine_extremes.sh` bootstrap and a parameter-filled `run_detect.py` plus paste-ready launch commands, and the user uploads, pastes, and downloads results without configuring `~/.ssh/config`. Documented in both READMEs and `skills/marine-extremes/SKILL.md`.
+
 ## [0.1.3] - 2026-11-29
 
 ### Added

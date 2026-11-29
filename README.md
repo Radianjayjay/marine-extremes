@@ -182,6 +182,28 @@ If a desktop client does not inherit your Conda/virtualenv `PATH`, point directl
 
 `detect_extremes` writes gridded fields to `out` and returns compact metadata and sample rows, keeping large arrays out of model context. For multi-decade high-resolution global runs (such as 0.25° OISST or OSTIA), run a Python script via the Skill instead of MCP to avoid client timeouts.
 
+### Remote servers (SSH terminal + SFTP client only)
+
+If your data sits on a server you reach through a terminal emulator and an SFTP client (for example Xshell + FileZilla), you do not need to install an AI agent there or configure `~/.ssh/config`. The server only needs the Python package.
+
+Tell your local agent something like:
+
+> "My data is on a server I use through Xshell and FileZilla. Prepare the setup script and detection script for me; I'll upload them and paste the commands."
+
+The agent writes two files for you:
+
+- `setup_marine_extremes.sh`, a one-time bootstrap that finds or creates a Python environment and installs `marine-extremes[io]` (on older HPC systems it pins `pyarrow<21` to avoid a source build).
+- `run_detect.py`, a standalone detection script with your chosen parameters already filled in, plus a `.pbs` / `.slurm` job file if you use a scheduler.
+
+Your part is four steps:
+
+1. Upload the scripts with your SFTP client.
+2. Paste `bash setup_marine_extremes.sh` into the SSH terminal (once).
+3. Paste the launch command the agent gives you, for example `nohup /path/to/python -u run_detect.py > run.log 2>&1 &`, or `qsub run_detect.pbs` / `sbatch run_detect.slurm`.
+4. When the log reports completion, download the output file and `run.log`, and hand them back to the agent for analysis.
+
+If something fails, paste the error from `run.log` back to the agent instead of debugging by hand; it will give you the next command to paste.
+
 ## Benchmarks and verification
 
 ![marine-extremes pure full-global 6-tool speed, peak memory, and scalability](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)

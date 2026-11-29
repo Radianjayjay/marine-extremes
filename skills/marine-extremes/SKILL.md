@@ -75,6 +75,40 @@ Use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code
    - **SSH to a compute node**: specify hostname (e.g. `node01`); launch via `ssh <node> "cd <dir> && nohup ... > run.log 2>&1 < /dev/null &"`.
    - **PBS (`qsub`) / Slurm (`sbatch`) single-node Rayon** `(Recommended on HPC clusters)`: `marine-extremes` uses Rayon threads within one node (no MPI), so request `#PBS -l nodes=1:ppn=<N>` or `#SBATCH --nodes=1 --cpus-per-task=<N>` with `RAYON_NUM_THREADS=<N>`.
    - **PBS (`qsub`) / Slurm (`sbatch`) multi-node spatial-shard job array**: split space (e.g. latitude bands or depth slices) across array tasks (`qsub -J`/`-t` or `sbatch --array`), writing per-shard outputs (`part_${TASK_ID}.nc`). Never claim `mx.detect(...)` uses MPI across nodes.
+   - **GUI-only remote server (user has only an SSH terminal and SFTP client, e.g. Xshell + FileZilla)**: see **Remote Servers (GUI-Only Users)** below. Generate scripts and paste-ready commands instead of launching remotely.
+
+## Remote Servers (GUI-Only Users)
+
+The remote machine only needs the Python package, not an AI agent. When the user connects through a terminal emulator and an SFTP client and does not configure SSH keys or `~/.ssh/config`, do not ask them to set up MCP over SSH or Remote-SSH; produce files and paste-ready commands instead.
+
+### Round 1: one-time environment bootstrap
+
+Write `setup_marine_extremes.sh` into the local output directory and ask the user to upload it with the SFTP client, then paste `bash setup_marine_extremes.sh` into the SSH terminal. The script must be idempotent and safe to re-run:
+
+- Detect `conda`/`mamba`/`module` or an existing virtualenv; if none, prefer `python3 -m venv ~/venvs/marine` (HPC clusters usually provide `module load python/3.x`).
+- Install `marine-extremes[io]` with the interpreter the script selected; on `glibc < 2.28`, pre-pin `pyarrow<21` with `--only-binary=:all:` before installing.
+- Print a verification line (`python -c "import marine_extremes as mx; print(mx.__version__)"`) and the absolute interpreter path so later commands can reuse it.
+- Never `pip install` into the system Python or run as root.
+
+### Round 2: generate the run script and paste-ready commands
+
+After the wizard resolves parameters, write a self-contained `run_detect.py` that fills every `mx.detect(...)` argument explicitly, prints a startup banner (package version, input path, grid shape, chosen baseline), and writes progress/heartbeat lines into `run.log`. Keep inputs and outputs on server-side absolute paths; do not assume the script runs next to the data.
+
+Return a short numbered instruction card the user can follow without editing anything:
+
+1. Upload `run_detect.py` with the SFTP client to `<server_work_dir>/`.
+2. Paste `cd <server_work_dir> && nohup <python_path> -u run_detect.py > run.log 2>&1 < /dev/null &` into the SSH terminal (or `qsub run_detect.pbs` / `sbatch run_detect.slurm` when a scheduler was chosen; generate that job file too).
+3. Paste `tail -f run.log` to watch progress and press `Ctrl+C` to stop watching (this does not stop the job).
+4. When the log reports completion, download `run.log` and the output file with the SFTP client and give them back to the agent.
+
+### Resume on error
+
+If the user pastes back an error, classify it before suggesting anything new: missing package, wrong interpreter, Kelvin/Celsius mismatch, scheduler walltime, or memory. Re-issue only the smallest corrected command or script; never tell the user to debug by hand.
+
+### Notes
+
+- Prefer one bootstrap + one run script over many small commands; every extra paste is a failure point for this user.
+- If the user already works in a remote desktop (VS Code/Cursor on a VNC session), use the local workflow instead.
 
 ### Step 3: Generate script, launch non-blocking, verify startup, and stop
 - If a small 1D/local call finishes in a few seconds, run it directly and report event counts and output paths.

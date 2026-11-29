@@ -182,6 +182,28 @@ pip install "marine-extremes[io,mcp]"
 
 `detect_extremes` 把格点结果直接落盘到 `out`，仅返回紧凑元数据与样本行，不占用模型上下文。多年代高分辨率全球网格（如 0.25° OISST 或 OSTIA）耗时较长，建议通过 Skill 生成 Python 脚本后台运行，避免触发 MCP 超时。
 
+### 远程服务器（只有 SSH 终端 + 文件传输工具）
+
+如果数据在你平时用 Xshell、FileZilla 这类软件访问的服务器上，不需要在服务器上安装 AI agent，也不用配置 `~/.ssh/config`。服务器只需装上这个 Python 包。
+
+告诉本地 agent：
+
+> "我的数据在我用 Xshell 和 FileZilla 访问的服务器上。请帮我准备好安装脚本和检测脚本，我自己上传并粘贴执行命令。"
+
+agent 会为你生成两个文件：
+
+- `setup_marine_extremes.sh`：一次性环境脚本，自动查找或创建 Python 环境并安装 `marine-extremes[io]`（在较老的 HPC 系统上会先固定 `pyarrow<21`，避免触发源码编译）。
+- `run_detect.py`：已填好你所选参数的独立检测脚本；如果你使用 PBS/Slurm 调度器，还会附带 `.pbs` / `.slurm` 作业文件。
+
+你需要做的只有四步：
+
+1. 用文件传输工具把脚本上传到服务器。
+2. 在 SSH 终端粘贴执行 `bash setup_marine_extremes.sh`（只需一次）。
+3. 粘贴 agent 给出的启动命令，例如 `nohup /path/to/python -u run_detect.py > run.log 2>&1 &`，或 `qsub run_detect.pbs` / `sbatch run_detect.slurm`。
+4. 日志提示完成后，把输出文件和 `run.log` 下载回本地，交给 agent 分析。
+
+如果出错，把 `run.log` 里的报错直接贴给 agent，不用自己调试，它会给你下一条要粘贴的命令。
+
 ## 性能与精度验证
 
 ![marine-extremes 纯全球 6 工具性能、峰值内存与扩展性对比](docs/figures/benchmark_perf_zh.png)
