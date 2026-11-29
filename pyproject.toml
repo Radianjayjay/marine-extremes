@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "marine-extremes"
-version = "0.1.6"
+version = "0.1.7"
 description = "High-performance, Rust-accelerated detection of marine heatwaves, marine cold spells, and general marine extremes across 1D-4D gridded and multi-calendar datasets."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -80,7 +80,7 @@ marine-extremes-run = "marine_extremes.config:main"
 python-source = "python"
 module-name = "marine_extremes._core"
 features = ["pyo3/extension-module"]
-exclude = ["docs/figures/*", "docs/marine_extremes_overview.html"]
+exclude = ["docs/figures/*", "docs/marine_extremes_overview.html", "docs/config-builder.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -63,6 +63,10 @@ event: both
 # 只输出此时段内的事件；与气候态时段独立
 # detect_period: ["2010-01-01", "2011-12-31"]
 
+# Spatial subset: dim -> [min, max] on 1D numeric coordinates; speeds up regional runs
+# 空间子区域：维度 -> [最小值, 最大值]，要求一维数值坐标；只跑一个海域时大幅提速
+# region: {lat: [-35.0, -25.0], lon: [145.0, 160.0]}
+
 # Climatology baseline; other kinds in section 3
 # 气候态基线；其他类型见第 3 节
 baseline:

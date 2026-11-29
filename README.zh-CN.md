@@ -13,6 +13,8 @@
 
 架构与模块图示可在浏览器中打开 [docs/marine_extremes_overview.html](docs/marine_extremes_overview.html) 查看。
 
+不想手写 YAML：下载 [配置生成器](docs/config-builder.html) 双击打开（离线可用），用下拉框点选参数，下载生成的 `config.yaml`，上传到服务器后运行 `marine-extremes-run config.yaml` 即可。页面默认英文，右上角可切换中文。
+
 ## 主要功能
 
 - Rust + Rayon 并行内核。通过 `py.detach()` 释放 Python GIL，跳过陆地格点，并在 `working_dtype="auto"` 下对 `float32`/打包 `int16` 数据使用紧凑 `float32` 读块与内部 `f64` 累加，内存减半且无精度漂移。
@@ -134,7 +136,7 @@ curl -fsSL https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/s
 
 > “请使用 Python 库 `marine-extremes`（项目主页 https://github.com/Radianjayjay/marine-extremes ，先读一下 README），帮我识别 MHW 和 MCS。我的 SST 文件（或按年拆分的 nc 文件夹）在 `data/sst_*.nc`，输出为 `.nc`（或 `.zarr` / `.mat` / `.npz`）文件保存到 `outputs/`。”
 
-发送之后，Agent 会先快速读取文件头与宿主环境（不做耗时试跑），再用弹窗选择题（无弹窗则用编号列表）逐项确认剩余设置。第一个弹窗先问运行方式——由 Agent 替你运行，还是生成 `config.yaml` 和可粘贴命令由你自己上传执行——以及在哪运行：当前节点、SSH 计算节点，还是 PBS/Slurm 作业。随后的弹窗确认科学设置：变量、事件时间范围（全部年份或某一时段）、检测方向、气候态基线与时段、兼容口径（`compat`）、输出路径。最后一个弹窗问你是否需要设置高级选项（掩膜、物理下界、精度、`memory_limit`），大多数情况选否即可。所有答案写进一个 `config.yaml`，用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
+发送之后，Agent 会先快速读取文件头与宿主环境（不做耗时试跑），然后只问一个问题：运行方式（由 Agent 替你运行，还是生成文件和可粘贴命令由你自己上传执行），以及在哪运行（当前节点、SSH 计算节点，还是 PBS/Slurm 作业）。接下来不再连环弹窗，而是把 [配置生成器](docs/config-builder.html) 网页交给你，并预填好数据路径、变量和日期：双击打开，用下拉框点选其余设置（事件时间范围、检测方向、气候态基线、兼容口径 `compat`、输出路径；高级选项就在同一页的折叠分区里），点下载，把生成的 `config.yaml` 交回即可。检测用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑，或在网页上重新生成。无图形界面的纯终端环境下，Agent 会退回弹窗选择题方式。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
 
 如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先查数据再问你：
 
@@ -185,11 +187,11 @@ pip install "marine-extremes[io,mcp]"
 
 ### 远程服务器（只有 SSH 终端 + 文件传输工具）
 
-如果数据在你平时用 Xshell、FileZilla 这类软件访问的服务器上，不需要在服务器上安装 AI agent，也不用配置 `~/.ssh/config`。服务器只需装上这个 Python 包。
+如果数据在你只能通过 SSH 终端和文件传输工具访问的服务器上，不需要在服务器上安装 AI agent，也不用配置 `~/.ssh/config`。服务器只需装上这个 Python 包。
 
 告诉本地 agent：
 
-> "我的数据在我用 Xshell 和 FileZilla 访问的服务器上。请用 `marine-extremes`（https://github.com/Radianjayjay/marine-extremes ，先读它的 README）：用弹窗问我检测设置，然后生成安装脚本和 config.yaml，我自己上传并粘贴执行命令。"
+> "我的数据在服务器上，我只会用 SSH 终端和文件传输工具访问。请用 `marine-extremes`（https://github.com/Radianjayjay/marine-extremes ，先读它的 README）：给我配置生成器网页选参数，然后生成安装脚本和 config.yaml，我自己上传并粘贴执行命令。"
 
 agent 会为你生成两个文件：
 
@@ -240,7 +242,7 @@ agent 会为你生成两个文件：
 | `DetrendedBaseline("linear")` 双尾 `.nc`（`10GB`） | **`45.80 s`** | `8.14 GB` | `7,271,958` 条事件（`3,594,714` MHW + `3,677,244` MCS） |
 | `MovingBaseline(31)` 双尾 `.nc`（`10GB`） | **`131.32 s`** | `8.17 GB` | `7,063,567` 条事件（`3,599,000` MHW + `3,464,567` MCS） |
 | `MovingBaseline(11)` 4D `clim32` + 逐日场 `.zarr` / `.nc`（`10GB`） | **`206.39 s`** / `231.14 s` | `8.15 GB` | `1993-2025` 含 4D 气候态与 3 套分方向逐日场（`5,895,487` 条事件） |
-| 合成基准 `bench_global_scale.py`（`7,500 格点 × 40 年`） | **`2.30 s` / `2.71 s` / `14.68 s`** | 全内存 | 固定基线 / 线性去趋势 / 31 年滑动（`0.25°` 估算 `214.5 s` / `253.3 s` / `1,369.9 s`） |
+| 合成基准 `bench_global_scale.py`（`7,500 格点 × 40 年`） | **`2.30 s` / `2.71 s` / `14.68 s`** | 全内存 | 固定基线 / 线性去趋势 / 31 年滑动 |
 
 ### 功能对比
 
@@ -314,6 +316,7 @@ agent 会为你生成两个文件：
 | `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位看起来是开尔文而阈值像摄氏度，会自动发出 `UserWarning`。 |
 | `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 将 `clim <= lb + 1e-9` 或 `thresh <= lb + 1e-9` 的步长按缺测跳过；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
 | `mask` | `None` | 可选布尔掩膜（`numpy.ndarray` 或 `xr.DataArray`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外裁剪（仅自动跳过全 NaN 陆地格点）；静态空间掩膜会在 `0 ms` 内跳过 `False` 像元，时变或 Dask 分块掩膜严格受 `memory_limit` 约束按瓦片惰性求值。 |
+| `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`，要求一维数值坐标（如 `{"lat": [-35, -25], "lon": [145, 160]}`）；升序或降序坐标均可。裁剪发生在分块之前，区域任务只读取和计算选中的网格。`DataArray` 掩膜会随区域同步裁剪；numpy 掩膜须已匹配裁剪后的网格。 |
 
 ### 可选显式掩膜与海冰预处理（`mx.build_mask`）
 
@@ -460,11 +463,12 @@ marine-extremes/
 ├── tests/                            # 单元测试、CF、MCP、精度对标、边界压测、流式 I/O 与 MATLAB R2025b 验证
 ├── examples/
 │   ├── quickstart.py                 # 无需外部数据的快速入门脚本
-│   └── bench_oisst_global.py         # 复现 README 全量全球 OISST 基准中本项目的各行数据
-├── benchmarks/bench_global_scale.py  # 合成全球规模吞吐量基准脚本
+│   ├── bench_oisst_global.py         # 复现 README 全量全球 OISST 基准中本项目的各行数据
+│   └── bench_global_scale.py         # 合成全球规模吞吐量基准脚本
 ├── docs/
 │   ├── figures/                      # 双语 README 性能与精度对比图表
-│   └── marine_extremes_overview.html # 交互式图文架构总览页面
+│   ├── marine_extremes_overview.html # 交互式图文架构总览页面
+│   └── config-builder.html           # 静态双语 config.yaml 生成器（离线可用）
 └── .github/workflows/                # 多 Python 版本 CI 与跨平台 PyPI 自动发布流程
 ```
 
@@ -485,7 +489,7 @@ maturin develop --release --extras io,mcp,dev
 pytest -v
 
 # 运行合成规模吞吐基准
-python benchmarks/bench_global_scale.py
+python examples/bench_global_scale.py
 
 # 复现全量全球 OISST 基准数据（需约 8 GB 的 OISST 文件）
 python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
@@ -515,13 +519,13 @@ python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.6) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.7) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.6},
+  version   = {0.1.7},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

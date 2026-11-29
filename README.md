@@ -13,6 +13,8 @@
 
 See [docs/marine_extremes_overview.html](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/marine_extremes_overview.html) for an interactive architecture walkthrough.
 
+No YAML editing needed: open the [config builder](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html) (download and double-click, works offline), pick your settings from dropdowns, download the generated `config.yaml`, upload it to your server, and run `marine-extremes-run config.yaml`. The page opens in English with a 中文 toggle.
+
 ## What it does
 
 - Parallel Rust core with Rayon. Releases the Python GIL (`py.detach()`), skips land pixels, and uses a `float32` tile fast path (`working_dtype="auto"`) with internal `f64` accumulation so memory drops by half without precision loss.
@@ -134,7 +136,7 @@ Once installed, talk to your agent in plain language without memorizing paramete
 
 > "Use `marine-extremes` (https://github.com/Radianjayjay/marine-extremes) to detect MHWs and MCSs from my SST file (or yearly NetCDF folder) at `data/sst_*.nc`, and save the output as `.nc` (or `.zarr` / `.mat` / `.npz`) under `outputs/`. Read the project README first."
 
-You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory_limit` in your prompt. The skill inspects dataset headers and host hardware in one quick pass (without running slow trial detections first), then asks the remaining settings as popup multiple-choice questions (a numbered chat list when popups are unavailable). The first popup asks how the job runs — the agent runs it for you, or prepares `config.yaml` and paste-ready commands for you to upload yourself — and where: the current node, an SSH compute node, or a PBS/Slurm job. The next popups cover the science settings: variable, event span (full record or a sub-period), event direction, climatology baseline and period, `compat` preset, and output path. One final popup asks whether you want advanced settings (mask, physical bounds, precision, `memory_limit`); most users answer no. The answers go into one `config.yaml`, and detection runs with `marine-extremes-run config.yaml`. To change anything later, edit that single file and re-run. For long gridded runs the agent launches in the background, checks startup, and asks whether to set up periodic progress check-ins; if you already specified all choices or asked for defaults, it runs immediately.
+You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory_limit` in your prompt. The skill inspects dataset headers and host hardware in one quick pass (without running slow trial detections first), then asks one question: how the job runs (the agent runs it for you, or prepares files and paste-ready commands for you to upload yourself) and where (the current node, an SSH compute node, or a PBS/Slurm job). Instead of a chain of popups, it then hands you the [config builder](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html) web page with your dataset's path, variable, and dates pre-filled: double-click it, pick the remaining settings from dropdowns (event span, direction, baseline, `compat`, output; advanced options are collapsed sections on the same page), click Download, and give the generated `config.yaml` back. Detection runs with `marine-extremes-run config.yaml`; to change anything later, edit that single file and re-run, or regenerate it on the page. On headless terminals without a GUI the agent falls back to popup multiple-choice questions. For long gridded runs the agent launches in the background, checks startup, and asks whether to set up periodic progress check-ins; if you already specified all choices or asked for defaults, it runs immediately.
 
 If you have not installed the skill file yet, you can still send a short plain-language request and point the agent to the package:
 
@@ -185,11 +187,11 @@ If a desktop client does not inherit your Conda/virtualenv `PATH`, point directl
 
 ### Remote servers (SSH terminal + SFTP client only)
 
-If your data sits on a server you reach through a terminal emulator and an SFTP client (for example Xshell + FileZilla), you do not need to install an AI agent there or configure `~/.ssh/config`. The server only needs the Python package.
+If your data sits on a server you reach through a terminal emulator and a file-transfer client, you do not need to install an AI agent there or configure `~/.ssh/config`. The server only needs the Python package.
 
 Tell your local agent something like:
 
-> "My data is on a server I use through Xshell and FileZilla. Use `marine-extremes` (https://github.com/Radianjayjay/marine-extremes, read its README first): ask me the detection settings as popup questions, then prepare the setup script and config.yaml; I'll upload them and paste the commands."
+> "My data is on a server I only reach through an SSH terminal and a file-transfer tool. Use `marine-extremes` (https://github.com/Radianjayjay/marine-extremes, read its README first): give me the config-builder page to pick my settings, then prepare the setup script and config.yaml; I'll upload them and paste the commands."
 
 The agent writes two files for you:
 
@@ -240,7 +242,7 @@ With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`; `<= 0.
 | `DetrendedBaseline("linear")` MHW+MCS (`.nc`, `10GB`) | **`45.80 s`** | `8.14 GB` | `7,271,958` events (`3,594,714` MHW + `3,677,244` MCS) |
 | `MovingBaseline(31)` MHW+MCS (`.nc`, `10GB`) | **`131.32 s`** | `8.17 GB` | `7,063,567` events (`3,599,000` MHW + `3,464,567` MCS) |
 | `MovingBaseline(11)` 4D `clim32` + Daily (`.zarr` / `.nc`, `10GB`) | **`206.39 s`** / `231.14 s` | `8.15 GB` | `1993-2025` full 4D `clim` + 3 split daily grids (`5,895,487` events) |
-| Synthetic `bench_global_scale.py` (`7,500 cells x 40 yr`) | **`2.30 s` / `2.71 s` / `14.68 s`** | In-RAM | Fixed / Linear Detrend / 31-yr Moving (est. `0.25°` OISST: `214.5 s` / `253.3 s` / `1,369.9 s`) |
+| Synthetic `bench_global_scale.py` (`7,500 cells x 40 yr`) | **`2.30 s` / `2.71 s` / `14.68 s`** | In-RAM | Fixed / Linear Detrend / 31-yr Moving |
 
 ### Feature comparison
 
@@ -314,6 +316,7 @@ For `"low"` (`"mcs"`, low pH, low oxygen, low salinity) events, intensity column
 | `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
 | `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where `clim <= lb + 1e-9` or `thresh <= lb + 1e-9`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
 | `mask` | `None` | Optional boolean mask (`numpy.ndarray` or `xr.DataArray`, `True=keep`, `False=exclude`), also accepted by `compute_climatology(...)`. Default `None` applies no extra masking (only all-NaN land pixels are skipped automatically); static spatial masks skip `False` pixels in `0 ms`, and time-varying or Dask-backed masks are applied lazily tile-by-tile within `memory_limit`. |
+| `region` | `None` | Optional spatial subset mapping dim -> `[min, max]` on 1D numeric coordinates (e.g. `{"lat": [-35, -25], "lon": [145, 160]}`); ascending or descending coords both work. Slicing happens before tiling, so regional runs read and compute only the selected grid. `DataArray` masks are sliced with the region; numpy masks must already match the sliced grid. |
 
 ### Optional explicit masking (`mx.build_mask`)
 
@@ -460,11 +463,12 @@ marine-extremes/
 ├── tests/                            # Unit, CF, MCP, parity, adversarial, streaming & MATLAB R2025b tests
 ├── examples/
 │   ├── quickstart.py                 # Standalone runnable quickstart
-│   └── bench_oisst_global.py         # Reproduces the marine-extremes full-global OISST benchmark rows
-├── benchmarks/bench_global_scale.py  # Synthetic global-scale throughput benchmark
+│   ├── bench_oisst_global.py         # Reproduces the marine-extremes full-global OISST benchmark rows
+│   └── bench_global_scale.py         # Synthetic global-scale throughput benchmark
 ├── docs/
 │   ├── figures/                      # Bilingual README speed & accuracy figures
-│   └── marine_extremes_overview.html # Interactive illustrated HTML overview
+│   ├── marine_extremes_overview.html # Interactive illustrated HTML overview
+│   └── config-builder.html           # Static bilingual config.yaml generator (offline)
 └── .github/workflows/                # Multi-Python CI & cross-platform PyPI release workflows
 ```
 
@@ -485,7 +489,7 @@ maturin develop --release --extras io,mcp,dev
 pytest -v
 
 # Synthetic scale benchmark
-python benchmarks/bench_global_scale.py
+python examples/bench_global_scale.py
 
 # Reproduce the full-global OISST benchmark rows (needs the ~8 GB OISST file)
 python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
@@ -515,13 +519,13 @@ Bug fixes, calendar or I/O adapters, parity tests, and documentation edits are w
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.6) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.7) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.6},
+  version   = {0.1.7},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

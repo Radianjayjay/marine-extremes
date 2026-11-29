@@ -15,6 +15,25 @@ import xarray as xr
 import marine_extremes as mx
 from marine_extremes import CATEGORY_MISSING, DetrendedBaseline, DetectResult, EventCatalog, FixedBaseline, MovingBaseline
 
+
+def test_detectc_large_output_warns_but_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from marine_extremes import io_formats
+
+    real_builder = io_formats._build_detectc_cell
+
+    def big_builder(table, grid_offsets, spatial_dims, spatial_shape, **kw):
+        return real_builder(table, grid_offsets, spatial_dims, spatial_shape, extra_grid_bytes=3_000_000_000)
+
+    monkeypatch.setattr(io_formats, "_build_detectc_cell", big_builder)
+    da = _make_synthetic_grid(n_years=3, lat=2, lon=2)
+    out = tmp_path / "big_detectc.mat"
+    with pytest.warns(UserWarning, match="2 GB v5 limit"):
+        res = mx.detect(da, baseline=("2010-01-01", "2011-12-31"), out=out, mat_layout="detectc")
+    assert out.is_file()
+    with mx.open(out) as reopened:
+        assert len(reopened.events) == len(res.events)
+    res.close()
+
 MATLAB_BIN = Path("/usr/local/MATLAB/R2025b/bin/matlab")
 
 

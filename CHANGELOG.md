@@ -2,6 +2,19 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.7] - 2026-11-29
+
+Run-workflow release: a static config-builder web page replaces the popup chain, the agent asks one execution-mode question, and all run settings live in one `config.yaml`.
+
+### Added
+- `region` parameter on `detect()` (and a commented `region` key in `config.yaml`): spatial subset `dim -> [min, max]` on 1D numeric coordinates, sliced before tiling so regional runs read and compute only the selected grid. DataArray masks are sliced with the region; the MCP `detect_extremes` tool now forwards `region` to the same shared implementation.
+- `docs/config-builder.html`: a fully static, offline bilingual (EN/ZH) web form that generates `config.yaml` from dropdowns with live YAML preview, copy/download buttons, and inline warnings (e.g. `out` overlapping `data`). No backend, no dependencies; tests guard its field names against `detect()` parameters and its language toggle against mixed-language option text. The page follows the taste-skill design system (cool-grey ground, cobalt accent, Albert Sans + DM Mono, sharp radii) and is titled "marine-extremes配置生成器"; English is the default display language and switching languages swaps every label, dropdown option, and warning.
+
+### Changed
+- Agent wizard (SKILL.md, both READMEs, MCP instructions) now asks a single execution-mode question, then hands over the config-builder page with probed values pre-filled instead of a chain of science popups; the user downloads one `config.yaml` and returns it. Popup rounds remain as the fallback for headless terminals.
+- The output-path safety guard (refuse `out` overlapping the input, existing plain directories, and non-Zarr `.zarr` directories) now lives in `detect()` itself and runs for every input form, including in-memory arrays and file-backed `xarray` objects (`encoding["source"]`). The duplicate guards in the config CLI and MCP server were removed.
+- `benchmarks/bench_global_scale.py` moved to `examples/bench_global_scale.py`; the synthetic benchmark no longer prints extrapolated global-OISST timings (superseded by the measured full-global rows).
+
 ## [0.1.6] - 2026-11-29
 
 ### Changed

@@ -5,10 +5,12 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 import yaml
 
+import marine_extremes as mx
 from marine_extremes.config import _load_config, _parse_baseline, _parse_mask, run_from_config
 from marine_extremes.baselines import FixedBaseline, DetrendedBaseline, MovingBaseline, FixedThreshold, ExternalClimatology
 
@@ -271,6 +273,50 @@ def test_root_config_covers_all_detect_params():
     assert not missing, f"detect() params missing from config.yaml: {sorted(missing)}"
 
 
+def test_config_builder_fields_are_detect_params():
+    """Every field id in docs/config-builder.html must map to a real detect() parameter."""
+    import inspect
+    import re
+
+    from marine_extremes.api import detect
+
+    html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    ids = set(re.findall(r'id="([a-z_0-9-]+)"', html))
+    params = set(inspect.signature(detect).parameters)
+    ui_only = {
+        "data", "yaml", "warns", "monthly-note", "dp-sub", "rg-sub", "lb-sub", "fld-mat_layout",
+        "copy-btn", "dl-btn", "lang-zh", "lang-en", "dp-on", "dp-start", "dp-end", "rg-on",
+        "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on", "lb-val", "bkind", "b-start", "b-end",
+        "b-window", "b-center", "b-boundary", "b-method", "b-dstart", "b-dend", "b-thi", "b-tlo",
+        "b-tclim", "b-seas", "b-xhi", "b-xlo", "b-fixed", "b-moving", "b-detrended", "b-threshold",
+        "b-external", "mask-mode", "m-aux", "m-values", "m-file", "m-aux-var", "m-aux-file",
+        "m-aux-max", "m-aux-nan", "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1",
+        "m-vr0", "m-vr1", "m-file-path", "m-file-var", "m-invert",
+    }
+    unknown = ids - params - ui_only
+    assert not unknown, f"config-builder.html ids not in detect(): {sorted(unknown)}"
+
+
+def test_config_builder_language_toggle():
+    """EN mode must leave no Chinese in dropdown options; bilingual options carry both texts."""
+    import re
+
+    html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    cjk = re.compile(r"[\u4e00-\u9fff]")
+    for option in re.findall(r"<option\b[^>]*>[^<]*</option>", html):
+        text = re.sub(r"<[^>]+>", "", option.split(">", 1)[1].rsplit("<", 1)[0])
+        attrs = option.split(">", 1)[0]
+        if cjk.search(text):
+            assert "data-en=" in attrs and "data-zh=" in attrs, f"option mixes languages without data-en/data-zh: {option}"
+        if "data-en=" in attrs:
+            en = re.search(r'data-en="([^"]*)"', attrs).group(1)
+            zh = re.search(r'data-zh="([^"]*)"', attrs).group(1)
+            assert not cjk.search(en), f"data-en contains Chinese: {en}"
+            assert cjk.search(zh), f"data-zh has no Chinese: {zh}"
+    assert 'setLang("en")' in html, "page must default to English"
+    assert "querySelectorAll(\"option[data-en]\")" in html, "setLang must swap option texts"
+
+
 def test_run_from_config_rejects_overlapping_output(sample_nc, tmp_path):
     path, ds = sample_nc
     cfg_path = tmp_path / "bad.yaml"
@@ -322,3 +368,97 @@ def test_run_from_config_mask_file_plus_aux_file(sample_nc, tmp_path):
     cfg_path.write_text(yaml.dump(cfg))
     with run_from_config(cfg_path) as result:
         assert len(result.events) >= 0
+
+
+def test_detect_rejects_out_overlapping_input(sample_nc, tmp_path):
+    path, _ = sample_nc
+    orig = path.read_bytes()
+    with pytest.raises(ValueError, match="overlaps input"):
+        mx.detect(str(path), var="sst", out=str(path), memory_limit="1GB")
+    assert path.read_bytes() == orig
+    with pytest.raises(ValueError, match="overlaps input"):
+        mx.detect([str(path)], var="sst", out=str(path), memory_limit="1GB")
+    assert path.read_bytes() == orig
+    ds = xr.open_dataset(path)
+    try:
+        with pytest.raises(ValueError, match="overlaps input"):
+            mx.detect(ds, var="sst", out=str(path), memory_limit="1GB")
+        with pytest.raises(ValueError, match="overlaps input"):
+            mx.detect(ds.sst, out=str(path), memory_limit="1GB")
+    finally:
+        ds.close()
+    assert path.read_bytes() == orig
+
+
+def test_detect_in_memory_input_still_guards_output_dirs(tmp_path):
+    times = pd.date_range("2000-01-01", periods=400)
+    arr = 20 + np.random.default_rng(0).normal(0, 1, (400, 2, 2))
+    keep = tmp_path / "keep.zarr"
+    keep.mkdir()
+    (keep / "precious.txt").write_text("keep")
+    with pytest.raises(ValueError, match="non-Zarr directory"):
+        mx.detect(arr, time=times, out=str(keep), memory_limit="1GB")
+    assert (keep / "precious.txt").read_text() == "keep"
+    with pytest.raises(ValueError, match="existing directory"):
+        mx.detect(arr, time=times, out="", out_format="zarr", memory_limit="1GB")
+
+
+def test_detect_numeric_sequence_with_out_still_works(tmp_path):
+    times = pd.date_range("2000-01-01", periods=400)
+    values = (20 + np.random.default_rng(0).normal(0, 1, 400)).tolist()
+    with mx.detect(values, time=times, out=str(tmp_path / "seq.nc"), memory_limit="1GB") as res:
+        assert len(res.events) >= 0
+
+
+def test_detect_region_matches_presliced_input(sample_nc, tmp_path):
+    path, ds = sample_nc
+    warm = ds.sst.values.copy()
+    warm[100:130, 2, 2] += 8.0
+    ds = ds.assign(sst=(ds.sst.dims, warm))
+    ds.to_netcdf(path)
+    region = {"lat": [-38.0, -32.0], "lon": [142.0, 148.0]}
+    with mx.detect(
+        str(path), var="sst", region=region, event="both",
+        baseline=("2000-01-01", "2000-06-30"), memory_limit="1GB",
+        out=str(tmp_path / "reg.nc"),
+    ) as r_reg:
+        n_reg = len(r_reg.events)
+        assert n_reg > 0
+        assert r_reg.events.spatial_shape == ds.sst.sel(lat=slice(-38.0, -32.0), lon=slice(142.0, 148.0)).shape[1:]
+        df_reg = r_reg.events.to_pandas().sort_values(["date_start", "lat_idx", "lon_idx"]).reset_index(drop=True)
+    sliced = ds.sst.sel(lat=slice(-38.0, -32.0), lon=slice(142.0, 148.0))
+    with mx.detect(
+        sliced, event="both", baseline=("2000-01-01", "2000-06-30"),
+        memory_limit="1GB", out=str(tmp_path / "pre.nc"),
+    ) as r_pre:
+        assert len(r_pre.events) == n_reg
+        df_pre = r_pre.events.to_pandas().sort_values(["date_start", "lat_idx", "lon_idx"]).reset_index(drop=True)
+        pd.testing.assert_frame_equal(df_reg, df_pre)
+    with pytest.raises(ValueError, match="time dimension"):
+        mx.detect(str(path), var="sst", region={"time": [2000, 2001]}, memory_limit="1GB")
+
+
+def test_detect_region_slices_full_grid_mask(sample_nc, tmp_path):
+    path, ds = sample_nc
+    warm = ds.sst.values.copy()
+    warm[100:130, 2, :] += 8.0
+    ds = ds.assign(sst=(ds.sst.dims, warm))
+    ds.to_netcdf(path)
+    mask = xr.DataArray(
+        np.ones((365, 5, 5), dtype=bool), dims=["time", "lat", "lon"],
+        coords={"time": ds.time, "lat": ds.lat, "lon": ds.lon},
+    )
+    mask[:, 2, :] = False
+    with mx.detect(
+        str(path), var="sst", region={"lat": [-38.0, -32.0]}, mask=mask,
+        baseline=("2000-01-01", "2000-06-30"), memory_limit="1GB",
+        out=str(tmp_path / "reg_mask.nc"),
+    ) as res:
+        assert res.events.spatial_shape == (3, 5)
+        assert len(res.events) == 0
+    with mx.detect(
+        str(path), var="sst", region={"lat": [-38.0, -32.0]},
+        baseline=("2000-01-01", "2000-06-30"), memory_limit="1GB",
+        out=str(tmp_path / "reg_nomask.nc"),
+    ) as res:
+        assert len(res.events) > 0

@@ -73,22 +73,10 @@ def run_benchmark() -> None:
     )
     dt_mov = time.perf_counter() - t0
 
-    active_pixels = 7500
-    est_oisst_scale = 700_000 / active_pixels
-
-    print(f"Grid: {n_lat}x{n_lon} ({active_pixels:,} active ocean pixels) x {nt:,} days (40 yr)")
-    print(
-        f"  FixedBaseline (MHW+MCS):    {dt_fix:.3f} s  "
-        f"({len(res_fix.events):,} events, est. global 0.25° OISST: {dt_fix * est_oisst_scale:.1f} s)"
-    )
-    print(
-        f"  DetrendedBaseline (linear): {dt_det:.3f} s  "
-        f"({len(res_det.events):,} events, est. global 0.25° OISST: {dt_det * est_oisst_scale:.1f} s)"
-    )
-    print(
-        f"  MovingBaseline (31-yr):     {dt_mov:.3f} s  "
-        f"({len(res_mov.events):,} events, est. global 0.25° OISST: {dt_mov * est_oisst_scale:.1f} s)"
-    )
+    print(f"Grid: {n_lat}x{n_lon} (7,500 active ocean pixels) x {nt:,} days (40 yr)")
+    print(f"  FixedBaseline (MHW+MCS):    {dt_fix:.3f} s  ({len(res_fix.events):,} events)")
+    print(f"  DetrendedBaseline (linear): {dt_det:.3f} s  ({len(res_det.events):,} events)")
+    print(f"  MovingBaseline (31-yr):     {dt_mov:.3f} s  ({len(res_mov.events):,} events)")
 
 
 if __name__ == "__main__":

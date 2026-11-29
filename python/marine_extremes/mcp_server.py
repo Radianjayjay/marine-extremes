@@ -8,7 +8,7 @@ import math
 import threading
 import warnings
 from pathlib import Path
-from typing import Annotated, Any, Literal, Sequence
+from typing import Annotated, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -18,7 +18,7 @@ import marine_extremes as mx
 from marine_extremes.api import _normalize_event_mode
 from marine_extremes.calendar import _is_cftime_obj, date_to_ymd_key, dates_to_yyyymmdd, encode_time_axis
 from marine_extremes.cf import cf_auxiliary_vars, is_kelvin_units, resolve_time_dim, select_dataset_var
-from marine_extremes.streaming import _squeeze_singleton_dims, open_path_dataset, resolve_input_paths
+from marine_extremes.streaming import open_path_dataset
 
 try:
     from pydantic import Field as _Field
@@ -63,15 +63,6 @@ def _to_jsonable(val: Any) -> Any:
             return _to_jsonable(val[()]) if val.ndim == 0 else [_to_jsonable(x) for x in val]
         return _to_jsonable(val.tolist())
     return str(val)
-
-
-def _validate_output_path(out: str, input_paths: Sequence[Path]) -> None:
-    """Reject output paths that overlap input datasets or non-Zarr directories."""
-    if not isinstance(out, str) or not out.strip():
-        raise ValueError("Output path must be a non-empty string.")
-    from marine_extremes.streaming import validate_output_path
-
-    validate_output_path(out, input_paths)
 
 
 def inspect_dataset(
@@ -211,40 +202,6 @@ def _build_baseline(
     )
 
 
-def _slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: Any) -> xr.DataArray:
-    """Slice ascending or descending monotonic 1D numeric spatial coordinates by [min, max] bounds."""
-    for dim, bounds in region.items():
-        if dim == time_dim:
-            raise ValueError(f"Cannot slice time dimension '{dim}' via `region`; use `detect_start`/`detect_end` instead.")
-        if dim not in da.dims:
-            raise ValueError(f"Region dimension '{dim}' not in variable dims {da.dims}")
-        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
-            raise ValueError(f"Region bounds for '{dim}' must be [min, max], got {bounds!r}")
-        if any(isinstance(b, bool) for b in bounds):
-            raise TypeError(f"Region bounds for '{dim}' must be numeric, got {bounds!r}")
-        if dim not in da.coords or da.coords[dim].dims != (dim,):
-            raise ValueError(f"Region slicing requires a 1D coordinate matching '{dim}'.")
-        vals = np.asarray(da.coords[dim].values)
-        if vals.dtype.kind not in ("i", "u", "f"):
-            raise ValueError(f"Region slicing requires a numeric coordinate for '{dim}', got dtype {vals.dtype}.")
-        b0, b1 = float(bounds[0]), float(bounds[1])
-        if not (math.isfinite(b0) and math.isfinite(b1)):
-            raise ValueError(f"Region bounds for '{dim}' must be finite, got {bounds!r}.")
-        vf = vals.astype(np.float64, copy=False)
-        if not np.all(np.isfinite(vf)):
-            raise ValueError(f"Coordinate '{dim}' contains non-finite values and cannot be sliced via `region`.")
-        if vf.size >= 2:
-            diffs = np.diff(vf)
-            if not (np.all(diffs >= 0) or np.all(diffs <= 0)):
-                raise ValueError(f"Coordinate '{dim}' is not monotonic and cannot be sliced via `region`.")
-        lo, hi = sorted((b0, b1))
-        sl = slice(hi, lo) if (vf.size >= 2 and vf[0] > vf[-1]) else slice(lo, hi)
-        da = da.sel({dim: sl})
-        if da.sizes[dim] == 0:
-            raise ValueError(f"Region {bounds} selected 0 grid points along '{dim}'.")
-    return da
-
-
 def detect_extremes(
     path: Annotated[str, _Field(description="Input NetCDF/Zarr file, directory, or glob pattern.")],
     out: Annotated[str, _Field(description="Single output target (.nc, .mat, .zarr, .npz, .parquet, .feather, .csv). Must not overlap `path`.")],
@@ -291,31 +248,18 @@ def detect_extremes(
     det_period = (detect_start, detect_end) if (detect_start is not None or detect_end is not None) else None
 
     with _MCP_IO_LOCK:
-        raw_ds: xr.Dataset | None = None
         res: mx.DetectResult | None = None
         try:
-            if region is not None:
-                raw_ds, input_paths = open_path_dataset(path)
-                _validate_output_path(out, input_paths)
-                da = select_dataset_var(raw_ds, var, time_dim=time_dim)
-                resolved_t = resolve_time_dim(da, time_dim)
-                data_input: Any = _slice_region(_squeeze_singleton_dims(da, resolved_t, squeeze_singleton), region, time_dim=resolved_t)
-                detect_var, detect_time_dim, detect_squeeze = None, str(resolved_t), False
-            else:
-                input_paths, _ = resolve_input_paths(path)
-                _validate_output_path(out, input_paths)
-                data_input, detect_var, detect_time_dim, detect_squeeze = path, var, time_dim, squeeze_singleton
-
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", UserWarning)
                 res = mx.detect(
-                    data_input, var=detect_var, time_dim=detect_time_dim, squeeze_singleton=detect_squeeze,
+                    path, var=var, time_dim=time_dim, squeeze_singleton=squeeze_singleton,
                     event=event, baseline=base, detect_period=det_period, pctile_high=pctile_high,
                     pctile_low=pctile_low, freq=freq, min_duration=min_duration, max_gap=max_gap,
                     max_pad_length=max_pad_length, min_valid_fraction=min_valid_fraction,
                     lower_bound=lower_bound, bound_policy=bound_policy, compat=compat,
                     working_dtype=working_dtype, clim_dtype=clim_dtype, intensity_dtype=intensity_dtype,
-                    memory_limit=memory_limit, out=out, mat_layout=mat_layout,
+                    memory_limit=memory_limit, out=out, mat_layout=mat_layout, region=region,
                 )
 
             k = min(int(sample_limit), 50, len(res.events) if res.events is not None else 0)
@@ -333,8 +277,6 @@ def detect_extremes(
         finally:
             if res is not None:
                 res.close()
-            if raw_ds is not None:
-                raw_ds.close()
 
 
 def _filter_events_df(
@@ -371,13 +313,7 @@ def run_config(
     """Run detection from one config file (same settings as the marine-extremes-run CLI) and return a compact summary."""
     if int(sample_limit) < 0:
         raise ValueError(f"sample_limit must be >= 0, got {sample_limit}")
-    from marine_extremes.config import _load_config
-    from marine_extremes.streaming import resolve_config_input_paths
-
-    cfg = _load_config(config_path)
     with _MCP_IO_LOCK:
-        if cfg.get("out") is not None:
-            _validate_output_path(str(cfg["out"]), resolve_config_input_paths(cfg["data"]))
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", UserWarning)
             res = mx.run_from_config(config_path)
@@ -558,12 +494,14 @@ def create_mcp_server() -> Any:
             "rounds (client elicitation/popups if available, otherwise numbered chat questions). Ask first how the job "
             "runs: the agent runs it here via `run_config`, or prepares config.yaml plus paste-ready commands for the "
             "user to run manually; and where: this node, or a PBS (`qsub`) / Slurm (`sbatch`) job when a scheduler is "
-            "present (submit the job instead of running large grids on a login node). Then ask variable, event span "
-            "(full record or a sub-period), event direction, baseline and climatology period, compat preset, output "
-            "path; end with one question on whether advanced settings (mask, lower_bound, precision, memory_limit) "
-            "are needed. "
-            "Write the answers into one config.yaml (bilingual template: "
-            "https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) and run it with `run_config`; "
+            "present (submit the job instead of running large grids on a login node). Then, instead of a popup chain, "
+            "hand the user the static config-builder page "
+            "(https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html): copy it locally, "
+            "pre-fill the probed data path, variable, and dates, let the user pick the remaining settings from "
+            "dropdowns and download one config.yaml (the page opens in English with a Chinese toggle at the top "
+            "right). On headless terminals fall back to short multiple-choice rounds "
+            "(variable, event span, direction, baseline, compat, output; one final advanced-settings question). "
+            "Validate the returned config against the dataset, then run it with `run_config`; "
             "the user can later edit that single file and re-run."
         ),
     )

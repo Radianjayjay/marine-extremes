@@ -120,6 +120,43 @@ def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
             raise ValueError(f"Refusing to overwrite non-Zarr directory '{out_str}' with Zarr output.")
 
 
+def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: Any) -> xr.DataArray:
+    """Slice ascending or descending monotonic 1D numeric spatial coordinates by [min, max] bounds."""
+    for dim, bounds in region.items():
+        if dim == time_dim:
+            raise ValueError(
+                f"Cannot slice time dimension '{dim}' via `region`; use `detect_period` "
+                "(MCP: `detect_start`/`detect_end`) instead."
+            )
+        if dim not in da.dims:
+            raise ValueError(f"Region dimension '{dim}' not in variable dims {da.dims}")
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            raise ValueError(f"Region bounds for '{dim}' must be [min, max], got {bounds!r}")
+        if any(isinstance(b, bool) for b in bounds):
+            raise TypeError(f"Region bounds for '{dim}' must be numeric, got {bounds!r}")
+        if dim not in da.coords or da.coords[dim].dims != (dim,):
+            raise ValueError(f"Region slicing requires a 1D coordinate matching '{dim}'.")
+        vals = np.asarray(da.coords[dim].values)
+        if vals.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(f"Region slicing requires a numeric coordinate for '{dim}', got dtype {vals.dtype}.")
+        b0, b1 = float(bounds[0]), float(bounds[1])
+        if not (math.isfinite(b0) and math.isfinite(b1)):
+            raise ValueError(f"Region bounds for '{dim}' must be finite, got {bounds!r}.")
+        vf = vals.astype(np.float64, copy=False)
+        if not np.all(np.isfinite(vf)):
+            raise ValueError(f"Coordinate '{dim}' contains non-finite values and cannot be sliced via `region`.")
+        if vf.size >= 2:
+            diffs = np.diff(vf)
+            if not (np.all(diffs >= 0) or np.all(diffs <= 0)):
+                raise ValueError(f"Coordinate '{dim}' is not monotonic and cannot be sliced via `region`.")
+        lo, hi = sorted((b0, b1))
+        sl = slice(hi, lo) if (vf.size >= 2 and vf[0] > vf[-1]) else slice(lo, hi)
+        da = da.sel({dim: sl})
+        if da.sizes[dim] == 0:
+            raise ValueError(f"Region {bounds} selected 0 grid points along '{dim}'.")
+    return da
+
+
 def resolve_config_input_paths(data: Any) -> list[Path]:
     """Resolve a config ``data`` value (path, glob, or sequence of paths) to concrete paths."""
     if isinstance(data, (str, Path)):

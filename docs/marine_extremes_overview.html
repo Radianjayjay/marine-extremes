@@ -609,7 +609,8 @@
             <li><code>return_event_category_ts=False</code>：对齐 <code>m_mhw</code> 事件峰值分级</li>
             <li><code>working_dtype="auto"</code>：自动启用 <code>f32</code> 紧致 Rust 快路径</li>
             <li><code>intensity_dtype="float64"|"float32"</code>：减半磁盘与内存</li>
-            <li><code>memory_limit="4GB"</code>：自动空间/深度分块控内存</li>
+            <li><code>memory_limit="auto"</code>：默认取可用内存 80%，自动空间/深度分块控内存</li>
+            <li><code>region={"lat": [-35, -25], "lon": [145, 160]}</code>：先裁子区域再分块，区域任务大幅提速</li>
           </ul>
         </div>
         <div class="pbox">
@@ -620,6 +621,7 @@
             <li><code>mat_layout="v73"|"detectc"</code>：v7.3 无上限或 v5 细胞数组</li>
             <li>事后导出：<code>res.save(path)</code> / <code>res.to_mat(path, layout)</code></li>
             <li>单文件重开：<code>mx.open(path)</code> / <code>EventCatalog.open(path)</code></li>
+            <li>零代码运行：改一个双语 <code>config.yaml</code>，然后 <code>marine-extremes-run config.yaml</code>（MCP 对应 <code>run_config</code> 工具）</li>
           </ul>
         </div>
       </div>
@@ -823,7 +825,7 @@ res = mx.detect(
     event="both",                                              # 单遍检 MHW + MCS
     baseline=mx.MovingBaseline(window_years=31, center=True),  # 或 Fixed / Detrended
     lower_bound=-1.8, bound_policy="flag",
-    intensity_dtype="float32", memory_limit="8GB",
+    intensity_dtype="float32", memory_limit="auto",
     out="outputs/oisst_mhw.nc",                                # 严格单文件 (.nc / .mat / .npz / .parquet / .csv)
 )
 

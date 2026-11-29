@@ -39,7 +39,10 @@ from marine_extremes.streaming import (
     iter_spatial_tiles,
     open_data_input,
     parse_memory_limit,
+    resolve_config_input_paths,
     resolve_working_dtype,
+    slice_region,
+    validate_output_path,
 )
 
 CATEGORY_MISSING: int = int(_core.CATEGORY_MISSING)
@@ -221,6 +224,7 @@ def detect(
     lower_bound: float | None = None,
     bound_policy: Literal["flag", "mask", "floor"] = "flag",
     mask: xr.DataArray | np.ndarray | None = None,
+    region: dict[str, list[float]] | None = None,
     compat: str | CompatProfile = "standard",
     calendar: str | None = None,
     return_clim: bool = True,
@@ -240,6 +244,21 @@ def detect(
     base = normalize_baseline(baseline)
     prof = resolve_compat(compat)
     out_path = Path(out) if out is not None else None
+    data_is_path = isinstance(data, (str, Path)) or (
+        isinstance(data, Sequence)
+        and not isinstance(data, (bytes, bytearray))
+        and len(data) > 0
+        and isinstance(data[0], (str, Path))
+    )
+    if out_path is not None:
+        input_paths = resolve_config_input_paths(data) if data_is_path else []
+        if isinstance(data, xr.Dataset):
+            sources = [data.encoding.get("source")] + [v.encoding.get("source") for v in data.data_vars.values()]
+            input_paths += [Path(s) for s in sources if s]
+        elif isinstance(data, xr.DataArray):
+            if data.encoding.get("source"):
+                input_paths.append(Path(data.encoding["source"]))
+        validate_output_path(out_path, input_paths)
     resolved_fmt = resolve_out_format(out_path, out_format=out_format, mat_layout=mat_layout) if out_path is not None else None
     writes_grids = (resolved_fmt in GRID_CAPABLE_FORMATS) if resolved_fmt is not None else True
 
@@ -267,6 +286,18 @@ def detect(
     prepared = None
     sink = None
     try:
+        if region is not None:
+            if mask is not None and isinstance(mask, xr.DataArray):
+                mask = slice_region(mask, {d: b for d, b in region.items() if d in mask.dims}, time_dim=opened.time_dim)
+            opened.da = slice_region(opened.da, region, time_dim=opened.time_dim)
+            opened.spatial_dims = tuple(d for d in opened.da.dims if d != opened.time_dim)
+            opened.spatial_shape = tuple(int(opened.da.sizes[d]) for d in opened.spatial_dims)
+            opened.spatial_coords = {
+                d: np.asarray(opened.da.coords[d].values)
+                if d in opened.da.coords and opened.da.coords[d].dims == (d,)
+                else np.arange(opened.da.sizes[d], dtype=np.int64)
+                for d in opened.spatial_dims
+            }
         opened.mask = normalize_mask(mask, opened, squeeze_singleton=squeeze_singleton)
         warn_if_units_mismatch(opened.da, lower_bound, stacklevel=3)
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)

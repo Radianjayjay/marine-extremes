@@ -20,7 +20,7 @@ from marine_extremes.cf import select_dataset_var
 from marine_extremes.compat import CompatProfile
 from marine_extremes.masking import build_mask
 from marine_extremes.result import DetectResult
-from marine_extremes.streaming import open_path_dataset, resolve_config_input_paths, validate_output_path
+from marine_extremes.streaming import open_path_dataset
 
 _BASELINE_KEYS: dict[str, frozenset[str]] = {
     "fixed": frozenset({"kind", "start", "end", "clim_data", "clim_time", "clim_var"}),
@@ -209,8 +209,6 @@ def run_from_config(path: str | Path) -> DetectResult:
     data = cfg["data"]
     var = cfg.get("var")
     out = cfg.get("out")
-    if out is not None:
-        validate_output_path(out, resolve_config_input_paths(data))
     baseline = _parse_baseline(cfg.get("baseline"))
     mask_cfg = cfg.get("mask")
 
