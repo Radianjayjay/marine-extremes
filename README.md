@@ -140,7 +140,7 @@ You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory
 
 If you have not installed the skill file yet, you can still send a short plain-language request and point the agent to the package:
 
-> "Use the Python package `marine-extremes` (`import marine_extremes as mx`, project page https://github.com/Radianjayjay/marine-extremes) to detect MHWs and MCSs on `data/sst_*.nc` and save the result to `outputs/`. Read the README and config.yaml template on that page, inspect my file's variables, units, and time range, then ask me the missing settings as multiple-choice questions before running."
+> "Use the Python package `marine-extremes` (`import marine_extremes as mx`, project page https://github.com/Radianjayjay/marine-extremes) to detect MHWs and MCSs on `data/sst_*.nc` and save the result to `outputs/`. Read the README on that page, inspect my file's variables, units, and time range, and ask me only how and where the job runs. Then pre-fill the config-builder page (docs/config-builder.html) with what you found and give it to me; I'll pick the remaining settings there and return one config.yaml. Ask settings as popups only if I cannot open a web page."
 
 ### Optional stdio MCP server (for desktop/chat AI clients)
 

@@ -138,9 +138,9 @@ curl -fsSL https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/s
 
 发送之后，Agent 会先快速读取文件头与宿主环境（不做耗时试跑），然后只问一个问题：运行方式（由 Agent 替你运行，还是生成文件和可粘贴命令由你自己上传执行），以及在哪运行（当前节点、SSH 计算节点，还是 PBS/Slurm 作业）。接下来不再连环弹窗，而是把 [配置生成器](docs/config-builder.html) 网页交给你，并预填好数据路径、变量和日期：双击打开，用下拉框点选其余设置（事件时间范围、检测方向、气候态基线、兼容口径 `compat`、输出路径；高级选项就在同一页的折叠分区里），点下载，把生成的 `config.yaml` 交回即可。检测用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑，或在网页上重新生成。无图形界面的纯终端环境下，Agent 会退回弹窗选择题方式。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
 
-如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先查数据再问你：
+如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先查数据再把配置网页交给你：
 
-> “请用 Python 库 `marine-extremes`（`import marine_extremes as mx`，项目主页 https://github.com/Radianjayjay/marine-extremes ）帮我识别 `data/sst_*.nc` 中的 MHW 和 MCS，结果保存到 `outputs/`。先读项目主页的 README 和 config.yaml 模板，检查我文件里的变量名、单位和时间跨度，再把缺的设置列成选择题问我，确认后再运行。”
+> “请用 Python 库 `marine-extremes`（`import marine_extremes as mx`，项目主页 https://github.com/Radianjayjay/marine-extremes ）帮我识别 `data/sst_*.nc` 中的 MHW 和 MCS，结果保存到 `outputs/`。先读项目主页的 README，检查我文件里的变量名、单位和时间跨度，只问我运行方式和运行位置；然后把查到的信息预填进配置生成器网页（docs/config-builder.html）交给我，我在网页上点选其余设置，下载 config.yaml 交回给你。我打不开网页时，才用选择题问参数。”
 
 ### 可选本地 stdio MCP 服务（供桌面端/对话式 AI 客户端使用）
 

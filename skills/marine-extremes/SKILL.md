@@ -7,9 +7,11 @@ description: >
   multi-calendar NetCDF/Zarr datasets using the `marine-extremes` Python
   package. Covers seawater temperature (MHWs/MCSs) as well as salinity, ocean
   acidity (pH), dissolved oxygen (hypoxia), CO2/pCO2, and chlorophyll. Inspects
-  datasets and host capabilities first without slow trial runs, lets users
-  pick scientific options and compute nodes/schedulers, launches gridded jobs
-  non-blocking, and stops to offer periodic check-ins.
+  datasets and host capabilities first without slow trial runs, asks one
+  execution-mode question, then hands the static config-builder web page to
+  users who can open local files so they pick scientific options and download
+  one config.yaml (popups only when the page cannot be opened), launches
+  gridded jobs non-blocking, and stops to offer periodic check-ins.
 ---
 
 # `marine-extremes` Usage Guide for AI Agents
@@ -56,13 +58,15 @@ Run **one** lightweight read-only check combining dataset headers and host envir
    - PBS/Slurm multi-node spatial-shard job array (large grids; per-shard outputs)
    If the probe found only one scheduler, offer that one (plus service node); if none, offer service node vs SSH compute node. Never silently default to the service node on a machine that has a scheduler.
 
-**Then hand over the config-builder page instead of asking science questions one by one:**
+**Then hand over the config-builder page. Whenever the user can open a local HTML file, this is the only way to collect science settings: do not ask them (event, span, baseline, compat, output, ...) as popups or chat questions, and do not write config.yaml from chat answers. Popups are for the execution-mode question above and for the headless fallback below.**
+
+0. Confirm the user can open a local HTML file. A graphical chat client does not prove it: the agent itself may run on a headless or remote host. If the session is headless or the user says they cannot open local files, use the popup fallback below; otherwise proceed.
 1. Copy `docs/config-builder.html` from the repo (or download https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/config-builder.html) into the user's working directory and tell them to double-click it. It is fully static and offline, with every setting as a dropdown, live YAML preview, and a download button. It opens in English; for Chinese-speaking users tell them the 中文 toggle is at the top right (or flip the initial `setLang("en")` call to `setLang("zh")` in the copy).
 2. Pre-fill what the probe already knows so the user only clicks what matters: edit the copied file's `value=` defaults for `data` (real path), `var`, `out`, baseline `start`/`end` (dataset's actual coverage), `squeeze_singleton` (e.g. `zlev` for OISST), and `freq` (monthly files). State these pre-filled values in one chat line.
 3. Ask the user to pick the remaining settings on the page, click **Download**, and give the resulting `config.yaml` back (upload to chat, or save it into the working directory).
 4. Validate the returned config against the probe (var exists, dates inside coverage, out does not overlap data, Kelvin/Celsius consistency) and fix mismatches with the user before running.
 
-Fallback when the user cannot open a web page (headless terminal, no GUI): use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity / T3 Code, `request_user_input` in Codex), one popup per setting group below; if unavailable, send one compact numbered choice list in chat and wait. Put the recommended option first, skip items already known. Every answer maps to a key in `config.yaml` (bilingual template: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml). Do not generate a Python run script for config-expressible settings.
+Fallback, only when the user cannot open a web page (headless terminal, no GUI) or declines it: use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity / T3 Code, `request_user_input` in Codex), one popup per setting group below; if unavailable, send one compact numbered choice list in chat and wait. Put the recommended option first, skip items already known. Every answer maps to a key in `config.yaml` (bilingual template: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml). Do not generate a Python run script for config-expressible settings.
 
 **Fallback group A: data and detection** (skip items already known):
 1. `var` *(only if multiple science variables exist)*: list discovered science variables with units and shapes.
