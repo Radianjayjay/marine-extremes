@@ -1,77 +1,77 @@
-# marine-extremes 配置 / Configuration
-# 按功能分组，按需填写 / Grouped by function, fill as needed
+# marine-extremes configuration
+# Fill in the values you need; omit the rest to use defaults.
 
-# ========== 数据 / Data ==========
-data: /data/oisst/OISST_1982_2025.nc    # 输入路径 / Input path (file, glob, or Zarr)
-var: sst                                 # 变量名 / Variable name (multi-var files required)
-out: /data/results/mhw_mcs.nc            # 输出路径 / Output path (extension sets format)
-out_format: netcdf                       # 输出格式 / Format: netcdf, mat, zarr, parquet, csv...
+# Data
+data: /data/oisst/OISST_1982_2025.nc    # Input file, glob pattern, or Zarr store
+var: sst                                 # Variable name (required for multi-variable files)
+out: /data/results/mhw_mcs.nc            # Output path; extension sets format (.nc, .mat, .zarr, .parquet, .csv)
+# out_format: netcdf                     # Override format if extension is missing
 
-# ========== 检测 / Detection ==========
-event: both                              # 方向 / Direction: high (MHW), low (MCS), both
-freq: daily                              # 频率 / Frequency: daily, monthly
-pctile_high: 0.90                        # 高分位 / High percentile [0-1 or 1-100]
-pctile_low: 0.10                         # 低分位 / Low percentile [0-1 or 1-100]
-min_duration: 5                          # 最短持续 / Min duration (steps)
-max_gap: 2                               # 最大间隔 / Max gap for merging events
+# Detection
+event: both                              # high (MHW), low (MCS), or both
+freq: daily                              # daily or monthly
+pctile_high: 0.90                        # High percentile threshold [0-1 or 1-100]
+pctile_low: 0.10                         # Low percentile threshold [0-1 or 1-100]
+min_duration: 5                          # Minimum event duration in time steps
+max_gap: 2                               # Maximum gap for merging adjacent events
 
-# ========== 基线 / Baseline ==========
+# Baseline (climatology)
 baseline:
-  kind: fixed                            # 类型 / Type: fixed, detrended, moving, threshold, external
-  start: "1982-01-01"                    # 开始 / Start date (fixed/detrended)
-  end: "2011-12-31"                      # 结束 / End date (fixed/detrended)
-  # method: linear                       # 去趋势 / Detrending: linear, quadratic
-  # window_years: 31                     # 滑动窗 / Moving window years
-  # center: true                         # 居中 / Centered window (moving)
-  # boundary: clamp                      # 边界 / Boundary: clamp, shrink
-  # threshold_high: 28.0                 # 高阈值 / Fixed high threshold
-  # threshold_low: 10.0                  # 低阈值 / Fixed low threshold
-  # clim_data: clim.nc                   # 外部气候态 / External climatology file
-  # seas: seas.nc                        # 季节气候态 / Seasonal climatology (external)
-  # thresh_high: thresh_high.nc          # 高阈值文件 / High threshold file (external)
-  # thresh_low: thresh_low.nc            # 低阈值文件 / Low threshold file (external)
+  kind: fixed                            # fixed, detrended, moving, threshold, or external
+  start: "1982-01-01"                    # Baseline start date (fixed/detrended)
+  end: "2011-12-31"                      # Baseline end date (fixed/detrended)
+  # method: linear                       # Detrending method: linear or quadratic
+  # window_years: 31                     # Moving window width in years
+  # center: true                         # Centered window (moving baseline)
+  # boundary: clamp                      # Edge handling: clamp or shrink
+  # threshold_high: 28.0                 # Fixed high threshold (threshold baseline)
+  # threshold_low: 10.0                  # Fixed low threshold (threshold baseline)
+  # clim_data: clim.nc                   # External climatology dataset
+  # seas: seas.nc                        # Seasonal climatology (external baseline)
+  # thresh_high: thresh_high.nc          # High threshold file (external baseline)
+  # thresh_low: thresh_low.nc            # Low threshold file (external baseline)
 
-# ========== 掩膜 / Mask (sea ice, QC, ROI) ==========
-# 默认 None 只跳过全 NaN 陆地 / Default: skip all-NaN land only
+# Mask (sea ice, QC, ROI)
+# Default: skip all-NaN land pixels only. Uncomment to enable masking.
 # mask:
-#   aux: ice                             # 辅助变量 / Auxiliary variable (e.g. ice)
-#   aux_max: 0.15                        # 上限 / Max valid aux value
-#   aux_nan_as_valid: true               # NaN 有效 / NaN in aux = valid
-#   scope: step                          # 范围 / Scope: step (daily), pixel (whole cell)
-#   # exclude_value: -1.8                # 排除值 / Exclude value (needs data_var)
-#   # exclude_range: [-999, -100]        # 排除区间 / Exclude range
-#   # valid_range: [-2, 40]              # 有效区间 / Valid range
-#   # data_var: sst                      # 数据变量 / Variable for value rules
-#   # max_excluded_fraction: 0.05        # 最大排除比例 / Max excluded fraction (pixel)
-#   # atol: 1e-6                         # 容差 / Tolerance
-#   # invert_mask: false                 # 反转 / Invert mask
+#   aux: ice                             # Auxiliary variable (e.g. sea ice concentration)
+#   aux_max: 0.15                        # Values above this are excluded
+#   aux_nan_as_valid: true               # Treat NaN in aux as valid
+#   scope: step                          # step (daily) or pixel (whole cell)
+#   # exclude_value: -1.8                # Exclude specific value (requires data_var)
+#   # exclude_range: [-999, -100]        # Exclude range (requires data_var)
+#   # valid_range: [-2, 40]              # Valid range (requires data_var)
+#   # data_var: sst                      # Variable for value-based rules
+#   # max_excluded_fraction: 0.05        # Max excluded fraction for pixel scope
+#   # atol: 1e-6                         # Matching tolerance for exclude_value
+#   # invert_mask: false                 # Invert mask (True = exclude)
 
-# ========== 缺测与下界 / Missing data & bounds ==========
-lower_bound: -1.8                        # 物理下限 / Physical lower bound (e.g. -1.8°C for SST)
-bound_policy: flag                       # 下界处理 / Policy: flag, mask, floor
-min_valid_fraction: 0.0                  # 最小有效比例 / Min valid fraction (0-1, sea ice: 0.5)
-max_pad_length: 0                        # 缺测插值 / Max NaN gap to interpolate (0=off)
+# Missing data and physical bounds
+lower_bound: -1.8                        # Physical lower bound (e.g. -1.8°C for SST, 0.0 for salinity)
+bound_policy: flag                       # flag (mark), mask (skip), or floor (clamp)
+min_valid_fraction: 0.0                  # Minimum valid sample fraction (0-1; use 0.5 near sea ice)
+max_pad_length: 0                        # Max internal NaN gap to interpolate (0 = off)
 
-# ========== 兼容与日历 / Compatibility & calendar ==========
-compat: standard                         # 兼容预设 / Preset: standard, m_mhw, oliver, heatwaveR...
-# calendar: standard                     # 日历 / Calendar: standard, noleap, 360_day...
+# Compatibility and calendar
+compat: standard                         # standard, m_mhw, m_mhw_python, oliver, heatwaveR
+# calendar: standard                     # standard, gregorian, noleap, 365_day, 360_day, all_leap, julian
 
-# ========== 输出控制 / Output control ==========
-return_clim: true                        # 气候态场 / Return climatology grids
-return_intensity_ts: true                # 强度场 / Return intensity time series
-return_daily_category_ts: true           # 逐日等级 / Return daily category grid
-return_event_category_ts: false          # 事件等级 / Return event category grid
-mat_layout: v73                          # MATLAB 布局 / MATLAB layout: v73, detectc
+# Output control
+return_clim: true                        # Return climatology grids (clim, thresh_high, thresh_low)
+return_intensity_ts: true                # Return daily intensity grids
+return_daily_category_ts: true           # Return daily category grid (int8)
+return_event_category_ts: false          # Return event category grid (fills event duration)
+mat_layout: v73                          # MATLAB layout: v73 (HDF5) or detectc (v5 cell)
 
-# ========== 精度与内存 / Precision & memory ==========
-working_dtype: auto                      # 工作精度 / Working: auto, float32, float64
-clim_dtype: float64                      # 气候态精度 / Climatology: float64, float32
-intensity_dtype: float64                 # 强度精度 / Intensity: float64, float32
-memory_limit: 8GB                        # 内存上限 / Memory limit (e.g. 4GB, 8GiB)
+# Precision and memory
+working_dtype: auto                      # auto, float32, or float64
+clim_dtype: float64                      # float64 or float32 (halves climatology size)
+intensity_dtype: float64                 # float64 or float32 (halves intensity size)
+memory_limit: 8GB                        # Memory limit for tile sizing (e.g. 4GB, 8GiB)
 
-# ========== 高级 / Advanced (rarely changed) ==========
-# time_dim: auto                         # 时间维度 / Time dimension name (auto-detected)
-# squeeze_singleton: false               # 压缩单维 / Squeeze length-1 dims
-# detect_period: ["1982-01-01", "2025-12-31"]  # 检测时段 / Detection period
-# window_half_width: 5                   # 日序窗宽 / DOY window half-width
-# smooth_width: 31                       # 平滑窗宽 / Smoothing window width
+# Advanced (rarely changed)
+# time_dim: auto                         # Time dimension name (auto-detected)
+# squeeze_singleton: false               # Squeeze length-1 dimensions
+# detect_period: ["1982-01-01", "2025-12-31"]  # Detection period (independent of baseline)
+# window_half_width: 5                   # Day-of-year window half-width
+# smooth_width: 31                       # Climatology smoothing window width
