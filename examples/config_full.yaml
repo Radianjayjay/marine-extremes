@@ -1,195 +1,77 @@
-# marine-extremes configuration example
-# 按必要性排序：必填 → 常用 → 进阶 → 很少用
-# Sorted by necessity: required → common → advanced → rarely used
+# marine-extremes 配置 / Configuration
+# 按功能分组，按需填写 / Grouped by function, fill as needed
 
-# ============================================================================
-# 必填 / Required
-# ============================================================================
+# ========== 数据 / Data ==========
+data: /data/oisst/OISST_1982_2025.nc    # 输入路径 / Input path (file, glob, or Zarr)
+var: sst                                 # 变量名 / Variable name (multi-var files required)
+out: /data/results/mhw_mcs.nc            # 输出路径 / Output path (extension sets format)
+out_format: netcdf                       # 输出格式 / Format: netcdf, mat, zarr, parquet, csv...
 
-# 输入数据路径：单个文件、多文件通配符或 Zarr 目录
-# Input data path: single file, multi-file glob, or Zarr store
-# 示例 / Example: "/data/oisst/OISST_1982_2025.nc"、"data/sst.*.nc"、"/data/oisst.zarr"
-data: /data/oisst/OISST_1982_2025.nc
+# ========== 检测 / Detection ==========
+event: both                              # 方向 / Direction: high (MHW), low (MCS), both
+freq: daily                              # 频率 / Frequency: daily, monthly
+pctile_high: 0.90                        # 高分位 / High percentile [0-1 or 1-100]
+pctile_low: 0.10                         # 低分位 / Low percentile [0-1 or 1-100]
+min_duration: 5                          # 最短持续 / Min duration (steps)
+max_gap: 2                               # 最大间隔 / Max gap for merging events
 
-# 输出文件路径（含格式后缀）
-# Output file path (format inferred from extension)
-# 支持 / Supported: .nc / .mat / .zarr / .npz / .parquet / .feather / .csv
-out: /data/results/mhw_mcs.nc
-
-# 输出格式（可选，默认按扩展名推断）
-# Output format (optional, inferred from extension by default)
-# 可选值 / Options: "netcdf"（"nc"、"nc4"）、"mat"（"mat73"）、"mat_detectc"、"zarr"、"npz"、"parquet"、"feather"、"csv"
-# out_format: netcdf
-
-# ============================================================================
-# 常用 / Common（大多数用户需要调整 / Most users adjust these）
-# ============================================================================
-
-# 变量名：多变量文件必须指定；单变量文件可省略自动识别
-# Variable name: required for multi-variable files; auto-detected if single variable
-var: sst
-
-# 检测方向 / Detection direction:
-#   "high"（别名 "mhw"）：高值事件（热浪、高盐、高 pCO2）/ high extremes (MHWs, high salinity, high pCO2)
-#   "low"（别名 "mcs"）：低值事件（冷浪、低盐、低 pH、低氧）/ low extremes (MCSs, low salinity, low pH, low oxygen)
-#   "both"：同时检测高值与低值 / detect both in one pass
-event: both
-
-# 气候态基线 / Climatology baseline
+# ========== 基线 / Baseline ==========
 baseline:
-  kind: fixed          # 类型 / Type: fixed / detrended / moving / threshold / external
-  start: "1982-01-01"  # 基准期开始 / Baseline start (for fixed/detrended)
-  end: "2011-12-31"    # 基准期结束 / Baseline end (for fixed/detrended)
-  # --- fixed 可选 / Optional for fixed ---
-  # clim_data: path/to/clim.nc   # 外部气候态数据集 / External climatology dataset
-  # clim_time: time              # 外部数据集时间维度名 / Time dim name in external dataset
-  # clim_var: sst_clim           # 外部数据集变量名 / Variable name in external dataset
-  # --- detrended 可选 / Optional for detrended ---
-  # method: linear               # linear / quadratic OLS 去趋势 / OLS detrending
-  # fit_period: ["1982-01-01", "2011-12-31"]  # 趋势拟合时段 / Trend fit period
-  # --- moving 可选 / Optional for moving ---
-  # window_years: 31             # 滑动窗口年数 / Window width in years
-  # center: true                 # true=对称中心窗；false=向后滑动 / centered vs trailing window
-  # boundary: clamp              # clamp=保持窗口宽度；shrink=收缩边缘 / clamp or shrink edges
-  # --- threshold 可选 / Optional for threshold ---
-  # threshold_high: 28.0         # 固定高温阈值 / Fixed high threshold
-  # threshold_low: 10.0          # 固定低温阈值 / Fixed low threshold
-  # climatology: 0.0             # 基准值 / Reference climatology
-  # --- external 必填 / Required for external ---
-  # seas: path/to/seas.nc        # 季节气候态 / Seasonal climatology
-  # thresh_high: path/to/thresh_high.nc
-  # thresh_low: path/to/thresh_low.nc
+  kind: fixed                            # 类型 / Type: fixed, detrended, moving, threshold, external
+  start: "1982-01-01"                    # 开始 / Start date (fixed/detrended)
+  end: "2011-12-31"                      # 结束 / End date (fixed/detrended)
+  # method: linear                       # 去趋势 / Detrending: linear, quadratic
+  # window_years: 31                     # 滑动窗 / Moving window years
+  # center: true                         # 居中 / Centered window (moving)
+  # boundary: clamp                      # 边界 / Boundary: clamp, shrink
+  # threshold_high: 28.0                 # 高阈值 / Fixed high threshold
+  # threshold_low: 10.0                  # 低阈值 / Fixed low threshold
+  # clim_data: clim.nc                   # 外部气候态 / External climatology file
+  # seas: seas.nc                        # 季节气候态 / Seasonal climatology (external)
+  # thresh_high: thresh_high.nc          # 高阈值文件 / High threshold file (external)
+  # thresh_low: thresh_low.nc            # 低阈值文件 / Low threshold file (external)
 
-# 物理下限：与输入同单位的物理下限
-# Physical lower bound in the same units as input data
-# 示例 / Examples: 摄氏度海温冰点 -1.8；开尔文海温 271.35；盐度/溶解氧/叶绿素 0.0
-lower_bound: -1.8
-
-# 内存上限：空间分块估算的内存上限
-# Memory limit for spatial tile sizing
-# 示例 / Examples: "512MB"、"4GB"、"8GiB"
-# 设为 "10GB"（>= 2.3 倍原始数组大小）可触发单遍预读加速
-# Set to "10GB" (>= 2.3x raw array size) for single-pass pre-read speedup
-memory_limit: 8GB
-
-# ============================================================================
-# 进阶 / Advanced（特定场景 / Specific scenarios）
-# ============================================================================
-
-# 掩膜（海冰、QC、ROI）：默认 None 只跳过全 NaN 陆地格点
-# Mask (sea ice, QC, ROI): default None skips only all-NaN land pixels
-# 取消注释以启用 / Uncomment to enable
+# ========== 掩膜 / Mask (sea ice, QC, ROI) ==========
+# 默认 None 只跳过全 NaN 陆地 / Default: skip all-NaN land only
 # mask:
-#   aux: ice                    # 辅助变量名 / Auxiliary variable (e.g. sea ice concentration)
-#   aux_max: 0.15               # 上限：> 此值视为无效 / Values above this are excluded
-#   aux_nan_as_valid: true      # aux=NaN 是否有效 / Whether NaN in aux means valid
-#   scope: step                 # step=单日；pixel=整像元 / step vs pixel scope
-#   # exclude_value: -1.8       # 排除特定值 / Exclude specific value
-#   # exclude_range: [-999, -100]  # 排除区间 / Exclude range
-#   # valid_range: [-2, 40]     # 有效区间 / Valid range
-#   # data_var: sst             # 用于 exclude/range 的变量名 / Variable for value rules
-#   # max_excluded_fraction: 0.05  # pixel 模式最大排除比例 / Max excluded fraction for pixel scope
-#   # atol: 1e-6                # 匹配容差 / Matching tolerance
-#   # invert_mask: false        # 反转掩膜 / Invert mask
+#   aux: ice                             # 辅助变量 / Auxiliary variable (e.g. ice)
+#   aux_max: 0.15                        # 上限 / Max valid aux value
+#   aux_nan_as_valid: true               # NaN 有效 / NaN in aux = valid
+#   scope: step                          # 范围 / Scope: step (daily), pixel (whole cell)
+#   # exclude_value: -1.8                # 排除值 / Exclude value (needs data_var)
+#   # exclude_range: [-999, -100]        # 排除区间 / Exclude range
+#   # valid_range: [-2, 40]              # 有效区间 / Valid range
+#   # data_var: sst                      # 数据变量 / Variable for value rules
+#   # max_excluded_fraction: 0.05        # 最大排除比例 / Max excluded fraction (pixel)
+#   # atol: 1e-6                         # 容差 / Tolerance
+#   # invert_mask: false                 # 反转 / Invert mask
 
-# 跨工具兼容预设 / Cross-tool compatibility preset:
-#   "standard"（默认 / default）：Hobday (2016/2018)，Type-7 分位数，> / <，ddof=1
-#   "m_mhw"：MATLAB m_mhw1.0，Type-5 (Hazen)，>= / <=，ddof=1
-#   "m_mhw_python"：m_mhw Python 移植，Type-7，>= / <=，ddof=1
-#   "oliver"：ecjoliver/marineHeatWaves.py，Type-7，> / <，ddof=0
-#   "heatwaveR"：R heatwaveR / C++ heatwave3，Type-7，> / <，ddof=1
-compat: standard
+# ========== 缺测与下界 / Missing data & bounds ==========
+lower_bound: -1.8                        # 物理下限 / Physical lower bound (e.g. -1.8°C for SST)
+bound_policy: flag                       # 下界处理 / Policy: flag, mask, floor
+min_valid_fraction: 0.0                  # 最小有效比例 / Min valid fraction (0-1, sea ice: 0.5)
+max_pad_length: 0                        # 缺测插值 / Max NaN gap to interpolate (0=off)
 
-# 时间步长尺度 / Time frequency:
-#   "daily"（默认 / default）：逐日，Hobday (2016) 参数 / daily, Hobday (2016) defaults
-#   "monthly"：逐月，Jacox (2020) 参数 / monthly, Jacox (2020) defaults
-freq: daily
+# ========== 兼容与日历 / Compatibility & calendar ==========
+compat: standard                         # 兼容预设 / Preset: standard, m_mhw, oliver, heatwaveR...
+# calendar: standard                     # 日历 / Calendar: standard, noleap, 360_day...
 
-# 高温分位数阈值 / High percentile threshold: [0, 1] 或 (1, 100]
-pctile_high: 0.90
+# ========== 输出控制 / Output control ==========
+return_clim: true                        # 气候态场 / Return climatology grids
+return_intensity_ts: true                # 强度场 / Return intensity time series
+return_daily_category_ts: true           # 逐日等级 / Return daily category grid
+return_event_category_ts: false          # 事件等级 / Return event category grid
+mat_layout: v73                          # MATLAB 布局 / MATLAB layout: v73, detectc
 
-# 低温分位数阈值 / Low percentile threshold: [0, 1] 或 (1, 100]
-# event="both" 时须满足 pctile_low < pctile_high
-pctile_low: 0.10
+# ========== 精度与内存 / Precision & memory ==========
+working_dtype: auto                      # 工作精度 / Working: auto, float32, float64
+clim_dtype: float64                      # 气候态精度 / Climatology: float64, float32
+intensity_dtype: float64                 # 强度精度 / Intensity: float64, float32
+memory_limit: 8GB                        # 内存上限 / Memory limit (e.g. 4GB, 8GiB)
 
-# 最小事件持续天数 / Minimum event duration in steps
-# None 时 daily=5，monthly=1；须 >= 1
-# min_duration: 5
-
-# 最大间隔天数 / Maximum gap for merging adjacent events
-# None 时 daily=2，monthly=0；须 >= 0
-# max_gap: 2
-
-# 下界处理方式 / Lower bound policy:
-#   "flag"：正常检测，标记 near_lower_bound / detect normally, flag near-bound events
-#   "mask"：跳过 clim/thresh <= lb 的步长 / skip steps where clim/thresh <= lb
-#   "floor"：截断到 lb 以上 / floor values to lb
-bound_policy: flag
-
-# 最小有效样本比例 / Minimum valid sample fraction (0.0-1.0)
-# 海冰边缘常用 0.5 / Often 0.5 near sea ice edges
-min_valid_fraction: 0.0
-
-# ============================================================================
-# 很少用 / Rarely used（高级用户 / Advanced users）
-# ============================================================================
-
-# 时间维度名 / Time dimension name: 默认 "auto" 自动识别
-# time_dim: auto
-
-# 是否压缩单维 / Squeeze singleton dimensions
-# False 保留全部；True 压缩所有长度为 1 的非时间维；或传入维度名列表
-# squeeze_singleton: false
-
-# 检测时段 / Detection period (independent of baseline period)
-# detect_period: ["1982-01-01", "2025-12-31"]
-
-# 日序窗口半宽 / Day-of-year window half-width
-# None 时 daily=5（11 天窗），monthly=0；须 >= 0
-# window_half_width: 5
-
-# 平滑窗口宽度 / Smoothing window width for climatology
-# None 时 daily=31，monthly=1；须 >= 1
-# smooth_width: 31
-
-# 短缺测插值最大长度 / Max gap length for internal NaN interpolation
-# 0 关闭插值 / 0 disables interpolation
-max_pad_length: 0
-
-# 日历类型 / Calendar type: None 自动检测
-# 可选 / Options: "standard"、"gregorian"、"proleptic_gregorian"、"noleap"、"365_day"、"360_day"、"all_leap"、"366_day"、"julian"
-# calendar: standard
-
-# 工作精度 / Working dtype for Rust kernel:
-#   "auto"（默认 / default）：float32 输入用 float32 瓦片 + f64 累加
-#   "float32"：强制 float32
-#   "float64"：强制 float64
-working_dtype: auto
-
-# 气候态输出精度 / Climatology output dtype:
-#   "float64"（默认 / default）：双精度
-#   "float32"：体积与写入耗时减半 / halves size and write time
-clim_dtype: float64
-
-# 强度场输出精度 / Intensity output dtype:
-#   "float64"（默认 / default）：双精度
-#   "float32"：内存与文件体积减半 / halves memory and file size
-intensity_dtype: float64
-
-# 是否输出气候态格点场 / Return climatology grids (clim, thresh_high, thresh_low)
-return_clim: true
-
-# 是否输出逐日强度场 / Return daily intensity grids (intensity_ts, intensity_high_ts, intensity_low_ts)
-# 设 False 节省体积 / Set False to save space
-return_intensity_ts: true
-
-# 是否输出逐日等级场 / Return daily category grid (int8: +1..+4 high, -1..-4 low, 0 none, -128 missing)
-return_daily_category_ts: true
-
-# 是否输出事件等级场 / Return event category grid (fills event duration with peak category)
-return_event_category_ts: false
-
-# MATLAB 布局 / MATLAB layout:
-#   "v73"（默认 / default）：HDF5 v7.3，无 2 GB 上限，支持 O(1) CSR 查询
-#   "detectc"：兼容 m_mhw1.0 的 v5 元胞结构（2 GB 上限）
-mat_layout: v73
+# ========== 高级 / Advanced (rarely changed) ==========
+# time_dim: auto                         # 时间维度 / Time dimension name (auto-detected)
+# squeeze_singleton: false               # 压缩单维 / Squeeze length-1 dims
+# detect_period: ["1982-01-01", "2025-12-31"]  # 检测时段 / Detection period
+# window_half_width: 5                   # 日序窗宽 / DOY window half-width
+# smooth_width: 31                       # 平滑窗宽 / Smoothing window width
