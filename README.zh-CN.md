@@ -11,7 +11,7 @@
 
 `marine-extremes` 是一个用 Rust 加速的 Python 海洋极端事件检测库，对 1D 至 4D 海洋标量数据同时支持上尾高值事件（`"high"`）与下尾低值事件（`"low"`）识别。用于海水温度时，二者对应海洋热浪（MHW，别名 `"mhw"`）和海洋冷事件（MCS，别名 `"mcs"`）；同一套引擎也适用于盐度、酸度（pH）、溶解氧（低氧/缺氧）、二氧化碳（`pCO2`/`CO2`）和叶绿素等多要素，涵盖 1D 站点观测、3D 海表网格（NOAA OISST、OSTIA）、4D 带深度维海洋再分析数据（GLORYS、ORAS5、Argo）以及多日历 CMIP6 气候模式数据。
 
-架构与模块图示可在浏览器中打开 [docs/marine_extremes_overview.html](docs/marine_extremes_overview.html) 查看。
+项目总览与最新实测数据见 [docs/marine_extremes_overview.html](docs/marine_extremes_overview.html)：下载仓库后用浏览器打开（页面依赖同目录的 `docs/assets/` 素材）。
 
 不想手写 YAML：下载 [配置生成器](docs/config-builder.html) 双击打开（离线可用），用下拉框点选参数，下载生成的 `config.yaml`，上传到服务器后运行 `marine-extremes-run config.yaml` 即可。页面默认英文，右上角可切换中文。
 
@@ -471,7 +471,8 @@ marine-extremes/
 │   └── bench_global_scale.py         # 合成全球规模吞吐量基准脚本
 ├── docs/
 │   ├── figures/                      # 双语 README 性能与精度对比图表
-│   ├── marine_extremes_overview.html # 交互式图文架构总览页面
+│   ├── assets/                       # 总览页面的样式、脚本与图标素材
+│   ├── marine_extremes_overview.html # 图文总览页面（含最新实测数据）
 │   └── config-builder.html           # 静态双语 config.yaml 生成器（离线可用）
 └── .github/workflows/                # 多 Python 版本 CI 与跨平台 PyPI 自动发布流程
 ```
@@ -523,13 +524,13 @@ python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.8) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.9) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.8},
+  version   = {0.1.9},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

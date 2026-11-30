@@ -2,10 +2,18 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
-## [Unreleased]
+## [0.1.9] - 2026-11-30
+
+Docs & web release: the agent workflow starts with no dataset probe, the overview page is redesigned and bilingual, and the config builder shares its palette. No detection or I/O behavior changes.
 
 ### Changed
 - Agent workflow starts immediately with no dataset probe: the execution-mode question and the config-builder page come first, the user's path is filled in verbatim, and variable/dates are picked on the page. Agents must not open, inspect, or search for the data beforehand; `mx.detect` validates variable names, units, and date coverage at run time. A 5-second scheduler/glibc host check remains only when the agent itself runs the job. README prompts (EN/ZH), SKILL.md, and MCP instructions updated to match.
+- `docs/marine_extremes_overview.html` rebuilt on the shared design kit (`docs/assets/`): current v0.1.8 benchmark numbers, terminal run demos, detection-rule sketch and data-flow diagram. The page is now bilingual with an English/中文 toggle in the nav (English default): every heading, terminal line, chart label, diagram and the animated statement switch together, and the choice persists in `localStorage` across both pages.
+- `docs/config-builder.html` now uses the overview's exact palette (grey cards on the cool-grey ground, white inputs, cobalt actions) and remembers the language choice shared with the overview page.
+- Both READMEs point to the overview as a download-and-open page (it loads `docs/assets/` beside it); the repo tree lists the new assets folder.
+
+### Removed
+- Placeholder brand marks: the four-dot logo in both page headers and the matching favicon are gone until a real project logo exists.
 
 ## [0.1.8] - 2026-11-30
 

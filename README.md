@@ -11,7 +11,7 @@
 
 `marine-extremes` is a Rust-accelerated Python package for detecting upper-tail (`"high"`) and lower-tail (`"low"`) extremes across 1D to 4D scalar ocean variables. For seawater temperature, these correspond to marine heatwaves (MHWs, alias `"mhw"`) and marine cold spells (MCSs, alias `"mcs"`); the same engine works on salinity, ocean acidity (pH), dissolved oxygen (hypoxia and deoxygenation), carbon dioxide (`pCO2` / `CO2`), and chlorophyll across 1D station records, 3D surface grids (NOAA OISST, OSTIA), 4D depth-resolved reanalyses (GLORYS, ORAS5, Argo), and multi-calendar CMIP6 simulations.
 
-See [docs/marine_extremes_overview.html](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/marine_extremes_overview.html) for an interactive architecture walkthrough.
+See [docs/marine_extremes_overview.html](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/marine_extremes_overview.html) for an illustrated overview with the latest benchmark numbers (download the repo and open it in a browser; it loads the `docs/assets/` folder beside it).
 
 No YAML editing needed: open the [config builder](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html) (download and double-click, works offline), pick your settings from dropdowns, download the generated `config.yaml`, upload it to your server, and run `marine-extremes-run config.yaml`. The page opens in English with a 中文 toggle.
 
@@ -471,7 +471,8 @@ marine-extremes/
 │   └── bench_global_scale.py         # Synthetic global-scale throughput benchmark
 ├── docs/
 │   ├── figures/                      # Bilingual README speed & accuracy figures
-│   ├── marine_extremes_overview.html # Interactive illustrated HTML overview
+│   ├── assets/                       # Kit assets for the overview page (CSS/JS/icons)
+│   ├── marine_extremes_overview.html # Illustrated HTML overview with live benchmarks
 │   └── config-builder.html           # Static bilingual config.yaml generator (offline)
 └── .github/workflows/                # Multi-Python CI & cross-platform PyPI release workflows
 ```
@@ -523,13 +524,13 @@ Bug fixes, calendar or I/O adapters, parity tests, and documentation edits are w
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.8) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.9) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.8},
+  version   = {0.1.9},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

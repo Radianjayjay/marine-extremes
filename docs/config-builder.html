@@ -7,6 +7,7 @@
 <meta name="site-kind" content="software" />
 <meta name="description" content="marine-extremes 配置生成器：点选选项生成 config.yaml，上传到服务器后一条命令运行。" />
 <title>marine-extremes配置生成器</title>
+<meta name="theme-color" content="#eef0f3">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Albert+Sans:wght@400..700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -22,7 +23,7 @@
     --display-weight: 500;
     --display-tracking: -0.025em;
     --display-tracking-xl: -0.035em;
-    --card: #fbfcfd;
+    --card: #e2e5ea;
     --hairline: rgba(11, 12, 14, 0.14);
     --hairline-soft: rgba(11, 12, 14, 0.08);
     --danger: #b42318;
@@ -46,29 +47,41 @@
   .page { width: min(100% - 48px, 1280px); margin: 0 auto; padding: 32px 0 64px; }
   @media (max-width: 640px) { .page { width: min(100% - 32px, 1280px); padding-top: 24px; } }
 
+  .topbar { display: flex; align-items: center; gap: 16px; padding-bottom: 20px; margin-bottom: 28px; border-bottom: 1px solid var(--hairline-soft); }
+  .brand { display: inline-flex; align-items: center; gap: 10px; font-family: var(--font-display); font-weight: 500; font-size: 19px; letter-spacing: -0.02em; color: var(--p-ink); border-bottom: 0; }
+  .brand:hover { border-bottom: 0; }
+  .topbar .lang-toggle { margin-left: auto; }
+  .topbar-link { font-size: 13px; font-weight: 500; color: var(--p-muted); border-bottom: 0; }
+  .topbar-link:hover { color: var(--p-accent); border-bottom: 0; }
+  @media (max-width: 640px) { .topbar { gap: 10px; } .topbar-link { display: none; } .brand { font-size: 16px; } }
+
   .hero { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 24px; }
   .hero-left { max-width: 720px; }
   h1 { font-family: var(--font-display); font-size: clamp(30px, 3.4vw, 44px); font-weight: var(--display-weight); letter-spacing: var(--display-tracking-xl); line-height: 1.08; margin: 0; }
-  h1 .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--p-accent); margin-right: 12px; }
   .subtitle { margin: 12px 0 0; font-size: 16px; color: var(--p-muted); max-width: 60ch; }
   a { color: var(--p-accent); text-decoration: none; border-bottom: 1px solid rgba(31, 45, 230, 0.3); transition: border-color 150ms var(--ease); }
   a:hover { border-bottom-color: var(--p-accent); }
-  .lang-toggle { display: flex; border: 1px solid var(--hairline); border-radius: var(--r-md); overflow: hidden; background: var(--card); flex-shrink: 0; }
-  .lang-toggle button { border: 0; background: transparent; color: var(--p-muted); font: inherit; font-size: 13px; font-weight: 500; min-height: 36px; padding: 0 16px; cursor: pointer; transition: background 150ms var(--ease), color 150ms var(--ease); }
-  .lang-toggle button.on { background: var(--p-ink); color: var(--p-bg); }
+  .lang-toggle { display: flex; border: 1px solid var(--hairline); border-radius: var(--r-sm); overflow: hidden; background: var(--card); flex-shrink: 0; }
+  .lang-toggle button { border: 0; background: transparent; color: var(--p-muted); font: inherit; font-size: 13px; font-weight: 500; min-height: 32px; padding: 0 14px; cursor: pointer; transition: background 150ms var(--ease), color 150ms var(--ease); }
+  .lang-toggle button.on { background: var(--p-action); color: var(--p-action-ink); }
 
-  .steps { display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0; padding: 0; list-style: none; }
-  .step { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--p-muted); background: var(--card); border: 1px solid var(--hairline-soft); border-radius: var(--r-md); padding: 6px 12px; }
-  .step b { font-family: var(--font-mono); color: var(--p-accent); font-weight: 500; }
+  .steps { display: flex; flex-wrap: wrap; gap: 0; margin: 24px 0; padding: 0; list-style: none; border: 1px solid var(--hairline-soft); border-radius: var(--r-md); background: var(--card); overflow: hidden; }
+  .step { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--p-muted); padding: 10px 16px; flex: 1 1 auto; }
+  .step + .step { border-left: 1px solid var(--hairline-soft); }
+  .step b { font-family: var(--font-mono); color: var(--p-accent); font-weight: 500; width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: rgba(31, 45, 230, 0.09); font-size: 12px; flex-shrink: 0; }
+  @media (max-width: 640px) { .step { flex: 1 1 50%; } .step + .step { border-left: 0; } .step:nth-child(even) { border-left: 1px solid var(--hairline-soft); } .step:nth-child(n+3) { border-top: 1px solid var(--hairline-soft); } }
 
   .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 430px); gap: 24px; align-items: start; }
+  .form-col, .preview-col { min-width: 0; }
+  .sec-title { min-width: 0; }
+  .sec-hint { flex-shrink: 0; }
   @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } .preview-col { position: static !important; } }
 
-  details.card { background: var(--card); border: 1px solid var(--hairline); border-radius: var(--r-lg); margin-bottom: 12px; overflow: hidden; }
+  details.card { background: var(--card); border: 1px solid var(--hairline-soft); border-radius: var(--r-lg); margin-bottom: 12px; overflow: hidden; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 1px 2px rgba(11, 12, 14, 0.04); }
   details.card > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 12px; padding: 14px 20px; user-select: none; transition: background 150ms var(--ease); }
-  details.card > summary:hover { background: var(--p-surface); }
+  details.card > summary:hover { background: #d9dde4; }
   details.card > summary::-webkit-details-marker { display: none; }
-  .sec-num { font-family: var(--font-mono); font-size: 13px; font-weight: 500; width: 26px; height: 26px; border-radius: var(--r-sm); display: inline-flex; align-items: center; justify-content: center; background: var(--p-ink); color: var(--p-bg); flex-shrink: 0; }
+  .sec-num { font-family: var(--font-mono); font-size: 13px; font-weight: 500; width: 26px; height: 26px; border-radius: var(--r-sm); display: inline-flex; align-items: center; justify-content: center; background: rgba(31, 45, 230, 0.09); color: var(--p-accent); flex-shrink: 0; }
   .sec-title { font-family: var(--font-display); font-size: 16px; font-weight: 500; letter-spacing: -0.01em; }
   .sec-hint { margin-left: auto; font-size: 13px; color: var(--p-muted); }
   .chev { margin-left: 4px; color: var(--p-muted); transition: transform 150ms var(--ease); font-size: 11px; }
@@ -99,23 +112,27 @@
 
   .switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; min-height: 32px; }
   .switch input { accent-color: var(--p-action); width: 16px; height: 16px; }
-  .sub { margin: 10px 0 6px; padding: 14px 16px; border: 1px solid var(--hairline-soft); border-radius: var(--r-md); background: var(--p-surface); }
+  .sub { margin: 10px 0 6px; padding: 14px 16px; border: 1px solid var(--hairline-soft); border-radius: var(--r-md); background: var(--p-bg); }
   .sub .field:first-child { padding-top: 0; }
   .sub .field + .field { border-top: 0; }
   .hidden { display: none !important; }
   .note { font-size: 13px; color: var(--warn); margin-top: 8px; }
 
   .preview-col { position: sticky; top: 24px; }
-  .preview-card { background: var(--p-inv-bg); border: 1px solid var(--p-inv-bg); border-radius: var(--r-lg); overflow: hidden; }
-  .preview-head { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid rgba(238, 240, 243, 0.14); }
-  .preview-title { font-family: var(--font-mono); font-size: 14px; font-weight: 500; color: var(--p-inv-ink); }
+  .preview-card { background: var(--p-inv-bg); border: 1px solid var(--p-inv-bg); border-radius: var(--r-lg); overflow: hidden; box-shadow: 0 18px 44px -20px rgba(0, 0, 0, 0.35); }
+  .preview-head { display: flex; align-items: center; gap: 8px; padding: 0 12px 0 14px; height: 44px; border-bottom: 1px solid rgba(238, 240, 243, 0.14); background: var(--p-inv-surface); }
+  .tdots { display: inline-flex; gap: 5px; flex-shrink: 0; }
+  .tdots i { width: 9px; height: 9px; border-radius: 50%; background: rgba(238, 240, 243, 0.22); }
+  .preview-title { font-family: var(--font-mono); font-size: 13px; font-weight: 500; color: var(--p-inv-ink); }
   .btn { font: inherit; font-size: 13px; font-weight: 500; border-radius: var(--r-sm); min-height: 36px; padding: 0 16px; cursor: pointer; border: 1px solid rgba(238, 240, 243, 0.35); background: transparent; color: var(--p-inv-ink); transition: transform 150ms var(--ease), background 150ms var(--ease); }
   .btn:hover { background: rgba(238, 240, 243, 0.12); transform: translateY(-1px); }
   .btn:active { transform: translateY(1px) scale(.985); transition-duration: 90ms; }
-  .btn.primary { background: var(--p-inv-action); color: var(--p-inv-action-ink); border-color: transparent; }
-  .btn.primary:hover { background: #d9dde4; }
-  .preview-head .btn { margin-left: auto; }
-  .preview-head .btn + .btn { margin-left: 0; }
+  .btn.primary { background: var(--p-action); color: var(--p-action-ink); border-color: transparent; }
+  .btn.primary:hover { background: #3a47ee; }
+  .preview-head .btn { min-height: 30px; padding: 0 10px; font-size: 12px; }
+  .preview-head .btn:first-of-type { margin-left: auto; }
+  .preview-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .preview-head .btn { flex-shrink: 0; }
   pre#yaml { margin: 0; padding: 16px; font-family: var(--font-mono); font-size: 13px; line-height: 1.65; color: var(--p-inv-ink); background: var(--p-inv-bg); overflow: auto; max-height: 560px; white-space: pre; }
   .run-hint { padding: 14px 16px; border-top: 1px solid rgba(238, 240, 243, 0.14); font-size: 13px; color: var(--p-inv-muted); }
   .run-hint code { font-family: var(--font-mono); font-size: 12px; color: var(--p-inv-ink); background: var(--p-inv-surface); padding: 3px 8px; border-radius: var(--r-sm); display: inline-block; margin-top: 6px; }
@@ -124,7 +141,7 @@
   .warns div:last-child { margin-bottom: 12px; }
   footer { margin-top: 32px; font-size: 13px; color: var(--p-muted); border-top: 1px solid var(--hairline-soft); padding-top: 16px; }
 
-  .hero-left > * { animation: rise 520ms var(--ease-enter) backwards; }
+  .topbar, .hero-left > * { animation: rise 520ms var(--ease-enter) backwards; }
   .hero-left > *:nth-child(2) { animation-delay: 80ms; }
   .steps, .layout { animation: rise 520ms var(--ease-enter) 240ms backwards; }
   @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
@@ -137,17 +154,23 @@
 <!-- taste-skill deal: software/devtool; palette cool-grey-cobalt; type albert (Albert Sans + DM Mono); radius sharp; hero: statement adapted to a working form (the live YAML panel is the product window). -->
 <div class="page">
 
+  <div class="topbar">
+    <a class="brand" href="marine_extremes_overview.html">marine-extremes</a>
+    <a class="topbar-link" href="marine_extremes_overview.html"><span class="en">Project overview</span><span class="zh">项目总览</span></a>
+    <div class="lang-toggle">
+      <button id="lang-en" class="on" type="button">English</button>
+      <button id="lang-zh" type="button">中文</button>
+    </div>
+    <a class="topbar-link" href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
+  </div>
+
   <div class="hero">
     <div class="hero-left">
-      <h1><span class="dot"></span>marine-extremes<span class="en"> config builder</span><span class="zh">配置生成器</span></h1>
+      <h1><span class="en">Config builder</span><span class="zh">配置生成器</span></h1>
       <p class="subtitle">
         <span class="en">Pick options and download a <b>config.yaml</b>, then upload it to your server and run one command. The page works offline and sends no data anywhere. <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
         <span class="zh">点选选项生成 <b>config.yaml</b>，上传到服务器后一条命令运行。页面离线可用，不会上传任何数据。<a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
       </p>
-    </div>
-    <div class="lang-toggle">
-      <button id="lang-en" class="on" type="button">English</button>
-      <button id="lang-zh" type="button">中文</button>
     </div>
   </div>
 
@@ -549,6 +572,7 @@
     <div class="preview-col">
       <div class="preview-card">
         <div class="preview-head">
+          <span class="tdots" aria-hidden="true"><i></i><i></i><i></i></span>
           <span class="preview-title">config.yaml</span>
           <button class="btn" id="copy-btn" type="button"><span class="en">Copy YAML</span><span class="zh">复制 YAML</span></button>
           <button class="btn primary" id="dl-btn" type="button"><span class="en">Download config</span><span class="zh">下载配置文件</span></button>
@@ -757,6 +781,7 @@ function setLang(lang) {
   $("lang-en").classList.toggle("on", lang === "en");
   document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
   document.querySelectorAll("option[data-en]").forEach((o) => { o.textContent = o.getAttribute(lang === "zh" ? "data-zh" : "data-en"); });
+  try { localStorage.setItem("mx-lang", lang); } catch {}
   render();
 }
 
@@ -789,6 +814,7 @@ $("dl-btn").addEventListener("click", () => {
 
 syncVisibility();
 setLang("en");
+try { if (localStorage.getItem("mx-lang") === "zh") setLang("zh"); } catch {}
 render();
 if (typeof module !== "undefined") module.exports = { buildConfig, emitYaml };
 </script>
