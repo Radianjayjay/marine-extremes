@@ -37,6 +37,9 @@ identifiers:
   - type: doi
     value: "10.5281/zenodo.24654190"
     description: "Zenodo DOI for v0.1.7"
+  - type: doi
+    value: "10.5281/zenodo.24668129"
+    description: "Zenodo DOI for v0.1.8"
 abstract: >-
   Rust-accelerated Python package for detecting marine heatwaves (MHWs),
   marine cold spells (MCSs), and general scalar marine extremes across 1D-4D
