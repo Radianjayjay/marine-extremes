@@ -106,6 +106,7 @@ class DetectResult:
         from marine_extremes.io_formats import (
             TABULAR_ONLY_FORMATS,
             OutputSpec,
+            align_out_suffix,
             open_file_writer,
             resolve_out_format,
         )
@@ -113,6 +114,7 @@ class DetectResult:
 
         out_file = Path(path)
         fmt = resolve_out_format(out_file, out_format=out_format, mat_layout=mat_layout)
+        out_file = align_out_suffix(out_file, fmt, out_format)
 
         if fmt in TABULAR_ONLY_FORMATS:
             if self.events is None:
@@ -167,7 +169,7 @@ class DetectResult:
         return out_file
 
     def to_mat(self, path: str | Path, layout: str = "v73") -> Path:
-        """Export a single standalone MATLAB ``.mat`` file (``'v73'`` default or ``'detectc'`` v5)."""
+        """Export a single standalone MATLAB v7.3 ``.mat`` file (``'v73'`` default or ``'detectc'`` cell)."""
         return self.save(path, out_format="mat", mat_layout=layout)
 
     def summary(self, *, chunk_rows: int = 200_000) -> dict[str, Any]:

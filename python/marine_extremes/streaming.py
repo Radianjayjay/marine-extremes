@@ -542,8 +542,8 @@ def load_tile_as_pixels_x_time(
         if not np.any(m_flat):
             return np.full((tile.n_pixels, n_time), np.nan, dtype=dtype)
 
-    ordered = sub.transpose(*spatial_dims, time_dim)
-    arr = np.asarray(ordered.values, dtype=dtype)
+    arr = np.asarray(sub.values, dtype=dtype)
+    arr = np.moveaxis(arr, sub.dims.index(time_dim), -1)
     out = np.ascontiguousarray(arr.reshape(tile.n_pixels, n_time), dtype=dtype)
     if m_flat is not None and not np.all(m_flat):
         if m_flat.ndim == 1:

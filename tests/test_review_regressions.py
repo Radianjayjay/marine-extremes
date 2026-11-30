@@ -1174,7 +1174,7 @@ def test_split_intensity_high_low_ts_and_cf_metadata_across_formats(tmp_path: Pa
         ("split.nc", {}),
         ("split.zarr", {}),
         ("split_v73.mat", {"mat_layout": "v73"}),
-        ("split_v5.mat", {"mat_layout": "detectc"}),
+        ("split_det.mat", {"mat_layout": "detectc"}),
         ("split.npz", {}),
     ):
         p = tmp_path / ext

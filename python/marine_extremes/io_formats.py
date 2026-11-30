@@ -600,7 +600,7 @@ def normalize_mat_layout(mat_layout: str) -> MatLayout:
     lay = str(mat_layout).lower()
     if lay in ("v73", "hdf5", "struct"):
         return "v73"
-    if lay in ("detectc", "cell", "v5"):
+    if lay in ("detectc", "cell"):
         return "detectc"
     raise ValueError(f"Unsupported mat_layout='{mat_layout}'. Expected 'v73' or 'detectc'.")
 
@@ -619,7 +619,7 @@ def resolve_out_format(
             "mat": "mat_detectc" if lay == "detectc" else "mat",
             "mat73": "mat_detectc" if lay == "detectc" else "mat",
             "matlab": "mat_detectc" if lay == "detectc" else "mat",
-            "mat_detectc": "mat_detectc", "mat_cell": "mat_detectc", "detectc": "mat_detectc", "mat5": "mat_detectc",
+            "mat_detectc": "mat_detectc", "mat_cell": "mat_detectc", "detectc": "mat_detectc",
             "zarr": "zarr",
             "npz": "npz", "numpy": "npz",
             "parquet": "parquet", "pq": "parquet",
@@ -630,7 +630,7 @@ def resolve_out_format(
             return aliases[f]
         raise ValueError(
             f"Unsupported out_format='{out_format}'. Supported formats: "
-            "'netcdf' (.nc), 'mat' (.mat v7.3), 'mat_detectc' (.mat v5), 'zarr' (.zarr), "
+            "'netcdf' (.nc), 'mat' (.mat v7.3), 'mat_detectc' (.mat v7.3 cell), 'zarr' (.zarr), "
             "'npz' (.npz), 'parquet' (.parquet), 'feather' (.feather), 'csv' (.csv)."
         )
 
@@ -645,6 +645,31 @@ def resolve_out_format(
     return "mat_detectc" if (fmt == "mat" and lay == "detectc") else fmt
 
 
+_FORMAT_TO_EXT: dict[OutFormat, str] = {
+    "netcdf": ".nc",
+    "mat": ".mat",
+    "mat_detectc": ".mat",
+    "zarr": ".zarr",
+    "npz": ".npz",
+    "parquet": ".parquet",
+    "feather": ".feather",
+    "csv": ".csv",
+}
+
+
+def align_out_suffix(path: Path, fmt: OutFormat, out_format: str | None) -> Path:
+    """With an explicit out_format, make the extension match so name and content agree."""
+    if out_format is None or not str(path).strip() or not path.name:
+        return path
+    ext = _FORMAT_TO_EXT[fmt]
+    suffix = path.suffix.lower()
+    if suffix == ext:
+        return path
+    if suffix in _EXT_TO_FORMAT:
+        return path.with_suffix(ext)
+    return path.with_name(path.name + ext)
+
+
 def detect_file_format(path: Path) -> OutFormat:
     """Detect format of an existing marine-extremes output using magic bytes, Zarr markers, or extension."""
     if not path.exists():
@@ -657,9 +682,13 @@ def detect_file_format(path: Path) -> OutFormat:
         )
     with open(path, "rb") as fh:
         head = fh.read(16)
+    if head.startswith(b"MATLAB 5.0"):
+        raise ValueError(
+            f"'{path}' is a legacy MATLAB v5 file; marine-extremes reads only v7.3 .mat files. "
+            "Re-run detection to produce a v7.3 file, or convert it in MATLAB: "
+            "load the file, then save(..., '-v7.3')."
+        )
     for magic, fmt in (
-        (b"MATLAB 7.3", "mat"),
-        (b"MATLAB 5.0", "mat_detectc"),
         (b"PAR1", "parquet"),
         (b"ARROW1", "feather"),
         (b"PK\x03\x04", "npz"),
@@ -668,6 +697,16 @@ def detect_file_format(path: Path) -> OutFormat:
     ):
         if head.startswith(magic):
             return fmt  # type: ignore[return-value]
+    if head.startswith(b"MATLAB 7.3"):
+        import h5py
+
+        try:
+            with h5py.File(str(path), "r") as fh:
+                if "MHW" in fh and "marine_extremes_meta_json" in fh:
+                    return "mat_detectc"
+        except OSError:
+            pass
+        return "mat"
     suffix = path.suffix.lower()
     if suffix in _EXT_TO_FORMAT:
         return _EXT_TO_FORMAT[suffix]
@@ -690,11 +729,11 @@ class _FileWriter(Protocol):
 
 
 class _BufferedGridWriter:
-    """Shared in-memory grid/event buffer for archive-style formats (MAT v5 detectc & NPZ)."""
+    """Shared in-memory grid/event buffer for archive-style formats (MAT v7.3 detectc cell & NPZ)."""
 
     writes_grids: bool = True
 
-    def __init__(self, path: Path, spec: OutputSpec, *, max_bytes: int | None = None) -> None:
+    def __init__(self, path: Path, spec: OutputSpec) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.spec = spec
@@ -702,12 +741,6 @@ class _BufferedGridWriter:
         self._event_tables: list[pa.Table] = []
 
         var_specs = spec.grid_var_specs()
-        est_bytes = sum((math.prod(shape) if shape else 1) * dt.itemsize for _, _, shape, dt, _ in var_specs)
-        if max_bytes is not None and est_bytes > max_bytes:
-            raise ValueError(
-                f"Estimated uncompressed grid size (~{est_bytes / 1e9:.2f} GB) exceeds the "
-                f"{max_bytes / 1e9:.1f} GB limit for this format. Use '.nc' or '.mat' (mat_layout='v73') instead."
-            )
         self._grids: dict[str, np.ndarray] = {
             name: np.full(shape, fill, dtype=dt) for name, _, shape, dt, fill in var_specs
         }
@@ -1079,6 +1112,39 @@ def _write_mat_v73_dataset(
         else parent.create_dataset(name, data=a2)
     )
     _tag_matlab_dataset(ds, eff_dt)
+    return ds
+
+
+def _write_mat_v73_char(parent: Any, name: str, text: str) -> Any:
+    units = np.frombuffer(text.encode("utf-16-le"), dtype=np.uint16)
+    ds = parent.create_dataset(
+        name, data=units.reshape(-1, 1) if units.size else np.array([0, 0], dtype=np.uint64)
+    )
+    ds.attrs["MATLAB_class"] = np.bytes_(b"char")
+    ds.attrs["MATLAB_int_decode"] = np.int32(2)
+    if units.size == 0:
+        ds.attrs["MATLAB_empty"] = np.uint8(1)
+    return ds
+
+
+def _write_mat_v73_cell_dataset(parent: Any, name: str, shape: tuple[int, ...], make_element: Any) -> Any:
+    """Write a MATLAB v7.3 cell: refs dataset + per-element targets under /#refs# (MATLAB convention)."""
+    import h5py
+
+    refs_grp = parent.require_group("#refs#")
+    empty = refs_grp.create_dataset(
+        f"{name}_empty", data=np.array([0, 0], dtype=np.uint64)
+    )
+    empty.attrs["MATLAB_class"] = np.bytes_(b"canonical empty")
+    empty.attrs["MATLAB_empty"] = np.uint8(1)
+    refs = np.empty(shape[::-1], dtype=h5py.ref_dtype)
+    refs.fill(empty.ref)
+    for flat_idx in range(int(np.prod(shape))):
+        elem = make_element(refs_grp, f"{name}_{flat_idx}")
+        if elem is not None:
+            refs[np.unravel_index(flat_idx, shape)[::-1]] = elem.ref
+    ds = parent.create_dataset(name, data=refs)
+    ds.attrs["MATLAB_class"] = np.bytes_(b"cell")
     return ds
 
 
@@ -1662,38 +1728,21 @@ class _ZarrAdapter:
 
 
 # ============================================================================
-# Format Adapter 4: MATLAB v5 detectc cell layout
+# Format Adapter 4: MATLAB v7.3 detectc cell layout
 # ============================================================================
 
 
-def _build_detectc_cell(
+def _build_detectc_matrix(
     table: pa.Table,
-    grid_offsets: np.ndarray,
     spatial_dims: tuple[str, ...],
-    spatial_shape: tuple[int, ...],
-    *,
-    extra_grid_bytes: int = 0,
 ) -> tuple[np.ndarray, list[str]]:
-    """Pack CSR-sorted events into a MATLAB v5 object cell array mirroring m_mhw1.0 detectc.m."""
-    n_events = table.num_rows
-    n_pixels = int(grid_offsets.shape[0] - 1)
-    ndim = len(spatial_shape)
-
-    est_bytes = n_events * (10 + ndim) * 8 + n_pixels * 64 + extra_grid_bytes
-    if est_bytes > 2_000_000_000:
-        warnings.warn(
-            f"Estimated MAT v5 size (~{est_bytes / 1e9:.2f} GB) exceeds MATLAB's 2 GB v5 limit; "
-            "MATLAB may fail to load this file. Use mat_layout='v73' or '.nc' for large results.",
-            UserWarning,
-            stacklevel=3,
-        )
-
+    """Pack events into the m_mhw1.0 detectc.m column layout (dates as yyyymmdd, 1-based locs)."""
     col_names = (
         ["mhw_onset", "mhw_end", "mhw_dur", "int_max", "int_mean", "int_std", "int_cum"]
         + [f"{d}_loc" for d in spatial_dims]
         + ["category", "event_type"]
     )
-    if n_events > 0:
+    if table.num_rows > 0:
         onset = dates_to_yyyymmdd(table.column("date_start")).astype(np.float64)
         end = dates_to_yyyymmdd(table.column("date_end")).astype(np.float64)
         num_cols = [
@@ -1708,15 +1757,8 @@ def _build_detectc_cell(
         ev_t = encode_event_type_codes(table.column("event_type")).astype(np.float64)
         full_mat = np.column_stack([onset, end, *num_cols, *locs, cat, ev_t])
     else:
-        full_mat = np.empty((0, 9 + ndim), dtype=np.float64)
-
-    mhw_cell = np.empty(spatial_shape if spatial_shape else (1, 1), dtype=object)
-    empty_block = np.empty((0, 0), dtype=np.float64)
-    flat_cell = mhw_cell.ravel()
-    for p in range(n_pixels):
-        s, e = int(grid_offsets[p]), int(grid_offsets[p + 1])
-        flat_cell[p] = full_mat[s:e] if e > s else empty_block
-    return mhw_cell, col_names
+        full_mat = np.empty((0, len(col_names)), dtype=np.float64)
+    return full_mat, col_names
 
 
 def _table_from_detectc_mat(
@@ -1765,7 +1807,7 @@ class _MatDetectcWriter(_BufferedGridWriter):
         super().__init__(path, spec)
 
     def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
-        import scipy.io as sio
+        import h5py
 
         spec = self.spec
         payload: dict[str, Any] = {
@@ -1808,12 +1850,8 @@ class _MatDetectcWriter(_BufferedGridWriter):
 
         if spec.write_events and grid_offsets is not None:
             full_tbl = self._concat_events(empty_schema)
-            mhw_cell, col_names = _build_detectc_cell(
-                full_tbl, grid_offsets, spec.spatial_dims, spec.spatial_shape,
-                extra_grid_bytes=sum(a.nbytes for a in self._grids.values()),
-            )
-            payload["MHW"] = mhw_cell
-            payload["MHW_columns"] = np.array(col_names, dtype=object)
+            full_mat, col_names = _build_detectc_matrix(full_tbl, spec.spatial_dims)
+            payload["MHW"] = (full_mat, col_names, grid_offsets)
             payload["grid_offsets"] = grid_offsets
 
         meta_blob = {
@@ -1831,12 +1869,37 @@ class _MatDetectcWriter(_BufferedGridWriter):
             "has_events": bool(spec.write_events and grid_offsets is not None),
             "metadata": spec.attrs,
         }
-        payload["marine_extremes_meta_json"] = json.dumps(meta_blob, default=str)
+        meta_json = json.dumps(meta_blob, default=str)
 
         tmp_path = _staging_path(self.path, self)
         try:
-            with open(tmp_path, "wb") as fh:
-                sio.savemat(fh, payload, do_compression=True)
+            with h5py.File(str(tmp_path), "w", userblock_size=512) as fh:
+                for name, value in payload.items():
+                    if name == "MHW":
+                        full_mat, col_names, offsets = value
+                        cell_shape = spec.spatial_shape if spec.spatial_shape else (1, 1)
+
+                        def _make_block(refs_grp: Any, key: str) -> Any:
+                            pixel = int(key.rsplit("_", 1)[1])
+                            start, stop = int(offsets[pixel]), int(offsets[pixel + 1])
+                            if stop <= start:
+                                return None
+                            return _write_mat_v73_dataset(refs_grp, key, full_mat[start:stop])
+
+                        _write_mat_v73_cell_dataset(fh, "MHW", cell_shape, _make_block)
+                        _write_mat_v73_cell_dataset(
+                            fh, "MHW_columns", (1, len(col_names)),
+                            lambda refs_grp, key: _write_mat_v73_char(
+                                refs_grp, key, col_names[int(key.rsplit("_", 1)[1])]
+                            ),
+                        )
+                    else:
+                        arr = np.asarray(value)
+                        if arr.ndim == 1:
+                            arr = arr.reshape(1, -1)
+                        _write_mat_v73_dataset(fh, name, arr)
+                _write_mat_v73_char(fh, "marine_extremes_meta_json", meta_json)
+            _write_mat_v73_header(tmp_path)
             os.replace(tmp_path, self.path)
         except BaseException:
             _cleanup_path(tmp_path)
@@ -1844,20 +1907,62 @@ class _MatDetectcWriter(_BufferedGridWriter):
         self.close()
 
 
+def _decode_mat_v73_char(ds: Any) -> str:
+    if ds.attrs.get("MATLAB_empty", 0):
+        return ""
+    units = np.asarray(ds[...]).reshape(-1).astype(np.uint16)
+    return units.tobytes().decode("utf-16-le")
+
+
+def _read_mat_v73_array(fh: Any, name: str) -> np.ndarray:
+    ds = fh[name]
+    cls = bytes(ds.attrs.get("MATLAB_class", b""))
+    if ds.attrs.get("MATLAB_empty", 0):
+        logical_dims = tuple(int(v) for v in np.asarray(ds[...]).reshape(-1))
+        return np.empty(logical_dims, dtype=_MATLAB_CLASS_TO_NP.get(cls, np.dtype(np.float64)))
+    if cls == b"char":
+        return np.array(_decode_mat_v73_char(ds))
+    return np.transpose(np.asarray(ds[...]))
+
+
+def _read_mat_v73_cell(fh: Any, name: str) -> np.ndarray:
+    refs = np.asarray(fh[name][...])
+    out = np.empty(refs.shape[::-1], dtype=object)
+    for idx in np.ndindex(refs.shape):
+        target = fh[refs[idx]]
+        cls = bytes(target.attrs.get("MATLAB_class", b""))
+        if cls == b"canonical empty":
+            out[idx[::-1]] = np.empty((0, 0), dtype=np.float64)
+        elif target.attrs.get("MATLAB_empty", 0):
+            logical_dims = tuple(int(v) for v in np.asarray(target[...]).reshape(-1))
+            out[idx[::-1]] = np.empty(logical_dims, dtype=_MATLAB_CLASS_TO_NP.get(cls, np.dtype(np.float64)))
+        elif cls == b"char":
+            out[idx[::-1]] = _decode_mat_v73_char(target)
+        else:
+            out[idx[::-1]] = np.transpose(np.asarray(target[...]))
+    return out
+
+
 class _MatDetectcAdapter:
     def create_writer(self, path: Path, spec: OutputSpec) -> _MatDetectcWriter:
         return _MatDetectcWriter(path, spec)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
-        import scipy.io as sio
+        import h5py
 
-        mat = sio.loadmat(str(path), squeeze_me=False)
-        raw_mj = mat.get("marine_extremes_meta_json")
-        blob = (
-            json.loads(str(raw_mj.item()) if isinstance(raw_mj, np.ndarray) else str(raw_mj))
-            if raw_mj is not None
-            else {}
-        )
+        fh = h5py.File(str(path), "r")
+        try:
+            blob = (
+                json.loads(_decode_mat_v73_char(fh["marine_extremes_meta_json"]))
+                if "marine_extremes_meta_json" in fh
+                else {}
+            )
+            mat = {name: _read_mat_v73_array(fh, name) for name in fh.keys() if name not in ("MHW", "#refs#")}
+            if "MHW" in fh:
+                mat["MHW"] = _read_mat_v73_cell(fh, "MHW")
+                mat["MHW_columns"] = _read_mat_v73_cell(fh, "MHW_columns")
+        finally:
+            fh.close()
         metadata = blob.get("metadata", {})
         cal = metadata.get("calendar") or blob.get("time_calendar")
         dres = metadata.get("date_resolution")
@@ -1882,7 +1987,7 @@ class _MatDetectcAdapter:
                 str(blob.get("time_calendar", "proleptic_gregorian")),
             )
 
-        def _unwrap_v5(arr: np.ndarray, dims: tuple[str, ...]) -> xr.DataArray:
+        def _unwrap_mat(arr: np.ndarray, dims: tuple[str, ...]) -> xr.DataArray:
             a = np.asarray(arr)
             if len(dims) == 1 and a.ndim == 2 and a.shape[0] == 1:
                 a = a.reshape(-1)
@@ -1895,34 +2000,34 @@ class _MatDetectcAdapter:
         clim_dims = (*spatial_dims, "year", "doy") if has_mov else (*spatial_dims, "doy")
         for mat_k, std_k in (("mclim", "clim"), ("m90", "thresh_high"), ("m10", "thresh_low")):
             if mat_k in mat:
-                da_v = _unwrap_v5(mat[mat_k], clim_dims)
+                da_v = _unwrap_mat(mat[mat_k], clim_dims)
                 da_v.attrs = grid_var_attrs(std_k, units_str)
                 data_vars[std_k] = da_v
         ts_dims = (*spatial_dims, time_dim)
         if "mhw_ts" in mat:
-            da_v = _unwrap_v5(mat["mhw_ts"], ts_dims)
+            da_v = _unwrap_mat(mat["mhw_ts"], ts_dims)
             da_v.attrs = grid_var_attrs("intensity_ts", units_str)
             data_vars["intensity_ts"] = da_v
         for extra_k in ("intensity_high_ts", "intensity_low_ts"):
             if extra_k in mat:
-                da_v = _unwrap_v5(mat[extra_k], ts_dims)
+                da_v = _unwrap_mat(mat[extra_k], ts_dims)
                 da_v.attrs = grid_var_attrs(extra_k, units_str)
                 data_vars[extra_k] = da_v
         if "daily_category_ts" in mat and blob.get("has_daily_category_ts", True):
-            da_v = _unwrap_v5(mat["daily_category_ts"], ts_dims)
+            da_v = _unwrap_mat(mat["daily_category_ts"], ts_dims)
             da_v.attrs = grid_var_attrs("daily_category_ts", units_str)
             data_vars["daily_category_ts"] = da_v
         if "event_category_ts" in mat and blob.get("has_event_category_ts", True):
-            da_v = _unwrap_v5(mat["event_category_ts"], ts_dims)
+            da_v = _unwrap_mat(mat["event_category_ts"], ts_dims)
             da_v.attrs = grid_var_attrs("event_category_ts", units_str)
             data_vars["event_category_ts"] = da_v
         elif "category_ts" in mat and "daily_category_ts" not in data_vars and "event_category_ts" not in data_vars:
-            da_v = _unwrap_v5(mat["category_ts"], ts_dims)
+            da_v = _unwrap_mat(mat["category_ts"], ts_dims)
             da_v.attrs = grid_var_attrs("daily_category_ts", units_str)
             data_vars["daily_category_ts"] = da_v
         for trname in TREND_VAR_NAMES:
             if trname in mat:
-                da_v = _unwrap_v5(mat[trname], spatial_dims)
+                da_v = _unwrap_mat(mat[trname], spatial_dims)
                 da_v.attrs = grid_var_attrs(trname, units_str)
                 data_vars[trname] = da_v
 

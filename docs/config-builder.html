@@ -181,12 +181,12 @@
           </div>
           <div class="field">
             <label class="f-label" for="out_format"><span class="zh">格式覆盖</span><span class="en">Format override</span> <span class="f-key">out_format</span></label>
-            <p class="f-help"><span class="zh">默认由 out 扩展名决定，一般不用改。</span><span class="en">Defaults to the out extension; usually leave as is.</span></p>
+            <p class="f-help"><span class="zh">默认由 out 扩展名决定；选定格式后，out 的后缀会自动改成一致。</span><span class="en">Defaults to the out extension; picking a format rewrites the out suffix to match.</span></p>
             <select id="out_format">
               <option value="" data-en="auto (from extension)" data-zh="auto · 跟随扩展名">auto (from extension)</option>
               <option value="netcdf">netcdf — .nc</option>
               <option value="mat">mat — MATLAB v7.3 (HDF5)</option>
-              <option value="mat_detectc">mat_detectc — MATLAB v5 cell (m_mhw)</option>
+              <option value="mat_detectc">mat_detectc — MATLAB v7.3 cell (m_mhw)</option>
               <option value="zarr" data-en="zarr — chunked store" data-zh="zarr — 分块存储">zarr — chunked store</option>
               <option value="npz">npz — NumPy</option>
               <option value="parquet" data-en="parquet — events table" data-zh="parquet — 事件表">parquet — events table</option>
@@ -196,10 +196,10 @@
           </div>
           <div class="field hidden" id="fld-mat_layout">
             <label class="f-label" for="mat_layout"><span class="zh">MAT 布局</span><span class="en">MAT layout</span> <span class="f-key">mat_layout</span></label>
-            <p class="f-help"><span class="zh">v73 无大小限制；detectc 兼容 m_mhw 脚本，超过 MATLAB v5 的 2 GB 读取上限会警告。</span><span class="en">v73 has no size cap; detectc matches m_mhw scripts and warns above MATLAB's 2 GB v5 loading limit.</span></p>
+            <p class="f-help"><span class="zh">两种都是 v7.3 HDF5，无大小限制；detectc 元胞布局兼容 m_mhw 脚本。</span><span class="en">Both are v7.3 HDF5 with no size cap; the detectc cell layout matches m_mhw scripts.</span></p>
             <select id="mat_layout">
-              <option value="v73">v73 — HDF5, scipy/h5py</option>
-              <option value="detectc" data-en="detectc — MATLAB v5 cell" data-zh="detectc — MATLAB v5 元胞">detectc — MATLAB v5 cell</option>
+              <option value="v73">v73 — HDF5, h5py</option>
+              <option value="detectc" data-en="detectc — MATLAB v7.3 cell" data-zh="detectc — MATLAB v7.3 元胞">detectc — MATLAB v7.3 cell</option>
             </select>
           </div>
         </div>
@@ -588,6 +588,18 @@ function buildConfig() {
   if (val("var")) cfg.var = val("var");
   cfg.out = val("out");
   if (val("out_format")) cfg.out_format = val("out_format");
+
+  if (cfg.out_format && cfg.out) {
+    const wantExt = { netcdf: ".nc", mat: ".mat", mat_detectc: ".mat", zarr: ".zarr", npz: ".npz", parquet: ".parquet", feather: ".feather", csv: ".csv" }[cfg.out_format];
+    const known = [".nc", ".nc4", ".cdf", ".mat", ".zarr", ".npz", ".parquet", ".pq", ".feather", ".ipc", ".csv"];
+    const base = cfg.out.slice(cfg.out.lastIndexOf("/") + 1);
+    const dot = base.lastIndexOf(".");
+    const curExt = dot > 0 ? base.slice(dot).toLowerCase() : "";
+    if (wantExt && curExt !== wantExt) {
+      cfg.out = known.includes(curExt) ? cfg.out.slice(0, cfg.out.length - curExt.length) + wantExt : cfg.out + wantExt;
+      warns.push(["out 扩展名已按所选格式改为 " + wantExt + "。", "The out extension was changed to " + wantExt + " to match the selected format."]);
+    }
+  }
 
   const outFmt = val("out_format") || ({ nc: "netcdf", nc4: "netcdf", mat: "mat", zarr: "zarr", npz: "npz", parquet: "parquet", feather: "feather", csv: "csv" }[(val("out").split(".").pop() || "").toLowerCase()] || "");
   const isMat = outFmt === "mat";

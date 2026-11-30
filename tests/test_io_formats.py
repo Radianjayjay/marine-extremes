@@ -1,4 +1,4 @@
-"""Tests for strictly single-file outputs (.nc, .mat v7.3, .mat detectc, .npz, .parquet, .feather, .csv)
+"""Tests for strictly single-file outputs (.nc, .mat v7.3 struct & detectc cell, .npz, .parquet, .feather, .csv)
 and real MATLAB R2025b verification via load(), matfile(), and ncread().
 """
 
@@ -16,23 +16,101 @@ import marine_extremes as mx
 from marine_extremes import CATEGORY_MISSING, DetrendedBaseline, DetectResult, EventCatalog, FixedBaseline, MovingBaseline
 
 
-def test_detectc_large_output_warns_but_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from marine_extremes import io_formats
+def test_detectc_writes_v73_hdf5_and_reopens(tmp_path: Path):
+    import h5py
 
-    real_builder = io_formats._build_detectc_cell
-
-    def big_builder(table, grid_offsets, spatial_dims, spatial_shape, **kw):
-        return real_builder(table, grid_offsets, spatial_dims, spatial_shape, extra_grid_bytes=3_000_000_000)
-
-    monkeypatch.setattr(io_formats, "_build_detectc_cell", big_builder)
     da = _make_synthetic_grid(n_years=3, lat=2, lon=2)
     out = tmp_path / "big_detectc.mat"
-    with pytest.warns(UserWarning, match="2 GB v5 limit"):
-        res = mx.detect(da, baseline=("2010-01-01", "2011-12-31"), out=out, mat_layout="detectc")
-    assert out.is_file()
+    res = mx.detect(da, baseline=("2010-01-01", "2011-12-31"), out=out, mat_layout="detectc")
+    assert out.read_bytes()[:10] == b"MATLAB 7.3"
+    with h5py.File(out, "r") as fh:
+        assert bytes(fh["MHW"].attrs["MATLAB_class"]) == b"cell"
+        assert "#refs#" in fh
     with mx.open(out) as reopened:
         assert len(reopened.events) == len(res.events)
     res.close()
+
+
+def test_legacy_v5_file_rejected_with_clear_error(tmp_path: Path):
+    p = tmp_path / "legacy.mat"
+    p.write_bytes(b"MATLAB 5.0 MAT-file, Platform: GLNXA64" + b"\x00" * 90)
+    with pytest.raises(ValueError, match="legacy MATLAB v5"):
+        mx.open(p)
+
+
+def test_detectc_reads_matlab_typed_empty_values(tmp_path: Path):
+    """MATLAB stores `x=[]` as class double + MATLAB_empty=1 + uint64 dims payload, not canonical empty."""
+    import h5py
+
+    from marine_extremes import io_formats as io
+
+    da = _make_synthetic_grid(n_years=3, lat=2, lon=2)
+    out = tmp_path / "typed_empty.mat"
+    res = mx.detect(da, baseline=("2010-01-01", "2011-12-31"), out=out, mat_layout="detectc")
+    n_events = len(res.events)
+    res.close()
+    with h5py.File(out, "a") as fh:
+        refs = fh["MHW"][...]
+        grp = fh["#refs#"]
+        empty = grp.create_dataset("typed_empty_elem", data=np.array([0, 0], dtype=np.uint64))
+        empty.attrs["MATLAB_class"] = np.bytes_(b"double")
+        empty.attrs["MATLAB_empty"] = np.uint8(1)
+        populated = next(i for i, ref in enumerate(refs.flat) if fh[ref].attrs.get("MATLAB_class") != b"canonical empty")
+        refs.flat[populated] = empty.ref
+        fh["MHW"][...] = refs
+    with h5py.File(out, "r") as fh:
+        assert io._read_mat_v73_cell(fh, "MHW").flat[0].dtype == np.float64
+        assert io._read_mat_v73_cell(fh, "MHW").flat[0].size == 0
+    with mx.open(out) as reopened:
+        assert reopened.events.to_pandas().shape[0] < n_events
+
+    empty_grid_file = tmp_path / "typed_empty_grid.mat"
+    with h5py.File(empty_grid_file, "w", userblock_size=512) as fh:
+        ds = fh.create_dataset("mclim", data=np.array([3, 4, 0], dtype=np.uint64))
+        ds.attrs["MATLAB_class"] = np.bytes_(b"double")
+        ds.attrs["MATLAB_empty"] = np.uint8(1)
+    io._write_mat_v73_header(empty_grid_file)
+    with h5py.File(empty_grid_file, "r") as fh:
+        arr = io._read_mat_v73_array(fh, "mclim")
+        assert arr.dtype == np.float64
+        assert arr.shape == (3, 4, 0)
+
+
+def test_detectc_corrupt_meta_closes_file_handle(tmp_path: Path):
+    import h5py
+
+    from marine_extremes import io_formats as io
+
+    p = tmp_path / "corrupt.mat"
+    with h5py.File(p, "w", userblock_size=512) as fh:
+        io._write_mat_v73_char(fh, "marine_extremes_meta_json", "{not json")
+        fh["MHW"] = np.array([0], dtype=np.uint64)
+    io._write_mat_v73_header(p)
+    retained = []
+    for _ in range(5):
+        try:
+            mx.open(p)
+        except ValueError as exc:
+            retained.append(exc)
+    assert len(retained) == 5
+    fh = h5py.File(p, "a")
+    fh.close()
+
+
+def test_mat_v73_char_empty_and_astral_roundtrip(tmp_path: Path):
+    import h5py
+
+    from marine_extremes import io_formats as io
+
+    p = tmp_path / "chars.mat"
+    with h5py.File(p, "w", userblock_size=512) as fh:
+        io._write_mat_v73_char(fh, "empty", "")
+        io._write_mat_v73_char(fh, "astral", "wave 🌊 ok")
+    io._write_mat_v73_header(p)
+    with h5py.File(p, "r") as fh:
+        assert io._decode_mat_v73_char(fh["empty"]) == ""
+        assert io._decode_mat_v73_char(fh["astral"]) == "wave 🌊 ok"
+        assert fh["empty"].dtype == np.uint64
 
 MATLAB_BIN = Path("/usr/local/MATLAB/R2025b/bin/matlab")
 
@@ -330,7 +408,7 @@ def test_invalid_formats_and_directory_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not MATLAB_BIN.exists(), reason="Local MATLAB R2025b not installed")
 def test_matlab_r2025b_loads_single_file_mat_and_nc(tmp_path: Path) -> None:
-    """Verify real MATLAB R2025b loads every single-file .mat (v7.3 & v5 detectc) AND .nc output."""
+    """Verify real MATLAB R2025b loads every single-file .mat (v7.3 struct & detectc cell) AND .nc output."""
     da = _make_synthetic_grid(n_years=7, lat=4, lon=5)
     base = DetrendedBaseline(method="linear", start="2010-01-01", end="2014-12-31")
     mem = mx.detect(da, event="both", baseline=base, return_event_category_ts=True)
@@ -395,7 +473,7 @@ try
     mf = matfile('{f_v73}');
     assert(abs(mf.clim(3, 4, 101) - {probe_clim:.15g}) < 1e-12, 'matfile partial read mismatch');
 
-    % 2. Single-file v5 detectc .mat (MHW cell + mclim/m90/mhw_ts/category_ts/trend)
+    % 2. Single-file v7.3 detectc .mat (MHW cell + mclim/m90/mhw_ts/category_ts/trend)
     d = load('{f_det}');
     assert(iscell(d.MHW) && isequal(size(d.MHW), [4, 5]), 'detectc MHW shape mismatch');
     assert(isempty(d.MHW{{1, 1}}), 'detectc land cell must be empty');
@@ -417,7 +495,7 @@ try
     ct = load('{f_cat_v73}');
     assert(isstruct(ct.events) && isequal(size(ct.events.int_max), [{n_ev}, 1]));
 
-    % 5. Zero-event v7.3 and v5 files
+    % 5. Zero-event v7.3 struct and detectc cell files
     zv = load('{f_zero_v73}');
     assert(isstruct(zv.events) && isempty(zv.events.int_max) && isa(zv.events.int_max, 'double'));
     assert(isempty(zv.events.truncated_start) && islogical(zv.events.truncated_start));

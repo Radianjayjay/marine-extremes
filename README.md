@@ -20,7 +20,7 @@ No YAML editing needed: open the [config builder](https://github.com/Radianjayja
 - Parallel Rust core with Rayon. Releases the Python GIL (`py.detach()`), skips land pixels, and uses a `float32` tile fast path (`working_dtype="auto"`) with internal `f64` accumulation so memory drops by half without precision loss.
 - Single-pass MHW and MCS detection. Setting `event="both"` computes the climatology once and detects upper and lower events together.
 - Memory-bounded out-of-core streaming. Reads multi-file NetCDF or Zarr globs (for example `sst.day.mean.*.nc`) in spatial or depth tiles under a chosen `memory_limit`, or switches to single-pass pre-read when the raw array fits inside 45% of `memory_limit`.
-- Single-target output across seven formats. Passing `out=...` writes one standalone `.nc`, `.mat` (v7.3 HDF5 without the 2 GB cap, or v5 `detectc` cell layout), `.zarr`, `.npz`, `.parquet`, `.feather`, or `.csv` target with no sidecar files.
+- Single-target output across seven formats. Passing `out=...` writes one standalone `.nc`, `.mat` (v7.3 HDF5 without the 2 GB cap, in struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet`, `.feather`, or `.csv` target with no sidecar files.
 - CSR-indexed grid lookup and columnar analytics. Events are stored sorted by flattened grid index alongside `int64` CSR `grid_offsets` inside `.nc`, `.mat`, `.zarr`, `.npz`, and `.parquet`, giving O(1) lazy disk-backed `res.events.sel(...)` / `isel(...)` and zero-scan `count_map()`.
 - Five baseline definitions. Supports `FixedBaseline` (including external `clim_data`), `DetrendedBaseline` (linear or quadratic OLS detrending), `MovingBaseline` (sliding multi-year window with `clamp` or `shrink` boundaries), `FixedThreshold`, and `ExternalClimatology`.
 - Multi-calendar and monthly support. Handles Gregorian and CMIP6 `cftime` calendars (`standard`, `proleptic_gregorian`, `noleap`/`365_day`, `360_day`, `all_leap`/`366_day`) as well as `freq="monthly"` detection (Jacox et al., 2020).
@@ -29,6 +29,59 @@ No YAML editing needed: open the [config builder](https://github.com/Radianjayja
 - Explicit masking helper. `mx.build_mask(...)` builds a lazy boolean mask from a direct boolean array, an auxiliary variable such as sea-ice concentration, or value/range rules, with `scope="step"` or `scope="pixel"`. The result feeds `mask=` in `mx.detect(...)` and `mx.compute_climatology(...)`.
 - CF-aware input resolution. Built-in CF metadata resolver (with optional `cf-xarray` support) infers non-`time` dimensions (`valid_time`, `time_counter`, `ocean_time`), skips `*_bnds`/`grid_mapping`/`ancillary_variables`, matches `standard_name` and marine aliases, and warns on Kelvin vs. Celsius `lower_bound` mismatches.
 - AI agent skill and MCP server. Ships an Agent Skill ([skills/marine-extremes/SKILL.md](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) with five tools: `inspect_dataset`, `run_config`, `detect_extremes`, `query_events`, and `summarize_result`.
+
+## Benchmarks and verification
+
+![marine-extremes pure full-global 7-tool speed, peak memory, and scalability](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)
+
+![marine-extremes cross-tool numerical accuracy and event parity](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_en.png)
+
+All speed, memory, and event-count benchmarks below run directly on the unsubsetted full-global NOAA OISST v2.1 grids (`1982-2025`, `1°` grid `16,071 x 181 x 360 = 65,160` cells with `42,602` ocean + `22,558` all-NaN land cells, and native `0.25°` grid `16,071 x 720 x 1440 = 1,036,800` cells with `691,150` ocean + `345,650` all-NaN land cells, `1982-2011` baseline). `marine-extremes` skips all-NaN land cells automatically in `0 ms` and leaves valid ocean observations unaltered; sea-ice masking is opt-in through `mx.build_mask(...)` because sea-ice definitions differ across variables (SST, salinity, dissolved oxygen, and others) and datasets. Measured on a Linux compute node (Dual Intel Xeon Gold 6132, 28 cores @ 2.60 GHz, 220 GiB RAM) using isolated subprocesses (`perf_counter` wall time, `/proc/<pid>/smaps` physical PSS via `psutil` for accurate CoW pool accounting, and `ru_maxrss`), allowing previously OOM-killed workloads on 30 GiB workstations to run to completion.
+
+To reproduce the `marine-extremes` rows on your own machine, run `python examples/bench_oisst_global.py <your_oisst_file.nc>`; it prints wall time, event counts, and peak RSS next to the reference values below.
+
+With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`; `<= 0.008 °C` differences occur only in the `±15`-day smoothing halo around Jan 1 and Feb 29 where those tools wrap `1982-01-01` directly to `2011-12-31` in a `366 x n_years` matrix and insert a synthetic Feb 29 into non-leap years before taking the `±5`-day window. Against MATLAB `m_mhw1.0`, `marineHeatWaves.py`, and `mhw-detect`, `compat` profiles reproduce 100% of events to `~1e-14 °C` on shared cells.
+
+### Pure full-global 7-tool comparison (OISST `16,071 x 181 x 360`)
+
+| Tool | Global Wall Time | Peak RAM (PSS / RSS) | Global Events | Land Handling & Notes |
+| --- | --- | --- | --- | --- |
+| **`marine-extremes` (MHW)** | **`30.37 s`** (RAM `8GB`) / `35.57 s` (`.nc 10GB`) / `53.80 s` (`.nc 4GB`) | `3.13 GiB` / `8.05 GiB` (`1.38 GiB` @ `4GB`) | `4,381,833` | Skips `22,558` all-NaN land cells in `0 ms`; keeps ocean grid unaltered (optional `lower_bound`) |
+| **`marine-extremes` (Both, 1-pass)** | **`28.94 s`** (RAM `8GB`) / `46.99 s` (`.pq 4GB`) / `48.10 s` (`.nc 10GB`) / `60.98 s` (`.nc 4GB`) | `3.66 GiB` / `1.44 GiB` / `8.05 GiB` (`1.53 GiB` @ `4GB`) | `7,554,466` (`4.38M` MHW + `3.17M` MCS) | Single-pass MHW + MCS; bounded `<2 GiB` streaming in `.parquet`/`.nc` without dropping cold waters |
+| `heatwave3 1.5.0` (28T, `roundClm=False`) | `116.63 s` (MHW) / `227.86 s` (2-pass Both) / `288.70 s` (MHW + `daily="also"`) | `16.18 GiB` (`30.71 GiB` w/ `daily="also"`) | `4,382,187` MHW / `3,172,768` MCS | Skips all-NaN land; `daily="also"` needs `30.71 GiB` (exceeds 30 GiB workstation RAM) |
+| `ecjoliver/marineHeatWaves.py` (Python 1D) | `430.86 s` (28c fork CoW) / `449.24 s` (28c naive `Pool`); 1c `258.70 s` (`1,000/42,602` cells, `~10,536 s` est.) | `13.26 GiB` PSS (CoW) / `17.98 GiB` PSS (naive `Pool`) | `4,382,680` MHW | Single-pixel 1D only; caller must filter land cells and build multiprocessing |
+| MATLAB R2019b `m_mhw1.0` (`detectc.m`) | `463.93 s` (MHW) / `889.55 s` (2-pass Both) | `40.22 GiB` (MHW) / `40.23 GiB` (Both) | `4,344,899` MHW / `3,432,080` MCS | Unconditional double `mhw_ts`/`category_ts` allocations need `>40 GiB` (OOM-killed on 30 GiB hosts) |
+| `mhw-detect 0.2.3` (Python + Numba, 28c) | `511.83 s` (`37.41 s` cut + `465.26 s` 42-tile engine) | `8.99 GiB` PSS (`4.23 GiB` max worker RSS) | `3,617,560` MHW (`-17.4%`) | Upstream CLI fails on `Cut_` (`FileNotFoundError`) and rejects `0-360` lon; `detect.py:148` sets `SST < 0 °C` to `NaN`, dropping ~764k cold-ocean MHWs |
+| R 4.3.3 `heatwaveR 0.5.5` (28c `mclapply`) | `524.02 s` (MHW, `roundClm=False`) | `20.92 GiB` PSS (`154.84 GiB` RSS sum) | `4,382,104` MHW | Single-pixel 1D only; `28`-worker CoW `mclapply` uses `20.92 GiB` PSS |
+| `xmhw 1.0.0` (xarray + Dask `30x60`, 28w) | `>1,802.26 s` timeout | `18.33 GiB` PSS | Incomplete | Skips NaN; Dask `processes` scheduler did not finish within `30 min` (`1,800 s`) |
+
+### Global output modes, advanced baselines, and native 0.25° scaling (`marine-extremes`)
+
+| Global Workload (NOAA OISST v2.1) | Wall Time | Peak Memory (PSS) | Events / Notes |
+| --- | --- | --- | --- |
+| 1° Full Daily MHW `.nc` (`4GB`, `float32`) | **`156.42 s`** | `1.61 GiB` | `4,381,833` MHWs + `intensity_ts` / `intensity_high_ts` / daily category grids (`1.74 GB` file) |
+| 1° Full Daily MHW+MCS `.zarr` / `.nc` (`10GB`, `clim32`) | **`130.08 s`** / `224.38 s` | `8.06 GiB` / `8.05 GiB` | `7,554,466` events + 3 split intensity grids + category grids (`2.44 GB` / `2.81 GB`) |
+| 1° `DetrendedBaseline("linear")` MHW+MCS (`.nc`, `10GB`) | **`55.32 s`** | `8.05 GiB` | `7,271,958` events (`3,594,714` MHW + `3,677,244` MCS) |
+| 1° `MovingBaseline(31)` MHW+MCS (`.nc`, `10GB`) | **`261.51 s`** | `8.08 GiB` | `7,063,567` events (`3,599,000` MHW + `3,464,567` MCS) |
+| 1° `MovingBaseline(11)` 4D `clim32` + Daily (`.zarr` / `.nc`, `10GB`) | **`178.24 s`** / `292.70 s` | `8.07 GiB` | `1993-2025` full 4D `clim` + 3 split daily grids (`5,895,487` events) |
+| **Native 0.25° Global** MHW+MCS `.parquet` (`16GB` stream) | **`1,080.83 s`** (`18.0 min`) | **`5.13 GiB`** | `16,071 x 720 x 1440` (`125 GB` `.nc`, `691,150` ocean cells): **`123,147,189`** events (`71.44M` MHW + `51.71M` MCS, `13.75 GB` `.parquet`) |
+| **Native 0.25° Global** MHW+MCS `.nc` (`32GB` stream) | **`1,024.64 s`** (`17.1 min` detect) | **`15.00 GiB`** | `123,147,189` events (`11.09 GB` `.nc`; peers exceed 220 GiB node RAM: `heatwave3` needs ~`267 GiB` reorder, `m_mhw1.0` `>620 GiB`) |
+| **Native 0.25° Global** MHW+MCS `.parquet` (`auto` pre-read) | **`2,354.44 s`** (`39.2 min`) | `124.40 GiB` | Full-grid pre-read in RAM (`123,147,189` events); bounded `16GB` streaming is `2.18x` faster via cache locality |
+| Synthetic `bench_global_scale.py` (`7,500 cells x 40 yr`) | **`2.86 s` / `2.43 s` / `11.00 s`** | In-RAM | Fixed / Linear Detrend / 31-yr Moving |
+
+### Feature comparison
+
+| Capability | `marine-extremes` | `heatwave3` | `m_mhw1.0` | `heatwaveR` | `marineHeatWaves` | `xmhw` | `mhw-detect` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Core engine | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
+| Single-pass MHW + MCS | Yes | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No |
+| Memory-bounded streaming | Yes (`memory_limit`) | Partial (`16.18 GiB`; daily needs `30.71 GiB`) | No (`>40 GiB` full-grid doubles) | No (1D) | No (1D) | Dask (`>1,800 s` timeout) | Manual `mhw-cut` (CLI bugs) |
+| Grid dimensions | 1D-4D | 3D-4D | 3D | 1D | 1D | 3D | 3D |
+| Baselines | Fixed / Linear / Quad / Moving / Ext | Fixed / Linear | Fixed / Ext | Fixed | Fixed / Ext | Fixed | Fixed / Ext |
+| CMIP6 calendars & monthly | Yes (`cftime` + monthly) | Gregorian | Gregorian | Gregorian | `Ly` approx | Partial | Gregorian |
+| Single-target output | `.nc/.mat/.zarr/.npz/.parquet/.csv` | `.nc/.zarr` (multi-file) | `.mat` | R data.frame | Python dict | xarray | `.parquet/.csv` |
+| O(1) grid lookup (CSR) | Yes (lazy disk-backed) | No | Cell array (RAM) | No | No | No | No |
+| Cross-tool `compat` profiles | 5 profiles | Fixed (`heatwaveR`) | 2 (`matlab`/`python`) | Fixed | Fixed | Fixed | Fixed |
 
 ## Installation
 
@@ -51,7 +104,7 @@ pip install --only-binary=:all: "pyarrow<21" "marine-extremes[io]"
 Optional dependency groups in [pyproject.toml](https://github.com/Radianjayjay/marine-extremes/blob/main/pyproject.toml):
 
 - `marine-extremes[netcdf]`: `netCDF4`, `h5netcdf`, `cftime`, `dask`
-- `marine-extremes[mat]`: `h5py`, `scipy` (MATLAB v7.3 and v5 `.mat`)
+- `marine-extremes[mat]`: `h5py` (MATLAB v7.3 `.mat`)
 - `marine-extremes[zarr]`: `zarr>=3.0`, `cftime`, `dask`
 - `marine-extremes[cf]`: `cf-xarray` (optional CF accessor and custom criteria support)
 - `marine-extremes[mcp]`: `mcp` (optional stdio MCP server `marine-extremes-mcp` for AI clients)
@@ -103,7 +156,7 @@ df_all = res.events.to_pandas()
 # Reopen any saved output directly
 res2 = mx.open("outputs/oisst_mhw.nc")
 
-# Export to standalone MATLAB .mat (v5 detectc cell or v7.3 HDF5) or Zarr
+# Export to standalone MATLAB v7.3 .mat (struct or detectc cell) or Zarr
 res.to_mat("outputs/oisst_detectc.mat", layout="detectc")
 res.to_mat("outputs/oisst_v73.mat", layout="v73")
 res.save("outputs/oisst_mhw.zarr")
@@ -209,55 +262,6 @@ To change parameters later, just edit `config.yaml` and re-run; no need to touch
 
 If something fails, paste the error from `run.log` back to the agent instead of debugging by hand; it will give you the next command to paste.
 
-## Benchmarks and verification
-
-![marine-extremes pure full-global 6-tool speed, peak memory, and scalability](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)
-
-![marine-extremes cross-tool numerical accuracy and event parity](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_en.png)
-
-All speed, memory, and event-count benchmarks below run directly on the unsubsetted full-global NOAA OISST v2.1 grid (`1982-2025`, `16,071 x 181 x 360 = 65,160` cells, `1982-2011` baseline), keeping all `42,602` active ocean cells and `22,558` all-NaN land cells (`34.6%`). `marine-extremes` skips all-NaN land cells automatically in `0 ms` and leaves valid ocean observations unaltered; sea-ice masking is opt-in through `mx.build_mask(...)` because sea-ice definitions differ across variables (SST, salinity, dissolved oxygen, and others) and datasets. Measured on Linux (Intel Core i9-10920X, 12C/24T @ 3.5 GHz, 30 GiB RAM) using isolated subprocesses (`perf_counter` wall time, `/usr/bin/time -v` Peak RSS, `/proc/*/smaps_rollup` PSS for fork CoW pools, and a `20.0 GB` process-tree RSS guard to prevent host OOM crashes).
-
-To reproduce the `marine-extremes` rows on your own machine, run `python examples/bench_oisst_global.py <your_oisst_file.nc>`; it prints wall time, event counts, and peak RSS next to the reference values below.
-
-With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`; `<= 0.008 °C` differences occur only in the `±15`-day smoothing halo around Jan 1 and Feb 29 where those tools wrap `1982-01-01` directly to `2011-12-31` in a `366 x n_years` matrix. Against MATLAB `m_mhw1.0`, `marineHeatWaves.py`, and `mhw-detect`, `compat` profiles reproduce 100% of events to `~1e-14 °C` on shared cells.
-
-### Pure full-global 6-tool comparison (OISST `16,071 x 181 x 360`)
-
-| Tool | Global Wall Time | Peak RAM (RSS / PSS) | Global Events | Land Handling & Notes |
-| --- | --- | --- | --- | --- |
-| **`marine-extremes` (MHW)** | **`25.87 s`** (RAM `8GB`) / `32.21 s` (`.nc 10GB`) | `2.92 GB` / `8.14 GB` (`1.63 GB` @ `4GB`) | `4,381,833` | Skips `22,558` all-NaN land cells in `0 ms`; keeps ocean grid unaltered (optional `lower_bound`) |
-| **`marine-extremes` (Both, 1-pass)** | **`26.57 s`** (RAM `8GB`) / `35.26 s` (`.pq 4GB`) / `44.75 s` (`.nc 10GB`) | `3.68 GB` / `1.60 GB` / `8.14 GB` (`1.86 GB` @ `4GB`) | `7,554,466` (`4.38M` MHW + `3.17M` MCS) | Single-pass MHW + MCS; bounded `<4 GB` streaming in `.parquet`/`.nc` without dropping cold waters |
-| `heatwave3 1.5.0` (24T, `roundClm=False`) | `82.53 s` (MHW) / `156.48 s` (2-pass Both) | `16.10 GB` (`daily="also"` OOM at `74.8 s`, `20.03 GB`) | `4,382,187` MHW / `3,172,768` MCS | Skips all-NaN land; exceeds 20 GB guard (`>30 GiB` host OOM) when enabling `daily="also"` |
-| `mhw-detect 0.2.3` (Python + Numba) | `416.66 s` (`8.83 s` cut + `407.83 s` 24c engine); CLI crashed (`3.5 s`); 1c >`120 s` (`3/42` tiles) | `12.89 GB` (cut `7.21 GB`) | `3,617,560` MHW (`-17.4%`) | Upstream CLI fails on `Cut_` (`FileNotFoundError`) and rejects `0-360` lon; `detect.py:148` sets `SST < 0 °C` to `NaN`, dropping ~764k cold-ocean MHWs |
-| `ecjoliver/marineHeatWaves.py` (Python 1D) | `478.58 s` (24c fork CoW); 1c >`120 s` timeout (`1,000/42,602` cells, ~82 min est.) | `8.65 GB` PSS (CoW); `27.44 GB` OOM (`10.5 s` naive `Pool`) | `4,382,680` MHW | Single-pixel 1D only; caller must manually filter land cells and arrange multiprocessing |
-| `xmhw 1.0.0` (xarray + Dask `30x60`) | `>600.28 s` timeout | `2.89 GB` | Incomplete | Skips NaN; Dask scheduler did not complete within `600 s` |
-| MATLAB R2025b `m_mhw1.0` (`detectc.m`) | OOM killed at `79.09 s` | `>20.27 GB` (needs `>24.5 GB` double grids) | Failed | Unconditional double `mhw_ts`/`category_ts` allocations exceed 30 GiB RAM |
-
-### Global output modes and advanced baselines (`marine-extremes`)
-
-| Global Workload (`OISST_1982_2025_r360x180.nc`) | Wall Time | Peak RSS | Events / Notes |
-| --- | --- | --- | --- |
-| Full Daily MHW `.nc` (`4GB`, `float32`) | **`80.92 s`** | `2.15 GB` | `4,381,833` MHWs + `intensity_ts` / `intensity_high_ts` / daily category grids |
-| Full Daily MHW+MCS `.nc` / `.zarr` (`10GB`, `clim32`) | **`114.20 s`** / `135.64 s` | `8.14 GB` | `7,554,466` events + 3 split intensity grids + category grids |
-| `DetrendedBaseline("linear")` MHW+MCS (`.nc`, `10GB`) | **`45.80 s`** | `8.14 GB` | `7,271,958` events (`3,594,714` MHW + `3,677,244` MCS) |
-| `MovingBaseline(31)` MHW+MCS (`.nc`, `10GB`) | **`131.32 s`** | `8.17 GB` | `7,063,567` events (`3,599,000` MHW + `3,464,567` MCS) |
-| `MovingBaseline(11)` 4D `clim32` + Daily (`.zarr` / `.nc`, `10GB`) | **`206.39 s`** / `231.14 s` | `8.15 GB` | `1993-2025` full 4D `clim` + 3 split daily grids (`5,895,487` events) |
-| Synthetic `bench_global_scale.py` (`7,500 cells x 40 yr`) | **`2.30 s` / `2.71 s` / `14.68 s`** | In-RAM | Fixed / Linear Detrend / 31-yr Moving |
-
-### Feature comparison
-
-| Capability | `marine-extremes` | `heatwave3` | `m_mhw1.0` | `heatwaveR` | `marineHeatWaves` | `xmhw` | `mhw-detect` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Core engine | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
-| Single-pass MHW + MCS | Yes | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No |
-| Memory-bounded streaming | Yes (`memory_limit`) | Partial (`16.1 GB`, OOM daily) | No (`>24.5 GB` global OOM) | No (1D) | No (1D) | Dask (`>600 s` timeout) | Manual `mhw-cut` (CLI bugs) |
-| Grid dimensions | 1D-4D | 3D-4D | 3D | 1D | 1D | 3D | 3D |
-| Baselines | Fixed / Linear / Quad / Moving / Ext | Fixed / Linear | Fixed / Ext | Fixed | Fixed / Ext | Fixed | Fixed / Ext |
-| CMIP6 calendars & monthly | Yes (`cftime` + monthly) | Gregorian | Gregorian | Gregorian | `Ly` approx | Partial | Gregorian |
-| Single-target output | `.nc/.mat/.zarr/.npz/.parquet/.csv` | `.nc/.zarr` (multi-file) | `.mat` | R data.frame | Python dict | xarray | `.parquet/.csv` |
-| O(1) grid lookup (CSR) | Yes (lazy disk-backed) | No | Cell array (RAM) | No | No | No | No |
-| Cross-tool `compat` profiles | 5 profiles | Fixed (`heatwaveR`) | 2 (`matlab`/`python`) | Fixed | Fixed | Fixed | Fixed |
-
 ## Supported inputs
 
 `mx.detect(data, ...)` and `mx.compute_climatology(data, ...)` accept seven input forms and normalize them into a labeled array with one time axis and zero or more spatial or depth axes:
@@ -349,8 +353,8 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `intensity_dtype` | `"float64"` | Storage dtype for `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts`: `"float64"` or `"float32"` (halves intensity array RAM and file size). |
 | `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, cgroup-aware), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. |
 | `out` | `None` | Destination path for single-target output (`.nc`, `.mat`, `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`). `None` keeps results in memory as a `DetectResult`. |
-| `out_format` | `None` | Explicit format override when `out` lacks a standard suffix: `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`, `"mat5"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), or `"csv"`. |
-| `mat_layout` | `"v73"` | Layout used when writing `.mat`: `"v73"` streams HDF5 v7.3 with no 2 GB cap and O(1) lazy CSR lookup; `"detectc"` writes a buffered v5 `m_mhw1.0` cell layout of any size (warns above MATLAB's 2 GB v5 loading limit). |
+| `out_format` | `None` | Explicit format override that wins over the `out` extension (a conflicting known extension is rewritten to match): `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), or `"csv"`. |
+| `mat_layout` | `"v73"` | Layout used when writing `.mat`; both are v7.3 HDF5 with no 2 GB cap: `"v73"` streams grids plus an events struct with O(1) lazy CSR lookup; `"detectc"` buffers an `m_mhw1.0`-compatible `MHW` cell layout. |
 
 ## Baselines
 
@@ -383,7 +387,7 @@ Setting `out="path"` (or calling `res.save("path")`, `res.to_mat("path")`, or `r
 | `out=None` (in-memory) | `DetectResult` holding gridded `xr.DataArray` fields and an in-memory `EventCatalog`; suited to 1D series or small grids. | In-memory | Python (`res.events.to_pandas()`, `res.to_dataset()`) |
 | `.nc` / `.nc4` / `.cdf` (`"netcdf"`) | Recommended default for gridded runs: root group holds grids, coordinates, and run attributes; `/events` group holds the event catalog and CSR `grid_offsets`. | Streaming write + O(1) lazy `sel()`/`isel()` | `xarray.open_dataset`, MATLAB `ncread`, CDO, Panoply |
 | `.mat` (`"mat"`, `mat_layout="v73"`) | HDF5-backed MATLAB v7.3 file storing grids, `events` struct (`Nx1` column vectors), `grid_offsets`, and coordinates without the 2 GB file limit. | Streaming write + O(1) lazy `sel()`/`isel()` | MATLAB `load()` / `matfile()`, `h5py` |
-| `.mat` (`"mat_detectc"`, `mat_layout="detectc"`) | Buffered MATLAB v5 `m_mhw1.0` layout containing `MHW{i,j}` cell arrays plus `mclim`, `m90`, `m10`, `mhw_ts`, and `category_ts` (no size cap; warns above MATLAB's 2 GB v5 loading limit). | Buffered v5 | MATLAB `m_mhw1.0` scripts, `scipy.io.loadmat` |
+| `.mat` (`"mat_detectc"`, `mat_layout="detectc"`) | MATLAB v7.3 HDF5 file in the `m_mhw1.0` layout: `MHW{i,j}` cell arrays plus `mclim`, `m90`, `m10`, `mhw_ts`, and `category_ts`, no 2 GB cap. | Buffered write | MATLAB `load()` with `m_mhw1.0` scripts, `h5py` |
 | `.zarr` (`"zarr"`) | Single Zarr v3 directory store with zstd-compressed gridded arrays at root, `/events` subgroup, and CSR `grid_offsets`. | Streaming write + O(1) lazy `sel()`/`isel()` | `xarray.open_zarr(..., consolidated=False)`, `zarr` |
 | `.npz` (`"npz"`) | Compressed NumPy archive containing gridded arrays, event columns, `grid_offsets`, and JSON metadata. | Buffered | `numpy.load()` |
 | `.parquet` / `.pq` (`"parquet"`) | Event catalog only (no gridded time series); embeds CSR `grid_offsets` and spatial coordinates in Parquet schema metadata. | Streaming write + O(1) lazy `sel()`/`isel()` | Pandas, Polars, DuckDB, PyArrow, R Arrow |

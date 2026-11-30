@@ -21,8 +21,8 @@ def sample_nc(tmp_path):
     time = xr.date_range("2000-01-01", periods=365, freq="D")
     lat = np.linspace(-40, -30, 5)
     lon = np.linspace(140, 150, 5)
-    sst = np.random.randn(365, 5, 5).astype(np.float32) + 20
-    ice = np.random.rand(365, 5, 5).astype(np.float32)
+    sst = np.random.default_rng(42).normal(20, 1, (365, 5, 5)).astype(np.float32)
+    ice = np.random.default_rng(43).random((365, 5, 5), dtype=np.float32)
     ds = xr.Dataset(
         {"sst": (["time", "lat", "lon"], sst), "ice": (["time", "lat", "lon"], ice)},
         coords={"time": time, "lat": lat, "lon": lon},
@@ -315,6 +315,37 @@ def test_config_builder_language_toggle():
             assert cjk.search(zh), f"data-zh has no Chinese: {zh}"
     assert 'setLang("en")' in html, "page must default to English"
     assert "querySelectorAll(\"option[data-en]\")" in html, "setLang must swap option texts"
+
+
+def test_out_format_rewrites_conflicting_extension(sample_nc, tmp_path):
+    path, _ = sample_nc
+    cfg = {
+        "data": str(path),
+        "var": "sst",
+        "out": str(tmp_path / "result.nc"),
+        "out_format": "mat_detectc",
+        "baseline": {"kind": "fixed"},
+        "memory_limit": "1GB",
+    }
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.dump(cfg))
+    result = run_from_config(cfg_path)
+    assert result.out_path == tmp_path / "result.mat"
+    assert not (tmp_path / "result.nc").exists()
+    assert (tmp_path / "result.mat").read_bytes()[:10] == b"MATLAB 7.3"
+    result.close()
+
+    da = xr.DataArray(
+        np.random.default_rng(1).normal(20, 1, (400, 2, 2)),
+        dims=("time", "lat", "lon"),
+        coords={"time": pd.date_range("2010-01-01", periods=400)},
+    )
+    with mx.detect(da, baseline=("2010-01-01", "2010-12-31"), out=tmp_path / "direct.nc", out_format="mat") as res:
+        assert res.out_path == tmp_path / "direct.mat"
+    with mx.detect(da, baseline=("2010-01-01", "2010-12-31"), out=tmp_path / "auto.nc") as res:
+        assert res.out_path == tmp_path / "auto.nc"
+    with mx.detect(da, baseline=("2010-01-01", "2010-12-31"), out=tmp_path / "plain", out_format="netcdf") as res:
+        assert res.out_path == tmp_path / "plain.nc"
 
 
 def test_run_from_config_rejects_overlapping_output(sample_nc, tmp_path):

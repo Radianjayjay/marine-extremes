@@ -8,7 +8,7 @@ into one NetCDF first, or pass any global SST NetCDF/Zarr path. Each workload
 runs in its own subprocess (matching the README methodology), executing the
 same mx.detect(...) call used for the README table, and prints wall time,
 event counts, and that workload's peak RSS next to the reference values
-measured on the reference machine (i9-10920X, 12C/24T, 30 GiB RAM).
+measured on the reference server (Dual Xeon Gold 6132, 28C @ 2.60 GHz, 220 GiB RAM).
 """
 
 from __future__ import annotations
@@ -22,33 +22,33 @@ from pathlib import Path
 WORKLOADS = [
     # (name, kwargs, README reference)
     (
-        "MHW events-only .parquet (8GB)",
-        dict(event="high", out_suffix=".parquet", memory_limit="8GB",
+        "MHW events-only .nc (10GB)",
+        dict(event="high", out_suffix=".nc", memory_limit="10GB",
              return_clim=False, return_intensity_ts=False, return_daily_category_ts=False),
-        "25.87 s, 4,381,833 MHWs",
+        "35.57 s, 4,381,833 MHWs",
     ),
     (
-        "MHW+MCS 1-pass events-only .parquet (8GB)",
-        dict(event="both", out_suffix=".parquet", memory_limit="8GB",
+        "MHW+MCS 1-pass events-only .parquet (4GB)",
+        dict(event="both", out_suffix=".parquet", memory_limit="4GB",
              return_clim=False, return_intensity_ts=False, return_daily_category_ts=False),
-        "26.57 s, 7,554,466 events",
+        "46.99 s, 7,554,466 events",
     ),
     (
         "MHW+MCS full daily .nc (10GB, clim float32)",
         dict(event="both", out_suffix=".nc", memory_limit="10GB", clim_dtype="float32"),
-        "114.20 s, 7,554,466 events",
+        "224.38 s, 7,554,466 events",
     ),
     (
         "Detrended linear MHW+MCS .nc (10GB)",
         dict(event="both", out_suffix=".nc", memory_limit="10GB", baseline="detrended_linear",
              return_intensity_ts=False, return_daily_category_ts=False),
-        "45.80 s, 7,271,958 events",
+        "55.32 s, 7,271,958 events",
     ),
     (
         "Moving 31-yr MHW+MCS .nc (10GB)",
         dict(event="both", out_suffix=".nc", memory_limit="10GB", baseline="moving31",
              return_intensity_ts=False, return_daily_category_ts=False),
-        "131.32 s, 7,063,567 events",
+        "261.51 s, 7,063,567 events",
     ),
 ]
 

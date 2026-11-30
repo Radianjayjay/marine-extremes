@@ -62,3 +62,6 @@ Thumbs.db
 
 # taste-skill design gate state
 .taste-skill/
+
+# Local planning notes and raw benchmark logs
+.planning/

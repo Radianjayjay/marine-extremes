@@ -339,9 +339,9 @@
   <!-- 2. KPI Highlights -->
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="kpi-val">33.0 s</div>
+      <div class="kpi-val">28.9 s</div>
       <div class="kpi-label">全球 1° OISST 单遍双检</div>
-      <div class="kpi-sub">44年 MHW+MCS · 比 heatwave3 快 5.5x</div>
+      <div class="kpi-sub">44年 MHW+MCS · 比 heatwave3 快 7.9x</div>
     </div>
     <div class="kpi">
       <div class="kpi-val">70,852 / 70,852</div>
@@ -351,10 +351,10 @@
     <div class="kpi">
       <div class="kpi-val">8 种输出</div>
       <div class="kpi-label">单目标自包含零附带文件</div>
-      <div class="kpi-sub">.nc · .mat(v7.3/v5) · .zarr · .npz · .parquet · .csv</div>
+      <div class="kpi-sub">.nc · .mat(v7.3) · .zarr · .npz · .parquet · .csv</div>
     </div>
     <div class="kpi">
-      <div class="kpi-val">7.7 GB</div>
+      <div class="kpi-val">3.66 GiB</div>
       <div class="kpi-label">全球流式峰值内存</div>
       <div class="kpi-sub">自动跳陆地 · f32 紧致核 + int8 分级</div>
     </div>
@@ -443,7 +443,7 @@
       <text x="556" y="99" font-size="8.8" fill="var(--chart-2, #34d399)">xarray &amp; MATLAB ncread 直读</text>
 
       <rect x="548" y="109" width="136" height="44" rx="6" fill="var(--card, rgba(255,255,255,0.04))" stroke="var(--chart-4, #a78bfa)" />
-      <text x="556" y="125" font-size="10.5" font-weight="700" fill="var(--foreground, #e6edf3)">单文件 .mat (v7.3 / v5)</text>
+      <text x="556" y="125" font-size="10.5" font-weight="700" fill="var(--foreground, #e6edf3)">单文件 .mat (v7.3)</text>
       <text x="556" y="139" font-size="9.1" fill="var(--muted-foreground, #94a3b8)">无 2GB 限制流式 / detectc</text>
       <text x="556" y="150" font-size="8.8" fill="var(--chart-4, #a78bfa)">MATLAB load &amp; matfile 验证</text>
 
@@ -618,7 +618,7 @@
           <ul>
             <li><code>out="run.nc"</code>：按后缀自动识别格式，只写 1 个文件</li>
             <li><code>out_format</code>：显式覆盖格式（不依赖扩展名）</li>
-            <li><code>mat_layout="v73"|"detectc"</code>：v7.3 无上限或 v5 细胞数组</li>
+            <li><code>mat_layout="v73"|"detectc"</code>：均为 v7.3，结构体或元胞布局</li>
             <li>事后导出：<code>res.save(path)</code> / <code>res.to_mat(path, layout)</code></li>
             <li>单文件重开：<code>mx.open(path)</code> / <code>EventCatalog.open(path)</code></li>
             <li>零代码运行：改一个双语 <code>config.yaml</code>，然后 <code>marine-extremes-run config.yaml</code>（MCP 对应 <code>run_config</code> 工具）</li>
@@ -654,7 +654,7 @@
           <tr>
             <td><code>.mat</code> (<code>detectc</code>)</td>
             <td><code>MHW{i,j}</code> cell + <code>mclim</code>/<code>m90</code>/<code>mhw_ts</code>/<code>category_ts</code></td>
-            <td><span class="pill pill-warn">v5 &lt; 2 GB 守卫</span></td>
+            <td><span class="pill pill-ok">v7.3 无 2 GB 上限</span></td>
             <td>MATLAB <code>m_mhw1.0</code> 脚本无缝衔接</td>
           </tr>
           <tr>
@@ -748,7 +748,7 @@
   <div class="card">
     <div class="sec-head">
       <div class="sec-title"><span class="dot" style="background:var(--chart-2, #34d399)"></span>本机真实 NOAA OISST v2.1 实测基准</div>
-      <span class="sec-note">i9-10920X 24 线程 · 1982–2025 (16,071 天)</span>
+      <span class="sec-note">Xeon Gold 6132 28 核 · 220 GiB · 1982–2025 (16,071 天)</span>
     </div>
     <div class="bench-grid">
       <!-- Chart A: Global 1deg OISST Runtime -->
@@ -757,23 +757,23 @@
         <svg class="diagram" viewBox="0 0 330 162" height="162" xmlns="http://www.w3.org/2000/svg">
           <!-- Bar 1 -->
           <text x="0" y="16" font-size="10.2" font-weight="600" fill="var(--foreground, #e6edf3)">marine-extremes (仅 MHW)</text>
-          <rect x="0" y="21" width="49" height="14" rx="4" fill="var(--chart-2, #34d399)" />
-          <text x="55" y="32" font-size="10" font-family="var(--font-mono, monospace)" font-weight="700" fill="var(--chart-2, #34d399)">29.8s · 7.3 GB</text>
+          <rect x="0" y="21" width="39" height="14" rx="4" fill="var(--chart-2, #34d399)" />
+          <text x="45" y="32" font-size="10" font-family="var(--font-mono, monospace)" font-weight="700" fill="var(--chart-2, #34d399)">30.4s · 3.13 GiB</text>
 
           <!-- Bar 2 -->
           <text x="0" y="54" font-size="10.2" font-weight="600" fill="var(--foreground, #e6edf3)">marine-extremes (单遍 MHW+MCS)</text>
-          <rect x="0" y="59" width="54" height="14" rx="4" fill="var(--chart-1, #38bdf8)" />
-          <text x="60" y="70" font-size="10" font-family="var(--font-mono, monospace)" font-weight="700" fill="var(--chart-1, #38bdf8)">33.0s · 7.7 GB</text>
+          <rect x="0" y="59" width="38" height="14" rx="4" fill="var(--chart-1, #38bdf8)" />
+          <text x="44" y="70" font-size="10" font-family="var(--font-mono, monospace)" font-weight="700" fill="var(--chart-1, #38bdf8)">28.9s · 3.66 GiB</text>
 
           <!-- Bar 3 -->
           <text x="0" y="92" font-size="10.2" fill="var(--muted-foreground, #94a3b8)">heatwave3 1.5.0 (仅 MHW)</text>
-          <rect x="0" y="97" width="146" height="14" rx="4" fill="var(--warning, #f59e0b)" fill-opacity="0.75" />
-          <text x="152" y="108" font-size="10" font-family="var(--font-mono, monospace)" fill="var(--muted-foreground, #94a3b8)">89.7s · 16.7 GB</text>
+          <rect x="0" y="97" width="151" height="14" rx="4" fill="var(--warning, #f59e0b)" fill-opacity="0.75" />
+          <text x="157" y="108" font-size="10" font-family="var(--font-mono, monospace)" fill="var(--muted-foreground, #94a3b8)">116.6s · 16.18 GiB</text>
 
           <!-- Bar 4 -->
           <text x="0" y="130" font-size="10.2" fill="var(--muted-foreground, #94a3b8)">heatwave3 1.5.0 (MHW+MCS 两遍)</text>
           <rect x="0" y="135" width="296" height="14" rx="4" fill="var(--destructive, #ef4444)" fill-opacity="0.72" />
-          <text x="292" y="146" text-anchor="end" font-size="10" font-family="var(--font-mono, monospace)" font-weight="700" fill="#ffffff">181.7s · 17.6 GB</text>
+          <text x="292" y="146" text-anchor="end" font-size="10" font-family="var(--font-mono, monospace)" font-weight="700" fill="#ffffff">227.9s · 16.18 GiB</text>
         </svg>
       </div>
 
@@ -831,7 +831,7 @@ res = mx.detect(
 
 df_pt = res.events.sel(lat=-42.5, lon=148.0)                   # O(1) 单格点查表 (懒切片)
 cnt   = res.events.count_map()                                 # 零扫表空间事件数分布
-res.to_mat("outputs/oisst_detectc.mat", layout="detectc")      # 单文件 MATLAB v5 / v7.3
+res.to_mat("outputs/oisst_detectc.mat", layout="detectc")      # 单文件 MATLAB v7.3 元胞
 res2  = mx.open("outputs/oisst_mhw.nc")                        # 单文件直接重开</pre>
     </div>
   </div>

@@ -551,14 +551,14 @@ class EventCatalog:
             if "truncated_start" not in df.columns or "truncated_end" not in df.columns:
                 raise KeyError(
                     "Catalog does not contain truncated_start/truncated_end columns "
-                    "(not stored by MATLAB v5 detectc layout)."
+                    "(not stored by the MATLAB detectc cell layout)."
                 )
             df = df[~df["truncated_start"] & ~df["truncated_end"]]
         if exclude_near_lower_bound:
             if "near_lower_bound" not in df.columns:
                 raise KeyError(
                     "Catalog does not contain near_lower_bound column "
-                    "(not stored by MATLAB v5 detectc layout)."
+                    "(not stored by the MATLAB detectc cell layout)."
                 )
             df = df[~df["near_lower_bound"]]
         return df
@@ -571,10 +571,11 @@ class EventCatalog:
         mat_layout: str = "v73",
     ) -> Path:
         """Save this event catalog as ONE single self-contained file."""
-        from marine_extremes.io_formats import OutputSpec, open_file_writer, resolve_out_format
+        from marine_extremes.io_formats import OutputSpec, align_out_suffix, open_file_writer, resolve_out_format
 
         out_path = Path(path)
         out_fmt = resolve_out_format(out_path, out_format=fmt, mat_layout=mat_layout)
+        out_path = align_out_suffix(out_path, out_fmt, fmt)
         attrs: dict[str, Any] = {"out_format": out_fmt}
         if self._store.calendar:
             attrs["calendar"] = self._store.calendar
@@ -599,7 +600,7 @@ class EventCatalog:
         return out_path
 
     def to_mat(self, path: str | Path, layout: str = "v73") -> Path:
-        """Export events to a single standalone MATLAB ``.mat`` file (``'v73'`` default or ``'detectc'`` v5)."""
+        """Export events to a single standalone MATLAB v7.3 ``.mat`` file (``'v73'`` default or ``'detectc'`` cell)."""
         return self.save(path, fmt="mat", mat_layout=layout)
 
     @classmethod

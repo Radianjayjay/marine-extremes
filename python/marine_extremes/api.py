@@ -29,6 +29,7 @@ from marine_extremes.io_formats import (
     MatLayout,
     OutFormat,
     OutputSpec,
+    align_out_suffix,
     create_result_sink,
     resolve_out_format,
 )
@@ -258,8 +259,14 @@ def detect(
         elif isinstance(data, xr.DataArray):
             if data.encoding.get("source"):
                 input_paths.append(Path(data.encoding["source"]))
-        validate_output_path(out_path, input_paths)
+        if out_format is None:
+            validate_output_path(out_path, input_paths)
     resolved_fmt = resolve_out_format(out_path, out_format=out_format, mat_layout=mat_layout) if out_path is not None else None
+    if out_path is not None:
+        assert resolved_fmt is not None
+        out_path = align_out_suffix(out_path, resolved_fmt, out_format)
+        if out_format is not None:
+            validate_output_path(out_path, input_paths)
     writes_grids = (resolved_fmt in GRID_CAPABLE_FORMATS) if resolved_fmt is not None else True
 
     w_half, sm_w, min_dur, mgap = _resolve_freq_defaults(

@@ -234,7 +234,7 @@ def detect_extremes(
     working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Working tile precision passed to Rust ('auto' uses compact float32 tiles when applicable).")] = "auto",
     clim_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for clim/thresh grids ('float32' halves 4D MovingBaseline size; prefer .zarr for fastest 4D writes).")] = "float64",
     intensity_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for Hobday intensity anomaly grids (intensity_ts, intensity_high_ts, intensity_low_ts).")] = "float64",
-    mat_layout: Annotated[Literal["v73", "detectc"], _Field(description="MATLAB .mat layout when `out` ends with .mat ('v73' streams >2 GB with CSR lookup).")] = "v73",
+    mat_layout: Annotated[Literal["v73", "detectc"], _Field(description="MATLAB v7.3 .mat layout when `out` ends with .mat ('v73' streams with CSR lookup; 'detectc' buffers an m_mhw-compatible MHW cell).")] = "v73",
     region: Annotated[dict[str, list[float]] | None, _Field(description="Optional 1D spatial subset mapping dim -> [min, max], e.g. {'lat': [-35, -25], 'lon': [145, 160]}.")] = None,
     sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
 ) -> dict[str, Any]:

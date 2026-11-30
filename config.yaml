@@ -24,13 +24,13 @@ var: sst
 # 输出文件；扩展名决定格式
 out: outputs/oisst_mhw_mcs.nc
 
-# Format override, wins over the out extension
-# 格式覆盖，优先于 out 扩展名
+# Format override, wins over the out extension; a conflicting extension is rewritten to match
+# 格式覆盖，优先于 out 扩展名；扩展名不一致时会自动改成所选格式的后缀
 # Default: derived from the out extension | 默认由 out 扩展名决定
 # Options 可选值:
 #   netcdf      single .nc file | 单个 .nc 文件
 #   mat         MATLAB v7.3 (HDF5) | MATLAB v7.3（HDF5）
-#   mat_detectc MATLAB v5 cell, for m_mhw detectc scripts | MATLAB v5 cell，供 m_mhw detectc 脚本读取
+#   mat_detectc MATLAB v7.3 cell, for m_mhw detectc scripts | MATLAB v7.3 元胞，供 m_mhw detectc 脚本读取
 #   zarr        chunked directory store | 分块目录存储
 #   npz         NumPy archive | NumPy 压缩包
 #   parquet     events table, columnar | 事件表，列式存储
@@ -41,10 +41,9 @@ out: outputs/oisst_mhw_mcs.nc
 # MAT file layout
 # MAT 文件布局
 # Options 可选值:
-#   v73     HDF5-based, scipy/h5py readable | 基于 HDF5，scipy/h5py 可读
-#   detectc MATLAB v5 cell, m_mhw compatible | MATLAB v5 cell，兼容 m_mhw
-#   detectc has no size cap; warns above MATLAB's 2 GB v5 loading limit
-#   detectc 不限大小；超过 MATLAB v5 的 2 GB 读取上限时给出警告
+#   v73     HDF5 grids + events struct, h5py readable | HDF5 格点场 + 事件结构体，h5py 可读
+#   detectc MATLAB v7.3 cell, m_mhw compatible | MATLAB v7.3 元胞，兼容 m_mhw
+#   both are v7.3 HDF5 with no size cap | 两种均为 v7.3 HDF5，无大小上限
 # mat_layout: v73
 
 

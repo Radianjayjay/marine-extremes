@@ -20,7 +20,7 @@
 - Rust + Rayon 并行内核。通过 `py.detach()` 释放 Python GIL，跳过陆地格点，并在 `working_dtype="auto"` 下对 `float32`/打包 `int16` 数据使用紧凑 `float32` 读块与内部 `f64` 累加，内存减半且无精度漂移。
 - 单遍同时识别 MHW 与 MCS。设置 `event="both"` 只计算一次气候态，单次扫描同时输出高值与低值事件。
 - 受 `memory_limit` 约束的流式分块与单遍预读。可直接读取按年拆分的多文件 NetCDF 或 Zarr（如 `sst.day.mean.*.nc`）；当原始数组能放入 `memory_limit` 的 45% 时自动走单遍顺序预读，否则按空间或深度瓦片流式计算，避免爆内存。
-- 7 种单目标输出格式。只需指定 `out=...` 扩展名，即可输出单个不含伴随文件的结果：`.nc`、`.mat`（无 2 GB 限制的 v7.3 HDF5，或兼容 `m_mhw1.0` 的 v5 `detectc` 元胞数组）、`.zarr`、`.npz`、`.parquet`、`.feather` 或 `.csv`。
+- 7 种单目标输出格式。只需指定 `out=...` 扩展名，即可输出单个不含伴随文件的结果：`.nc`、`.mat`（无 2 GB 限制的 v7.3 HDF5，结构体或兼容 `m_mhw1.0` 的 `detectc` 元胞布局）、`.zarr`、`.npz`、`.parquet`、`.feather` 或 `.csv`。
 - CSR 索引格点查表与列式分析。事件按展平格点索引有序存储，并在 `.nc`、`.mat`、`.zarr`、`.npz`、`.parquet` 中内嵌 `int64` CSR `grid_offsets`，支持磁盘懒加载 O(1) 单点查询 `res.events.sel(...)` / `isel(...)` 以及免扫描的 `count_map()`。
 - 五类基线定义。内置 `FixedBaseline`（支持外置 `clim_data` 跨情景基准）、`DetrendedBaseline`（线性或二次 OLS 去趋势）、`MovingBaseline`（滑动多年窗口，支持 `clamp`/`shrink` 边界）、`FixedThreshold` 和 `ExternalClimatology`。
 - CMIP6 多日历与月尺度模式。支持公历及 `cftime` 日历（`standard`、`proleptic_gregorian`、`noleap`/`365_day`、`360_day`、`all_leap`/`366_day`），以及 `freq="monthly"` 月尺度检测（Jacox et al., 2020）。
@@ -29,6 +29,59 @@
 - 显式掩膜构造器。`mx.build_mask(...)` 可从布尔数组、海冰密集度等辅助变量或数值区间规则构造惰性布尔掩膜，支持 `scope="step"` 与 `scope="pixel"`，结果直接传入 `mx.detect(...)` 与 `mx.compute_climatology(...)` 的 `mask=` 参数。
 - CF 元数据自动识别。内置轻量 CF 解析器（可选接入 `cf-xarray`），自动推断非 `time` 维度（如 `valid_time`、`time_counter`、`ocean_time`），跳过 `*_bnds`/`grid_mapping`/`ancillary_variables`，支持 `standard_name` 与海洋别名选参，并在开尔文/摄氏度与 `lower_bound` 冲突时发出提醒。
 - AI Agent Skill 与 MCP 服务。附带 Agent Skill（[skills/marine-extremes/SKILL.md](skills/marine-extremes/SKILL.md)）和可选本地 stdio MCP 服务（`marine-extremes-mcp`），提供 `inspect_dataset`、`run_config`、`detect_extremes`、`query_events` 与 `summarize_result` 五个工具。
+
+## 性能与精度验证
+
+![marine-extremes 纯全球 7 工具性能、峰值内存与扩展性对比](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_zh.png)
+
+![marine-extremes 跨工具数值精度与逐事件一致性验证](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_zh.png)
+
+以下耗时、峰值内存与事件数实测均直接运行于未裁剪的完整全球 NOAA OISST v2.1 网格（1982–2025 年：`1°` 网格 `16,071 × 181 × 360 = 65,160` 格点，保留 `42,602` 个海洋像元与 `22,558` 个全 NaN 陆地像元；原生 `0.25°` 网格 `16,071 × 720 × 1440 = 1,036,800` 格点，保留 `691,150` 个海洋像元与 `345,650` 个全 NaN 陆地像元，1982–2011 年基准期）。`marine-extremes` 自动跳过全 NaN 陆地像元，不改动有效海洋数值；去海冰、质控过滤和 ROI 裁剪通过 `mx.build_mask(...)` 按数据集自行定义，因为海温、盐度、溶解氧等变量对海冰的定义各不相同。测试环境为 Linux 计算节点（双路 Intel Xeon Gold 6132，28 核 @ 2.60 GHz，220 GiB 内存），所有工具均在独立子进程中测得 `perf_counter` 墙钟耗时、`/proc/<pid>/smaps` 物理 PSS（准确扣除 fork CoW 多进程共享内存重复计数）及 `ru_maxrss`，让此前在 30 GiB 主机触发 OOM 的大内存方案得以跑完实测。
+
+想在自己的机器上复现表中 `marine-extremes` 各行数据，运行 `python examples/bench_oisst_global.py <你的OISST文件.nc>`，脚本会打印耗时、事件数与峰值 RSS，并附上下表的参考值。
+
+与 `heatwave3`、`xmhw` 相比，全年 290-300 天的气候态差值为 `0.0 °C`；`<= 0.008 °C` 的差异只出现在 1 月 1 日与 2 月 29 日前后 `±15` 天的平滑边界区，原因是二者将气候态严格截取为 `366 × n_years` 矩阵直接首尾环绕，并在取 `±5` 天窗口前插入平年 2 月 29 日。与 MATLAB `m_mhw1.0`、`marineHeatWaves.py` 及 `mhw-detect` 对比时，启用对应 `compat` 预设在共享像元上可逐事件 `100%` 对齐，数值误差约 `1e-14 °C`。
+
+### 纯全球 7 工具同场实测（OISST `16,071 × 181 × 360`）
+
+| 工具 | 全球耗时 | 峰值内存（PSS / RSS） | 全局事件数 | 陆地处理与实测说明 |
+| --- | --- | --- | --- | --- |
+| **`marine-extremes`（单尾 MHW）** | **`30.37 s`**（RAM `8GB`）/ `35.57 s`（`.nc 10GB`）/ `53.80 s`（`.nc 4GB`） | `3.13 GiB` / `8.05 GiB`（`4GB` 仅 `1.38 GiB`） | `4,381,833` | `0 ms` 跳过 `22,558` 全 NaN 陆地格点；不改写有效海洋数值（`lower_bound` 仅按需可选） |
+| **`marine-extremes`（单遍 Both）** | **`28.94 s`**（RAM `8GB`）/ `46.99 s`（`.pq 4GB`）/ `48.10 s`（`.nc 10GB`）/ `60.98 s`（`.nc 4GB`） | `3.66 GiB` / `1.44 GiB` / `8.05 GiB`（`4GB` 仅 `1.53 GiB`） | `7,554,466`（`4.38M` MHW + `3.17M` MCS） | 单遍同步 MHW+MCS；`.parquet`/`.nc` 流式运行稳控 `<2 GiB`，不丢弃冷水域 |
+| `heatwave3 1.5.0`（28 线程，`roundClm=False`） | `116.63 s`（MHW）/ `227.86 s`（两遍 Both）/ `288.70 s`（MHW + `daily="also"`） | `16.18 GiB`（开启 `daily="also"` 达 `30.71 GiB`） | `4,382,187` MHW / `3,172,768` MCS | 自动跳过全 NaN 陆地；开启逐日输出需 `30.71 GiB`（超出常见 30 GiB 工作站物理内存） |
+| `ecjoliver/marineHeatWaves.py`（Python 1D） | `430.86 s`（fork CoW 28 核）/ `449.24 s`（naive `Pool` 28 核）；单核 `258.70 s` 仅算完 `1,000/42,602` 格点（约需 `10,536 s`） | `13.26 GiB` PSS（CoW）/ `17.98 GiB` PSS（naive `Pool`） | `4,382,680` MHW | 仅支持单点 1D，需要用户自行过滤陆地格点并编写多进程并行 |
+| MATLAB R2019b `m_mhw1.0`（`detectc.m`） | `463.93 s`（MHW）/ `889.55 s`（两遍 Both） | `40.22 GiB`（MHW）/ `40.23 GiB`（Both） | `4,344,899` MHW / `3,432,080` MCS | 无条件分配全网格双精度 `mhw_ts`/`category_ts` 需 `>40 GiB`（30 GiB 主机必 OOM） |
+| `mhw-detect 0.2.3`（Python + Numba，28 核） | `511.83 s`（切块 `37.41 s` + 42 块引擎 `465.26 s`） | `8.99 GiB` PSS（单进程最高 `4.23 GiB`） | `3,617,560` MHW（漏检 `17.4%`） | 原生 CLI 因 `Cut_` 路径前缀未创建而 `FileNotFoundError`，`-g` 拒绝 `0-360` 经度；`detect.py:148` 直接将 `SST < 0 °C` 置 `NaN`，丢失约 `76.4` 万条冷海热浪 |
+| R 4.3.3 `heatwaveR 0.5.5`（28 核 `mclapply`） | `524.02 s`（MHW，`roundClm=False`） | `20.92 GiB` PSS（RSS 累加达 `154.84 GiB`） | `4,382,104` MHW | 仅支持单点 1D；28 核 CoW 并行峰值物理内存 `20.92 GiB` PSS |
+| `xmhw 1.0.0`（xarray + Dask `30×60`，28 进程） | `>1,802.26 s` 超时未完成 | `18.33 GiB` PSS | 未完成 | 自动跳过 NaN，Dask `processes` 调度在 `30 分钟（1,800 s）` 内未完成全量计算 |
+
+### 全球模式、进阶基线与原生 0.25° 实测（`marine-extremes`）
+
+| 全球实测场景（NOAA OISST v2.1） | 运行耗时 | 峰值内存（PSS） | 事件数与行为说明 |
+| --- | --- | --- | --- |
+| 1° 完整逐日 MHW `.nc`（`4GB`，`float32`） | **`156.42 s`** | `1.61 GiB` | `4,381,833` 条 MHW + 强度与逐日等级场（输出 `1.74 GB`） |
+| 1° 完整逐日 MHW+MCS `.zarr` / `.nc`（`10GB`，`clim32`） | **`130.08 s`** / `224.38 s` | `8.06 GiB` / `8.05 GiB` | `7,554,466` 条事件 + 3 套分方向逐日强度与等级场（`2.44 GB` / `2.81 GB`） |
+| 1° `DetrendedBaseline("linear")` 双尾 `.nc`（`10GB`） | **`55.32 s`** | `8.05 GiB` | `7,271,958` 条事件（`3,594,714` MHW + `3,677,244` MCS） |
+| 1° `MovingBaseline(31)` 双尾 `.nc`（`10GB`） | **`261.51 s`** | `8.08 GiB` | `7,063,567` 条事件（`3,599,000` MHW + `3,464,567` MCS） |
+| 1° `MovingBaseline(11)` 4D `clim32` + 逐日场 `.zarr` / `.nc`（`10GB`） | **`178.24 s`** / `292.70 s` | `8.07 GiB` | `1993-2025` 含 4D 气候态与 3 套分方向逐日场（`5,895,487` 条事件） |
+| **原生 0.25° 全球** MHW+MCS `.parquet`（`16GB` 流式） | **`1,080.83 s`**（`18.0 min`） | **`5.13 GiB`** | `16,071 × 720 × 1440`（`125 GB` `.nc`，`691,150` 海洋格点）：**`123,147,189`** 条事件（`7,143.6` 万 MHW + `5,171.2` 万 MCS，输出 `13.75 GB`） |
+| **原生 0.25° 全球** MHW+MCS `.nc`（`32GB` 流式） | **`1,024.64 s`**（检测 `17.1 min`） | **`15.00 GiB`** | `123,147,189` 条事件（`11.09 GB` `.nc`；同行方案超过 220 GiB 节点上限：`heatwave3` 重组需 ~`267 GiB`，`m_mhw1.0` `>620 GiB`） |
+| **原生 0.25° 全球** MHW+MCS `.parquet`（`auto` 全预读） | **`2,354.44 s`**（`39.2 min`） | `124.40 GiB` | 全网格预读进内存（`123,147,189` 条事件）；`16GB` 流式分块因缓存局部性反而快 `2.18 倍` |
+| 合成基准 `bench_global_scale.py`（`7,500 格点 × 40 年`） | **`2.86 s` / `2.43 s` / `11.00 s`** | 全内存 | 固定基线 / 线性去趋势 / 31 年滑动 |
+
+### 功能对比
+
+| 能力维度 | `marine-extremes` | `heatwave3` | `m_mhw1.0` | `heatwaveR` | `marineHeatWaves` | `xmhw` | `mhw-detect` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 核心引擎 | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
+| 单遍同步 MHW + MCS | 支持 | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否 |
+| 内存有界流式分块 | 支持（`memory_limit`） | 部分（`16.18 GiB`；逐日需 `30.71 GiB`） | 否（全格点 double 阵列 `>40 GiB`） | 否（仅 1D） | 否（仅 1D） | Dask（`>1,800 s` 超时） | 手动 `mhw-cut`（CLI 缺陷） |
+| 网格维度 | 1D-4D | 3D-4D | 仅 3D | 仅 1D | 仅 1D | 3D | 3D |
+| 基线支持 | 固定 / 线性 / 二次 / 滑动 / 外部 | 固定 / 线性 | 固定 / 外部 | 固定 | 固定 / 外部 | 固定 | 固定 / 外部 |
+| CMIP6 多日历与月尺度 | 支持（`cftime` + 月尺度） | 公历 | 公历 | 公历 | `Ly` 近似 | 部分 | 公历 |
+| 单目标多格式输出 | `.nc/.mat/.zarr/.npz/.parquet/.csv` | `.nc/.zarr`（多文件） | `.mat` | R data.frame | Python dict | xarray | `.parquet/.csv` |
+| O(1) 格点检索（CSR） | 支持（磁盘懒加载） | 否 | 元胞数组（内存） | 否 | 否 | 否 | 否 |
+| 显式跨工具 `compat` 预设 | 5 套预设 | 固定（`heatwaveR`） | 2 套（`matlab`/`python`） | 固定 | 固定 | 固定 | 固定 |
 
 ## 安装
 
@@ -51,7 +104,7 @@ pip install --only-binary=:all: "pyarrow<21" "marine-extremes[io]"
 [pyproject.toml](pyproject.toml) 中的可选依赖组：
 
 - `marine-extremes[netcdf]`：`netCDF4`、`h5netcdf`、`cftime`、`dask`
-- `marine-extremes[mat]`：`h5py`、`scipy`（MATLAB v7.3 与 v5 `.mat`）
+- `marine-extremes[mat]`：`h5py`（MATLAB v7.3 `.mat`）
 - `marine-extremes[zarr]`：`zarr>=3.0`、`cftime`、`dask`
 - `marine-extremes[cf]`：`cf-xarray`（可选 CF accessor 与自定义准则支持）
 - `marine-extremes[mcp]`：`mcp`（可选本地 stdio MCP 服务 `marine-extremes-mcp`，供 AI 客户端调用）
@@ -103,7 +156,7 @@ df_all = res.events.to_pandas()
 # 直接重新打开任意已保存结果
 res2 = mx.open("outputs/oisst_mhw.nc")
 
-# 导出单文件 MATLAB .mat（v5 detectc 元胞或 v7.3 HDF5）或 Zarr
+# 导出单文件 MATLAB v7.3 .mat（结构体或 detectc 元胞）或 Zarr
 res.to_mat("outputs/oisst_detectc.mat", layout="detectc")
 res.to_mat("outputs/oisst_v73.mat", layout="v73")
 res.save("outputs/oisst_mhw.zarr")
@@ -209,55 +262,6 @@ agent 会为你生成两个文件：
 
 如果出错，把 `run.log` 里的报错直接贴给 agent，不用自己调试，它会给你下一条要粘贴的命令。
 
-## 性能与精度验证
-
-![marine-extremes 纯全球 6 工具性能、峰值内存与扩展性对比](docs/figures/benchmark_perf_zh.png)
-
-![marine-extremes 跨工具数值精度与逐事件一致性验证](docs/figures/benchmark_accuracy_zh.png)
-
-以下耗时、峰值内存与事件数实测均直接运行于未裁剪的完整全球 NOAA OISST v2.1 网格（1982-2025 年，`16,071 × 181 × 360 = 65,160` 格点，1982-2011 年基准期），完整保留全部 `42,602` 个有效海洋像元与 `22,558` 个全 NaN 陆地像元（占 `34.6%`）。`marine-extremes` 自动跳过全 NaN 陆地像元，不改动有效海洋数值；去海冰、质控过滤和 ROI 裁剪通过 `mx.build_mask(...)` 按数据集自行定义，因为海温、盐度、溶解氧等变量对海冰的定义各不相同。测试环境为 Linux（Intel Core i9-10920X，12 核 24 线程 @ 3.5 GHz，30 GiB 内存），所有工具均在独立子进程中测得 `perf_counter` 墙钟耗时、`/usr/bin/time -v` 峰值 RSS（fork CoW 多进程池同步统计 `/proc/*/smaps_rollup` 物理 PSS），并设置 `20.0 GB` 进程树内存熔断保护以防主机 OOM 崩溃。
-
-想在自己的机器上复现表中 `marine-extremes` 各行数据，运行 `python examples/bench_oisst_global.py <你的OISST文件.nc>`，脚本会打印耗时、事件数与峰值 RSS，并附上下表的参考值。
-
-与 `heatwave3`、`xmhw` 相比，全年 290-300 天的气候态差值为 `0.0 °C`；`<= 0.008 °C` 的差异只出现在 1 月 1 日与 2 月 29 日前后 `±15` 天的平滑边界区，原因是二者将气候态严格截取为 `366 × n_years` 矩阵直接首尾环绕，并在取 `±5` 天窗口前插入平年 2 月 29 日。与 MATLAB `m_mhw1.0`、`marineHeatWaves.py` 及 `mhw-detect` 对比时，启用对应 `compat` 预设在共享像元上可逐事件 `100%` 对齐，数值误差约 `1e-14 °C`。
-
-### 纯全球 6 工具同场实测（OISST `16,071 × 181 × 360`）
-
-| 工具 | 全球耗时 | 峰值内存（RSS / PSS） | 全局事件数 | 陆地处理与实测说明 |
-| --- | --- | --- | --- | --- |
-| **`marine-extremes`（单尾 MHW）** | **`25.87 s`**（RAM `8GB`）/ `32.21 s`（`.nc 10GB`） | `2.92 GB` / `8.14 GB`（`4GB` 仅 `1.63 GB`） | `4,381,833` | `0 ms` 跳过 `22,558` 全 NaN 陆地格点；不改写有效海洋数值（`lower_bound` 仅按需可选） |
-| **`marine-extremes`（单遍 Both）** | **`26.57 s`**（RAM `8GB`）/ `35.26 s`（`.pq 4GB`）/ `44.75 s`（`.nc 10GB`） | `3.68 GB` / `1.60 GB` / `8.14 GB`（`4GB` 仅 `1.86 GB`） | `7,554,466`（`4.38M` MHW + `3.17M` MCS） | 单遍同步 MHW+MCS；`.parquet`/`.nc` 流式运行稳控 `<4 GB`，不丢弃冷水域 |
-| `heatwave3 1.5.0`（24 线程，`roundClm=False`） | `82.53 s`（MHW）/ `156.48 s`（两遍 Both） | `16.10 GB`（含逐日 `daily="also"` 在 `74.8 s` 达 `20.03 GB` 触发 OOM 熔断） | `4,382,187` MHW / `3,172,768` MCS | 自动跳过全 NaN 陆地；开启逐日输出会突破 `20 GB` 保护并冲破 30 GiB 主机内存 |
-| `mhw-detect 0.2.3`（Python + Numba） | 绕过 CLI 跑 `42` 块瓦片 `416.66 s`（`cut 8.83 s + 407.83 s`）；官方 CLI `3.5 s` 崩溃；单核 `120 s` 仅完成 `3/42` 块 | `12.89 GB`（切块 `7.21 GB`） | `3,617,560` MHW（漏检 `17.4%`） | 原生 CLI 因 `Cut_` 路径前缀未创建而 `FileNotFoundError`，`-g` 拒绝 `0-360` 经度；`detect.py:148` 直接将 `SST < 0 °C` 置 `NaN`，丢失约 `76.4` 万条冷海热浪 |
-| `ecjoliver/marineHeatWaves.py`（Python 1D） | `478.58 s`（fork CoW 24 核）；原生单核 `120 s` 仅算完 `1,000/42,602` 格点（约需 `82 min`） | `8.65 GB` PSS（CoW）；常规 `Pool(24)` 复制参数在 `10.5 s` 冲至 `27.44 GB` 触发 OOM 熔断 | `4,382,680` MHW | 仅支持单点 1D，需要用户自行过滤陆地格点并编写多进程并行 |
-| `xmhw 1.0.0`（xarray + Dask `30×60`） | `>600.28 s` 超时未完成 | `2.89 GB` | 未完成 | 自动跳过 NaN，Dask 在 `600 s` 内未完成全量计算 |
-| MATLAB R2025b `m_mhw1.0`（`detectc.m`） | 运行至 `79.09 s` 触发 `20 GB` OOM 熔断 | `>20.27 GB`（完整双精度矩阵需 `>24.5 GB`） | 失败 | 无条件分配全网格双精度 `mhw_ts`/`category_ts` 超过 30 GiB 主机内存 |
-
-### 全球模式与进阶基线实测（`marine-extremes`）
-
-| 全球实测场景（`OISST_1982_2025_r360x180.nc`） | 运行耗时 | 峰值 RSS | 事件数与行为说明 |
-| --- | --- | --- | --- |
-| 全球 1° MHW 完整逐日场 `.nc`（`4GB`，`float32`） | **`80.92 s`** | `2.15 GB` | `4,381,833` 条 MHW + 强度与逐日等级场 |
-| 全球 1° MHW+MCS 完整逐日场 `.nc` / `.zarr`（`10GB`，`clim32`） | **`114.20 s`** / `135.64 s` | `8.14 GB` | `7,554,466` 条事件 + 3 套分方向逐日强度与等级场 |
-| `DetrendedBaseline("linear")` 双尾 `.nc`（`10GB`） | **`45.80 s`** | `8.14 GB` | `7,271,958` 条事件（`3,594,714` MHW + `3,677,244` MCS） |
-| `MovingBaseline(31)` 双尾 `.nc`（`10GB`） | **`131.32 s`** | `8.17 GB` | `7,063,567` 条事件（`3,599,000` MHW + `3,464,567` MCS） |
-| `MovingBaseline(11)` 4D `clim32` + 逐日场 `.zarr` / `.nc`（`10GB`） | **`206.39 s`** / `231.14 s` | `8.15 GB` | `1993-2025` 含 4D 气候态与 3 套分方向逐日场（`5,895,487` 条事件） |
-| 合成基准 `bench_global_scale.py`（`7,500 格点 × 40 年`） | **`2.30 s` / `2.71 s` / `14.68 s`** | 全内存 | 固定基线 / 线性去趋势 / 31 年滑动 |
-
-### 功能对比
-
-| 能力维度 | `marine-extremes` | `heatwave3` | `m_mhw1.0` | `heatwaveR` | `marineHeatWaves` | `xmhw` | `mhw-detect` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 核心引擎 | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
-| 单遍同步 MHW + MCS | 支持 | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否 |
-| 内存有界流式分块 | 支持（`memory_limit`） | 部分（`16.1 GB`，逐日 OOM） | 否（全内存 `>24.5 GB` OOM） | 否（仅 1D） | 否（仅 1D） | Dask（`>600 s` 超时） | 手动 `mhw-cut`（CLI 缺陷） |
-| 网格维度 | 1D-4D | 3D-4D | 仅 3D | 仅 1D | 仅 1D | 3D | 3D |
-| 基线支持 | 固定 / 线性 / 二次 / 滑动 / 外部 | 固定 / 线性 | 固定 / 外部 | 固定 | 固定 / 外部 | 固定 | 固定 / 外部 |
-| CMIP6 多日历与月尺度 | 支持（`cftime` + 月尺度） | 公历 | 公历 | 公历 | `Ly` 近似 | 部分 | 公历 |
-| 单目标多格式输出 | `.nc/.mat/.zarr/.npz/.parquet/.csv` | `.nc/.zarr`（多文件） | `.mat` | R data.frame | Python dict | xarray | `.parquet/.csv` |
-| O(1) 格点检索（CSR） | 支持（磁盘懒加载） | 否 | 元胞数组（内存） | 否 | 否 | 否 | 否 |
-| 显式跨工具 `compat` 预设 | 5 套预设 | 固定（`heatwaveR`） | 2 套（`matlab`/`python`） | 固定 | 固定 | 固定 | 固定 |
-
 ## 支持的输入类型
 
 `mx.detect(data, ...)` 与 `mx.compute_climatology(data, ...)` 接受以下七类输入，内部统一整理为带一个时间维和零至多个空间/深度维的数组：
@@ -349,8 +353,8 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `intensity_dtype` | `"float64"` | `intensity_ts`、`intensity_high_ts` 与 `intensity_low_ts` 的输出与存储精度：`"float64"` 或 `"float32"`（可将强度时间序列内存与文件体积减半）。 |
 | `memory_limit` | `"auto"` | 空间分块估算的内存上限：`"auto"`（自适应取可用内存的 80%，容器内感知 cgroup 限额）、整数字节数或字符串（如 `"512MB"`、`"4GB"`、`"8GiB"`）。 |
 | `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 返回纯内存 `DetectResult`；传入路径后按空间瓦片边算边写，不落地散落文件。 |
-| `out_format` | `None` | 路径不含标准后缀或需要显式指定格式时的覆盖值：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`、`"mat5"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`。 |
-| `mat_layout` | `"v73"` | `.mat` 布局方式：`"v73"` 为流式 HDF5 v7.3（无 2 GB 上限，支持 O(1) CSR 懒查表）；`"detectc"` 为兼容 MATLAB `m_mhw1.0` 的缓冲 v5 元胞结构（不限大小，超过 MATLAB v5 的 2 GB 读取上限时给出警告）。 |
+| `out_format` | `None` | 显式格式覆盖，优先于 `out` 扩展名（后缀不一致时自动改成所选格式的后缀）：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`。 |
+| `mat_layout` | `"v73"` | `.mat` 布局方式，两种都是无 2 GB 上限的 v7.3 HDF5：`"v73"` 流式写入格点场加事件结构体，支持 O(1) CSR 懒查表；`"detectc"` 缓冲写入兼容 MATLAB `m_mhw1.0` 的 `MHW` 元胞布局。 |
 
 ## 基线类型
 
@@ -383,7 +387,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `out=None`（内存返回） | 返回 `DetectResult`，直接持有格点 `xr.DataArray` 与内存 `EventCatalog`，适合 1D 站点或小网格。 | 纯内存 | Python（`res.events.to_pandas()`、`res.to_dataset()`） |
 | `.nc` / `.nc4` / `.cdf`（`"netcdf"`） | 格点数据推荐默认格式：根组存格点场、坐标与全局属性，`/events` 子组存事件表与 CSR `grid_offsets`。 | 流式写入 + O(1) 懒切片 | `xarray.open_dataset`、MATLAB `ncread`、CDO、Panoply |
 | `.mat`（`"mat"`，`mat_layout="v73"`） | HDF5 格式 MATLAB v7.3 文件，含格点场、`events` 列向量结构体、`grid_offsets` 与坐标，无 2 GB 上限。 | 流式写入 + O(1) 懒切片 | MATLAB `load()` / `matfile()`、`h5py` |
-| `.mat`（`"mat_detectc"`，`mat_layout="detectc"`） | 兼容 MATLAB `m_mhw1.0` 的 v5 文件，包含 `MHW{i,j}` 元胞数组及 `mclim`、`m90`、`m10`、`mhw_ts`、`category_ts`（不限大小，超过 MATLAB v5 的 2 GB 读取上限时给出警告）。 | 缓冲写入 v5 | MATLAB `m_mhw1.0` 脚本、`scipy.io.loadmat` |
+| `.mat`（`"mat_detectc"`，`mat_layout="detectc"`） | MATLAB v7.3 HDF5 文件，采用 `m_mhw1.0` 布局：`MHW{i,j}` 元胞数组及 `mclim`、`m90`、`m10`、`mhw_ts`、`category_ts`，无 2 GB 上限。 | 缓冲写入 | MATLAB `load()` 配合 `m_mhw1.0` 脚本、`h5py` |
 | `.zarr`（`"zarr"`） | 单个 Zarr v3 存储目录：根组为 zstd 压缩分块格点场，`/events` 子组存事件表与 `grid_offsets`。 | 流式写入 + O(1) 懒切片 | `xarray.open_zarr(..., consolidated=False)`、`zarr` |
 | `.npz`（`"npz"`） | 压缩 NumPy 归档文件，包含格点数组、事件列、CSR `grid_offsets` 与 JSON 元数据。 | 缓冲写入 | `numpy.load()` |
 | `.parquet` / `.pq`（`"parquet"`） | 仅存事件表（不保存格点场）；在 Parquet schema 元数据中嵌入 `grid_offsets` 与空间坐标。 | 流式写入 + O(1) 懒切片 | Pandas、Polars、DuckDB、PyArrow、R Arrow |

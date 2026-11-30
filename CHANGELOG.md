@@ -2,6 +2,22 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.8] - 2026-11-30
+
+MATLAB v7.3-only release: every `.mat` output (struct and `detectc` cell) is v7.3 HDF5 with no size cap, legacy v5 support is removed, and the full-global benchmarks are re-measured on a 28-core / 220 GiB compute node.
+
+### Changed
+- All `.mat` output is now MATLAB v7.3 HDF5. `mat_detectc` (`mat_layout="detectc"`) keeps the `m_mhw1.0` layout (`MHW{i,j}` cell arrays, `MHW_columns`, `mclim`/`m90`/`m10`/`mhw_ts`/`category_ts`) but stores it in a v7.3 container with no 2 GB cap; the old v5 size warning is gone. MATLAB `load()` reads the cell exactly as before (verified on R2025b).
+- Legacy MATLAB v5 files are no longer readable: `mx.open()` on a v5 `.mat` raises instead of loading. The `"v5"` / `"mat5"` aliases were removed; use `"detectc"` / `"mat_detectc"`.
+- `scipy` dropped from the `mat` and `io` extras; `.mat` reading and writing now use `h5py` only.
+- An explicit `out_format` now rewrites a conflicting `out` extension (`out="run.nc", out_format="mat"` writes `run.mat`), in `detect()`, `save()`, and the config builder page, so the file name always matches its content.
+- Benchmarks re-measured on a 28-core / 220 GiB Linux compute node (Xeon Gold 6132): full-global 7-tool 1° comparison plus native 0.25° runs. `heatwaveR` joins the comparison, MATLAB `detectc.m` now runs to completion (`463.93 s` MHW / `40.22 GiB`), and `marine-extremes` detects the full 0.25° grid (`123,147,189` events) in `18.0 min` under a `16GB` stream. Both READMEs, the benchmark figures, `examples/bench_oisst_global.py` reference values, and the overview page carry the new numbers; the Benchmarks section now sits right after the feature list.
+
+### Fixed
+- `mat_detectc` reading now honors MATLAB's typed-empty convention (`MATLAB_empty=1` with a dims payload, as written by `d.MHW{i,j}=[]; save(...,'-v7.3')`): cleared cells and emptied grids reopen with the correct dtype instead of crashing. The detectc reader also closes its HDF5 handle on every error path, and the char codec handles empty strings and non-BMP text (UTF-16 surrogate pairs) in both directions.
+- Streaming tile reads no longer go through a lazy xarray transpose: the tile is read in native dim order and re-ordered with `np.moveaxis`. On older xarray (e.g. 2024.1.1) the lazy transpose could materialize the entire dataset per tile (global runs ballooned to ~395 s / 36 GiB instead of ~30 s / 3 GiB).
+- `pyarrow` floor raised to `>=17.0`: the Parquet writer metadata API used since 0.1.x needs it; 14–16 raised `AttributeError` on `.parquet` output.
+
 ## [0.1.7] - 2026-11-29
 
 Run-workflow release: a static config-builder web page replaces the popup chain, the agent asks one execution-mode question, and all run settings live in one `config.yaml`.
