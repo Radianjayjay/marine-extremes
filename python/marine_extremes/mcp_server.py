@@ -503,7 +503,7 @@ def create_mcp_server() -> Any:
             "right). Fall back to short multiple-choice rounds (client elicitation/popups if available, otherwise "
             "numbered chat questions) only when the user cannot open the page or declines it: variable, event span, "
             "direction, baseline, compat, output, then one final advanced-settings question. "
-            "Sanity-check the returned config text (out vs data, date format), then run it with `run_config`; "
+            "Sanity-check the returned config text (out vs data, date format; baseline period is independent of the event span), then run it with `run_config`; "
             "`mx.detect` validates variable, units, and date coverage at run time — relay any error and fix the config with the user; "
             "they can later edit that single file and re-run."
         ),
