@@ -2,6 +2,11 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Agent workflow starts immediately: the execution-mode question and the config-builder page come first; the dataset probe is now a bounded (~1 minute) pre-fill step on the exact user-given path only — agents must never search the filesystem for the data, and a remote-server dataset no longer triggers a local file hunt. README prompts (EN/ZH), SKILL.md, and MCP instructions updated to match; header validation for unprobed data happens at run time on the machine that has the files.
+
 ## [0.1.8] - 2026-11-30
 
 MATLAB v7.3-only release: every `.mat` output (struct and `detectc` cell) is v7.3 HDF5 with no size cap, legacy v5 support is removed, and the full-global benchmarks are re-measured on a 28-core / 220 GiB compute node.

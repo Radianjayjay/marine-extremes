@@ -187,13 +187,13 @@ curl -fsSL https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/s
 
 装好之后直接说人话就行，不需要手写一堆参数名：
 
-> “请使用 Python 库 `marine-extremes`（项目主页 https://github.com/Radianjayjay/marine-extremes ，先读一下 README），帮我识别 MHW 和 MCS。我的 SST 文件（或按年拆分的 nc 文件夹）在 `data/sst_*.nc`，输出为 `.nc`（或 `.zarr` / `.mat` / `.npz`）文件保存到 `outputs/`。”
+> “请使用 Python 库 `marine-extremes`（项目主页 https://github.com/Radianjayjay/marine-extremes ）帮我识别 MHW 和 MCS。我的 SST 文件（或按年拆分的 nc 文件夹）在 `data/sst_*.nc`，输出为 `.nc`（或 `.zarr` / `.mat` / `.npz`）文件保存到 `outputs/`。先问运行方式和位置，然后把配置生成器网页给我；不要在我的磁盘上搜索数据文件。”
 
-发送之后，Agent 会先快速读取文件头与宿主环境（不做耗时试跑），然后只问一个问题：运行方式（由 Agent 替你运行，还是生成文件和可粘贴命令由你自己上传执行），以及在哪运行（当前节点、SSH 计算节点，还是 PBS/Slurm 作业）。接下来不再连环弹窗，而是把 [配置生成器](docs/config-builder.html) 网页交给你，并预填好数据路径、变量和日期：双击打开，用下拉框点选其余设置（事件时间范围、检测方向、气候态基线、兼容口径 `compat`、输出路径；高级选项就在同一页的折叠分区里），点下载，把生成的 `config.yaml` 交回即可。检测用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑，或在网页上重新生成。无图形界面的纯终端环境下，Agent 会退回弹窗选择题方式。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
+发送之后，Agent 会先问一个问题：运行方式（由 Agent 替你运行，还是生成文件和可粘贴命令由你自己上传执行），以及在哪运行（当前节点、SSH 计算节点，还是 PBS/Slurm 作业）。接下来不再连环弹窗，而是把 [配置生成器](docs/config-builder.html) 网页交给你：双击打开，用下拉框点选其余设置（事件时间范围、检测方向、气候态基线、兼容口径 `compat`、输出路径；高级选项就在同一页的折叠分区里），点下载，把生成的 `config.yaml` 交回即可。文件在本机能直接打开时，Agent 会做一次约一分钟的文件头速查（只查你给的确切路径，绝不全盘搜索），把数据路径、变量和日期预填进网页；数据在服务器上时，网页按你写的路径原样交付，其余在页面上填。检测用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑，或在网页上重新生成。无图形界面的纯终端环境下，Agent 会退回弹窗选择题方式。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
 
-如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先查数据再把配置网页交给你：
+如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先提问、马上把配置网页交给你：
 
-> “请用 Python 库 `marine-extremes`（`import marine_extremes as mx`，项目主页 https://github.com/Radianjayjay/marine-extremes ）帮我识别 `data/sst_*.nc` 中的 MHW 和 MCS，结果保存到 `outputs/`。先读项目主页的 README，检查我文件里的变量名、单位和时间跨度，只问我运行方式和运行位置；然后把查到的信息预填进配置生成器网页（docs/config-builder.html）交给我，我在网页上点选其余设置，下载 config.yaml 交回给你。我打不开网页时，才用选择题问参数。”
+> “请用 Python 库 `marine-extremes`（`import marine_extremes as mx`，项目主页 https://github.com/Radianjayjay/marine-extremes ）帮我识别 `data/sst_*.nc` 中的 MHW 和 MCS，结果保存到 `outputs/`。先问我运行方式和运行位置，然后马上把配置生成器网页（docs/config-builder.html）交给我，我在网页上点选设置，下载 config.yaml 交回给你。不要在我的磁盘上搜索数据文件：直接用我给的路径。这个确切路径在本机能打开的话，最多花一分钟读文件头（变量名、单位、时间跨度）预填网页；打不开就跳过，直接给网页。README 只在遇到具体问题时再查。我打不开网页时，才用选择题问参数。”
 
 ### 可选本地 stdio MCP 服务（供桌面端/对话式 AI 客户端使用）
 
@@ -244,7 +244,7 @@ pip install "marine-extremes[io,mcp]"
 
 告诉本地 agent：
 
-> "我的数据在服务器上，我只会用 SSH 终端和文件传输工具访问。请用 `marine-extremes`（https://github.com/Radianjayjay/marine-extremes ，先读它的 README）：给我配置生成器网页选参数，然后生成安装脚本和 config.yaml，我自己上传并粘贴执行命令。"
+> "我的数据在服务器上，我只会用 SSH 终端和文件传输工具访问，你看不到那些文件，不要在本地找。请用 `marine-extremes`（https://github.com/Radianjayjay/marine-extremes ）：给我配置生成器网页选参数，然后生成安装脚本和 config.yaml，我自己上传并粘贴执行命令。"
 
 agent 会为你生成两个文件：
 
