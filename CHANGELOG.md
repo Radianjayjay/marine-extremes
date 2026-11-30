@@ -5,7 +5,7 @@ All notable changes to `marine-extremes` are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- Agent workflow starts immediately: the execution-mode question and the config-builder page come first; the dataset probe is now a bounded (~1 minute) pre-fill step on the exact user-given path only — agents must never search the filesystem for the data, and a remote-server dataset no longer triggers a local file hunt. README prompts (EN/ZH), SKILL.md, and MCP instructions updated to match; header validation for unprobed data happens at run time on the machine that has the files.
+- Agent workflow starts immediately with no dataset probe: the execution-mode question and the config-builder page come first, the user's path is filled in verbatim, and variable/dates are picked on the page. Agents must not open, inspect, or search for the data beforehand; `mx.detect` validates variable names, units, and date coverage at run time. A 5-second scheduler/glibc host check remains only when the agent itself runs the job. README prompts (EN/ZH), SKILL.md, and MCP instructions updated to match.
 
 ## [0.1.8] - 2026-11-30
 

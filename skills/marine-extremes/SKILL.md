@@ -6,9 +6,8 @@ description: >
   ERA5), 4D depth reanalyses (GLORYS, ORAS5, ARMOR3D, Argo), and CMIP6
   multi-calendar NetCDF/Zarr datasets using the `marine-extremes` Python
   package. Covers seawater temperature (MHWs/MCSs) as well as salinity, ocean
-  acidity (pH), dissolved oxygen (hypoxia), CO2/pCO2, and chlorophyll. Inspects
-  datasets and host capabilities first without slow trial runs, asks one
-  execution-mode question, then hands the static config-builder web page to
+  acidity (pH), dissolved oxygen (hypoxia), CO2/pCO2, and chlorophyll. Asks one
+  execution-mode question first and immediately hands the static config-builder web page to
   users who can open local files so they pick scientific options and download
   one config.yaml (popups only when the page cannot be opened), launches
   gridded jobs non-blocking, and stops to offer periodic check-ins.
@@ -32,47 +31,45 @@ pip install "marine-extremes[io]"        # full NetCDF4, HDF5/MAT, Zarr, cftime,
 
 ## Parameter Wizard (Default Workflow)
 
-When asked to run detection without explicit parameters, inspect metadata and host capabilities first, collect the settings through the static config-builder web page (one form instead of a popup chain), get one `config.yaml`, and run it. Project README for full parameter reference: https://github.com/Radianjayjay/marine-extremes
+When asked to run detection without explicit parameters, ask the execution-mode question and hand over the static config-builder web page immediately (one form instead of a popup chain), get one `config.yaml`, and run it. Do not inspect the dataset first — the user fills path, variable, and dates on the page, and `mx.detect` validates them at run time. Project README for full parameter reference: https://github.com/Radianjayjay/marine-extremes
 
 ### Step 0: Fast path
 - Skip interactive questioning when the user already specified key settings (`event`, `baseline`, `out`, who runs the job, execution node/scheduler) or explicitly asked to run with defaults.
 - Still clarify if a multi-variable file has no `var` specified, Kelvin units conflict with a Celsius `lower_bound`, or an HPC scheduler/node choice is needed for a large gridded run.
 
-### Step 1: Bounded probe — never block the question or the page
-Ask the execution-mode question and hand over the config-builder page FIRST. The probe below is optional pre-fill help with a hard time budget (about one minute total); run at most these checks, then move on with whatever you have:
-- **Never search the filesystem for the data.** Try only the exact path or glob the user gave (one `ls`); if it does not resolve on this machine, the data is probably on their server — put the user's path string into the page as-is and let them correct it there. Do not `find`/`rg --files` across directories, do not scan home or data mounts.
+### Step 1: No dataset probe — ask and deliver the page immediately
+- **Do not open, search for, or inspect the data file before asking.** No `find`/`rg --files`, no `ncdump`, no `xarray.open_dataset`, no `inspect_dataset`. The user types the path, variable, and dates on the config-builder page; `mx.detect` validates them at run time (unknown variable lists the available ones, out-of-range dates and Kelvin/Celsius `lower_bound` mismatches raise or warn). Use the path exactly as the user wrote it.
 - **Read README details lazily**: the workflow in this skill is enough to start; consult the project README only for a specific question that comes up later.
-- **Dataset header** (`marine_extremes.mcp_server.inspect_dataset(path)` if installed, `ncdump -h`, or `xarray.open_dataset(..., chunks={})` without loading data): collect `data_vars`, shapes, `dims`, `singleton_dims` (e.g. `zlev=1` -> `squeeze_singleton="zlev"`), `time_range` (`start`, `end`, `calendar`, daily vs. `freq="monthly"`), `units` (Celsius vs. Kelvin), and approximate grid size.
-- **Host check**: `hostname`, `nproc`, `free -h`, `ldd --version | head -n1` (`glibc < 2.28` -> `pyarrow<21`), `command -v sbatch qsub` (plus `sinfo` / `pbsnodes` only if a scheduler is present), and existing Python envs with `marine_extremes`.
-- **Hard rule**: **Do NOT run trial detections, single-cell smoke tests, or timing benchmarks before asking the user.** Do not ask the user for values already uniquely known from the file or prompt.
+- **Optional 5-second host check, only when the agent itself will run the job**: `command -v sbatch qsub` (to offer the right scheduler option) and `ldd --version | head -n1` (`glibc < 2.28` -> `pyarrow<21` install pin). Skip it entirely for GUI-only users; their setup script detects the environment on the server.
+- **Hard rule**: **Do NOT run trial detections, single-cell smoke tests, or timing benchmarks before asking the user.** Do not ask the user for values already given in the prompt.
 
 ### Step 2: Collect settings — one execution-mode question, then the config-builder page
 
-**First, one popup (or one short chat question): execution mode.** Never infer this from the data location or host probe; ask even when the user gave a one-line prompt:
+**First, one popup (or one short chat question): execution mode.** Never infer this from the data location; ask even when the user gave a one-line prompt:
 1. **Who runs the job?**
    - Agent runs it here (local machine or SSH access already configured) `(Recommended when the agent can reach the data)`
    - Generate config.yaml + setup script; I upload and paste commands myself (GUI-only server: SSH terminal + file-transfer client) -> follow **Remote Servers (GUI-Only Users)** below
-2. **Where does it run?** *(ask whenever the host probe found `sbatch`/`qsub`, multiple nodes, or the data sits on a remote/HPC machine; do not skip)*
+2. **Where does it run?** *(ask whenever `command -v sbatch qsub` finds a scheduler, the machine has multiple nodes, or the data sits on a remote/HPC machine; do not skip)*
    - Current / service node, background `nohup` `(Recommended on standalone machines)`
    - SSH to a compute node (ask hostname)
    - PBS (`qsub`) — single-node Rayon job `(Recommended on PBS clusters)`
    - Slurm (`sbatch`) — single-node Rayon job `(Recommended on Slurm clusters)`
    - PBS/Slurm multi-node spatial-shard job array (large grids; per-shard outputs)
-   If the probe found only one scheduler, offer that one (plus service node); if none, offer service node vs SSH compute node. Never silently default to the service node on a machine that has a scheduler.
+   If only one scheduler is present, offer that one (plus service node); if none, offer service node vs SSH compute node. Never silently default to the service node on a machine that has a scheduler.
 
 **Then hand over the config-builder page. Whenever the user can open a local HTML file, this is the only way to collect science settings: do not ask them (event, span, baseline, compat, output, ...) as popups or chat questions, and do not write config.yaml from chat answers. Popups are for the execution-mode question above and for the headless fallback below.**
 
 0. Confirm the user can open a local HTML file. A graphical chat client does not prove it: the agent itself may run on a headless or remote host. If the session is headless or the user says they cannot open local files, use the popup fallback below; otherwise proceed.
 1. Copy `docs/config-builder.html` from the repo (or download https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/config-builder.html) into the user's working directory and tell them to double-click it. It is fully static and offline, with every setting as a dropdown, live YAML preview, and a download button. It opens in English; for Chinese-speaking users tell them the 中文 toggle is at the top right (or flip the initial `setLang("en")` call to `setLang("zh")` in the copy).
-2. Pre-fill what the probe already knows so the user only clicks what matters: edit the copied file's `value=` defaults for `data` (real path), `var`, `out`, baseline `start`/`end` (dataset's actual coverage), `squeeze_singleton` (e.g. `zlev` for OISST), and `freq` (monthly files). State these pre-filled values in one chat line. If the probe found nothing (data on a remote server), pre-fill the user's own path string and leave the rest at defaults — an unprobed page delivered now beats a perfect page delivered in ten minutes.
+2. Pre-fill only what the user already said in the prompt: edit the copied file's `value=` defaults for `data` (their path string, verbatim), `var` and `out` if given. Leave everything else at defaults — the user picks variable, dates, and the rest on the page. State the pre-filled values in one chat line.
 3. Ask the user to pick the remaining settings on the page, click **Download**, and give the resulting `config.yaml` back (upload to chat, or save it into the working directory).
-4. Validate the returned config before running: check what the probe knows (var exists, dates inside coverage, Kelvin/Celsius consistency), and always check out does not overlap data. When the data was never probed (remote server), do the header check at run time on the machine that has the data, not by searching for it locally.
+4. Sanity-check the returned config text before running (out does not overlap data, dates well-formed, baseline period inside the declared event span). Variable names, units, and date coverage are validated by `mx.detect` at run time — if it errors, relay the message and fix the config with the user; do not pre-open the file to check.
 
 Fallback, only when the user cannot open a web page (headless terminal, no GUI) or declines it: use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity / T3 Code, `request_user_input` in Codex), one popup per setting group below; if unavailable, send one compact numbered choice list in chat and wait. Put the recommended option first, skip items already known. Every answer maps to a key in `config.yaml` (bilingual template: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml). Do not generate a Python run script for config-expressible settings.
 
 **Fallback group A: data and detection** (skip items already known):
-1. `var` *(only if multiple science variables exist)*: list discovered science variables with units and shapes.
-2. `detect_period` (event span): state the `time_range` found in Step 1, then ask:
+1. `var`: ask for the variable name (suggest `sst` for temperature files); if the user is unsure, run once and let the error's available-variable list guide the choice.
+2. `detect_period` (event span): ask:
    - Full record `(Recommended)`: omit `detect_period`.
    - Sub-span: ask start/end dates. Independent of the climatology period (e.g. 1982-2011 climatology but only 2010-2011 events).
    For large gridded files also ask `region`: full grid `(Recommended for global studies)` or a lat/lon (or depth) box, e.g. `region: {lat: [-35, -25], lon: [145, 160]}` — slicing happens before tiling, so a regional run is much faster.
@@ -80,7 +77,7 @@ Fallback, only when the user cannot open a web page (headless terminal, no GUI) 
    - `"both"` `(Recommended)`: high + low extremes in one pass (MHW + MCS for temperature).
    - `"high"` (`"mhw"` alias): upper-tail events (MHWs, high salinity, high pCO2).
    - `"low"` (`"mcs"` alias): lower-tail events (MCSs, low salinity, low-pH acidification, low-O2 hypoxia).
-4. `baseline` (climatology type; adapt the fixed-period dates to the dataset's actual coverage from Step 1):
+4. `baseline` (climatology type; adapt the fixed-period dates to the coverage the user states):
    - 30-year fixed climatology `(Recommended)`: `kind: fixed`, `start: "1982-01-01"`, `end: "2011-12-31"` (or the dataset's first 30 years if `1982-2011` is not covered; classic Hobday 2016)
    - 11-year centered moving climatology: `kind: moving`, `window_years: 11`, `center: true`, `boundary: clamp` (symmetric `±5` yr)
    - 30/31-year centered moving climatology: `kind: moving`, `window_years: 31` (symmetric `±15` yr; use `window_years: 30` if strict 30-year width is preferred)
@@ -94,7 +91,7 @@ Fallback, only when the user cannot open a web page (headless terminal, no GUI) 
    Scheduler resource details for the execution-mode choice: single-node Rayon means `#PBS -l nodes=1:ppn=<N>` or `#SBATCH --nodes=1 --cpus-per-task=<N>` with `RAYON_NUM_THREADS=<N>`; job arrays split space (latitude bands / depth slices) via `qsub -J`/`-t` or `sbatch --array`, writing `part_${TASK_ID}.nc`. Never claim `mx.detect(...)` uses MPI across nodes.
 
 **Advanced settings** are sections 3–5 on the config-builder page (mask, precision, memory, calendars), collapsed by default — no extra question needed in the web flow. In the popup fallback, ask one final popup "Do you need advanced settings?" (No, use defaults `(Recommended)` / Yes) and mention that every option is documented in the bilingual config.yaml. Defaults: `memory_limit: auto` (80% of available RAM), no mask (all-NaN land skipped), no `lower_bound`, float64 storage, daily clim/intensity/category grids on, event-category grid off. Only if Yes, ask the needed items as follow-up popups:
-1. `lower_bound` and `bound_policy` *(adapt for Step 1 units and variable type)*:
+1. `lower_bound` and `bound_policy` *(adapt for the units and variable type the user states)*:
    - Celsius SST: `lower_bound: -1.8, bound_policy: flag` `(Recommended)`, `mask` / `floor`, or omit.
    - Kelvin SST (OSTIA/ERA5): `lower_bound: 271.35, bound_policy: flag`, or omit.
    - Non-temperature scalars: `lower_bound: 0` for non-negative fields (salinity, dissolved oxygen, chlorophyll), or omit for pH/CO2 unless a domain cutoff applies.
@@ -121,7 +118,7 @@ Write `setup_marine_extremes.sh` into the local output directory and ask the use
 
 ### Round 2: generate config.yaml and paste-ready commands
 
-Take the `config.yaml` the user generated on the config-builder page (or write it from the wizard answers), validate it against the probe, and tell the user to run `marine-extremes-run config.yaml` (or `python -m marine_extremes.config config.yaml`). The CLI reads the config, resolves baseline/mask, and calls `mx.detect(...)`. Do NOT ask users to edit Python code; all parameters belong in the config file.
+Take the `config.yaml` the user generated on the config-builder page (or write it from the wizard answers), sanity-check the text (out vs data, date format), and tell the user to run `marine-extremes-run config.yaml` (or `python -m marine_extremes.config config.yaml`). The CLI reads the config, resolves baseline/mask, and calls `mx.detect(...)`, which validates variable/units/dates against the file. Do NOT ask users to edit Python code; all parameters belong in the config file.
 
 Return a short numbered instruction card the user can follow without editing anything:
 
