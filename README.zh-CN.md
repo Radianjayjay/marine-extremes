@@ -11,9 +11,9 @@
 
 `marine-extremes` 是一个用 Rust 加速的 Python 海洋极端事件检测库，对 1D 至 4D 海洋标量数据同时支持上尾高值事件（`"high"`）与下尾低值事件（`"low"`）识别。用于海水温度时，二者对应海洋热浪（MHW，别名 `"mhw"`）和海洋冷事件（MCS，别名 `"mcs"`）；同一套引擎也适用于盐度、酸度（pH）、溶解氧（低氧/缺氧）、二氧化碳（`pCO2`/`CO2`）和叶绿素等多要素，涵盖 1D 站点观测、3D 海表网格（NOAA OISST、OSTIA）、4D 带深度维海洋再分析数据（GLORYS、ORAS5、Argo）以及多日历 CMIP6 气候模式数据。
 
-项目总览与最新实测数据见 [docs/marine_extremes_overview.html](docs/marine_extremes_overview.html)：下载仓库后用浏览器打开（页面依赖同目录的 `docs/assets/` 素材）。
+项目总览与最新实测数据见 [图文总览页](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)，浏览器直接打开（默认英文，可切换中文）。GitHub 的文件页面显示的是 HTML 源码而不是渲染后的网页；也可以下载仓库后本地打开 `docs/marine_extremes_overview.html`（页面依赖同目录的 `docs/assets/` 素材）。
 
-不想手写 YAML：下载 [配置生成器](docs/config-builder.html) 双击打开（离线可用），用下拉框点选参数，下载生成的 `config.yaml`，上传到服务器后运行 `marine-extremes-run config.yaml` 即可。页面默认英文，右上角可切换中文。
+不想手写 YAML：浏览器打开 [配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)（或下载 `docs/config-builder.html` 双击打开，离线可用），用下拉框点选参数，下载生成的 `config.yaml`，上传到服务器后运行 `marine-extremes-run config.yaml` 即可。页面默认英文，右上角可切换中文。
 
 ## 主要功能
 
@@ -189,7 +189,7 @@ curl -fsSL https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/s
 
 > “请使用 Python 库 `marine-extremes`（项目主页 https://github.com/Radianjayjay/marine-extremes ）帮我识别 MHW 和 MCS。我的 SST 文件（或按年拆分的 nc 文件夹）在 `data/sst_*.nc`，输出为 `.nc`（或 `.zarr` / `.mat` / `.npz`）文件保存到 `outputs/`。先问运行方式和位置，然后把配置生成器网页给我；不要打开或搜索我的数据文件，路径和设置我在网页上填。”
 
-发送之后，Agent 会先问一个问题：运行方式（由 Agent 替你运行，还是生成文件和可粘贴命令由你自己上传执行），以及在哪运行（当前节点、SSH 计算节点，还是 PBS/Slurm 作业）。接下来不再连环弹窗，而是立刻把 [配置生成器](docs/config-builder.html) 网页交给你，路径按你写的原样填好：双击打开，填变量名和日期，用下拉框点选其余设置（事件时间范围、检测方向、气候态基线、兼容口径 `compat`、输出路径；高级选项就在同一页的折叠分区里），点下载，把生成的 `config.yaml` 交回即可。Agent 不会提前打开或搜索你的数据文件；变量名、单位、日期覆盖范围由 `mx.detect` 在运行时校验，有问题会直接报出来。检测用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑，或在网页上重新生成。无图形界面的纯终端环境下，Agent 会退回弹窗选择题方式。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
+发送之后，Agent 会先问一个问题：运行方式（由 Agent 替你运行，还是生成文件和可粘贴命令由你自己上传执行），以及在哪运行（当前节点、SSH 计算节点，还是 PBS/Slurm 作业）。接下来不再连环弹窗，而是立刻把 [配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) 网页交给你，路径按你写的原样填好：点开链接（本地副本则双击打开），填变量名和日期，用下拉框点选其余设置（事件时间范围、检测方向、气候态基线、兼容口径 `compat`、输出路径；高级选项就在同一页的折叠分区里），点下载，把生成的 `config.yaml` 交回即可。Agent 不会提前打开或搜索你的数据文件；变量名、单位、日期覆盖范围由 `mx.detect` 在运行时校验，有问题会直接报出来。检测用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑，或在网页上重新生成。无图形界面的纯终端环境下，Agent 会退回弹窗选择题方式。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
 
 如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先提问、马上把配置网页交给你：
 
