@@ -31,7 +31,7 @@ pip install "marine-extremes[io]"        # full NetCDF4, HDF5/MAT, Zarr, cftime,
 
 ## Parameter Wizard (Default Workflow)
 
-When asked to run detection without explicit parameters, ask the execution-mode question and hand over the static config-builder web page immediately (one form instead of a popup chain), get one `config.yaml`, and run it. Do not inspect the dataset first — the user fills path, variable, and dates on the page, and `mx.detect` validates them at run time. Project README for full parameter reference: https://github.com/Radianjayjay/marine-extremes
+When asked to run detection without explicit parameters, ask the execution-mode question and hand over the static config-builder web page immediately (one form instead of a popup chain), get one `config.yaml`, and run it. Do not inspect the dataset first — the user fills path, variable, and dates on the page, and `mx.detect` validates them at run time. Full input, parameter, and output reference: https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md (Chinese: docs/reference.zh-CN.md)
 
 ### Step 0: Fast path
 - Skip interactive questioning when the user already specified key settings (`event`, `baseline`, `out`, who runs the job, execution node/scheduler) or explicitly asked to run with defaults.
@@ -39,7 +39,7 @@ When asked to run detection without explicit parameters, ask the execution-mode 
 
 ### Step 1: No dataset probe — ask and deliver the page immediately
 - **Do not open, search for, or inspect the data file before asking.** No `find`/`rg --files`, no `ncdump`, no `xarray.open_dataset`, no `inspect_dataset`. The user types the path, variable, and dates on the config-builder page; `mx.detect` validates them at run time: an unresolvable variable raises with the available-variable list, a detection span or baseline period that selects zero time steps raises, and Kelvin/Celsius `lower_bound` mismatches warn. A baseline period that only partially overlaps the data is legal (it uses the overlapping years). Use the path exactly as the user wrote it.
-- **Read README details lazily**: the workflow in this skill is enough to start; consult the project README only for a specific question that comes up later.
+- **Read reference docs lazily**: the workflow in this skill is enough to start; consult `docs/reference.md` or the project README only for a specific question that comes up later.
 - **Optional 5-second host check, only when the agent itself will run the job**: `command -v sbatch qsub` (to offer the right scheduler option) and `ldd --version | head -n1` (`glibc < 2.28` -> `pyarrow<21` install pin). Skip it entirely for GUI-only users; their setup script detects the environment on the server.
 - **Hard rule**: **Do NOT run trial detections, single-cell smoke tests, or timing benchmarks before asking the user.** Do not ask the user for values already given in the prompt.
 

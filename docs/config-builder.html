@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<meta name="description" content="marine-extremes 配置生成器：支持海温（MHW/MCS）、盐度、pCO2、pH、溶解氧等海洋变量的高值与低值极端事件检测，点选选项生成 config.yaml，上传到服务器后一行命令运行。" />
-<title>marine-extremes配置生成器</title>
+<meta name="description" content="marine-extremes config builder: configure high and low extreme detection for SST (MHW/MCS), salinity, pCO2, pH, or dissolved oxygen locally in your browser and download config.yaml." />
+<title>marine-extremes Config Builder</title>
 <meta name="theme-color" content="#ffffff">
 <style>
   :root {
@@ -38,7 +38,7 @@
 
     --ease-apple: cubic-bezier(0.25, 0.1, 0.25, 1);
     --ease-switch: cubic-bezier(0.4, 0, 0.2, 1);
-    --max-w: 1240px;
+    --max-w: 1300px;
   }
 
   *, *::before, *::after { box-sizing: border-box; }
@@ -114,6 +114,21 @@
     white-space: nowrap;
   }
   .nav__link:hover { opacity: 1; text-decoration: none; }
+  .nav__btn {
+    border: 0;
+    background: transparent;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--link-blue);
+    margin-left: 2px;
+    padding: 5px 10px;
+    border-radius: 980px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 160ms var(--ease-apple);
+  }
+  .nav__btn:hover { background: rgba(0, 113, 227, 0.09); }
 
   .lang-toggle {
     margin-left: auto;
@@ -237,7 +252,7 @@
   }
   .layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(350px, 440px);
+    grid-template-columns: minmax(0, 1fr) minmax(380px, 470px);
     gap: 24px;
     align-items: start;
   }
@@ -291,8 +306,23 @@
     color: var(--ink);
     min-width: 0;
   }
-  .sec-hint {
+  .sec-doc-btn {
     margin-left: auto;
+    border: 0;
+    background: rgba(0, 113, 227, 0.08);
+    color: var(--link-blue);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 3px 10px;
+    border-radius: 980px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 150ms var(--ease-apple);
+  }
+  .sec-doc-btn:hover { background: rgba(0, 113, 227, 0.16); }
+  .sec-hint {
+    margin-left: 4px;
     font-size: 11.5px;
     font-weight: 500;
     color: var(--ink-muted);
@@ -321,7 +351,31 @@
   }
 
   /* Form Fields & Native-Feeling Controls */
-  .field { padding: 15px 0 4px; }
+  .field {
+    padding: 15px 0 4px;
+    transition: background-color 320ms var(--ease-apple), box-shadow 320ms var(--ease-apple);
+  }
+  .field.field-flash {
+    background: rgba(0, 113, 227, 0.08);
+    box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.24);
+    border-radius: 12px;
+    padding: 15px 10px 8px;
+    margin: 0 -10px;
+  }
+  .f-doc {
+    margin-left: auto;
+    border: 0;
+    background: rgba(0, 113, 227, 0.08);
+    color: var(--link-blue);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 9px;
+    border-radius: 980px;
+    cursor: pointer;
+    transition: background-color 150ms var(--ease-apple);
+  }
+  .f-doc:hover { background: rgba(0, 113, 227, 0.16); }
   .field + .field { border-top: 1px solid var(--line-soft); }
   .field label.f-label {
     display: flex;
@@ -601,6 +655,258 @@
   footer a { color: var(--ink-muted); }
   footer a:hover { color: var(--ink); }
 
+  /* Right-Column Switcher & Embedded Reference Panel */
+  .panel-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    padding: 3px;
+    border-radius: 14px;
+    background: var(--bg-pill-track);
+    margin-bottom: 10px;
+  }
+  .panel-tabs button {
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 11px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple);
+  }
+  .panel-tabs button.on {
+    background: #ffffff;
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 1px 1px rgba(0, 0, 0, 0.04);
+  }
+  .warn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ff9f0a;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .ref-card {
+    background: var(--bg-white);
+    border: 1px solid var(--line-light);
+    border-radius: 22px;
+    box-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.16);
+    max-height: calc(100vh - 124px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .ref-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line-soft);
+    flex-shrink: 0;
+  }
+  .ref-head__title {
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    margin-right: auto;
+  }
+  .ref-gh {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--link-blue);
+    white-space: nowrap;
+  }
+  .ref-close {
+    display: none;
+    border: 0;
+    background: var(--bg-gray);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 980px;
+    cursor: pointer;
+  }
+  .ref-controls {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line-soft);
+    background: #fafafa;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ref-search {
+    width: 100%;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--ink);
+    min-height: 36px;
+    background: #ffffff;
+    border: 1px solid var(--line-input);
+    border-radius: 10px;
+    padding: 6px 11px;
+    outline: none;
+    transition: border-color 150ms var(--ease-apple), box-shadow 150ms var(--ease-apple);
+  }
+  .ref-search:focus {
+    border-color: var(--apple-blue);
+    box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.18);
+  }
+  .ref-sec-tabs { display: flex; gap: 5px; flex-wrap: wrap; }
+  .ref-sec-tab {
+    border: 1px solid var(--line-light);
+    background: #ffffff;
+    color: var(--ink-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 980px;
+    cursor: pointer;
+    transition: all 150ms var(--ease-apple);
+  }
+  .ref-sec-tab:hover { border-color: rgba(0, 0, 0, 0.24); color: var(--ink); }
+  .ref-sec-tab.on { background: var(--apple-blue); color: #ffffff; border-color: transparent; }
+  .ref-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 16px 18px;
+    min-height: 220px;
+  }
+  .ref-sec-h { font-size: 15px; font-weight: 600; margin: 0 0 6px; color: var(--ink); }
+  .ref-group-h {
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--ink-muted);
+    margin: 16px 0 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .ref-lead { margin: 0 0 10px; font-size: 12.5px; line-height: 1.5; color: var(--ink-muted); }
+  .ref-item { padding: 9px 0; border-bottom: 1px solid var(--line-soft); }
+  .ref-item:last-child { border-bottom: 0; }
+  .ref-item__top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+  .ref-key {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    padding: 1px 7px;
+    border-radius: 6px;
+  }
+  .ref-def { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); }
+  .ref-jump {
+    margin-left: auto;
+    border: 0;
+    background: rgba(0, 113, 227, 0.09);
+    color: var(--link-blue);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 980px;
+    cursor: pointer;
+    transition: background-color 150ms var(--ease-apple);
+  }
+  .ref-jump:hover { background: rgba(0, 113, 227, 0.18); }
+  .ref-api-tag {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--ink-subtle);
+    background: var(--bg-gray);
+    padding: 1px 7px;
+    border-radius: 980px;
+  }
+  .ref-desc { margin: 0; font-size: 12.5px; line-height: 1.52; color: var(--ink); }
+  .ref-desc code, .ref-table code, .ref-note code, .ref-lead code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    background: var(--bg-gray);
+    padding: 0 4px;
+    border-radius: 4px;
+  }
+  .ref-table-wrap {
+    overflow-x: auto;
+    margin: 6px 0 12px;
+    border: 1px solid var(--line-soft);
+    border-radius: 10px;
+  }
+  .ref-table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 1.45; }
+  .ref-table th, .ref-table td {
+    text-align: left;
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--line-soft);
+    vertical-align: top;
+  }
+  .ref-table th { background: var(--bg-gray); font-weight: 600; color: var(--ink-muted); font-size: 11px; }
+  .ref-table tr:last-child td { border-bottom: 0; }
+  .ref-note {
+    margin: 8px 0 10px;
+    padding: 8px 11px;
+    background: var(--bg-gray);
+    border-left: 3px solid var(--apple-blue);
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+  }
+  .ref-code {
+    margin: 8px 0 12px;
+    padding: 10px 12px;
+    background: var(--bg-dark);
+    color: var(--ink-dark);
+    border-radius: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.5;
+    overflow-x: auto;
+    white-space: pre;
+  }
+  .ref-empty { padding: 28px 12px; text-align: center; font-size: 13px; color: var(--ink-muted); }
+  .ref-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--line-soft);
+    background: #fafafa;
+    flex-shrink: 0;
+  }
+  .ref-foot .btn { color: var(--ink); background: #ffffff; border: 1px solid var(--line-input); }
+  .ref-foot .btn:hover { background: var(--bg-gray); }
+  .ref-foot .btn.primary { color: #ffffff; background: var(--apple-blue); border-color: transparent; }
+  .ref-foot .btn.primary:hover { background: var(--apple-blue-hover); }
+
+  @media (max-width: 980px) {
+    body.ref-open { overflow: hidden; }
+    body.ref-open .ref-card {
+      position: fixed;
+      inset: 52px 0 0 0;
+      z-index: 120;
+      border-radius: 0;
+      max-height: none;
+      border: 0;
+      box-shadow: none;
+    }
+    body.ref-open .ref-close { display: inline-flex; align-items: center; }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { transition: none !important; }
   }
@@ -620,6 +926,7 @@
       <span>marine-extremes</span>
     </a>
     <a class="nav__link" href="marine_extremes_overview.html"><span class="en">Project overview</span><span class="zh">项目总览</span></a>
+    <button class="nav__btn" type="button" data-open-ref="params"><span class="en">Reference</span><span class="zh">参数说明</span></button>
 
     <div class="lang-toggle">
       <button id="lang-en" class="on" type="button">English</button>
@@ -638,14 +945,14 @@
     </div>
     <h1><span class="en">Config builder</span><span class="zh">配置生成器</span></h1>
     <p class="subtitle">
-      <span class="en">Configure high and low extreme detection for temperature (MHW / MCS), salinity, pCO2, pH, dissolved oxygen, or any other ocean scalar, then download <b>config.yaml</b> and run one command on your server.<br>Everything runs locally in your browser and sends no data anywhere. <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
-      <span class="zh">为海温（MHW / MCS）、盐度、pCO2、酸碱度（pH）、溶解氧等任意海洋标量配置高值与低值极端事件检测，导出 <b>config.yaml</b> 后上传服务器一行命令运行。<br>整个配置页在本地离线运行，不会上传任何数据或路径。<a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
+      <span class="en">Set up high and low extreme detection for SST (MHW / MCS), salinity, pCO2, pH, dissolved oxygen, or any other scalar ocean variable, save <b>config.yaml</b>, and run one command on your machine or cluster.<br>Nothing leaves your browser, so your paths and choices stay offline. <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
+      <span class="zh">海温（MHW / MCS）、盐度、pCO2、pH、溶解氧，只要是海洋标量时间序列都能在这里配好参数；点一下下载 <b>config.yaml</b>，传到服务器上用一行命令直接跑。<br>整个页面纯本地运行，不会把你的数据路径或设置传到任何地方。<a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
     </p>
     <div class="steps">
-      <span class="step"><b>1</b><span class="en">Pick options</span><span class="zh">选择参数</span></span>
-      <span class="step"><b>2</b><span class="en">Download config.yaml</span><span class="zh">下载 config.yaml</span></span>
-      <span class="step"><b>3</b><span class="en">Upload to your server</span><span class="zh">上传到服务器</span></span>
-      <span class="step"><b>4</b><span class="en">Run one command</span><span class="zh">终端运行一行命令</span></span>
+      <span class="step"><b>1</b><span class="en">Choose settings</span><span class="zh">选好参数</span></span>
+      <span class="step"><b>2</b><span class="en">Save config.yaml</span><span class="zh">保存 config.yaml</span></span>
+      <span class="step"><b>3</b><span class="en">Copy to server</span><span class="zh">传到服务器</span></span>
+      <span class="step"><b>4</b><span class="en">Run one command</span><span class="zh">运行一行命令</span></span>
     </div>
   </div>
 </section>
@@ -659,28 +966,29 @@
           <summary>
             <span class="sec-num">1</span>
             <span class="sec-title"><span class="zh">数据与输出</span><span class="en">Data &amp; output</span></span>
+            <button type="button" class="sec-doc-btn" data-open-ref="inputs"><span class="en">Docs</span><span class="zh">说明</span></button>
             <span class="sec-hint"><span class="zh">必填</span><span class="en">required</span></span>
             <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </summary>
           <div class="card-body">
             <div class="field">
               <label class="f-label" for="data"><span class="zh">输入数据路径</span><span class="en">Input data path</span> <span class="f-key">data</span><span class="req">*</span></label>
-              <p class="f-help"><span class="zh">填写服务器上的 .nc 文件、通配符路径（如 sst_*.nc、so_*.nc、ph_*.nc）或 .zarr 目录。</span><span class="en">Path to a .nc file, glob pattern (such as sst_*.nc, so_*.nc, ph_*.nc), or .zarr store on your server.</span></p>
+              <p class="f-help"><span class="zh">填服务器上数据所在的 .nc 文件、多文件通配符（例如 sst_*.nc、so_*.nc、ph_*.nc）或者 .zarr 目录。</span><span class="en">Point to a NetCDF file, a wildcard glob like sst_*.nc or so_*.nc, or a .zarr store on your machine or server.</span></p>
               <input type="text" id="data" value="data/OISST_1982_2025.nc" />
             </div>
             <div class="field">
               <label class="f-label" for="var"><span class="zh">变量名</span><span class="en">Variable name</span> <span class="f-key">var</span></label>
-              <p class="f-help"><span class="zh">目标海洋变量名，例如海温 sst / thetao、盐度 so、二氧化碳分压 spco2、酸碱度 ph、溶解氧 o2；当文件里只有一个科学变量时可以留空。</span><span class="en">Target ocean variable: e.g. sst or thetao (temperature), so (salinity), spco2 (pCO2), ph (pH), or o2 (oxygen). Leave empty when the file contains only one science variable.</span></p>
+              <p class="f-help"><span class="zh">例如海温 sst / thetao、盐度 so、二氧化碳分压 spco2、酸碱度 ph、溶解氧 o2；如果文件里只有一个主变量，留空就会自动选。</span><span class="en">Enter the ocean variable to scan, such as sst or thetao, so, spco2, ph, or o2. You can leave this blank when the file holds only one science variable.</span></p>
               <input type="text" id="var" value="sst" />
             </div>
             <div class="field">
               <label class="f-label" for="out"><span class="zh">输出文件路径</span><span class="en">Output file</span> <span class="f-key">out</span><span class="req">*</span></label>
-              <p class="f-help"><span class="zh">默认按文件后缀确定输出格式；注意不要和输入文件路径重名，以免覆盖原数据。</span><span class="en">The file extension selects the output format; make sure it does not match the input path.</span></p>
+              <p class="f-help"><span class="zh">程序默认看文件后缀来决定保存什么格式；留心别写得和输入路径完全一样，免得把原数据覆盖掉。</span><span class="en">The suffix picks the output format automatically; just make sure it differs from your input path so raw files stay safe.</span></p>
               <input type="text" id="out" value="outputs/oisst_mhw_mcs.nc" />
             </div>
             <div class="field">
-              <label class="f-label" for="out_format"><span class="zh">指定输出格式</span><span class="en">Format override</span> <span class="f-key">out_format</span></label>
-              <p class="f-help"><span class="zh">默认跟随 out 文件后缀；手动选定格式后，out 的后缀会自动同步改写。</span><span class="en">Defaults to the out extension; picking a format rewrites the out suffix to match.</span></p>
+              <label class="f-label" for="out_format"><span class="zh">指定输出格式</span><span class="en">Format override</span> <span class="f-key">out_format</span> <button type="button" class="f-doc" data-open-ref="outputs"><span class="en">Formats</span><span class="zh">格式说明</span></button></label>
+              <p class="f-help"><span class="zh">通常按 out 后缀走就行；要是手动改了这里，out 文件名的后缀会跟着一起换掉。</span><span class="en">Leave on auto to follow the out suffix; choosing a format here rewrites any mismatched extension automatically.</span></p>
               <select id="out_format">
                 <option value="" data-en="auto (from extension)" data-zh="auto：按 out 后缀自动识别">auto (from extension)</option>
                 <option value="netcdf">netcdf (.nc)</option>
@@ -695,7 +1003,7 @@
             </div>
             <div class="field hidden" id="fld-mat_layout">
               <label class="f-label" for="mat_layout"><span class="zh">MATLAB 文件结构</span><span class="en">MATLAB layout</span> <span class="f-key">mat_layout</span></label>
-              <p class="f-help"><span class="zh">两种格式均为 HDF5 v7.3（无 2 GB 文件大小上限）；选择 detectc 元胞布局可直接兼容 m_mhw 脚本。</span><span class="en">Both use HDF5 v7.3 with no 2 GB file limit; the detectc cell layout plugs into m_mhw scripts.</span></p>
+              <p class="f-help"><span class="zh">两种排版都是 HDF5 v7.3，不怕超过 2 GB；要直接塞回旧的 m_mhw 脚本里跑，就选 detectc 元胞布局。</span><span class="en">Both write HDF5 v7.3 without the 2 GB cap; pick detectc when feeding older m_mhw MATLAB scripts.</span></p>
               <select id="mat_layout">
                 <option value="v73" data-en="v73 (HDF5 struct, h5py)" data-zh="v73：HDF5 结构体（推荐）">v73 (HDF5 struct, h5py)</option>
                 <option value="detectc" data-en="detectc (MATLAB v7.3 cell)" data-zh="detectc：MATLAB v7.3 元胞布局">detectc (MATLAB v7.3 cell)</option>
@@ -708,13 +1016,14 @@
           <summary>
             <span class="sec-num">2</span>
             <span class="sec-title"><span class="zh">检测设置</span><span class="en">Detection</span></span>
+            <button type="button" class="sec-doc-btn" data-open-ref="params"><span class="en">Docs</span><span class="zh">说明</span></button>
             <span class="sec-hint"><span class="zh">常用</span><span class="en">common</span></span>
             <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </summary>
           <div class="card-body">
             <div class="field">
               <label class="f-label" for="event"><span class="zh">检测事件类型</span><span class="en">Event direction</span> <span class="f-key">event</span></label>
-              <p class="f-help"><span class="zh">适用于任意海洋标量：高值事件高于上阈值（如热浪 MHW、高盐、高 pCO2、高 pH），低值事件低于下阈值（如冷事件 MCS、低盐、低 pCO2、低 pH 酸化、低氧），低值事件强度与等级均为负值。</span><span class="en">Applies to any ocean scalar: high events exceed the upper threshold (e.g. MHW, high salinity, high pCO2, high pH), and low events fall below the lower threshold (e.g. MCS, low salinity, low pCO2, low pH, low O2) with negative intensity and category.</span></p>
+              <p class="f-help"><span class="zh">只要是海洋标量都能这么测：高值抓超出上阈值的事件（热浪 MHW、高盐、高 pCO2、高 pH），低值抓跌破下阈值的事件（冷事件 MCS、低盐、低 pCO2、酸化低 pH、低氧），低值事件结果的强度和等级都带负号。</span><span class="en">High finds spikes above the upper threshold (MHW, high salinity, high pCO2, high pH), while low finds dips below the lower threshold (MCS, low salinity, low pCO2, acidification, hypoxia) with negative intensity and category.</span></p>
               <select id="event">
                 <option value="both" data-en="both: high + low events in one pass (MHW/MCS, salinity, pCO2, pH)" data-zh="both：一遍同时检测高值与低值事件（MHW/MCS、盐度、pCO2、pH）">both: high + low events in one pass (MHW/MCS, salinity, pCO2, pH)</option>
                 <option value="high" data-en="high: upper-tail high events (MHW, high salinity, high pCO2)" data-zh="high：仅检测高值事件（MHW、高盐、高 pCO2、高 pH）">high: upper-tail high events (MHW, high salinity, high pCO2)</option>
@@ -723,8 +1032,8 @@
             </div>
             <div class="field">
               <label class="f-label"><span class="zh">输出时段范围</span><span class="en">Event span</span> <span class="f-key">detect_period</span></label>
-              <p class="f-help"><span class="zh">只输出这个时间段内的事件，与气候态基准期相互独立（例如用 1982-2011 算气候态，仅输出 2010-2011 的事件）。</span><span class="en">Report events only within this sub-period, independent of the climatology baseline span.</span></p>
-              <label class="switch"><input type="checkbox" id="dp-on" /><span class="zh">仅输出指定时间段（默认全时段）</span><span class="en">Limit to a sub-span (default: full record)</span></label>
+              <p class="f-help"><span class="zh">只截取这一段年份输出事件，不影响气候态基准期的长度（比如拿 1982–2011 算气候态，但只导出 2010–2011 几年的事件）。</span><span class="en">Write events and daily series for a sub-window only, independent of the climatology reference years (for example a 1982–2011 baseline tested on 2010–2011).</span></p>
+              <label class="switch"><input type="checkbox" id="dp-on" /><span class="zh">只导出指定时段（默认输出全部年份）</span><span class="en">Limit to a sub-span (default: full record)</span></label>
               <div class="sub hidden" id="dp-sub">
                 <div class="row2">
                   <div><span class="mini-label"><span class="en">Start date</span><span class="zh">起始日期</span> <span class="f-key">start</span></span><input type="text" id="dp-start" value="2010-01-01" /></div>
@@ -734,8 +1043,8 @@
             </div>
             <div class="field">
               <label class="f-label"><span class="zh">空间子区域</span><span class="en">Spatial subset</span> <span class="f-key">region</span></label>
-              <p class="f-help"><span class="zh">只分析特定海域时可大幅提速；要求一维数值经纬度坐标，会在分块前先做空间裁剪。</span><span class="en">Cuts runtime on regional studies; requires 1D numeric coordinates and slices before tiling.</span></p>
-              <label class="switch"><input type="checkbox" id="rg-on" /><span class="zh">限定经纬度范围（默认全网格）</span><span class="en">Limit lat/lon box (default: full grid)</span></label>
+              <p class="f-help"><span class="zh">研究区域海时打开，只读选中的经纬度框，速度能快很多；需要一维数值经纬度坐标。</span><span class="en">Turn this on for regional studies so only your selected box gets read and tiled; requires 1D numeric coordinates.</span></p>
+              <label class="switch"><input type="checkbox" id="rg-on" /><span class="zh">裁剪经纬度范围（默认全网格）</span><span class="en">Limit lat/lon box (default: full grid)</span></label>
               <div class="sub hidden" id="rg-sub">
                 <div class="row4">
                   <div><span class="mini-label"><span class="en">lat min</span><span class="zh">南界 lat min</span></span><input type="number" id="rg-lat0" value="-35" step="any" /></div>
@@ -746,8 +1055,8 @@
               </div>
             </div>
             <div class="field">
-              <label class="f-label" for="bkind"><span class="zh">气候态基线</span><span class="en">Climatology baseline</span> <span class="f-key">baseline.kind</span></label>
-              <p class="f-help"><span class="zh">固定基线是 Hobday (2016) 经典做法；滑动基线让每年参考邻近多年窗口，适合存在长期趋势的背景场（如持续升温、酸化、盐度或 pCO2 漂移）。</span><span class="en">Fixed is the classic Hobday (2016) baseline; moving windows track long-term background trends such as warming, ocean acidification, or salinity and pCO2 drift.</span></p>
+              <label class="f-label" for="bkind"><span class="zh">气候态基线</span><span class="en">Climatology baseline</span> <span class="f-key">baseline.kind</span> <button type="button" class="f-doc" data-open-ref="baselines"><span class="en">Baselines</span><span class="zh">基线说明</span></button></label>
+              <p class="f-help"><span class="zh">一般按 Hobday (2016) 选 fixed 固定时段即可；如果背景场存在明显长期升温、酸化、盐度或 pCO2 趋势，可以改用 moving 滑动窗口或 detrended 去趋势。</span><span class="en">Most ocean heatwave studies start with fixed; switch to moving or detrended when long-term warming, acidification, salinity, or pCO2 drift would otherwise skew later decades.</span></p>
               <select id="bkind">
                 <option value="fixed" data-en="fixed: 30-year fixed period" data-zh="fixed：固定参考时段（经典 30 年）">fixed: 30-year fixed period</option>
                 <option value="moving" data-en="moving: sliding multi-year window" data-zh="moving：多年滑动窗口">moving: sliding multi-year window</option>
@@ -851,8 +1160,8 @@
               <p class="note hidden" id="monthly-note"><span class="zh">月尺度建议设为 min_duration=1、max_gap=0（已自动切换）。</span><span class="en">Monthly mode sets min_duration=1 and max_gap=0 automatically.</span></p>
             </div>
             <div class="field">
-              <label class="f-label" for="compat"><span class="zh">跨工具兼容预设</span><span class="en">Compatibility preset</span> <span class="f-key">compat</span></label>
-              <p class="f-help"><span class="zh">需要与其他海洋极端事件或 MHW 工具逐事件对齐数值口径时，可在这里切换对应预设。</span><span class="en">Pick a preset when aligning results with another tool's conventions.</span></p>
+              <label class="f-label" for="compat"><span class="zh">跨工具兼容预设</span><span class="en">Compatibility preset</span> <span class="f-key">compat</span> <button type="button" class="f-doc" data-open-ref="compat"><span class="en">Compare</span><span class="zh">口径对比</span></button></label>
+              <p class="f-help"><span class="zh">需要和 MATLAB、R 或 Python 的现有结果逐条对数时，可以在这里切到对应的口径。</span><span class="en">Switch this only when matching event counts against an existing MATLAB, R, or Python pipeline.</span></p>
               <select id="compat">
                 <option value="standard">standard: Hobday 2016/2018</option>
                 <option value="m_mhw">m_mhw: MATLAB m_mhw1.0</option>
@@ -863,7 +1172,7 @@
             </div>
             <div class="field">
               <label class="f-label"><span class="zh">物理下界</span><span class="en">Physical lower bound</span> <span class="f-key">lower_bound</span></label>
-              <p class="f-help"><span class="zh">例如摄氏度海温冰点 -1.8、开尔文 271.35，或盐度、pCO2、溶解氧等非负变量的 0.0；默认不启用。</span><span class="en">Typical: -1.8 for Celsius SST, 271.35 for Kelvin, or 0.0 for non-negative variables such as salinity, pCO2, or oxygen. Off by default.</span></p>
+              <p class="f-help"><span class="zh">比如摄氏度海水冰点 -1.8、开尔文 271.35，或者盐度、pCO2、溶解氧这类非负变量的 0.0；平时一般不用打开。</span><span class="en">Use -1.8 for Celsius SST, 271.35 for Kelvin SST, or 0.0 for non-negative fields like salinity, pCO2, and oxygen. Leave off if you do not need bound handling.</span></p>
               <label class="switch"><input type="checkbox" id="lb-on" /><span class="zh">启用物理下界保护</span><span class="en">Enable physical lower bound</span></label>
               <div class="sub hidden" id="lb-sub">
                 <div class="row2">
@@ -886,13 +1195,14 @@
           <summary>
             <span class="sec-num">3</span>
             <span class="sec-title"><span class="zh">掩膜过滤：海冰 / 质控 / ROI</span><span class="en">Mask: sea ice / QC / ROI</span></span>
+            <button type="button" class="sec-doc-btn" data-open-ref="params" data-ref-q="mask"><span class="en">Docs</span><span class="zh">说明</span></button>
             <span class="sec-hint"><span class="zh">可选</span><span class="en">optional</span></span>
             <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </summary>
           <div class="card-body">
             <div class="field">
-              <label class="f-label" for="mask-mode"><span class="zh">掩膜方式</span><span class="en">Mask mode</span> <span class="f-key">mask</span></label>
-              <p class="f-help"><span class="zh">默认只自动跳过全 NaN 陆地格点，不会改写或剔除任何有效海洋观测值。</span><span class="en">Default skips all-NaN land cells automatically and leaves valid ocean values untouched.</span></p>
+              <label class="f-label" for="mask-mode"><span class="zh">掩膜方式</span><span class="en">Mask mode</span> <span class="f-key">mask</span> <button type="button" class="f-doc" data-open-ref="params" data-ref-q="build_mask"><span class="en">Rules</span><span class="zh">掩膜规则</span></button></label>
+              <p class="f-help"><span class="zh">不设置时会原样保留所有有效海洋格点，只自动跳过全 NaN 的陆地像元；要去海冰或做质控时再开。</span><span class="en">By default, all-NaN land pixels are skipped automatically and every finite ocean value stays untouched; turn this on only for sea-ice, QC, or ROI masking.</span></p>
               <select id="mask-mode">
                 <option value="" data-en="none" data-zh="none：不启用掩膜">none</option>
                 <option value="aux" data-en="aux: sea-ice or QC variable" data-zh="aux：海冰或质控辅助变量">aux: sea-ice or QC variable</option>
@@ -956,13 +1266,14 @@
           <summary>
             <span class="sec-num">4</span>
             <span class="sec-title"><span class="zh">内存、精度与输出内容</span><span class="en">Memory, precision &amp; output</span></span>
+            <button type="button" class="sec-doc-btn" data-open-ref="outputs"><span class="en">Docs</span><span class="zh">说明</span></button>
             <span class="sec-hint"><span class="zh">可选</span><span class="en">optional</span></span>
             <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </summary>
           <div class="card-body">
             <div class="field">
-              <label class="f-label" for="memory_limit"><span class="zh">内存预算上限</span><span class="en">Memory budget</span> <span class="f-key">memory_limit</span></label>
-              <p class="f-help"><span class="zh">auto 会取系统可用内存的 80%（Linux 容器下自动识别 cgroup 限额）；需要限制内存占用时可填固定值（如 4GB、8GB）。</span><span class="en">auto allocates 80% of available RAM (cgroup-aware on Linux); specify a cap such as 4GB or 8GB only when needed.</span></p>
+              <label class="f-label" for="memory_limit"><span class="zh">内存预算上限</span><span class="en">Memory budget</span> <span class="f-key">memory_limit</span> <button type="button" class="f-doc" data-open-ref="params" data-ref-q="memory_limit"><span class="en">Details</span><span class="zh">详情</span></button></label>
+              <p class="f-help"><span class="zh">填 auto 会自动按可用内存的 80% 算分块（容器内也会识别 cgroup 限额）；在多人共享节点上怕占太满时，写个比如 4GB、8GB 就好。</span><span class="en">auto uses 80% of available RAM (respecting Linux cgroup limits); set an explicit cap like 4GB or 8GB on shared nodes.</span></p>
               <input type="text" id="memory_limit" value="auto" />
             </div>
             <div class="field">
@@ -985,7 +1296,7 @@
             </div>
             <div class="field">
               <label class="f-label"><span class="zh">输出网格内容</span><span class="en">Output grids</span></label>
-              <p class="f-help"><span class="zh">事件表始终都会写出；下方开关控制是否同时写出逐日和气候态格点场。</span><span class="en">The event table is always saved; toggle which gridded variables to include alongside it.</span></p>
+              <p class="f-help"><span class="zh">事件表无论如何都会写入结果文件；下面几个开关只决定要不要顺便存逐日和气候态格点场。</span><span class="en">The event table is always saved; choose below which gridded arrays you want alongside it.</span></p>
               <div class="toggles-wrap">
                 <label class="switch"><input type="checkbox" id="return_clim" checked /><span class="switch-text"><span><span class="zh">气候态与阈值</span><span class="en">Clim / thresholds</span></span><span class="f-key">return_clim</span></span></label>
                 <label class="switch"><input type="checkbox" id="return_intensity_ts" checked /><span class="switch-text"><span><span class="zh">逐日强度场</span><span class="en">Daily intensity</span></span><span class="f-key">return_intensity_ts</span></span></label>
@@ -1000,13 +1311,14 @@
           <summary>
             <span class="sec-num">5</span>
             <span class="sec-title"><span class="zh">高级参数</span><span class="en">Advanced</span></span>
+            <button type="button" class="sec-doc-btn" data-open-ref="params" data-ref-q="calendar"><span class="en">Docs</span><span class="zh">说明</span></button>
             <span class="sec-hint"><span class="zh">多数用户可跳过</span><span class="en">most users skip</span></span>
             <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </summary>
           <div class="card-body">
             <div class="field">
               <label class="f-label" for="squeeze_singleton"><span class="zh">移除长度为 1 的冗余维度</span><span class="en">Drop length-1 dims</span> <span class="f-key">squeeze_singleton</span></label>
-              <p class="f-help"><span class="zh">例如 NOAA OISST 带有 zlev=1 的深度维，在此处填入 zlev 即可。</span><span class="en">NOAA OISST includes a singleton zlev=1 depth dim; enter zlev to squeeze it out.</span></p>
+              <p class="f-help"><span class="zh">像 NOAA OISST 自带了一层长度为 1 的 zlev 深度维，填 zlev 就能把它压平。</span><span class="en">NOAA OISST ships with a length-1 zlev depth axis; enter zlev to drop it before tiling.</span></p>
               <input type="text" id="squeeze_singleton" placeholder="false / true / zlev" />
             </div>
             <div class="field">
@@ -1053,7 +1365,7 @@
               </div>
             </div>
             <div class="field">
-              <label class="f-label" for="working_dtype"><span class="zh">计算缓冲精度</span><span class="en">Compute precision</span> <span class="f-key">working_dtype</span></label>
+              <label class="f-label" for="working_dtype"><span class="zh">计算缓冲精度</span><span class="en">Compute precision</span> <span class="f-key">working_dtype</span> <button type="button" class="f-doc" data-open-ref="params" data-ref-q="working_dtype"><span class="en">Precision</span><span class="zh">精度说明</span></button></label>
               <select id="working_dtype">
                 <option value="" data-en="auto: match input encoding" data-zh="auto：跟随输入数据类型">auto: match input encoding</option>
                 <option value="float32" data-en="float32: halve tile RAM" data-zh="float32：读块内存减半">float32: halve tile RAM</option>
@@ -1066,7 +1378,12 @@
       </div>
 
       <div class="preview-col">
-        <div class="preview-card">
+        <div class="panel-tabs" role="tablist">
+          <button type="button" class="on" data-panel-tab="yaml"><span>config.yaml</span><span class="warn-dot hidden" data-warn-dot></span></button>
+          <button type="button" data-panel-tab="ref"><span class="en">Reference</span><span class="zh">参数说明</span></button>
+        </div>
+
+        <div class="preview-card" data-panel-view="yaml">
           <div class="preview-head">
             <span class="tdots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="preview-title">config.yaml</span>
@@ -1080,13 +1397,399 @@
             <code>marine-extremes-run config.yaml</code>
           </div>
         </div>
+
+        <div class="ref-card hidden" data-panel-view="ref">
+          <div class="ref-head">
+            <span class="ref-head__title"><span class="en">Reference guide</span><span class="zh">参数与格式说明</span></span>
+            <a class="ref-gh" data-ref-gh href="https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#detection-parameters" target="_blank" rel="noopener"><span class="en">Full .md ↗</span><span class="zh">完整文档 ↗</span></a>
+            <button type="button" class="ref-close" data-ref-close><span class="en">Done</span><span class="zh">关闭</span></button>
+          </div>
+
+          <div class="ref-controls">
+            <input class="ref-search" type="search" data-ref-search data-ph-en="Search inputs, params, outputs..." data-ph-zh="搜索输入、参数名、输出字段..." placeholder="Search inputs, params, outputs..." aria-label="Search reference" />
+            <div class="ref-sec-tabs">
+              <button type="button" class="ref-sec-tab" data-ref-sec-tab="inputs"><span class="en">Inputs</span><span class="zh">输入</span></button>
+              <button type="button" class="ref-sec-tab on" data-ref-sec-tab="params"><span class="en">Params</span><span class="zh">参数</span></button>
+              <button type="button" class="ref-sec-tab" data-ref-sec-tab="baselines"><span class="en">Baselines</span><span class="zh">基线</span></button>
+              <button type="button" class="ref-sec-tab" data-ref-sec-tab="compat"><span class="en">Compat</span><span class="zh">兼容</span></button>
+              <button type="button" class="ref-sec-tab" data-ref-sec-tab="outputs"><span class="en">Outputs</span><span class="zh">输出</span></button>
+            </div>
+          </div>
+
+          <div class="ref-body" data-ref-body>
+
+            <section class="ref-sec" data-ref-section="inputs">
+              <h3 class="ref-sec-h"><span class="en">Supported inputs</span><span class="zh">支持的输入类型</span></h3>
+              <p class="ref-lead">
+                <span class="en"><code>mx.detect()</code> and <code>mx.compute_climatology()</code> read seven input forms and normalize them into a labeled array with one time axis and zero or more spatial or depth axes.</span>
+                <span class="zh"><code>mx.detect()</code> 和 <code>mx.compute_climatology()</code> 都能直接吃这七类输入，内部统一整理成一条时间轴加零至多维空间/深度轴。</span>
+              </p>
+              <div class="ref-table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th><span class="en">Input form</span><span class="zh">输入形式</span></th>
+                      <th><span class="en">How opened / notes</span><span class="zh">读取方式</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong><span class="en">Single NetCDF</span><span class="zh">单个 NetCDF</span></strong><br /><code>.nc .nc4 .cdf</code></td>
+                      <td><span class="en">Opens lazily with <code>xr.open_dataset</code>, keeping CF metadata, packed <code>int16</code>/<code>float32</code> scale factors, and <code>cftime</code> calendars without loading the whole cube into RAM.</span><span class="zh">走 <code>xr.open_dataset</code> 惰性打开，CF 元数据、整型压缩缩放和 <code>cftime</code> 日历都能直接认出来，不用整份塞进内存。</span></td>
+                    </tr>
+                    <tr>
+                      <td><strong><span class="en">Multi-file glob/list</span><span class="zh">多文件通配符/列表</span></strong><br /><code>"sst.*.nc"</code></td>
+                      <td><span class="en">Stitches yearly or tiled files lazily along coordinates with <code>xr.open_mfdataset(..., combine="by_coords")</code>.</span><span class="zh">用 <code>xr.open_mfdataset(..., combine="by_coords")</code> 按坐标惰性拼起来，逐年分文件最常用。</span></td>
+                    </tr>
+                    <tr>
+                      <td><strong><span class="en">Zarr store/glob</span><span class="zh">Zarr 存储目录</span></strong><br /><code>"oisst.zarr"</code></td>
+                      <td><span class="en">Opens lazily via <code>xr.open_zarr(..., consolidated=False)</code> (or <code>engine="zarr"</code> across multiple stores).</span><span class="zh">用 <code>xr.open_zarr(..., consolidated=False)</code> 按块惰性读，多个 Zarr 拼接时走 <code>engine="zarr"</code>。</span></td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>xarray.DataArray</code></strong></td>
+                      <td><span class="en">Uses your NumPy or Dask-backed array as-is along with its dimension names and attributes.</span><span class="zh">直接拿内存 NumPy 或 Dask 分块数组来算，保留原有维度名和属性。</span></td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>xarray.Dataset</code></strong></td>
+                      <td><span class="en">Picks <code>var</code>, or selects the only remaining science variable once CF helpers (<code>bounds</code>, <code>climatology</code>, <code>ancillary_variables</code>, <code>coordinates</code>, <code>grid_mapping</code>, <code>cell_measures</code>) are filtered out.</span><span class="zh">按 <code>var</code> 取变量；要是剔掉 CF 辅助变量后只剩一个主变量，不写 <code>var</code> 也能自动选中。</span></td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>pandas.Series</code></strong></td>
+                      <td><span class="en">Treated as a 1D station record; takes dates from <code>series.index</code> unless you pass <code>time=...</code>.</span><span class="zh">当 1D 单站时间序列处理，默认用 <code>series.index</code> 做时间轴，也可以拿 <code>time=...</code> 覆盖。</span></td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>numpy.ndarray</code></strong><br /><span class="en">1D to N-D</span><span class="zh">1D 至 N-D</span></td>
+                      <td><span class="en">Needs an explicit 1D <code>time=...</code> vector. Multi-dimensional arrays match <code>len(time)</code> to axis <code>0</code> (Python/CF layout) or axis <code>-1</code> (MATLAB <code>m_mhw</code> layout).</span><span class="zh">必须自己传一维 <code>time=...</code>；多维数组会按 <code>len(time)</code> 自动认出第 <code>0</code> 轴（Python/CF）或第 <code>-1</code> 轴（MATLAB <code>m_mhw</code>）。</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="ref-note">
+                <span class="en"><b>Time coordinates:</b> accepts <code>datetime64</code> (<code>[D]/[s]/[ms]/[us]/[ns]</code>), timezone-aware <code>DatetimeIndex</code> (normalized to UTC), <code>CFTimeIndex</code>, <code>cftime.datetime</code>, undecoded CF <code>&lt;unit&gt; since ...</code> numerics, <code>YYYYMMDD</code> integers, ISO date strings, and Python <code>date</code>/<code>datetime</code>. Timestamps must increase strictly without duplicates or <code>NaT</code>, and <code>freq="daily"</code> expects at most one stamp per day (resample sub-daily series to daily first).</span>
+                <span class="zh"><b>时间轴要求：</b>支持 <code>datetime64</code>（<code>[D]/[s]/[ms]/[us]/[ns]</code>）、带时区 <code>DatetimeIndex</code>（会自动转 UTC）、<code>CFTimeIndex</code>、<code>cftime.datetime</code>、带 <code>&lt;unit&gt; since ...</code> 属性的未解码 CF 数值、8 位 <code>YYYYMMDD</code> 整数、ISO 日期字符串和 Python <code>date</code>/<code>datetime</code>。时间必须严格递增且不能重复或含 <code>NaT</code>；日尺度模式下如果同一天有多条小时记录需要先重采样到逐日。</span>
+              </div>
+            </section>
+
+            <section class="ref-sec" data-ref-section="params">
+              <h3 class="ref-sec-h"><span class="en">Detection parameters</span><span class="zh">检测参数说明</span></h3>
+              <p class="ref-lead">
+                <span class="en">Every keyword argument supported by <code>mx.detect(data, **kwargs)</code>. Calling <code>mx.compute_climatology(...)</code> uses only input selection, <code>baseline</code>, percentiles, smoothing, <code>mask</code>, <code>compat</code>, <code>calendar</code>, <code>working_dtype</code>, and <code>memory_limit</code>.</span>
+                <span class="zh">下面列出 <code>mx.detect(data, **kwargs)</code> 全部可用参数；若只调用 <code>mx.compute_climatology(...)</code> 算气候态，只会用到输入、<code>baseline</code>、分位数、平滑窗、<code>mask</code>、<code>compat</code>、<code>calendar</code>、<code>working_dtype</code> 和 <code>memory_limit</code>。</span>
+              </p>
+
+              <div class="ref-group-h"><span class="en">Input, time, and dimension options</span><span class="zh">输入、时间与维度参数</span></div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">data</code><span class="ref-def"><span class="en">Required</span><span class="zh">必填</span></span><button type="button" class="ref-jump" data-focus-field="data"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">File path, wildcard glob, sequence of paths, <code>xarray.DataArray</code>, <code>xarray.Dataset</code>, <code>pandas.Series</code>, or <code>numpy.ndarray</code>.</span><span class="zh">单个文件路径、通配符、路径列表、<code>xarray.DataArray</code>、<code>xarray.Dataset</code>、<code>pandas.Series</code> 或 <code>numpy.ndarray</code>。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">var</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="var"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Exact variable name (<code>sst</code>, <code>thetao</code>, <code>so</code>, <code>ph</code>, <code>o2</code>, <code>spco2</code>), CF <code>standard_name</code>, or marine alias (<code>"sst"</code>, <code>"temp"</code>, <code>"salinity"</code>, <code>"chlorophyll"</code>, <code>"oxygen"</code>, <code>"ph"</code>, <code>"pco2"</code>/<code>"co2"</code>). Leave blank on single-variable files; multi-variable datasets like OISST need an explicit name.</span><span class="zh">变量名、CF <code>standard_name</code> 或内置别名（<code>sst</code>、<code>temp</code>、<code>salinity</code>、<code>chlorophyll</code>、<code>oxygen</code>、<code>ph</code>、<code>pco2</code>/<code>co2</code>）。只有一个科学变量的文件可留空；像 OISST 这样有好几个变量的文件就必须填清楚。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">time</code><span class="ref-def">None</span><span class="ref-api-tag"><span class="en">Python API</span><span class="zh">仅 Python 接口</span></span></div>
+                <p class="ref-desc"><span class="en">1D timestamp array. Required when passing a raw <code>numpy.ndarray</code>, or when replacing a <code>pandas.Series</code> index.</span><span class="zh">一维时间坐标数组，只有直接传原始 <code>numpy.ndarray</code> 或覆盖 <code>pandas.Series</code> 默认索引时才需要传。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">time_dim</code><span class="ref-def">"auto"</span><button type="button" class="ref-jump" data-focus-field="time_dim"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Time dimension name. Leaving <code>"auto"</code> checks CF <code>axis="T"</code>, <code>cartesian_axis="T"</code>, <code>standard_name="time"</code>, CF units, datetime dtypes, and names like <code>time</code>, <code>valid_time</code>, <code>time_counter</code>, or <code>ocean_time</code>.</span><span class="zh">时间维度名。设成 <code>"auto"</code> 会按 CF <code>axis="T"</code>、时间单位、datetime 类型以及 <code>time</code>、<code>valid_time</code>、<code>time_counter</code>、<code>ocean_time</code> 等常见名称逐个识别。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">squeeze_singleton</code><span class="ref-def">False</span><button type="button" class="ref-jump" data-focus-field="squeeze_singleton"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Drop length-1 non-time axes: <code>False</code> keeps everything; <code>True</code> drops every size-1 axis; pass a name (like <code>"zlev"</code>) or list to drop just those and fail fast if their size is not <code>1</code>.</span><span class="zh">挤掉长度为 1 的冗余轴：<code>False</code> 全留；<code>True</code> 全部压掉；传维度名（如 <code>"zlev"</code>）或列表只压缩指定轴（如果长度不是 1 会报错）。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">calendar</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="calendar"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Force a specific calendar (<code>standard</code>, <code>gregorian</code>, <code>proleptic_gregorian</code>, <code>noleap</code>, <code>365_day</code>, <code>360_day</code>, <code>all_leap</code>, <code>366_day</code>, <code>julian</code>). Leave empty to read the file's <code>cftime</code> calendar or default to Gregorian.</span><span class="zh">指定日历类型（<code>standard</code>、<code>gregorian</code>、<code>noleap</code>、<code>360_day</code>、<code>all_leap</code> 等）；留空时会先看文件里的 <code>cftime</code> 属性，没有再按公历算。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">freq</code><span class="ref-def">"daily"</span><button type="button" class="ref-jump" data-focus-field="freq"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en"><code>"daily"</code> loads Hobday (2016) defaults (<code>window_half_width=5</code>, <code>smooth_width=31</code>, <code>min_duration=5</code>, <code>max_gap=2</code>); <code>"monthly"</code> switches to Jacox (2020) defaults (<code>0</code>, <code>1</code>, <code>1</code>, <code>0</code>).</span><span class="zh"><code>"daily"</code> 按 Hobday (2016) 默认设置走（半窗 5、平滑 31、最短 5、间隔 2）；<code>"monthly"</code> 切到 Jacox (2020) 月尺度默认（0 / 1 / 1 / 0）。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">detect_period</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="dp-on"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Optional <code>(start, end)</code> slice (date strings, int years, or <code>None</code>) to report events on a sub-period without shrinking your climatology window.</span><span class="zh">传入 <code>(start, end)</code>（日期、整数年份或 <code>None</code>）只导出某几年的事件，不会改动计算气候态用的参考期。</span></p>
+              </div>
+
+              <div class="ref-group-h"><span class="en">Event, baseline, and algorithm options</span><span class="zh">事件、基线与算法参数</span></div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">event</code><span class="ref-def">"high"</span><button type="button" class="ref-jump" data-focus-field="event"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en"><code>"high"</code> (alias <code>"mhw"</code>) catches upper-tail extremes (MHW, high salinity, high <code>pCO2</code>); <code>"low"</code> (alias <code>"mcs"</code>) catches lower-tail dips (MCS, low salinity, low pH, hypoxia); <code>"both"</code> runs both in one scan.</span><span class="zh"><code>"high"</code>（别名 <code>"mhw"</code>）测上尾高值事件；<code>"low"</code>（别名 <code>"mcs"</code>）测下尾低值事件；<code>"both"</code> 扫一遍同时出高值和低值。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">baseline</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="bkind"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en"><code>None</code> uses the whole series as <code>FixedBaseline()</code>; pass <code>(start, end)</code> as shorthand, or pick <code>FixedBaseline</code>, <code>DetrendedBaseline</code>, <code>MovingBaseline</code>, <code>FixedThreshold</code>, or <code>ExternalClimatology</code>.</span><span class="zh"><code>None</code> 用全时段作固定基线；传二元组可简写起止年份；也可按需要换成固定、去趋势、滑动窗口、固定阈值或外部气候态基线。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">pctile_high</code><span class="ref-def">0.90</span><button type="button" class="ref-jump" data-focus-field="pctile_high"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Upper percentile cutoff in <code>[0, 1]</code> or <code>(1, 100]</code> when <code>event</code> is <code>"high"</code> or <code>"both"</code>; skipped when <code>event="low"</code>.</span><span class="zh">上分位阈值，写 <code>0.90</code> 或 <code>90</code> 都认（仅在 <code>high</code> / <code>both</code> 时生效）。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">pctile_low</code><span class="ref-def">0.10</span><button type="button" class="ref-jump" data-focus-field="pctile_low"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Lower percentile cutoff in <code>[0, 1]</code> or <code>(1, 100]</code>; must stay strictly below <code>pctile_high</code> when <code>event="both"</code>.</span><span class="zh">下分位阈值（<code>[0, 1]</code> 或 <code>(1, 100]</code>）；设 <code>both</code> 时须严格小于 <code>pctile_high</code>。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">window_half_width</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="window_half_width"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Half-window width (<code>+/- w</code>) around each calendar step when building the sample pool: <code>5</code> (11-day window) for daily data, <code>0</code> for monthly; must be <code>&gt;= 0</code>.</span><span class="zh">每个日序前后取样的半窗宽（<code>+/- w</code>）：逐日默认 <code>5</code>（11 天窗口），逐月默认 <code>0</code>，须 <code>&gt;= 0</code>。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">smooth_width</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="smooth_width"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Circular moving-average span across days of year: <code>31</code> for daily data, <code>1</code> (unsmoothed) for monthly; must be <code>&gt;= 1</code>.</span><span class="zh">对季节气候态和阈值做跨年循环滑动平均的宽度：逐日默认 <code>31</code>，逐月默认 <code>1</code>（不平滑）。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">min_duration</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="min_duration"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Shortest consecutive exceeding run that counts as an event: <code>5</code> for daily, <code>1</code> for monthly; must be <code>&gt;= 1</code>.</span><span class="zh">构成一次事件最少需要连续超标几步：逐日默认 <code>5</code> 天，逐月默认 <code>1</code> 个月。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">max_gap</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="max_gap"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Longest non-exceeding break merged transitively between qualifying runs: <code>2</code> for daily, <code>0</code> for monthly; must be <code>&gt;= 0</code>.</span><span class="zh">前后两段合格事件之间允许合并的最大间断步数：逐日默认 <code>2</code> 天，逐月默认 <code>0</code>（不合并）。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">compat</code><span class="ref-def">"standard"</span><button type="button" class="ref-jump" data-focus-field="compat"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Preset name (<code>"standard"</code>, <code>"m_mhw"</code>, <code>"m_mhw_python"</code>, <code>"oliver"</code>, <code>"heatwaveR"</code>) or a custom <code>CompatProfile</code> instance.</span><span class="zh">数值口径预设名（<code>standard</code> / <code>m_mhw</code> / <code>m_mhw_python</code> / <code>oliver</code> / <code>heatwaveR</code>），或自定义 <code>CompatProfile</code>。</span></p>
+              </div>
+              <div class="ref-note">
+                <span class="en">For <code>"low"</code> (<code>"mcs"</code>, low pH, hypoxia, low salinity) events, <code>int_max</code>, <code>int_mean</code>, <code>int_cum</code>, <code>int_*_rel_thresh</code>, <code>intensity_ts</code>, <code>intensity_low_ts</code>, <code>daily_category_ts</code>, and <code>event_category_ts</code> carry negative signs, while <code>int_std</code>, <code>int_var</code>, <code>rate_onset</code>, <code>rate_decline</code>, and <code>category_max</code> are positive magnitudes.</span>
+                <span class="zh">注意：<code>"low"</code>（如 <code>"mcs"</code>、低 pH、低氧、低盐）事件表的各强度列以及格点 <code>intensity_ts</code>、<code>intensity_low_ts</code>、等级场都会带负号；<code>int_std</code>、<code>int_var</code>、<code>rate_onset</code>、<code>rate_decline</code> 和 <code>category_max</code> 则记为正幅值。</span>
+              </div>
+
+              <div class="ref-group-h"><span class="en">Missing-data and physical-bound safeguards</span><span class="zh">缺测与物理下界保护参数</span></div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">max_pad_length</code><span class="ref-def">0</span><button type="button" class="ref-jump" data-focus-field="max_pad_length"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Max interior <code>NaN</code> run linearly interpolated during event detection only (never fills climatology, edges, or longer gaps); <code>0</code> keeps gaps untouched.</span><span class="zh">仅在检测事件时对内部短 <code>NaN</code> 缺测做线性插值的步数上限，不填首尾也不干扰气候态计算；<code>0</code> 表示不插值。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">min_valid_fraction</code><span class="ref-def">0.0</span><button type="button" class="ref-jump" data-focus-field="min_valid_fraction"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Minimum finite sample share (<code>0.0..1.0</code>) in a DOY pool before computing climatology (for example <code>0.5</code> around seasonal sea ice); sparse days stay <code>NaN</code> without spilling over during smoothing.</span><span class="zh">取样窗内允许的最低有效样本占比（<code>0.0..1.0</code>，季节性海冰边缘可试着设 <code>0.5</code>），样本不够的日序直接置为 <code>NaN</code>，平滑时不会向邻日传染。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">lower_bound</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="lb-on"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Physical lower floor in the data's own units (<code>-1.8</code> for Celsius SST, <code>271.35</code> for Kelvin SST, <code>0.0</code> for salinity, <code>pCO2</code>, oxygen, or chlorophyll); warns if units look Kelvin while the bound looks Celsius.</span><span class="zh">与数据同单位的物理下限（摄氏海温冰点 <code>-1.8</code>、开尔文 <code>271.35</code>，盐度/pCO2/溶解氧/叶绿素设 <code>0.0</code>）；若单位看起来是开尔文但阈值写了摄氏度会发出提醒。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">bound_policy</code><span class="ref-def">"flag"</span><button type="button" class="ref-jump" data-focus-field="bound_policy"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en"><code>"flag"</code> runs normally and marks events within <code>0.05</code> (or <code>abs(thresh - clim) &lt;= 1e-6</code>) with <code>near_lower_bound=True</code>; <code>"mask"</code> skips steps where <code>clim</code> or <code>thresh &lt;= lb + 1e-9</code>; <code>"floor"</code> clamps values up to the bound.</span><span class="zh"><code>"flag"</code> 照常保留事件但标出 <code>near_lower_bound</code>；<code>"mask"</code> 跳过贴近下界的步长；<code>"floor"</code> 把数值统一抬升到下界以上。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">mask</code> / <code>mx.build_mask()</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="mask-mode"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Optional boolean mask (<code>True</code> keeps, <code>False</code> drops). Static masks skip excluded cells in <code>0 ms</code>, and time-varying or Dask masks stream inside <code>memory_limit</code>. For OISST sea ice, open ocean stores <code>ice=NaN</code>, so pass <code>aux_nan_as_valid=True</code>.</span><span class="zh">可选布尔掩膜（<code>True</code> 保留，<code>False</code> 剔除）。静态掩膜花 <code>0 ms</code> 跳过被排除像元，时变或 Dask 掩膜按 <code>memory_limit</code> 分块计算；注意 OISST 无冰海面把 <code>ice</code> 记作 NaN，务必传 <code>aux_nan_as_valid=True</code>。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">region</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="rg-on"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Map dimension names to <code>[min, max]</code> on 1D numeric coordinates (ascending or descending). Slicing runs before tiling so only your box hits memory; slices matching <code>DataArray</code> masks too.</span><span class="zh">按一维数值坐标做空间裁剪（升序降序坐标都能用）。切片在分块前完成，只读取算框内网格，也会一并裁掉 <code>DataArray</code> 掩膜。</span></p>
+              </div>
+
+              <div class="ref-group-h"><span class="en">Returned grids, precision, memory, and output options</span><span class="zh">输出控制、精度、内存与落盘参数</span></div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">return_clim</code><span class="ref-def">True</span><button type="button" class="ref-jump" data-focus-field="return_clim"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Save <code>clim</code>, <code>thresh_high</code>, and <code>thresh_low</code> grids when the baseline creates them and the target format supports grids.</span><span class="zh">在输出格式支持格点时，把 <code>clim</code>、<code>thresh_high</code> 和 <code>thresh_low</code> 一并写入文件或返回对象。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">return_intensity_ts</code><span class="ref-def">True</span><button type="button" class="ref-jump" data-focus-field="return_intensity_ts"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Write combined <code>intensity_ts</code> plus split <code>intensity_high_ts</code> and <code>intensity_low_ts</code> (<code>value - clim</code> inside events, <code>0.0</code> outside, <code>NaN</code> on missing). Turn off to cut file size when only event tables matter.</span><span class="zh">同时输出合并强度场 <code>intensity_ts</code> 和分方向 <code>intensity_high_ts</code> / <code>intensity_low_ts</code>；若只需要事件表，关掉它能省下大量磁盘空间。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">return_daily_category_ts</code><span class="ref-def">True</span><button type="button" class="ref-jump" data-focus-field="return_daily_category_ts"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Write signed <code>int8</code> Hobday (2018) severity grid <code>daily_category_ts</code> (<code>+1..+4</code> high, <code>-1..-4</code> low, <code>0</code> quiet ocean, <code>-128</code> missing).</span><span class="zh">写出单字节整型 <code>daily_category_ts</code> 逐日等级场（高事件 <code>+1..+4</code>，低事件 <code>-1..-4</code>，非事件 <code>0</code>，缺失 <code>-128</code>）。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">return_event_category_ts</code><span class="ref-def">False</span><button type="button" class="ref-jump" data-focus-field="return_event_category_ts"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Write <code>int8</code> <code>event_category_ts</code> filling every step of each event with its peak category.</span><span class="zh">开启后额外写入 <code>event_category_ts</code>，把每次事件的峰值等级填满该事件全部时间步。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">working_dtype</code><span class="ref-def">"auto"</span><button type="button" class="ref-jump" data-focus-field="working_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Buffer dtype passed into Rust (<code>"auto"</code>, <code>"float32"</code>, or <code>"float64"</code>). <code>"auto"</code> sends compact <code>float32</code> tiles for <code>float32</code>/<code>float16</code>/<code>int16</code>/<code>uint16</code> files while still accumulating in <code>f64</code>.</span><span class="zh">传给 Rust 内核的读块缓冲精度（<code>auto</code> / <code>float32</code> / <code>float64</code>）；设为 <code>auto</code> 时遇到 <code>float32</code> 或打包 <code>int16</code> 输入会自动用 <code>float32</code> 切片但内部仍用 <code>f64</code> 累加。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">clim_dtype</code><span class="ref-def">"float64"</span><button type="button" class="ref-jump" data-focus-field="clim_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Output dtype for <code>clim</code>, <code>thresh_high</code>, and <code>thresh_low</code>: picking <code>"float32"</code> halves file size and write time, which pays off on 4D <code>MovingBaseline</code> grids.</span><span class="zh">气候态和阈值的存储精度：改选 <code>float32</code> 能让这部分文件和写入时间直接减半，跑 4D 滑动气候态时特别明显。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">intensity_dtype</code><span class="ref-def">"float64"</span><button type="button" class="ref-jump" data-focus-field="intensity_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Output dtype for <code>intensity_ts</code>, <code>intensity_high_ts</code>, and <code>intensity_low_ts</code> (<code>"float64"</code> or <code>"float32"</code>).</span><span class="zh">逐日强度时间序列的落盘精度（<code>float64</code> 或 <code>float32</code>），设为 <code>float32</code> 时内存和磁盘体积都能减半。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">memory_limit</code><span class="ref-def">"auto"</span><button type="button" class="ref-jump" data-focus-field="memory_limit"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Tile memory cap: <code>"auto"</code> uses 80% of free RAM (and checks Linux cgroups), or pass an integer byte count or string like <code>"512MB"</code>, <code>"4GB"</code>, or <code>"8GiB"</code>.</span><span class="zh">控制空间分块大小的内存上限：<code>"auto"</code> 自动取可用内存 80%（容器内识别 cgroup），也可自己写 <code>"4GB"</code>、<code>"8GiB"</code> 等上限。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">out</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="out"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Destination file or Zarr folder (<code>.nc</code>, <code>.mat</code>, <code>.zarr</code>, <code>.npz</code>, <code>.parquet</code>, <code>.feather</code>, <code>.csv</code>); <code>None</code> keeps results in memory as a <code>DetectResult</code>.</span><span class="zh">单个输出文件或 Zarr 目录路径（支持 <code>.nc/.mat/.zarr/.npz/.parquet/.feather/.csv</code>）；设为 <code>None</code> 则停留在内存中返回。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">out_format</code><span class="ref-def">None</span><button type="button" class="ref-jump" data-focus-field="out_format"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">Explicit format override (also rewrites a mismatched <code>out</code> extension): <code>"netcdf"</code>, <code>"mat"</code>, <code>"mat_detectc"</code>, <code>"zarr"</code>, <code>"npz"</code>, <code>"parquet"</code>, <code>"feather"</code>, or <code>"csv"</code>.</span><span class="zh">强制指定输出格式（优先级高于 <code>out</code> 后缀，冲突时自动改写后缀）：可选 <code>netcdf</code> / <code>mat</code> / <code>mat_detectc</code> / <code>zarr</code> / <code>npz</code> / <code>parquet</code> / <code>feather</code> / <code>csv</code>。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">mat_layout</code><span class="ref-def">"v73"</span><button type="button" class="ref-jump" data-focus-field="mat_layout"><span class="en">Locate</span><span class="zh">定位</span></button></div>
+                <p class="ref-desc"><span class="en">MATLAB HDF5 v7.3 file structure (no 2 GB limit): <code>"v73"</code> streams grids plus an events struct with O(1) CSR lookup; <code>"detectc"</code> builds <code>m_mhw1.0</code> <code>MHW</code> cell arrays.</span><span class="zh">MATLAB v7.3 HDF5 文件排版（都没有 2 GB 限制）：<code>"v73"</code> 流式写结构体与 O(1) CSR 索引；<code>"detectc"</code> 直接对齐 <code>m_mhw1.0</code> 元胞布局。</span></p>
+              </div>
+            </section>
+
+            <section class="ref-sec" data-ref-section="baselines">
+              <h3 class="ref-sec-h"><span class="en">Baselines</span><span class="zh">基线类型</span></h3>
+              <p class="ref-lead">
+                <span class="en">Five baseline definitions mapped from <code>baseline.kind</code> in <code>config.yaml</code> or passed directly in Python.</span>
+                <span class="zh">五种基线写法分别对应 <code>config.yaml</code> 里的 <code>baseline.kind</code> 和 Python 里的基线类。</span>
+              </p>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">fixed</code><span class="ref-def">FixedBaseline(start, end, clim_data, ...)</span><button type="button" class="ref-jump" data-focus-field="bkind"><span class="en">Select in form</span><span class="zh">到表单选择</span></button></div>
+                <p class="ref-desc"><span class="en">Classic Hobday et al. (2016) fixed period (defaults to the full series). You can also supply external <code>clim_data</code> when applying a CMIP6 historical baseline to SSP projections.</span><span class="zh">经典的 Hobday (2016) 固定参考期做法，留空起止就用全时段；也可以传外部 <code>clim_data</code>，比如拿 CMIP6 历史基准套到未来 SSP 情景上。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">detrended</code><span class="ref-def">DetrendedBaseline(method, start, end, fit_period)</span><button type="button" class="ref-jump" data-focus-field="bkind"><span class="en">Select in form</span><span class="zh">到表单选择</span></button></div>
+                <p class="ref-desc"><span class="en">Fits per-pixel OLS trends (<code>"linear"</code> or <code>"quadratic"</code>) over <code>fit_period</code>, strips the trend while keeping the long-term mean, runs fixed climatology on <code>(start, end)</code>, and stores regression coefficients in <code>res.trend</code>.</span><span class="zh">先在 <code>fit_period</code> 上逐像元拟合线性或二次趋势并保留平均水平，去掉趋势项之后再算气候态和事件，拟合系数会保存在 <code>res.trend</code> 里。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">moving</code><span class="ref-def">MovingBaseline(window_years, center, boundary, ...)</span><button type="button" class="ref-jump" data-focus-field="bkind"><span class="en">Select in form</span><span class="zh">到表单选择</span></button></div>
+                <p class="ref-desc"><span class="en">Slides an 11- or 31-year window year by year. <code>center=True</code> uses a centered window (<code>False</code> trails past years only); near sequence ends, <code>"clamp"</code> holds full width while <code>"shrink"</code> narrows to available years.</span><span class="zh">用 11 年或 31 年滑窗跟着年份走；<code>center=True</code> 取前后对称窗（<code>False</code> 只看过去年份），靠近序列两端时可用 <code>clamp</code> 保持窗宽或用 <code>shrink</code> 缩窗。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">threshold</code><span class="ref-def">FixedThreshold(threshold_high, threshold_low, climatology)</span><button type="button" class="ref-jump" data-focus-field="bkind"><span class="en">Select in form</span><span class="zh">到表单选择</span></button></div>
+                <p class="ref-desc"><span class="en">Applies scalar or spatial cutoff values paired with a reference <code>climatology</code>, useful for coral bleaching temperatures, salinity, pH, <code>pCO2</code>, or hypoxia limits.</span><span class="zh">直接传入固定数值或空间网格阈值以及算强度用的基准值，很适合珊瑚白化温度、低氧临界值、酸碱度或盐度红线检测。</span></p>
+              </div>
+              <div class="ref-item">
+                <div class="ref-item__top"><code class="ref-key">external</code><span class="ref-def">ExternalClimatology(seas, thresh_high, thresh_low)</span><button type="button" class="ref-jump" data-focus-field="bkind"><span class="en">Select in form</span><span class="zh">到表单选择</span></button></div>
+                <p class="ref-desc"><span class="en">Reuses climatology and threshold arrays already written to NetCDF or Zarr (indexed by <code>doy</code>, <code>(year, doy)</code>, or <code>time</code>), or built directly via <code>mx.compute_climatology()</code>.</span><span class="zh">直接读已经算好的气候态 <code>seas</code> 与阈值文件（支持 <code>doy</code>、<code>(year, doy)</code> 或 <code>time</code> 排列），省去重复计算气候态。</span></p>
+              </div>
+            </section>
+
+            <section class="ref-sec" data-ref-section="compat">
+              <div class="ref-item__top" style="margin-bottom:6px">
+                <h3 class="ref-sec-h" style="margin:0"><span class="en">Cross-tool compatibility profiles</span><span class="zh">跨工具兼容预设</span></h3>
+                <button type="button" class="ref-jump" data-focus-field="compat"><span class="en">Locate</span><span class="zh">定位</span></button>
+              </div>
+              <p class="ref-lead">
+                <span class="en">Built-in presets for <code>compat</code> (or pass a custom <code>mx.CompatProfile(...)</code> in Python).</span>
+                <span class="zh">挑一套预设填进 <code>compat</code>（在 Python 里也可以用 <code>mx.CompatProfile(...)</code> 自己配）。</span>
+              </p>
+              <div class="ref-table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th><span class="en">Profile</span><span class="zh">预设名</span></th>
+                      <th><span class="en">Quantile</span><span class="zh">分位数</span></th>
+                      <th><span class="en">Rule</span><span class="zh">判据</span></th>
+                      <th><span class="en">Feb 29</span><span class="zh">闰日</span></th>
+                      <th><code>ddof</code></th>
+                      <th><span class="en">Reference tool</span><span class="zh">对标工具</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>standard</code></td><td>Type-7</td><td><code>&gt; / &lt;</code></td><td><code>interp_59_61</code></td><td><code>1</code></td><td>Hobday (2016/2018)</td></tr>
+                    <tr><td><code>m_mhw</code></td><td>Type-5 (Hazen)</td><td><code>&gt;= / &lt;=</code></td><td><code>interp_59_61</code></td><td><code>1</code></td><td>MATLAB <code>m_mhw1.0</code></td></tr>
+                    <tr><td><code>m_mhw_python</code></td><td>Type-7</td><td><code>&gt;= / &lt;=</code></td><td><code>interp_59_61</code></td><td><code>1</code></td><td>Python port of <code>m_mhw</code></td></tr>
+                    <tr><td><code>oliver</code></td><td>Type-7</td><td><code>&gt; / &lt;</code></td><td><code>interp_59_61</code></td><td><code>0</code></td><td><code>marineHeatWaves.py</code></td></tr>
+                    <tr><td><code>heatwaveR</code></td><td>Type-7</td><td><code>&gt; / &lt;</code></td><td><code>heatwaver_series</code></td><td><code>1</code></td><td>R <code>heatwaveR</code> / <code>heatwave3</code></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="ref-sec" data-ref-section="outputs">
+              <div class="ref-item__top" style="margin-bottom:6px">
+                <h3 class="ref-sec-h" style="margin:0"><span class="en">Output formats &amp; schemas</span><span class="zh">输出格式与字段结构</span></h3>
+                <button type="button" class="ref-jump" data-focus-field="out_format"><span class="en">Locate</span><span class="zh">定位</span></button>
+              </div>
+              <p class="ref-lead">
+                <span class="en">Giving <code>out=...</code> writes one complete file or store without extra sidecar files.</span>
+                <span class="zh">填好 <code>out=...</code> 后会按文件后缀或 <code>out_format</code> 写入一个完整结果，不会撒出一堆伴随文件。</span>
+              </p>
+
+              <div class="ref-group-h"><span class="en">Single-target output formats</span><span class="zh">单目标输出格式</span></div>
+              <div class="ref-table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th><span class="en">Format</span><span class="zh">扩展名 / 格式</span></th>
+                      <th><span class="en">Contents &amp; lookup</span><span class="zh">内容与读取方式</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>out=None</code></td><td><span class="en">Stays in memory as a <code>DetectResult</code> holding <code>xr.DataArray</code> grids and an <code>EventCatalog</code> (best for 1D series or small grids).</span><span class="zh">不写盘，直接返回内存里的 <code>DetectResult</code>，适合 1D 站点或小网格探索。</span></td></tr>
+                    <tr><td><code>.nc</code><br /><code>netcdf</code></td><td><span class="en">Recommended default for gridded data: root grids plus attrs, <code>/events</code> group, CSR <code>grid_offsets</code>. Streams on write with O(1) lazy <code>sel()</code> for <code>xarray</code>, MATLAB <code>ncread</code>, or CDO.</span><span class="zh">网格分析默认推荐：根组放格点场，<code>/events</code> 放事件表和 CSR 索引，支持流式写入与 O(1) 懒切片，<code>xarray</code> 和 MATLAB <code>ncread</code> 都能直读。</span></td></tr>
+                    <tr><td><code>.mat</code><br /><code>mat</code> (<code>v73</code>)</td><td><span class="en">HDF5 MATLAB v7.3 without the 2 GB limit: grids + <code>events</code> struct + CSR <code>grid_offsets</code>, streaming write and O(1) lazy <code>sel()</code> via MATLAB <code>load()</code> or <code>h5py</code>.</span><span class="zh">HDF5 MATLAB v7.3（无 2 GB 限制）：带格点场、<code>events</code> 结构体和 CSR 索引，流式写入且支持 O(1) 懒查询。</span></td></tr>
+                    <tr><td><code>.mat</code><br /><code>mat_detectc</code></td><td><span class="en">Buffered HDF5 v7.3 using the <code>m_mhw1.0</code> <code>MHW{i,j}</code> cell layout alongside <code>mclim</code>, <code>m90</code>, <code>m10</code>, <code>mhw_ts</code>, and <code>category_ts</code>.</span><span class="zh">缓冲写出 HDF5 v7.3，按 <code>m_mhw1.0</code> 习惯的 <code>MHW{i,j}</code> 元胞与 <code>mclim</code>/<code>m90</code>/<code>m10</code>/<code>mhw_ts</code>/<code>category_ts</code> 排布，旧脚本直接能接。</span></td></tr>
+                    <tr><td><code>.zarr</code><br /><code>zarr</code></td><td><span class="en">Single Zarr v3 directory store with zstd chunks, <code>/events</code>, and CSR <code>grid_offsets</code>; streams cleanly with O(1) lazy <code>sel()</code>.</span><span class="zh">单个 Zarr v3 目录，带 zstd 压缩分块、<code>/events</code> 与 CSR 索引，支持流式写入和 O(1) 懒切片。</span></td></tr>
+                    <tr><td><code>.npz</code><br /><code>npz</code></td><td><span class="en">Buffered compressed NumPy archive storing grids, event arrays, CSR <code>grid_offsets</code>, and JSON metadata.</span><span class="zh">缓冲写压缩 NumPy 归档，包里自带格点数组、事件列、<code>grid_offsets</code> 和 JSON 元数据。</span></td></tr>
+                    <tr><td><code>.parquet</code><br /><code>parquet</code></td><td><span class="en">Event catalog only (no gridded time series) with CSR <code>grid_offsets</code> embedded in schema metadata; streams on write and loads cleanly in Pandas, Polars, or DuckDB.</span><span class="zh">只存事件表（不写格点时间序列），schema 里嵌入了 CSR 索引，流式写入且兼容 Pandas、Polars 与 DuckDB。</span></td></tr>
+                    <tr><td><code>.feather</code><br /><code>feather</code></td><td><span class="en">Event catalog only in Apache Arrow IPC format with spatial metadata; streams fast and loads zero-copy in Arrow/Polars.</span><span class="zh">只存事件表，走 Apache Arrow IPC 列式格式并内嵌空间元数据，流式写出、Arrow/Polars 零拷贝直读。</span></td></tr>
+                    <tr><td><code>.csv</code><br /><code>csv</code></td><td><span class="en">Plain RFC-4180 CSV event table without grids or CSR offsets for quick checks in Excel, R, or Pandas.</span><span class="zh">纯文本 RFC-4180 表格，没有格点与 CSR 索引，适合拉到 Excel、R 或 Pandas 里快速查看。</span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="ref-group-h"><span class="en">Gridded variables and DetectResult fields</span><span class="zh">格点变量与 DetectResult 字段</span></div>
+              <div class="ref-table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th><span class="en">Variable</span><span class="zh">变量名</span></th>
+                      <th><span class="en">Dims / Dtype</span><span class="zh">维度与类型</span></th>
+                      <th><span class="en">Meaning</span><span class="zh">含义</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>clim</code></td><td><code>(*spatial, [year,] doy)</code><br /><code>f64</code>/<code>f32</code></td><td><span class="en">Seasonal climatology per DOY; adds <code>year</code> dim under <code>MovingBaseline</code> (dtype set by <code>clim_dtype</code>).</span><span class="zh">按日序气候态；<code>MovingBaseline</code> 时多一维 <code>year</code>（精度由 <code>clim_dtype</code> 控制）。</span></td></tr>
+                    <tr><td><code>thresh_high</code><br /><code>thresh_low</code></td><td><span class="en">Same as <code>clim</code></span><span class="zh">同 <code>clim</code></span></td><td><span class="en">Upper and lower percentile or fixed thresholds (written for active tails).</span><span class="zh">上下阈值曲线（启用对应检测方向时输出）。</span></td></tr>
+                    <tr><td><code>intensity_ts</code></td><td><code>(*spatial, time)</code><br /><code>f64</code>/<code>f32</code></td><td><span class="en">Combined <code>value - clim</code> inside active events, <code>0.0</code> outside, <code>NaN</code> on missing (active exceedance overrides opposite gaps; high wins ties).</span><span class="zh">合并强度场（事件内 <code>value - clim</code>，有效非事件步 <code>0.0</code>，缺失 <code>NaN</code>）。</span></td></tr>
+                    <tr><td><code>intensity_high_ts</code><br /><code>intensity_low_ts</code></td><td><code>(*spatial, time)</code><br /><code>f64</code>/<code>f32</code></td><td><span class="en">Split directional intensities: positive for high-tail, negative for low-tail events.</span><span class="zh">分方向强度场：高事件为正（<code>high</code>/<code>both</code>），低事件为负（<code>low</code>/<code>both</code>）。</span></td></tr>
+                    <tr><td><code>daily_category_ts</code></td><td><code>(*spatial, time)</code><br /><code>int8</code></td><td><span class="en">Hobday (2018) step severity: <code>+1..+4</code> high, <code>-1..-4</code> low, <code>0</code> non-event, <code>-128</code> missing (<code>missing_value_code</code>).</span><span class="zh">逐日等级：高 <code>+1..+4</code>，低 <code>-1..-4</code>，非事件 <code>0</code>，缺失 <code>-128</code>。</span></td></tr>
+                    <tr><td><code>event_category_ts</code></td><td><code>(*spatial, time)</code><br /><code>int8</code></td><td><span class="en">Each event's peak signed category across all event steps (enable via <code>return_event_category_ts</code>).</span><span class="zh">以每次事件峰值等级填满该事件全过程（需开启 <code>return_event_category_ts</code>）。</span></td></tr>
+                    <tr><td><code>trend_*</code></td><td><code>(*spatial)</code> <code>f64</code></td><td><span class="en">OLS <code>intercept</code>, <code>slope_per_step</code>, <code>quadratic_per_step2</code> from <code>DetrendedBaseline</code> (<code>res.trend</code>).</span><span class="zh">去趋势基线输出的 OLS 截距、一次斜率、二次项系数（内存位于 <code>res.trend</code>）。</span></td></tr>
+                    <tr><td><code>grid_offsets</code></td><td><code>(n_pixels+1,)</code> <code>int64</code></td><td><span class="en">Internal CSR offsets inside <code>.nc/.mat/.zarr/.npz/.parquet</code> for O(1) <code>sel()</code> and <code>count_map()</code>.</span><span class="zh">内置 CSR 行偏移，用于 O(1) 单格点查询与免扫描 <code>count_map()</code>。</span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="ref-group-h"><span class="en">Event catalog columns (res.events)</span><span class="zh">事件表字段说明（res.events）</span></div>
+              <div class="ref-table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th><span class="en">Column</span><span class="zh">列名</span></th>
+                      <th><span class="en">Dtype</span><span class="zh">类型</span></th>
+                      <th><span class="en">Meaning</span><span class="zh">含义</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>pixel_idx</code></td><td><code>int64</code></td><td><span class="en">0-based flattened pixel index (row-major).</span><span class="zh">行优先展平后的 0 起始像元索引。</span></td></tr>
+                    <tr><td><code>event_type</code></td><td><code>dict&lt;high,low&gt;</code></td><td><span class="en"><code>"high"</code> (MHW, high salinity/pCO2) or <code>"low"</code> (MCS, low pH/O2).</span><span class="zh"><code>"high"</code>（热浪、高盐/高 pCO2 等）或 <code>"low"</code>（冷事件、低 pH/低氧等）。</span></td></tr>
+                    <tr><td><code>&lt;dim&gt;_idx</code>, <code>&lt;dim&gt;</code></td><td><code>int32</code>, coord</td><td><span class="en">Index and coordinate along each spatial/depth dim (omitted for 1D).</span><span class="zh">空间/深度维度索引与物理坐标（1D 序列不含）。</span></td></tr>
+                    <tr><td><code>date_start</code>, <code>date_peak</code>, <code>date_end</code></td><td>Date / string</td><td><span class="en">Midnight timestamps: <code>datetime64[ns]</code> (1678..2261, use <code>.dt.year</code>), <code>datetime64[s]</code> outside, or <code>YYYY-MM-DD</code> string for <code>cftime</code>.</span><span class="zh">归一化零点日期：1678..2261 公历为 <code>datetime64[ns]</code>（用 <code>.dt.year</code> 取年），其余公历为 <code>[s]</code>，<code>cftime</code> 为 ISO 字符串。</span></td></tr>
+                    <tr><td><code>index_start</code>, <code>index_peak</code>, <code>index_end</code></td><td><code>int32</code></td><td><span class="en">0-based time-step indices inside <code>detect_period</code>.</span><span class="zh"><code>detect_period</code> 内的 0 起始时间步下标。</span></td></tr>
+                    <tr><td><code>duration</code></td><td><code>int32</code></td><td><span class="en">Event length in steps (<code>index_end - index_start + 1</code>).</span><span class="zh">事件持续步数（<code>index_end - index_start + 1</code>）。</span></td></tr>
+                    <tr><td><code>int_max</code>, <code>int_mean</code>, <code>int_cum</code></td><td><code>float64</code></td><td><span class="en">Peak, mean, and cumulative <code>value - clim</code> anomaly (positive for <code>high</code>, negative for <code>low</code>).</span><span class="zh"><code>value - clim</code> 的峰值、均值与累积异常（高事件为正，低事件为负）。</span></td></tr>
+                    <tr><td><code>int_std</code>, <code>int_var</code></td><td><code>float64</code></td><td><span class="en">Non-negative std and variance over event steps (uses <code>compat</code> <code>var_ddof</code>).</span><span class="zh">有效步内 <code>value - clim</code> 的非负标准差与方差（自由度随 <code>compat</code>）。</span></td></tr>
+                    <tr><td><code>int_*_rel_thresh</code></td><td><code>float64</code></td><td><span class="en"><code>int_max_rel_thresh</code>, <code>int_mean_rel_thresh</code>, <code>int_cum_rel_thresh</code> relative to threshold (<code>value - thresh</code>).</span><span class="zh">相对阈值超额 <code>value - thresh</code> 的峰值、均值与累积值。</span></td></tr>
+                    <tr><td><code>rate_onset</code>, <code>rate_decline</code></td><td><code>float64</code></td><td><span class="en">Positive magnitude rates (units/step) from onset to peak and peak to end (half-step open boundary interpolation).</span><span class="zh">起始到峰值及峰值到结束的非负强度变化速率（单位/步，含半步边界外插）。</span></td></tr>
+                    <tr><td><code>category_max</code></td><td><code>int8</code></td><td><span class="en">Unsigned peak category: <code>1</code> Moderate, <code>2</code> Strong, <code>3</code> Severe, <code>4</code> Extreme.</span><span class="zh">无符号最高等级：<code>1</code> 中度、<code>2</code> 强、<code>3</code> 严重、<code>4</code> 极端。</span></td></tr>
+                    <tr><td><code>p_moderate..p_extreme</code></td><td><code>float64</code></td><td><span class="en">Fraction (<code>0.0..1.0</code>) of event steps in categories 1..4 (<code>p_moderate</code>, <code>p_strong</code>, <code>p_severe</code>, <code>p_extreme</code>).</span><span class="zh">1 至 4 级各自所占步数比例（<code>0.0..1.0</code>）。</span></td></tr>
+                    <tr><td><code>truncated_start</code>, <code>truncated_end</code></td><td><code>bool</code></td><td><span class="en"><code>True</code> when event hits first or last step of <code>detect_period</code>.</span><span class="zh">事件是否触及 <code>detect_period</code> 的首步或末步。</span></td></tr>
+                    <tr><td><code>near_lower_bound</code></td><td><code>bool</code></td><td><span class="en"><code>True</code> when <code>lower_bound</code> is set and step/thresh falls within <code>0.05</code> of bound or <code>abs(thresh - clim) &lt;= 1e-6</code>.</span><span class="zh">设 <code>lower_bound</code> 时，观测或阈值是否落入下界 <code>0.05</code> 范围或 <code>abs(thresh - clim) &lt;= 1e-6</code>。</span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <div class="ref-empty hidden" data-ref-empty>
+              <span class="en">No matching reference entry found.</span>
+              <span class="zh">未找到匹配的参数或字段说明。</span>
+            </div>
+          </div>
+
+          <div class="ref-foot">
+            <button type="button" class="btn" data-panel-tab="yaml"><span class="en">← Back to config.yaml</span><span class="zh">← 返回 config.yaml</span></button>
+            <button type="button" class="btn primary" data-ref-dl><span class="en">Download config</span><span class="zh">下载配置文件</span></button>
+          </div>
+        </div>
       </div>
     </div>
 
     <footer>
       <div>
-        <span class="en">All parameter defaults and descriptions match the repository <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a> template.</span>
-        <span class="zh">所有参数含义与默认值均与仓库根目录 <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a> 模板一致。</span>
+        <span class="en">Every default here matches <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a>; full reference tables live in <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md" target="_blank" rel="noopener">reference.md</a>.</span>
+        <span class="zh">这里的参数和默认值都与根目录 <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a> 保持一致，完整参考表在 <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.zh-CN.md" target="_blank" rel="noopener">reference.zh-CN.md</a>。</span>
       </div>
       <div><a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">marine-extremes</a> · MIT</div>
     </footer>
@@ -1120,7 +1823,7 @@ function buildConfig() {
     const curExt = dot > 0 ? base.slice(dot).toLowerCase() : "";
     if (wantExt && curExt !== wantExt) {
       cfg.out = known.includes(curExt) ? cfg.out.slice(0, cfg.out.length - curExt.length) + wantExt : cfg.out + wantExt;
-      warns.push(["out 文件后缀已按所选格式自动调整为 " + wantExt + "。", "The out extension was changed to " + wantExt + " to match the selected format."]);
+      warns.push(["out 文件后缀已经跟着改成 " + wantExt + "。", "Updated the out suffix to " + wantExt + " to match your chosen format."]);
     }
   }
 
@@ -1134,7 +1837,7 @@ function buildConfig() {
   if (checked("rg-on")) {
     const lat0 = num("rg-lat0"), lat1 = num("rg-lat1"), lon0 = num("rg-lon0"), lon1 = num("rg-lon1");
     if ([lat0, lat1, lon0, lon1].every((v) => v !== null && isFinite(v))) cfg.region = { lat: [lat0, lat1], lon: [lon0, lon1] };
-    else warns.push(["region 的四个边界都必须填写数字。", "Fill all four region bounds with numbers."]);
+    else warns.push(["region 的四个边界都得填上数字。", "Enter numbers for all four region bounds."]);
   }
 
   const kind = val("bkind");
@@ -1154,7 +1857,7 @@ function buildConfig() {
     if (num("b-tclim") !== null && num("b-tclim") !== 0) b.climatology = num("b-tclim");
   } else if (kind === "external") {
     if (val("b-seas")) b.seas = val("b-seas");
-    else warns.push(["external 基线需要填写 seas 气候态文件路径。", "External baseline requires the seas climatology file."]);
+    else warns.push(["选了 external 基线，还得填写 seas 气候态文件路径。", "External baseline needs the path to your seas climatology file."]);
     if (val("b-xhi")) b.thresh_high = val("b-xhi");
     if (val("b-xlo")) b.thresh_low = val("b-xlo");
   }
@@ -1188,14 +1891,14 @@ function buildConfig() {
     if (v0 || v1) m.valid_range = [v0 === "" ? null : Number(v0), v1 === "" ? null : Number(v1)];
     if (val("m-datavar")) m.data_var = val("m-datavar");
     if (Object.keys(m).length) cfg.mask = m;
-    else warns.push(["数值规则掩膜至少需要填写一项条件。", "Value-rule mask needs at least one rule."]);
+    else warns.push(["数值规则掩膜至少要填一条过滤条件。", "Value-rule masking needs at least one rule filled in."]);
   } else if (mm === "file") {
     if (val("m-file-path")) {
       const m = { file: val("m-file-path") };
       if (val("m-file-var")) m.var = val("m-file-var");
       if (checked("m-invert")) m.invert_mask = true;
       cfg.mask = m;
-    } else warns.push(["外部掩膜文件模式需要填写 file 路径。", "External mask requires the file path."]);
+    } else warns.push(["选了外部掩膜文件，记得填上 file 路径。", "External mask mode needs the path to your mask file."]);
   }
 
   cfg.memory_limit = val("memory_limit") || "auto";
@@ -1214,9 +1917,9 @@ function buildConfig() {
   if (num("min_valid_fraction") !== null && num("min_valid_fraction") !== 0) cfg.min_valid_fraction = num("min_valid_fraction");
   if (val("working_dtype")) cfg.working_dtype = val("working_dtype");
 
-  if (!cfg.data) warns.push(["请填写 data 输入数据路径。", "The data input path is required."]);
-  if (!cfg.out) warns.push(["请填写 out 输出文件路径。", "The out output path is required."]);
-  if (cfg.data && cfg.out && cfg.data === cfg.out) warns.push(["out 与 data 路径相同，运行将会覆盖原输入文件。", "out equals data; running this config would overwrite the input file."]);
+  if (!cfg.data) warns.push(["还没有填写 data 输入数据路径。", "Enter the data input path before downloading."]);
+  if (!cfg.out) warns.push(["还没有填写 out 输出文件路径。", "Enter the out output path before downloading."]);
+  if (cfg.data && cfg.out && cfg.data === cfg.out) warns.push(["out 和 data 写成了同一个路径，运行会覆盖原始输入文件。", "out matches data, so running this config would overwrite your input file."]);
   return { cfg, warns };
 }
 
@@ -1253,6 +1956,7 @@ function render() {
   const zh = document.documentElement.lang === "zh-CN";
   $("warns").innerHTML = "";
   for (const [wzh, wen] of warns) { const d = document.createElement("div"); d.textContent = "⚠ " + (zh ? wzh : wen); $("warns").appendChild(d); }
+  document.querySelectorAll("[data-warn-dot]").forEach((dot) => { dot.classList.toggle("hidden", warns.length === 0); });
   return text;
 }
 
@@ -1273,6 +1977,132 @@ function onFreqChange() {
   if (!freqTouched.max_gap) $("max_gap").value = monthly ? 0 : 2;
 }
 
+const REF_GH_ANCHORS = {
+  inputs: { anchor: ["supported-inputs", "支持的输入类型"] },
+  params: { anchor: ["detection-parameters", "检测参数说明"] },
+  baselines: { anchor: ["baselines", "基线类型"] },
+  compat: { anchor: ["cross-tool-compatibility-profiles", "跨工具兼容预设"] },
+  outputs: { anchor: ["output-formats", "输出格式"] },
+};
+const hasRefSec = (k) => Object.prototype.hasOwnProperty.call(REF_GH_ANCHORS, k);
+
+let activePanel = "yaml";
+let activeRefSec = "params";
+let flashTimer = null;
+
+function updateRefLink() {
+  const link = document.querySelector("[data-ref-gh]");
+  if (!link) return;
+  const zh = document.documentElement.lang === "zh-CN";
+  const spec = hasRefSec(activeRefSec) ? REF_GH_ANCHORS[activeRefSec] : REF_GH_ANCHORS.params;
+  const file = zh ? "docs/reference.zh-CN.md" : "docs/reference.md";
+  const anchor = encodeURIComponent(spec.anchor[zh ? 1 : 0]);
+  link.href = "https://github.com/Radianjayjay/marine-extremes/blob/main/" + file + "#" + anchor;
+}
+
+function setPanel(mode) {
+  activePanel = mode === "ref" ? "ref" : "yaml";
+  document.querySelectorAll(".panel-tabs [data-panel-tab]").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.panelTab === activePanel);
+  });
+  document.querySelectorAll("[data-panel-view]").forEach((view) => {
+    view.classList.toggle("hidden", view.dataset.panelView !== activePanel);
+  });
+  document.body.classList.toggle("ref-open", activePanel === "ref");
+}
+
+function filterRef() {
+  const input = document.querySelector("[data-ref-search]");
+  const q = input ? input.value.trim().toLowerCase() : "";
+  const sections = document.querySelectorAll("[data-ref-section]");
+  let totalVisibleSections = 0;
+
+  sections.forEach((sec) => {
+    const isSelected = sec.dataset.refSection === activeRefSec;
+    const lead = sec.querySelector(".ref-lead");
+    if (lead) lead.classList.toggle("hidden", q !== "");
+
+    if (!q) {
+      sec.classList.toggle("hidden", !isSelected);
+      sec.querySelectorAll(".ref-item, .ref-table-wrap, .ref-table tbody tr, .ref-group-h, .ref-note").forEach((el) => {
+        el.classList.remove("hidden");
+      });
+      if (isSelected) totalVisibleSections++;
+      return;
+    }
+
+    let secHits = 0;
+    sec.querySelectorAll(".ref-item").forEach((item) => {
+      const hit = (item.textContent || "").toLowerCase().includes(q);
+      item.classList.toggle("hidden", !hit);
+      if (hit) secHits++;
+    });
+    sec.querySelectorAll(".ref-table-wrap").forEach((wrap) => {
+      let rowHits = 0;
+      wrap.querySelectorAll("tbody tr").forEach((tr) => {
+        const hit = (tr.textContent || "").toLowerCase().includes(q);
+        tr.classList.toggle("hidden", !hit);
+        if (hit) rowHits++;
+      });
+      wrap.classList.toggle("hidden", rowHits === 0);
+      secHits += rowHits;
+    });
+    sec.querySelectorAll(".ref-note").forEach((note) => {
+      const hit = (note.textContent || "").toLowerCase().includes(q);
+      note.classList.toggle("hidden", !hit);
+      if (hit) secHits++;
+    });
+    sec.querySelectorAll(".ref-group-h").forEach((gh) => {
+      let hasChild = false;
+      let el = gh.nextElementSibling;
+      while (el && !el.classList.contains("ref-group-h")) {
+        if ((el.classList.contains("ref-item") || el.classList.contains("ref-table-wrap") || el.classList.contains("ref-note")) && !el.classList.contains("hidden")) {
+          hasChild = true;
+          break;
+        }
+        el = el.nextElementSibling;
+      }
+      gh.classList.toggle("hidden", !hasChild);
+    });
+    sec.classList.toggle("hidden", secHits === 0);
+    if (secHits > 0) totalVisibleSections++;
+  });
+
+  const empty = document.querySelector("[data-ref-empty]");
+  if (empty) empty.classList.toggle("hidden", !(q && totalVisibleSections === 0));
+}
+
+function openRef(section, query = "") {
+  if (hasRefSec(section)) activeRefSec = section;
+  setPanel("ref");
+  document.querySelectorAll("[data-ref-sec-tab]").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.refSecTab === activeRefSec);
+  });
+  const search = document.querySelector("[data-ref-search]");
+  if (search) search.value = query;
+  filterRef();
+  updateRefLink();
+  const body = document.querySelector("[data-ref-body]");
+  if (body) body.scrollTop = 0;
+}
+
+function focusFormField(fieldId) {
+  let el = document.getElementById(fieldId);
+  if (!el) return;
+  const card = el.closest("details.card");
+  if (card) card.open = true;
+  if (fieldId === "bound_policy" && $("lb-sub").classList.contains("hidden")) el = $("lb-on");
+  if (fieldId === "mat_layout" && $("fld-mat_layout").classList.contains("hidden")) el = $("out_format");
+  if (window.innerWidth <= 980) setPanel("yaml");
+  const box = el.closest(".field") || el;
+  box.scrollIntoView({ behavior: "smooth", block: "center" });
+  try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+  document.querySelectorAll(".field.field-flash").forEach((f) => f.classList.remove("field-flash"));
+  box.classList.add("field-flash");
+  if (flashTimer) clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { box.classList.remove("field-flash"); }, 1400);
+}
+
 function setLang(lang) {
   document.body.classList.toggle("lang-zh", lang === "zh");
   document.body.classList.toggle("lang-en", lang === "en");
@@ -1280,7 +2110,9 @@ function setLang(lang) {
   $("lang-en").classList.toggle("on", lang === "en");
   document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
   document.querySelectorAll("option[data-en]").forEach((o) => { o.textContent = o.getAttribute(lang === "zh" ? "data-zh" : "data-en"); });
+  document.querySelectorAll("[data-ref-search]").forEach((inp) => { inp.placeholder = inp.getAttribute(lang === "zh" ? "data-ph-zh" : "data-ph-en") || ""; });
   try { localStorage.setItem("mx-lang", lang); } catch {}
+  updateRefLink();
   render();
 }
 
@@ -1310,10 +2142,43 @@ $("dl-btn").addEventListener("click", () => {
   a.click();
   URL.revokeObjectURL(a.href);
 });
+document.querySelectorAll("[data-ref-dl]").forEach((btn) => { btn.addEventListener("click", () => { $("dl-btn").click(); }); });
+document.querySelectorAll("[data-panel-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (btn.dataset.panelTab === "ref") openRef(activeRefSec);
+    else setPanel("yaml");
+  });
+});
+document.querySelectorAll("[data-open-ref]").forEach((btn) => {
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openRef(btn.dataset.openRef || "params", btn.dataset.refQ || "");
+  });
+});
+document.querySelectorAll("[data-ref-sec-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => { openRef(btn.dataset.refSecTab, ""); });
+});
+document.querySelectorAll("[data-ref-search]").forEach((inp) => {
+  inp.addEventListener("input", filterRef);
+});
+document.querySelectorAll("[data-focus-field]").forEach((btn) => {
+  btn.addEventListener("click", () => { focusFormField(btn.dataset.focusField); });
+});
+document.querySelectorAll("[data-ref-close]").forEach((btn) => {
+  btn.addEventListener("click", () => { setPanel("yaml"); });
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && activePanel === "ref") setPanel("yaml");
+});
 
 syncVisibility();
 setLang("en");
 try { if (localStorage.getItem("mx-lang") === "zh") setLang("zh"); } catch {}
+try {
+  const refParam = new URLSearchParams(window.location.search).get("ref");
+  if (refParam && hasRefSec(refParam)) openRef(refParam);
+} catch {}
 render();
 if (typeof module !== "undefined") module.exports = { buildConfig, emitYaml };
 </script>

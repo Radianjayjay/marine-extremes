@@ -2,6 +2,23 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.11] - 2026-12-01
+
+Documentation and web UX release: dedicated bilingual reference docs, side-by-side interactive Reference drawer in the config builder, cleaner bilingual benchmark figures, unified agent prompt, and naturalized EN/ZH copy. Also supersedes the PyPI build for v0.1.10 whose macOS arm64 runner was cancelled in CI.
+
+### Added
+- Complete bilingual reference manuals `docs/reference.md` and `docs/reference.zh-CN.md` covering all 7 input forms, detection parameters, `mx.build_mask(...)`, all 5 baselines, cross-tool `compat` profiles, and all 7 single-target output schemas.
+- Embedded bilingual side-by-side Reference panel in `docs/config-builder.html` with `?ref=<section>` deep links, live search across sections, GitHub `.md` anchor links, and click-to-locate field focus buttons (`data-focus-field`).
+
+### Changed
+- Promoted the live GitHub Pages links (`marine_extremes_overview.html` and `config-builder.html`) to the top of `README.md` and `README.zh-CN.md`, condensed the README Benchmarks section around the figures, and linked directly to `docs/reference*.md` and `config-builder.html?ref=params`.
+- Re-rendered all four benchmark figures (`docs/figures/benchmark_{perf,accuracy}_{en,zh}.png`) with cleaner English/Chinese phrasing and layout.
+- Unified the AI agent quick-start prompt across skill and non-skill users in `README.md`, `README.zh-CN.md`, and `skills/marine-extremes/SKILL.md`.
+- Refined EN/ZH prose across `docs/marine_extremes_overview.html`, `docs/config-builder.html`, `README.md`, `README.zh-CN.md`, `docs/reference.md`, and `docs/reference.zh-CN.md`.
+
+### Fixed
+- Guarded `REF_GH_ANCHORS` lookups in `docs/config-builder.html` with `Object.prototype.hasOwnProperty.call(...)` so `?ref=` query strings cannot hit `Object.prototype` properties, and kept `.ref-group-h` headings visible when a reference search matches a `.ref-note`.
+
 ## [0.1.10] - 2026-12-01
 
 Multi-variable ocean extremes clarity, standalone Apple-aesthetic web pages, CF aliases for `ph` and `pco2`/`co2`, and MCP workflow/link fixes.
