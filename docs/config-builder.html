@@ -1,597 +1,1096 @@
 <!DOCTYPE html>
-<html lang="en" data-type="software" data-radius="sharp">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<meta name="page-type" content="software" />
-<meta name="site-kind" content="software" />
-<meta name="description" content="marine-extremes 配置生成器：点选选项生成 config.yaml，上传到服务器后一条命令运行。" />
+<meta name="description" content="marine-extremes 配置生成器：支持海温（MHW/MCS）、盐度、pCO2、pH、溶解氧等海洋变量的高值与低值极端事件检测，点选选项生成 config.yaml，上传到服务器后一行命令运行。" />
 <title>marine-extremes配置生成器</title>
-<meta name="theme-color" content="#eef0f3">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Albert+Sans:wght@400..700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<meta name="theme-color" content="#ffffff">
 <style>
   :root {
-    --p-bg: #eef0f3; --p-surface: #e2e5ea; --p-ink: #0b0c0e; --p-muted: #5d6470;
-    --p-accent: #1f2de6; --p-accent-ink: #ffffff; --p-action: #1f2de6; --p-action-ink: #ffffff;
-    --p-inv-bg: #0b0c0e; --p-inv-surface: #17181a; --p-inv-ink: #eef0f3; --p-inv-muted: #8e8f92;
-    --p-inv-accent: #eef0f3; --p-inv-accent-ink: #0b0c0e; --p-inv-action: #eef0f3; --p-inv-action-ink: #0b0c0e;
-    --font-display: "Albert Sans", system-ui, sans-serif;
-    --font-text: "Albert Sans", system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif;
-    --font-mono: "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    --display-weight: 500;
-    --display-tracking: -0.025em;
-    --display-tracking-xl: -0.035em;
-    --card: #e2e5ea;
-    --hairline: rgba(11, 12, 14, 0.14);
-    --hairline-soft: rgba(11, 12, 14, 0.08);
-    --danger: #b42318;
-    --warn: #8a4b00;
-    --r-lg: 8px; --r-md: 6px; --r-sm: 4px;
-    --ease: cubic-bezier(.2, .8, .2, 1);
-    --ease-enter: cubic-bezier(.22, 1, .36, 1);
+    --bg-white: #ffffff;
+    --bg-gray: #f5f5f7;
+    --bg-pill-track: #e8e8ed;
+    --bg-dark: #161617;
+    --bg-dark-bar: #212124;
+
+    --ink: #1d1d1f;
+    --ink-muted: #6e6e73;
+    --ink-subtle: #86868b;
+    --ink-dark: #f5f5f7;
+    --ink-dark-muted: #a1a1a6;
+
+    --apple-blue: #0071e3;
+    --apple-blue-hover: #0077ed;
+    --apple-blue-active: #0068d1;
+    --link-blue: #0066cc;
+
+    --danger: #d70015;
+    --warn: #9a5400;
+    --warn-dark: #ffd60a;
+
+    --line-light: rgba(0, 0, 0, 0.08);
+    --line-soft: rgba(0, 0, 0, 0.05);
+    --line-input: rgba(0, 0, 0, 0.14);
+
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    --ease-apple: cubic-bezier(0.25, 0.1, 0.25, 1);
+    --ease-switch: cubic-bezier(0.4, 0, 0.2, 1);
+    --max-w: 1240px;
   }
+
   *, *::before, *::after { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; }
+  html { -webkit-text-size-adjust: 100%; }
   body {
-    font-family: var(--font-text);
-    background:
-      radial-gradient(900px 420px at 78% -120px, rgba(31, 45, 230, 0.06), transparent 65%),
-      var(--p-bg);
-    color: var(--p-ink);
-    line-height: 1.55;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background: var(--bg-gray);
+    color: var(--ink);
     font-size: 15px;
+    line-height: 1.5;
+    letter-spacing: -0.016em;
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
-  .page { width: min(100% - 48px, 1280px); margin: 0 auto; padding: 32px 0 64px; }
-  @media (max-width: 640px) { .page { width: min(100% - 32px, 1280px); padding-top: 24px; } }
+  body.lang-zh { letter-spacing: 0; }
+  body.lang-en .zh, body.lang-en .zh-only { display: none !important; }
+  body.lang-zh .en, body.lang-zh .en-only { display: none !important; }
 
-  .topbar { display: flex; align-items: center; gap: 16px; padding-bottom: 20px; margin-bottom: 28px; border-bottom: 1px solid var(--hairline-soft); }
-  .brand { display: inline-flex; align-items: center; gap: 10px; font-family: var(--font-display); font-weight: 500; font-size: 19px; letter-spacing: -0.02em; color: var(--p-ink); border-bottom: 0; }
-  .brand:hover { border-bottom: 0; }
-  .topbar .lang-toggle { margin-left: auto; }
-  .topbar-link { font-size: 13px; font-weight: 500; color: var(--p-muted); border-bottom: 0; }
-  .topbar-link:hover { color: var(--p-accent); border-bottom: 0; }
-  @media (max-width: 640px) { .topbar { gap: 10px; } .topbar-link { display: none; } .brand { font-size: 16px; } }
+  a { color: var(--link-blue); text-decoration: none; transition: color 160ms var(--ease-apple); }
+  a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.24);
+  }
 
-  .hero { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 24px; }
-  .hero-left { max-width: 720px; }
-  h1 { font-family: var(--font-display); font-size: clamp(30px, 3.4vw, 44px); font-weight: var(--display-weight); letter-spacing: var(--display-tracking-xl); line-height: 1.08; margin: 0; }
-  .subtitle { margin: 12px 0 0; font-size: 16px; color: var(--p-muted); max-width: 60ch; }
-  a { color: var(--p-accent); text-decoration: none; border-bottom: 1px solid rgba(31, 45, 230, 0.3); transition: border-color 150ms var(--ease); }
-  a:hover { border-bottom-color: var(--p-accent); }
-  .lang-toggle { display: flex; border: 1px solid var(--hairline); border-radius: var(--r-sm); overflow: hidden; background: var(--card); flex-shrink: 0; }
-  .lang-toggle button { border: 0; background: transparent; color: var(--p-muted); font: inherit; font-size: 13px; font-weight: 500; min-height: 32px; padding: 0 14px; cursor: pointer; transition: background 150ms var(--ease), color 150ms var(--ease); }
-  .lang-toggle button.on { background: var(--p-action); color: var(--p-action-ink); }
+  .wrap { width: min(100% - 48px, var(--max-w)); margin-inline: auto; }
+  @media (max-width: 640px) { .wrap { width: min(100% - 32px, var(--max-w)); } }
 
-  .steps { display: flex; flex-wrap: wrap; gap: 0; margin: 24px 0; padding: 0; list-style: none; border: 1px solid var(--hairline-soft); border-radius: var(--r-md); background: var(--card); overflow: hidden; }
-  .step { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--p-muted); padding: 10px 16px; flex: 1 1 auto; }
-  .step + .step { border-left: 1px solid var(--hairline-soft); }
-  .step b { font-family: var(--font-mono); color: var(--p-accent); font-weight: 500; width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: rgba(31, 45, 230, 0.09); font-size: 12px; flex-shrink: 0; }
-  @media (max-width: 640px) { .step { flex: 1 1 50%; } .step + .step { border-left: 0; } .step:nth-child(even) { border-left: 1px solid var(--hairline-soft); } .step:nth-child(n+3) { border-top: 1px solid var(--hairline-soft); } }
+  /* Sticky Frosted Apple Nav */
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    background: rgba(255, 255, 255, 0.78);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--line-light);
+  }
+  .nav__bar {
+    height: 52px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 600;
+    font-size: 17px;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    flex-shrink: 0;
+  }
+  .brand:hover { text-decoration: none; opacity: 0.82; }
+  .brand__mark {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: linear-gradient(145deg, #0a84ff, #0051a8);
+    display: grid;
+    place-items: center;
+    box-shadow: 0 2px 6px rgba(0, 113, 227, 0.25);
+  }
+  .nav__link {
+    font-size: 13px;
+    font-weight: 400;
+    color: var(--ink);
+    opacity: 0.8;
+    margin-left: 8px;
+    white-space: nowrap;
+  }
+  .nav__link:hover { opacity: 1; text-decoration: none; }
 
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 430px); gap: 24px; align-items: start; }
+  .lang-toggle {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 980px;
+    background: var(--bg-pill-track);
+    flex-shrink: 0;
+  }
+  .lang-toggle button {
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    height: 26px;
+    padding: 0 12px;
+    border-radius: 980px;
+    cursor: pointer;
+    transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple);
+  }
+  .lang-toggle button.on {
+    background: #ffffff;
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 1px 1px rgba(0, 0, 0, 0.04);
+  }
+  .nav__ext {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--link-blue);
+    white-space: nowrap;
+  }
+  @media (max-width: 560px) {
+    .nav__bar { gap: 10px; }
+    .nav__ext { display: none; }
+    .brand { font-size: 15.5px; }
+  }
+
+  /* Pure White Header Band */
+  .hero-band {
+    background:
+      radial-gradient(60% 55% at 50% 0%, rgba(0, 113, 227, 0.05), transparent 70%),
+      var(--bg-white);
+    border-bottom: 1px solid var(--line-soft);
+    padding: clamp(32px, 5vw, 52px) 0 clamp(26px, 4vw, 38px);
+  }
+  .hero__eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    padding: 4px 12px;
+    border-radius: 980px;
+    margin-bottom: 14px;
+  }
+  .hero__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--apple-blue); }
+  h1 {
+    margin: 0;
+    font-size: clamp(34px, 4.4vw, 52px);
+    font-weight: 700;
+    letter-spacing: -0.032em;
+    line-height: 1.08;
+    color: var(--ink);
+  }
+  body.lang-zh h1 { letter-spacing: -0.018em; }
+  .subtitle {
+    margin: 12px 0 0;
+    font-size: 17px;
+    line-height: 1.55;
+    text-wrap: pretty;
+    color: var(--ink-muted);
+    max-width: 68ch;
+  }
+  .subtitle b { color: var(--ink); font-weight: 600; }
+
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin: 24px 0 0;
+  }
+  @media (max-width: 780px) { .steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 460px) { .steps { grid-template-columns: 1fr; } }
+  .step {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 14px;
+    border-radius: 14px;
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .step b {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 113, 227, 0.11);
+    color: var(--apple-blue);
+    flex-shrink: 0;
+  }
+
+  /* Workspace Band */
+  .workspace {
+    padding: 28px 0 64px;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(350px, 440px);
+    gap: 24px;
+    align-items: start;
+  }
   .form-col, .preview-col { min-width: 0; }
-  .sec-title { min-width: 0; }
-  .sec-hint { flex-shrink: 0; }
-  @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } .preview-col { position: static !important; } }
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+    .preview-col { position: static !important; }
+  }
 
-  details.card { background: var(--card); border: 1px solid var(--hairline-soft); border-radius: var(--r-lg); margin-bottom: 12px; overflow: hidden; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 1px 2px rgba(11, 12, 14, 0.04); }
-  details.card > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 12px; padding: 14px 20px; user-select: none; transition: background 150ms var(--ease); }
-  details.card > summary:hover { background: #d9dde4; }
+  /* Elevated Apple Accordion Cards */
+  details.card {
+    background: var(--bg-white);
+    border: 1px solid var(--line-soft);
+    border-radius: 20px;
+    margin-bottom: 16px;
+    overflow: hidden;
+    box-shadow:
+      0 2px 10px rgba(0, 0, 0, 0.025),
+      0 12px 30px -22px rgba(0, 0, 0, 0.10);
+  }
+  details.card > summary {
+    list-style: none;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 16px 22px;
+    user-select: none;
+    transition: background-color 160ms var(--ease-apple);
+  }
+  details.card > summary:hover { background: #fafafa; }
   details.card > summary::-webkit-details-marker { display: none; }
-  .sec-num { font-family: var(--font-mono); font-size: 13px; font-weight: 500; width: 26px; height: 26px; border-radius: var(--r-sm); display: inline-flex; align-items: center; justify-content: center; background: rgba(31, 45, 230, 0.09); color: var(--p-accent); flex-shrink: 0; }
-  .sec-title { font-family: var(--font-display); font-size: 16px; font-weight: 500; letter-spacing: -0.01em; }
-  .sec-hint { margin-left: auto; font-size: 13px; color: var(--p-muted); }
-  .chev { margin-left: 4px; color: var(--p-muted); transition: transform 150ms var(--ease); font-size: 11px; }
+  .sec-num {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 113, 227, 0.11);
+    color: var(--apple-blue);
+    flex-shrink: 0;
+  }
+  .sec-title {
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.018em;
+    color: var(--ink);
+    min-width: 0;
+  }
+  .sec-hint {
+    margin-left: auto;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    background: var(--bg-gray);
+    padding: 3px 10px;
+    border-radius: 980px;
+    flex-shrink: 0;
+  }
+  .chev {
+    margin-left: 2px;
+    color: var(--ink-subtle);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 200ms var(--ease-apple);
+    flex-shrink: 0;
+  }
   details[open] > summary .chev { transform: rotate(90deg); }
-  .card-body { padding: 4px 20px 20px; border-top: 1px solid var(--hairline-soft); }
+  .card-body {
+    padding: 6px 22px 22px;
+    border-top: 1px solid var(--line-soft);
+  }
+  @media (max-width: 640px) {
+    details.card > summary { padding: 14px 16px; }
+    .card-body { padding: 4px 16px 18px; }
+  }
 
-  .field { padding: 14px 0 4px; }
-  .field + .field { border-top: 1px solid var(--hairline-soft); }
-  .field label.f-label { display: flex; align-items: baseline; gap: 8px; font-weight: 500; font-size: 14px; }
-  .f-key { font-family: var(--font-mono); font-size: 12px; color: var(--p-muted); font-weight: 400; }
-  .req { color: var(--danger); font-size: 13px; }
-  .f-help { margin: 3px 0 8px; font-size: 13px; color: var(--p-muted); max-width: 62ch; }
-  body.lang-en .zh, body.lang-en .zh-only { display: none; }
-  body.lang-zh .en, body.lang-zh .en-only { display: none; }
+  /* Form Fields & Native-Feeling Controls */
+  .field { padding: 15px 0 4px; }
+  .field + .field { border-top: 1px solid var(--line-soft); }
+  .field label.f-label {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 14px;
+    color: var(--ink);
+  }
+  .f-key {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    padding: 1px 7px;
+    border-radius: 6px;
+  }
+  .req { color: var(--danger); font-size: 13px; font-weight: 600; }
+  .f-help {
+    margin: 5px 0 10px;
+    font-size: 13px;
+    line-height: 1.55;
+    text-wrap: pretty;
+    color: var(--ink-muted);
+    max-width: 64ch;
+  }
 
   input[type="text"], input[type="number"], select {
-    width: 100%; font: inherit; font-size: 14px; color: var(--p-ink); min-height: 40px;
-    background: #ffffff; border: 1px solid var(--hairline); border-radius: var(--r-sm);
-    padding: 8px 12px; outline: none; transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
+    width: 100%;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    color: var(--ink);
+    min-height: 44px;
+    background: #ffffff;
+    border: 1px solid var(--line-input);
+    border-radius: 12px;
+    padding: 9px 13px;
+    outline: none;
+    transition: border-color 150ms var(--ease-apple), box-shadow 150ms var(--ease-apple);
   }
-  input:focus, select:focus { border-color: var(--p-action); box-shadow: 0 0 0 3px rgba(31, 45, 230, 0.14); }
-  select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--p-muted) 50%), linear-gradient(135deg, var(--p-muted) 50%, transparent 50%); background-position: calc(100% - 16px) 55%, calc(100% - 11px) 55%; background-size: 5px 5px; background-repeat: no-repeat; padding-right: 28px; cursor: pointer; }
+  input[type="text"]:hover, input[type="number"]:hover, select:hover {
+    border-color: rgba(0, 0, 0, 0.28);
+  }
+  input:focus, select:focus {
+    border-color: var(--apple-blue);
+    box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.18);
+  }
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5l3 3 3-3' stroke='%236e6e73' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-position: right 14px center;
+    background-size: 12px 12px;
+    background-repeat: no-repeat;
+    padding-right: 34px;
+    cursor: pointer;
+  }
+
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .row4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-  @media (max-width: 560px) { .row4 { grid-template-columns: 1fr 1fr; } .row2 { grid-template-columns: 1fr; } }
-  .mini-label { font-size: 13px; color: var(--p-muted); margin-bottom: 4px; display: block; }
-  .mini-label .f-key { font-size: 12px; }
+  @media (max-width: 560px) {
+    .row4 { grid-template-columns: 1fr 1fr; }
+    .row2 { grid-template-columns: 1fr; }
+  }
+  .mini-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    margin-bottom: 5px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
 
-  .switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; min-height: 32px; }
-  .switch input { accent-color: var(--p-action); width: 16px; height: 16px; }
-  .sub { margin: 10px 0 6px; padding: 14px 16px; border: 1px solid var(--hairline-soft); border-radius: var(--r-md); background: var(--p-bg); }
+  /* Apple iOS / macOS Capsule Switch */
+  .switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ink);
+    min-height: 32px;
+    user-select: none;
+  }
+  .switch input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    width: 42px;
+    height: 26px;
+    border-radius: 980px;
+    background: #d2d2d7;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    cursor: pointer;
+    flex-shrink: 0;
+    outline: none;
+    transition: background-color 200ms var(--ease-switch), box-shadow 150ms var(--ease-apple);
+  }
+  .switch input[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.22), 0 0 1px rgba(0, 0, 0, 0.08);
+    transition: transform 200ms var(--ease-switch);
+  }
+  .switch input[type="checkbox"]:checked { background: var(--apple-blue); }
+  .switch input[type="checkbox"]:checked::after { transform: translateX(16px); }
+  .switch input[type="checkbox"]:focus-visible { box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.24); }
+
+  .toggles-wrap {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px 18px;
+    margin-top: 6px;
+  }
+  .toggles-wrap .switch { align-items: flex-start; }
+  .switch-text {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    line-height: 1.35;
+  }
+  @media (max-width: 560px) { .toggles-wrap { grid-template-columns: 1fr; } }
+
+  .sub {
+    margin: 12px 0 4px;
+    padding: 15px 16px;
+    border: 1px solid var(--line-soft);
+    border-radius: 14px;
+    background: var(--bg-gray);
+  }
   .sub .field:first-child { padding-top: 0; }
   .sub .field + .field { border-top: 0; }
   .hidden { display: none !important; }
-  .note { font-size: 13px; color: var(--warn); margin-top: 8px; }
+  .note { font-size: 13px; font-weight: 500; color: var(--warn); margin: 10px 0 0; }
 
-  .preview-col { position: sticky; top: 24px; }
-  .preview-card { background: var(--p-inv-bg); border: 1px solid var(--p-inv-bg); border-radius: var(--r-lg); overflow: hidden; box-shadow: 0 18px 44px -20px rgba(0, 0, 0, 0.35); }
-  .preview-head { display: flex; align-items: center; gap: 8px; padding: 0 12px 0 14px; height: 44px; border-bottom: 1px solid rgba(238, 240, 243, 0.14); background: var(--p-inv-surface); }
-  .tdots { display: inline-flex; gap: 5px; flex-shrink: 0; }
-  .tdots i { width: 9px; height: 9px; border-radius: 50%; background: rgba(238, 240, 243, 0.22); }
-  .preview-title { font-family: var(--font-mono); font-size: 13px; font-weight: 500; color: var(--p-inv-ink); }
-  .btn { font: inherit; font-size: 13px; font-weight: 500; border-radius: var(--r-sm); min-height: 36px; padding: 0 16px; cursor: pointer; border: 1px solid rgba(238, 240, 243, 0.35); background: transparent; color: var(--p-inv-ink); transition: transform 150ms var(--ease), background 150ms var(--ease); }
-  .btn:hover { background: rgba(238, 240, 243, 0.12); transform: translateY(-1px); }
-  .btn:active { transform: translateY(1px) scale(.985); transition-duration: 90ms; }
-  .btn.primary { background: var(--p-action); color: var(--p-action-ink); border-color: transparent; }
-  .btn.primary:hover { background: #3a47ee; }
-  .preview-head .btn { min-height: 30px; padding: 0 10px; font-size: 12px; }
+  /* Sticky macOS Live YAML Preview Window */
+  .preview-col { position: sticky; top: 70px; }
+  .preview-card {
+    background: var(--bg-dark);
+    color: var(--ink-dark);
+    border-radius: 22px;
+    overflow: hidden;
+    box-shadow:
+      0 26px 64px -22px rgba(0, 0, 0, 0.34),
+      0 8px 20px -12px rgba(0, 0, 0, 0.18),
+      0 0 0 1px rgba(255, 255, 255, 0.08) inset;
+  }
+  .preview-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 14px 0 16px;
+    min-height: 50px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-dark-bar);
+  }
+  @media (max-width: 480px) {
+    .preview-head {
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      row-gap: 8px;
+    }
+  }
+  .tdots { display: inline-flex; gap: 6px; flex-shrink: 0; }
+  .tdots i { width: 10.5px; height: 10.5px; border-radius: 50%; display: block; }
+  .tdots i:nth-child(1) { background: #ff5f57; }
+  .tdots i:nth-child(2) { background: #febc2e; }
+  .tdots i:nth-child(3) { background: #28c840; }
+  .preview-title {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink-dark-muted);
+    margin-left: 4px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .btn {
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 980px;
+    height: 30px;
+    padding: 0 13px;
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+    flex-shrink: 0;
+    transition: background-color 150ms var(--ease-apple), transform 120ms var(--ease-apple);
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.16); }
+  .btn:active { transform: scale(0.975); }
+  .btn.primary {
+    background: var(--apple-blue);
+    color: #ffffff;
+    border-color: transparent;
+  }
+  .btn.primary:hover { background: var(--apple-blue-hover); }
   .preview-head .btn:first-of-type { margin-left: auto; }
-  .preview-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .preview-head .btn { flex-shrink: 0; }
-  pre#yaml { margin: 0; padding: 16px; font-family: var(--font-mono); font-size: 13px; line-height: 1.65; color: var(--p-inv-ink); background: var(--p-inv-bg); overflow: auto; max-height: 560px; white-space: pre; }
-  .run-hint { padding: 14px 16px; border-top: 1px solid rgba(238, 240, 243, 0.14); font-size: 13px; color: var(--p-inv-muted); }
-  .run-hint code { font-family: var(--font-mono); font-size: 12px; color: var(--p-inv-ink); background: var(--p-inv-surface); padding: 3px 8px; border-radius: var(--r-sm); display: inline-block; margin-top: 6px; }
-  .warns { padding: 0 16px; }
-  .warns div { font-size: 13px; color: #f4b860; margin-top: 8px; }
-  .warns div:last-child { margin-bottom: 12px; }
-  footer { margin-top: 32px; font-size: 13px; color: var(--p-muted); border-top: 1px solid var(--hairline-soft); padding-top: 16px; }
 
-  .topbar, .hero-left > * { animation: rise 520ms var(--ease-enter) backwards; }
-  .hero-left > *:nth-child(2) { animation-delay: 80ms; }
-  .steps, .layout { animation: rise 520ms var(--ease-enter) 240ms backwards; }
-  @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+  pre#yaml {
+    margin: 0;
+    padding: 18px 20px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.65;
+    color: var(--ink-dark);
+    background: var(--bg-dark);
+    overflow: auto;
+    max-height: 520px;
+    white-space: pre;
+    font-variant-numeric: tabular-nums;
+  }
+  .warns { padding: 0 16px; }
+  .warns div {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--warn-dark);
+    background: rgba(255, 214, 10, 0.10);
+    border: 1px solid rgba(255, 214, 10, 0.24);
+    border-radius: 10px;
+    padding: 8px 11px;
+    margin-top: 8px;
+  }
+  .warns div:last-child { margin-bottom: 12px; }
+
+  .run-hint {
+    padding: 14px 18px 16px;
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-dark-bar);
+    font-size: 12.5px;
+    color: var(--ink-dark-muted);
+  }
+  .run-hint code {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: #64d2ff;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 5px 10px;
+    border-radius: 8px;
+    display: inline-block;
+    margin-top: 7px;
+  }
+
+  /* Apple Minimal Footer */
+  footer {
+    margin-top: 36px;
+    padding: 20px 0 0;
+    border-top: 1px solid var(--line-light);
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  footer a { color: var(--ink-muted); }
+  footer a:hover { color: var(--ink); }
+
   @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { animation: none !important; transition: none !important; }
+    *, *::before, *::after { transition: none !important; }
   }
 </style>
 </head>
 <body class="lang-en">
-<!-- taste-skill deal: software/devtool; palette cool-grey-cobalt; type albert (Albert Sans + DM Mono); radius sharp; hero: statement adapted to a working form (the live YAML panel is the product window). -->
-<div class="page">
 
-  <div class="topbar">
-    <a class="brand" href="marine_extremes_overview.html">marine-extremes</a>
-    <a class="topbar-link" href="marine_extremes_overview.html"><span class="en">Project overview</span><span class="zh">项目总览</span></a>
+<header class="nav">
+  <div class="wrap nav__bar">
+    <a class="brand" href="marine_extremes_overview.html">
+      <span class="brand__mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <path d="M1.5 9.5C3 6.5 4.8 6.5 6.3 9.5C7.8 12.5 9.6 12.5 11.1 9.5C12.2 7.3 13.4 6.8 14.5 7.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M1.5 5C3 3.4 4.8 3.4 6.3 5C7.8 6.6 9.6 6.6 11.1 5" stroke="rgba(255,255,255,0.65)" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <span>marine-extremes</span>
+    </a>
+    <a class="nav__link" href="marine_extremes_overview.html"><span class="en">Project overview</span><span class="zh">项目总览</span></a>
+
     <div class="lang-toggle">
       <button id="lang-en" class="on" type="button">English</button>
       <button id="lang-zh" type="button">中文</button>
     </div>
-    <a class="topbar-link" href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
-  </div>
 
-  <div class="hero">
-    <div class="hero-left">
-      <h1><span class="en">Config builder</span><span class="zh">配置生成器</span></h1>
-      <p class="subtitle">
-        <span class="en">Pick options and download a <b>config.yaml</b>, then upload it to your server and run one command. The page works offline and sends no data anywhere. <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
-        <span class="zh">点选选项生成 <b>config.yaml</b>，上传到服务器后一条命令运行。页面离线可用，不会上传任何数据。<a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
-      </p>
+    <a class="nav__ext" href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
+  </div>
+</header>
+
+<section class="hero-band">
+  <div class="wrap">
+    <div class="hero__eyebrow">
+      <span class="hero__dot" aria-hidden="true"></span>
+      <span>config.yaml</span>
+    </div>
+    <h1><span class="en">Config builder</span><span class="zh">配置生成器</span></h1>
+    <p class="subtitle">
+      <span class="en">Configure high and low extreme detection for temperature (MHW / MCS), salinity, pCO2, pH, dissolved oxygen, or any other ocean scalar, then download <b>config.yaml</b> and run one command on your server.<br>Everything runs locally in your browser and sends no data anywhere. <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
+      <span class="zh">为海温（MHW / MCS）、盐度、pCO2、酸碱度（pH）、溶解氧等任意海洋标量配置高值与低值极端事件检测，导出 <b>config.yaml</b> 后上传服务器一行命令运行。<br>整个配置页在本地离线运行，不会上传任何数据或路径。<a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
+    </p>
+    <div class="steps">
+      <span class="step"><b>1</b><span class="en">Pick options</span><span class="zh">选择参数</span></span>
+      <span class="step"><b>2</b><span class="en">Download config.yaml</span><span class="zh">下载 config.yaml</span></span>
+      <span class="step"><b>3</b><span class="en">Upload to your server</span><span class="zh">上传到服务器</span></span>
+      <span class="step"><b>4</b><span class="en">Run one command</span><span class="zh">终端运行一行命令</span></span>
     </div>
   </div>
+</section>
 
-  <div class="steps">
-    <span class="step"><b>1</b><span class="en">Pick options</span><span class="zh">填写左侧选项</span></span>
-    <span class="step"><b>2</b><span class="en">Download config.yaml</span><span class="zh">下载 config.yaml</span></span>
-    <span class="step"><b>3</b><span class="en">Upload to your server</span><span class="zh">上传到服务器</span></span>
-    <span class="step"><b>4</b><span class="en">Paste the run command</span><span class="zh">终端粘贴运行命令</span></span>
-  </div>
+<div class="workspace">
+  <div class="wrap">
+    <div class="layout">
+      <div class="form-col">
 
-  <div class="layout">
-    <div class="form-col">
-
-      <details class="card" open>
-        <summary><span class="sec-num">1</span><span class="sec-title"><span class="zh">数据与输出</span><span class="en">Data &amp; output</span></span><span class="sec-hint"><span class="zh">必填</span><span class="en">required</span></span><span class="chev">▶</span></summary>
-        <div class="card-body">
-          <div class="field">
-            <label class="f-label" for="data"><span class="zh">输入数据路径</span><span class="en">Input data path</span> <span class="f-key">data</span><span class="req">*</span></label>
-            <p class="f-help"><span class="zh">服务器上的 .nc 文件、通配符（如 sst_*.nc）或 .zarr 目录。</span><span class="en">A .nc file, glob (e.g. sst_*.nc), or .zarr directory on your server.</span></p>
-            <input type="text" id="data" value="data/OISST_1982_2025.nc" />
-          </div>
-          <div class="field">
-            <label class="f-label" for="var"><span class="zh">变量名</span><span class="en">Variable name</span> <span class="f-key">var</span></label>
-            <p class="f-help"><span class="zh">如 sst、thetao、so；文件只有一个科学变量时可留空。</span><span class="en">e.g. sst, thetao, so; leave empty when the file has one science variable.</span></p>
-            <input type="text" id="var" value="sst" />
-          </div>
-          <div class="field">
-            <label class="f-label" for="out"><span class="zh">输出文件</span><span class="en">Output file</span> <span class="f-key">out</span><span class="req">*</span></label>
-            <p class="f-help"><span class="zh">扩展名决定格式；不要与输入文件同名。</span><span class="en">The extension picks the format; must not overlap the input file.</span></p>
-            <input type="text" id="out" value="outputs/oisst_mhw_mcs.nc" />
-          </div>
-          <div class="field">
-            <label class="f-label" for="out_format"><span class="zh">格式覆盖</span><span class="en">Format override</span> <span class="f-key">out_format</span></label>
-            <p class="f-help"><span class="zh">默认由 out 扩展名决定；选定格式后，out 的后缀会自动改成一致。</span><span class="en">Defaults to the out extension; picking a format rewrites the out suffix to match.</span></p>
-            <select id="out_format">
-              <option value="" data-en="auto (from extension)" data-zh="auto · 跟随扩展名">auto (from extension)</option>
-              <option value="netcdf">netcdf — .nc</option>
-              <option value="mat">mat — MATLAB v7.3 (HDF5)</option>
-              <option value="mat_detectc">mat_detectc — MATLAB v7.3 cell (m_mhw)</option>
-              <option value="zarr" data-en="zarr — chunked store" data-zh="zarr — 分块存储">zarr — chunked store</option>
-              <option value="npz">npz — NumPy</option>
-              <option value="parquet" data-en="parquet — events table" data-zh="parquet — 事件表">parquet — events table</option>
-              <option value="feather" data-en="feather — events table" data-zh="feather — 事件表">feather — events table</option>
-              <option value="csv" data-en="csv — events table" data-zh="csv — 事件表">csv — events table</option>
-            </select>
-          </div>
-          <div class="field hidden" id="fld-mat_layout">
-            <label class="f-label" for="mat_layout"><span class="zh">MAT 布局</span><span class="en">MAT layout</span> <span class="f-key">mat_layout</span></label>
-            <p class="f-help"><span class="zh">两种都是 v7.3 HDF5，无大小限制；detectc 元胞布局兼容 m_mhw 脚本。</span><span class="en">Both are v7.3 HDF5 with no size cap; the detectc cell layout matches m_mhw scripts.</span></p>
-            <select id="mat_layout">
-              <option value="v73">v73 — HDF5, h5py</option>
-              <option value="detectc" data-en="detectc — MATLAB v7.3 cell" data-zh="detectc — MATLAB v7.3 元胞">detectc — MATLAB v7.3 cell</option>
-            </select>
-          </div>
-        </div>
-      </details>
-
-      <details class="card" open>
-        <summary><span class="sec-num">2</span><span class="sec-title"><span class="zh">检测设置</span><span class="en">Detection</span></span><span class="sec-hint"><span class="zh">常用</span><span class="en">common</span></span><span class="chev">▶</span></summary>
-        <div class="card-body">
-          <div class="field">
-            <label class="f-label" for="event"><span class="zh">检测方向</span><span class="en">Event direction</span> <span class="f-key">event</span></label>
-            <p class="f-help"><span class="zh">温度数据即 MHW / MCS；也适用于盐度、pH、溶解氧等。</span><span class="en">MHW / MCS for temperature; also salinity, pH, dissolved oxygen, etc.</span></p>
-            <select id="event">
-              <option value="both" data-en="both — MHW + MCS" data-zh="both — 一次检测 MHW + MCS">both — MHW + MCS</option>
-              <option value="high" data-en="high — MHW only" data-zh="high — 只检热浪">high — MHW only</option>
-              <option value="low" data-en="low — MCS only" data-zh="low — 只检冷事件">low — MCS only</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="f-label"><span class="zh">事件时间范围</span><span class="en">Event span</span> <span class="f-key">detect_period</span></label>
-            <p class="f-help"><span class="zh">只输出此时段内的事件，与气候态时段独立（如 1982–2011 气候态、只要 2010–2011 事件）。</span><span class="en">Report events only in this span, independent of the climatology period.</span></p>
-            <label class="switch"><input type="checkbox" id="dp-on" /><span class="zh">限定时间段（默认全部年份）</span><span class="en">Limit to a sub-span (default: full record)</span></label>
-            <div class="sub hidden" id="dp-sub">
-              <div class="row2">
-                <div><span class="mini-label">start</span><input type="text" id="dp-start" value="2010-01-01" /></div>
-                <div><span class="mini-label">end</span><input type="text" id="dp-end" value="2011-12-31" /></div>
-              </div>
+        <details class="card" open>
+          <summary>
+            <span class="sec-num">1</span>
+            <span class="sec-title"><span class="zh">数据与输出</span><span class="en">Data &amp; output</span></span>
+            <span class="sec-hint"><span class="zh">必填</span><span class="en">required</span></span>
+            <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </summary>
+          <div class="card-body">
+            <div class="field">
+              <label class="f-label" for="data"><span class="zh">输入数据路径</span><span class="en">Input data path</span> <span class="f-key">data</span><span class="req">*</span></label>
+              <p class="f-help"><span class="zh">填写服务器上的 .nc 文件、通配符路径（如 sst_*.nc、so_*.nc、ph_*.nc）或 .zarr 目录。</span><span class="en">Path to a .nc file, glob pattern (such as sst_*.nc, so_*.nc, ph_*.nc), or .zarr store on your server.</span></p>
+              <input type="text" id="data" value="data/OISST_1982_2025.nc" />
+            </div>
+            <div class="field">
+              <label class="f-label" for="var"><span class="zh">变量名</span><span class="en">Variable name</span> <span class="f-key">var</span></label>
+              <p class="f-help"><span class="zh">目标海洋变量名，例如海温 sst / thetao、盐度 so、二氧化碳分压 spco2、酸碱度 ph、溶解氧 o2；当文件里只有一个科学变量时可以留空。</span><span class="en">Target ocean variable: e.g. sst or thetao (temperature), so (salinity), spco2 (pCO2), ph (pH), or o2 (oxygen). Leave empty when the file contains only one science variable.</span></p>
+              <input type="text" id="var" value="sst" />
+            </div>
+            <div class="field">
+              <label class="f-label" for="out"><span class="zh">输出文件路径</span><span class="en">Output file</span> <span class="f-key">out</span><span class="req">*</span></label>
+              <p class="f-help"><span class="zh">默认按文件后缀确定输出格式；注意不要和输入文件路径重名，以免覆盖原数据。</span><span class="en">The file extension selects the output format; make sure it does not match the input path.</span></p>
+              <input type="text" id="out" value="outputs/oisst_mhw_mcs.nc" />
+            </div>
+            <div class="field">
+              <label class="f-label" for="out_format"><span class="zh">指定输出格式</span><span class="en">Format override</span> <span class="f-key">out_format</span></label>
+              <p class="f-help"><span class="zh">默认跟随 out 文件后缀；手动选定格式后，out 的后缀会自动同步改写。</span><span class="en">Defaults to the out extension; picking a format rewrites the out suffix to match.</span></p>
+              <select id="out_format">
+                <option value="" data-en="auto (from extension)" data-zh="auto：按 out 后缀自动识别">auto (from extension)</option>
+                <option value="netcdf">netcdf (.nc)</option>
+                <option value="mat">mat (MATLAB v7.3 HDF5)</option>
+                <option value="mat_detectc" data-en="mat_detectc (MATLAB v7.3 cell, m_mhw)" data-zh="mat_detectc：MATLAB v7.3 元胞格式（兼容 m_mhw）">mat_detectc (MATLAB v7.3 cell, m_mhw)</option>
+                <option value="zarr" data-en="zarr (chunked store)" data-zh="zarr：分块目录存储">zarr (chunked store)</option>
+                <option value="npz">npz (NumPy)</option>
+                <option value="parquet" data-en="parquet (events table only)" data-zh="parquet：仅存事件表">parquet (events table only)</option>
+                <option value="feather" data-en="feather (events table only)" data-zh="feather：仅存事件表">feather (events table only)</option>
+                <option value="csv" data-en="csv (events table only)" data-zh="csv：仅存事件表">csv (events table only)</option>
+              </select>
+            </div>
+            <div class="field hidden" id="fld-mat_layout">
+              <label class="f-label" for="mat_layout"><span class="zh">MATLAB 文件结构</span><span class="en">MATLAB layout</span> <span class="f-key">mat_layout</span></label>
+              <p class="f-help"><span class="zh">两种格式均为 HDF5 v7.3（无 2 GB 文件大小上限）；选择 detectc 元胞布局可直接兼容 m_mhw 脚本。</span><span class="en">Both use HDF5 v7.3 with no 2 GB file limit; the detectc cell layout plugs into m_mhw scripts.</span></p>
+              <select id="mat_layout">
+                <option value="v73" data-en="v73 (HDF5 struct, h5py)" data-zh="v73：HDF5 结构体（推荐）">v73 (HDF5 struct, h5py)</option>
+                <option value="detectc" data-en="detectc (MATLAB v7.3 cell)" data-zh="detectc：MATLAB v7.3 元胞布局">detectc (MATLAB v7.3 cell)</option>
+              </select>
             </div>
           </div>
-          <div class="field">
-            <label class="f-label"><span class="zh">空间子区域</span><span class="en">Spatial subset</span> <span class="f-key">region</span></label>
-            <p class="f-help"><span class="zh">只跑一个海域时大幅提速；要求一维数值坐标，先裁剪再计算。</span><span class="en">Much faster for regional studies; needs 1D numeric coordinates, sliced before tiling.</span></p>
-            <label class="switch"><input type="checkbox" id="rg-on" /><span class="zh">限定经纬度范围（默认全网格）</span><span class="en">Limit lat/lon box (default: full grid)</span></label>
-            <div class="sub hidden" id="rg-sub">
-              <div class="row4">
-                <div><span class="mini-label">lat min</span><input type="number" id="rg-lat0" value="-35" step="any" /></div>
-                <div><span class="mini-label">lat max</span><input type="number" id="rg-lat1" value="-25" step="any" /></div>
-                <div><span class="mini-label">lon min</span><input type="number" id="rg-lon0" value="145" step="any" /></div>
-                <div><span class="mini-label">lon max</span><input type="number" id="rg-lon1" value="160" step="any" /></div>
-              </div>
+        </details>
+
+        <details class="card" open>
+          <summary>
+            <span class="sec-num">2</span>
+            <span class="sec-title"><span class="zh">检测设置</span><span class="en">Detection</span></span>
+            <span class="sec-hint"><span class="zh">常用</span><span class="en">common</span></span>
+            <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </summary>
+          <div class="card-body">
+            <div class="field">
+              <label class="f-label" for="event"><span class="zh">检测事件类型</span><span class="en">Event direction</span> <span class="f-key">event</span></label>
+              <p class="f-help"><span class="zh">适用于任意海洋标量：高值事件高于上阈值（如热浪 MHW、高盐、高 pCO2、高 pH），低值事件低于下阈值（如冷事件 MCS、低盐、低 pCO2、低 pH 酸化、低氧），低值事件强度与等级均为负值。</span><span class="en">Applies to any ocean scalar: high events exceed the upper threshold (e.g. MHW, high salinity, high pCO2, high pH), and low events fall below the lower threshold (e.g. MCS, low salinity, low pCO2, low pH, low O2) with negative intensity and category.</span></p>
+              <select id="event">
+                <option value="both" data-en="both: high + low events in one pass (MHW/MCS, salinity, pCO2, pH)" data-zh="both：一遍同时检测高值与低值事件（MHW/MCS、盐度、pCO2、pH）">both: high + low events in one pass (MHW/MCS, salinity, pCO2, pH)</option>
+                <option value="high" data-en="high: upper-tail high events (MHW, high salinity, high pCO2)" data-zh="high：仅检测高值事件（MHW、高盐、高 pCO2、高 pH）">high: upper-tail high events (MHW, high salinity, high pCO2)</option>
+                <option value="low" data-en="low: lower-tail low events (MCS, low pH, low O2, negative)" data-zh="low：仅检测低值事件（MCS、低盐、低 pH、低氧，强度为负）">low: lower-tail low events (MCS, low pH, low O2, negative)</option>
+              </select>
             </div>
-          </div>
-          <div class="field">
-            <label class="f-label" for="bkind"><span class="zh">气候态基线</span><span class="en">Climatology baseline</span> <span class="f-key">baseline.kind</span></label>
-            <p class="f-help"><span class="zh">固定基线是 Hobday 2016 经典口径；滑动基线让每年用邻近窗口，跟随背景增暖。</span><span class="en">Fixed is the classic Hobday 2016 definition; moving windows track background warming.</span></p>
-            <select id="bkind">
-              <option value="fixed" data-en="fixed — 30-year fixed period" data-zh="fixed — 固定时段">fixed — 30-year fixed period</option>
-              <option value="moving" data-en="moving — sliding window" data-zh="moving — 滑动窗口">moving — sliding window</option>
-              <option value="detrended" data-en="detrended — remove trend first" data-zh="detrended — 先去趋势">detrended — remove trend first</option>
-              <option value="threshold" data-en="threshold — absolute values" data-zh="threshold — 固定绝对阈值">threshold — absolute values</option>
-              <option value="external" data-en="external — precomputed files" data-zh="external — 外部预计算">external — precomputed files</option>
-            </select>
-            <div class="sub" id="b-fixed">
-              <div class="row2">
-                <div><span class="mini-label"><span class="f-key">start</span> <span class="en">climatology start</span><span class="zh">气候态起始</span></span><input type="text" id="b-start" value="1982-01-01" /></div>
-                <div><span class="mini-label"><span class="f-key">end</span> <span class="en">climatology end</span><span class="zh">气候态结束</span></span><input type="text" id="b-end" value="2011-12-31" /></div>
-              </div>
-            </div>
-            <div class="sub hidden" id="b-moving">
-              <div class="field">
-                <label class="f-label" for="b-window"><span class="zh">滑动窗年数</span><span class="en">Window years</span> <span class="f-key">window_years</span></label>
-                <select id="b-window">
-                  <option value="11" data-en="11 — ±5 yr centered" data-zh="11 — 中心 ±5 年">11 — ±5 yr centered</option>
-                  <option value="31" selected data-en="31 — ±15 yr centered" data-zh="31 — 中心 ±15 年">31 — ±15 yr centered</option>
-                  <option value="30" data-en="30 — strict 30-year width" data-zh="30 — 严格 30 年宽">30 — strict 30-year width</option>
-                </select>
-              </div>
-              <div class="row2" style="margin-top:8px">
-                <div>
-                  <span class="mini-label"><span class="f-key">center</span> <span class="en">window position</span><span class="zh">窗口位置</span></span>
-                  <select id="b-center">
-                    <option value="true" data-en="true — centered on each year" data-zh="true — 以当年为中心">true — centered on each year</option>
-                    <option value="false" data-en="false — trailing, past years only" data-zh="false — 只用过去年份">false — trailing, past years only</option>
-                  </select>
-                </div>
-                <div>
-                  <span class="mini-label"><span class="f-key">boundary</span> <span class="en">record edges</span><span class="zh">边界处理</span></span>
-                  <select id="b-boundary">
-                    <option value="clamp" data-en="clamp — reuse full window" data-zh="clamp — 复用完整窗口">clamp — reuse full window</option>
-                    <option value="shrink" data-en="shrink — fewer years at edges" data-zh="shrink — 边缘收缩">shrink — fewer years at edges</option>
-                  </select>
+            <div class="field">
+              <label class="f-label"><span class="zh">输出时段范围</span><span class="en">Event span</span> <span class="f-key">detect_period</span></label>
+              <p class="f-help"><span class="zh">只输出这个时间段内的事件，与气候态基准期相互独立（例如用 1982-2011 算气候态，仅输出 2010-2011 的事件）。</span><span class="en">Report events only within this sub-period, independent of the climatology baseline span.</span></p>
+              <label class="switch"><input type="checkbox" id="dp-on" /><span class="zh">仅输出指定时间段（默认全时段）</span><span class="en">Limit to a sub-span (default: full record)</span></label>
+              <div class="sub hidden" id="dp-sub">
+                <div class="row2">
+                  <div><span class="mini-label"><span class="en">Start date</span><span class="zh">起始日期</span> <span class="f-key">start</span></span><input type="text" id="dp-start" value="2010-01-01" /></div>
+                  <div><span class="mini-label"><span class="en">End date</span><span class="zh">结束日期</span> <span class="f-key">end</span></span><input type="text" id="dp-end" value="2011-12-31" /></div>
                 </div>
               </div>
             </div>
-            <div class="sub hidden" id="b-detrended">
-              <div class="field">
-                <label class="f-label" for="b-method"><span class="zh">趋势模型</span><span class="en">Trend model</span> <span class="f-key">method</span></label>
-                <select id="b-method">
-                  <option value="linear" data-en="linear" data-zh="linear · 线性">linear</option>
-                  <option value="quadratic" data-en="quadratic" data-zh="quadratic · 二次曲线">quadratic</option>
-                </select>
-              </div>
-              <div class="row2" style="margin-top:8px">
-                <div><span class="mini-label">start (optional)</span><input type="text" id="b-dstart" placeholder="1982-01-01" /></div>
-                <div><span class="mini-label">end (optional)</span><input type="text" id="b-dend" placeholder="2011-12-31" /></div>
-              </div>
-            </div>
-            <div class="sub hidden" id="b-threshold">
-              <div class="row2">
-                <div><span class="mini-label"><span class="f-key">threshold_high</span> <span class="en">upper threshold</span><span class="zh">上阈值</span></span><input type="number" id="b-thi" value="29.0" step="any" /></div>
-                <div><span class="mini-label"><span class="f-key">threshold_low</span> <span class="en">lower threshold</span><span class="zh">下阈值</span></span><input type="number" id="b-tlo" value="15.0" step="any" /></div>
-              </div>
-              <div style="margin-top:8px"><span class="mini-label"><span class="f-key">climatology</span> <span class="en">intensity reference</span><span class="zh">强度参考基准</span></span><input type="number" id="b-tclim" value="27.0" step="any" /></div>
-            </div>
-            <div class="sub hidden" id="b-external">
-              <div class="field">
-                <span class="mini-label"><span class="f-key">seas</span> <span class="en">precomputed climatology file</span><span class="zh">预计算气候态文件</span> <span class="req">*</span></span><input type="text" id="b-seas" placeholder="clim.nc" />
-              </div>
-              <div class="row2" style="margin-top:8px">
-                <div><span class="mini-label">thresh_high</span><input type="text" id="b-xhi" placeholder="thresh_high.nc" /></div>
-                <div><span class="mini-label">thresh_low</span><input type="text" id="b-xlo" placeholder="thresh_low.nc" /></div>
+            <div class="field">
+              <label class="f-label"><span class="zh">空间子区域</span><span class="en">Spatial subset</span> <span class="f-key">region</span></label>
+              <p class="f-help"><span class="zh">只分析特定海域时可大幅提速；要求一维数值经纬度坐标，会在分块前先做空间裁剪。</span><span class="en">Cuts runtime on regional studies; requires 1D numeric coordinates and slices before tiling.</span></p>
+              <label class="switch"><input type="checkbox" id="rg-on" /><span class="zh">限定经纬度范围（默认全网格）</span><span class="en">Limit lat/lon box (default: full grid)</span></label>
+              <div class="sub hidden" id="rg-sub">
+                <div class="row4">
+                  <div><span class="mini-label"><span class="en">lat min</span><span class="zh">南界 lat min</span></span><input type="number" id="rg-lat0" value="-35" step="any" /></div>
+                  <div><span class="mini-label"><span class="en">lat max</span><span class="zh">北界 lat max</span></span><input type="number" id="rg-lat1" value="-25" step="any" /></div>
+                  <div><span class="mini-label"><span class="en">lon min</span><span class="zh">西界 lon min</span></span><input type="number" id="rg-lon0" value="145" step="any" /></div>
+                  <div><span class="mini-label"><span class="en">lon max</span><span class="zh">东界 lon max</span></span><input type="number" id="rg-lon1" value="160" step="any" /></div>
+                </div>
               </div>
             </div>
-          </div>
-          <div class="field">
-            <label class="f-label" for="freq"><span class="zh">时间尺度</span><span class="en">Time scale</span> <span class="f-key">freq</span></label>
-            <p class="f-help"><span class="zh">日数据用 Hobday 2016 默认值；月数据用 Jacox 2020 默认值（最短 1 步、不合并间隔）。</span><span class="en">Daily uses Hobday 2016 defaults; monthly uses Jacox 2020 defaults (min 1 step, no gap join).</span></p>
-            <select id="freq">
-              <option value="daily" data-en="daily" data-zh="daily · 日数据">daily</option>
-              <option value="monthly" data-en="monthly" data-zh="monthly · 月数据">monthly</option>
-            </select>
-          </div>
-          <div class="field">
-            <div class="row2">
-              <div>
-                <label class="f-label" for="pctile_high"><span class="zh">热浪分位数</span><span class="en">MHW percentile</span> <span class="f-key">pctile_high</span></label>
-                <input type="number" id="pctile_high" value="0.90" step="any" min="0" max="100" />
+            <div class="field">
+              <label class="f-label" for="bkind"><span class="zh">气候态基线</span><span class="en">Climatology baseline</span> <span class="f-key">baseline.kind</span></label>
+              <p class="f-help"><span class="zh">固定基线是 Hobday (2016) 经典做法；滑动基线让每年参考邻近多年窗口，适合存在长期趋势的背景场（如持续升温、酸化、盐度或 pCO2 漂移）。</span><span class="en">Fixed is the classic Hobday (2016) baseline; moving windows track long-term background trends such as warming, ocean acidification, or salinity and pCO2 drift.</span></p>
+              <select id="bkind">
+                <option value="fixed" data-en="fixed: 30-year fixed period" data-zh="fixed：固定参考时段（经典 30 年）">fixed: 30-year fixed period</option>
+                <option value="moving" data-en="moving: sliding multi-year window" data-zh="moving：多年滑动窗口">moving: sliding multi-year window</option>
+                <option value="detrended" data-en="detrended: remove trend first" data-zh="detrended：先去趋势再算气候态">detrended: remove trend first</option>
+                <option value="threshold" data-en="threshold: fixed absolute values" data-zh="threshold：固定绝对阈值">threshold: fixed absolute values</option>
+                <option value="external" data-en="external: precomputed climatology files" data-zh="external：读取预计算气候态文件">external: precomputed climatology files</option>
+              </select>
+              <div class="sub" id="b-fixed">
+                <div class="row2">
+                  <div><span class="mini-label"><span class="en">Climatology start</span><span class="zh">基线起始日期</span> <span class="f-key">start</span></span><input type="text" id="b-start" value="1982-01-01" /></div>
+                  <div><span class="mini-label"><span class="en">Climatology end</span><span class="zh">基线结束日期</span> <span class="f-key">end</span></span><input type="text" id="b-end" value="2011-12-31" /></div>
+                </div>
               </div>
-              <div>
-                <label class="f-label" for="pctile_low"><span class="zh">冷事件分位数</span><span class="en">MCS percentile</span> <span class="f-key">pctile_low</span></label>
-                <input type="number" id="pctile_low" value="0.10" step="any" min="0" max="100" />
-              </div>
-            </div>
-          </div>
-          <div class="field">
-            <div class="row2">
-              <div>
-                <label class="f-label" for="min_duration"><span class="zh">最短持续步数</span><span class="en">Min duration</span> <span class="f-key">min_duration</span></label>
-                <input type="number" id="min_duration" value="5" step="1" min="1" />
-              </div>
-              <div>
-                <label class="f-label" for="max_gap"><span class="zh">合并间隔上限</span><span class="en">Max gap</span> <span class="f-key">max_gap</span></label>
-                <input type="number" id="max_gap" value="2" step="1" min="0" />
-              </div>
-            </div>
-            <p class="note hidden" id="monthly-note"><span class="zh">月尺度建议 min_duration=1、max_gap=0（已自动填入）。</span><span class="en">Monthly recommended: min_duration=1, max_gap=0 (auto-filled).</span></p>
-          </div>
-          <div class="field">
-            <label class="f-label" for="compat"><span class="zh">兼容口径</span><span class="en">Compatibility preset</span> <span class="f-key">compat</span></label>
-            <p class="f-help"><span class="zh">与其他工具结果对齐时选择对应预设。</span><span class="en">Pick a preset to match another tool's numbers.</span></p>
-            <select id="compat">
-              <option value="standard">standard — Hobday 2016/2018</option>
-              <option value="m_mhw">m_mhw — MATLAB m_mhw1.0</option>
-              <option value="m_mhw_python" data-en="m_mhw_python — Python port" data-zh="m_mhw_python — Python 版">m_mhw_python — Python port</option>
-              <option value="oliver">oliver — ecjoliver/marineHeatWaves</option>
-              <option value="heatwaveR">heatwaveR — R heatwaveR</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="f-label"><span class="zh">物理下界</span><span class="en">Physical floor</span> <span class="f-key">lower_bound</span></label>
-            <p class="f-help"><span class="zh">摄氏海温常用 -1.8，开尔文 271.35，盐度/溶解氧 0；默认不启用。</span><span class="en">Typical: -1.8 (Celsius SST), 271.35 (Kelvin), 0 (salinity/O2); off by default.</span></p>
-            <label class="switch"><input type="checkbox" id="lb-on" /><span class="zh">启用物理下界</span><span class="en">Enable physical floor</span></label>
-            <div class="sub hidden" id="lb-sub">
-              <div class="row2">
-                <div><span class="mini-label">lower_bound</span><input type="number" id="lb-val" value="-1.8" step="any" /></div>
-                <div>
-                  <span class="mini-label"><span class="f-key">bound_policy</span> <span class="en">handling</span><span class="zh">处理方式</span></span>
-                  <select id="bound_policy">
-                    <option value="flag" data-en="flag — keep &amp; mark" data-zh="flag — 保留并标记">flag — keep &amp; mark</option>
-                    <option value="mask" data-en="mask — skip bound steps" data-zh="mask — 剔除触界时间步">mask — skip bound steps</option>
-                    <option value="floor" data-en="floor — clamp up" data-zh="floor — 截断到下界">floor — clamp up</option>
+              <div class="sub hidden" id="b-moving">
+                <div class="field">
+                  <label class="f-label" for="b-window"><span class="zh">滑动窗口年数</span><span class="en">Window years</span> <span class="f-key">window_years</span></label>
+                  <select id="b-window">
+                    <option value="11" data-en="11: ±5 yr centered" data-zh="11：前后各 5 年对称窗">11: ±5 yr centered</option>
+                    <option value="31" selected data-en="31: ±15 yr centered" data-zh="31：前后各 15 年对称窗">31: ±15 yr centered</option>
+                    <option value="30" data-en="30: strict 30-year width" data-zh="30：严格 30 年宽度">30: strict 30-year width</option>
                   </select>
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div>
+                    <span class="mini-label"><span class="en">Window position</span><span class="zh">窗口定位</span> <span class="f-key">center</span></span>
+                    <select id="b-center">
+                      <option value="true" data-en="true: centered on each year" data-zh="true：以当年为中心的对称窗">true: centered on each year</option>
+                      <option value="false" data-en="false: trailing, past years only" data-zh="false：仅用过去年份的向后滑窗">false: trailing, past years only</option>
+                    </select>
+                  </div>
+                  <div>
+                    <span class="mini-label"><span class="en">Record edges</span><span class="zh">边缘年份处理</span> <span class="f-key">boundary</span></span>
+                    <select id="b-boundary">
+                      <option value="clamp" data-en="clamp: reuse full window width" data-zh="clamp：起止边缘保持完整窗宽">clamp: reuse full window width</option>
+                      <option value="shrink" data-en="shrink: fewer years at edges" data-zh="shrink：起止边缘缩减可用年数">shrink: fewer years at edges</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div class="sub hidden" id="b-detrended">
+                <div class="field">
+                  <label class="f-label" for="b-method"><span class="zh">趋势拟合方式</span><span class="en">Trend model</span> <span class="f-key">method</span></label>
+                  <select id="b-method">
+                    <option value="linear" data-en="linear" data-zh="linear：线性趋势">linear</option>
+                    <option value="quadratic" data-en="quadratic" data-zh="quadratic：二次曲线趋势">quadratic</option>
+                  </select>
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div><span class="mini-label"><span class="en">Baseline start (optional)</span><span class="zh">起始日期（可选）</span> <span class="f-key">start</span></span><input type="text" id="b-dstart" placeholder="1982-01-01" /></div>
+                  <div><span class="mini-label"><span class="en">Baseline end (optional)</span><span class="zh">结束日期（可选）</span> <span class="f-key">end</span></span><input type="text" id="b-dend" placeholder="2011-12-31" /></div>
+                </div>
+              </div>
+              <div class="sub hidden" id="b-threshold">
+                <div class="row2">
+                  <div><span class="mini-label"><span class="en">Upper threshold</span><span class="zh">上阈值</span> <span class="f-key">threshold_high</span></span><input type="number" id="b-thi" value="29.0" step="any" /></div>
+                  <div><span class="mini-label"><span class="en">Lower threshold</span><span class="zh">下阈值</span> <span class="f-key">threshold_low</span></span><input type="number" id="b-tlo" value="15.0" step="any" /></div>
+                </div>
+                <div style="margin-top:8px"><span class="mini-label"><span class="en">Intensity reference</span><span class="zh">强度计算基准值</span> <span class="f-key">climatology</span></span><input type="number" id="b-tclim" value="27.0" step="any" /></div>
+              </div>
+              <div class="sub hidden" id="b-external">
+                <div class="field">
+                  <span class="mini-label"><span class="en">Precomputed climatology file</span><span class="zh">预计算气候态文件</span> <span class="f-key">seas</span> <span class="req">*</span></span><input type="text" id="b-seas" placeholder="clim.nc" />
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div><span class="mini-label"><span class="en">Upper threshold file</span><span class="zh">上阈值文件（可选）</span> <span class="f-key">thresh_high</span></span><input type="text" id="b-xhi" placeholder="thresh_high.nc" /></div>
+                  <div><span class="mini-label"><span class="en">Lower threshold file</span><span class="zh">下阈值文件（可选）</span> <span class="f-key">thresh_low</span></span><input type="text" id="b-xlo" placeholder="thresh_low.nc" /></div>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label class="f-label" for="freq"><span class="zh">时间分辨率</span><span class="en">Time frequency</span> <span class="f-key">freq</span></label>
+              <p class="f-help"><span class="zh">日尺度采用 Hobday (2016) 默认参数；月尺度采用 Jacox (2020) 默认参数（最短 1 步，不合并间隔）。</span><span class="en">Daily uses Hobday (2016) defaults; monthly uses Jacox (2020) defaults (min 1 step, no gap merging).</span></p>
+              <select id="freq">
+                <option value="daily" data-en="daily" data-zh="daily：逐日数据">daily</option>
+                <option value="monthly" data-en="monthly" data-zh="monthly：逐月数据">monthly</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="row2">
+                <div>
+                  <label class="f-label" for="pctile_high"><span class="zh">高值分位阈值</span><span class="en">Upper percentile</span> <span class="f-key">pctile_high</span></label>
+                  <input type="number" id="pctile_high" value="0.90" step="any" min="0" max="100" />
+                </div>
+                <div>
+                  <label class="f-label" for="pctile_low"><span class="zh">低值分位阈值</span><span class="en">Lower percentile</span> <span class="f-key">pctile_low</span></label>
+                  <input type="number" id="pctile_low" value="0.10" step="any" min="0" max="100" />
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <div class="row2">
+                <div>
+                  <label class="f-label" for="min_duration"><span class="zh">最短持续步数</span><span class="en">Min duration</span> <span class="f-key">min_duration</span></label>
+                  <input type="number" id="min_duration" value="5" step="1" min="1" />
+                </div>
+                <div>
+                  <label class="f-label" for="max_gap"><span class="zh">最大合并间隔</span><span class="en">Max gap</span> <span class="f-key">max_gap</span></label>
+                  <input type="number" id="max_gap" value="2" step="1" min="0" />
+                </div>
+              </div>
+              <p class="note hidden" id="monthly-note"><span class="zh">月尺度建议设为 min_duration=1、max_gap=0（已自动切换）。</span><span class="en">Monthly mode sets min_duration=1 and max_gap=0 automatically.</span></p>
+            </div>
+            <div class="field">
+              <label class="f-label" for="compat"><span class="zh">跨工具兼容预设</span><span class="en">Compatibility preset</span> <span class="f-key">compat</span></label>
+              <p class="f-help"><span class="zh">需要与其他海洋极端事件或 MHW 工具逐事件对齐数值口径时，可在这里切换对应预设。</span><span class="en">Pick a preset when aligning results with another tool's conventions.</span></p>
+              <select id="compat">
+                <option value="standard">standard: Hobday 2016/2018</option>
+                <option value="m_mhw">m_mhw: MATLAB m_mhw1.0</option>
+                <option value="m_mhw_python" data-en="m_mhw_python: Python port" data-zh="m_mhw_python：m_mhw Python 移植版">m_mhw_python: Python port</option>
+                <option value="oliver">oliver: ecjoliver/marineHeatWaves</option>
+                <option value="heatwaveR">heatwaveR: R heatwaveR</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="f-label"><span class="zh">物理下界</span><span class="en">Physical lower bound</span> <span class="f-key">lower_bound</span></label>
+              <p class="f-help"><span class="zh">例如摄氏度海温冰点 -1.8、开尔文 271.35，或盐度、pCO2、溶解氧等非负变量的 0.0；默认不启用。</span><span class="en">Typical: -1.8 for Celsius SST, 271.35 for Kelvin, or 0.0 for non-negative variables such as salinity, pCO2, or oxygen. Off by default.</span></p>
+              <label class="switch"><input type="checkbox" id="lb-on" /><span class="zh">启用物理下界保护</span><span class="en">Enable physical lower bound</span></label>
+              <div class="sub hidden" id="lb-sub">
+                <div class="row2">
+                  <div><span class="mini-label"><span class="en">Lower limit</span><span class="zh">下界阈值</span> <span class="f-key">lower_bound</span></span><input type="number" id="lb-val" value="-1.8" step="any" /></div>
+                  <div>
+                    <span class="mini-label"><span class="en">Policy</span><span class="zh">处理策略</span> <span class="f-key">bound_policy</span></span>
+                    <select id="bound_policy">
+                      <option value="flag" data-en="flag: keep and mark events" data-zh="flag：保留事件并打标（near_lower_bound）">flag: keep and mark events</option>
+                      <option value="mask" data-en="mask: skip steps at bound" data-zh="mask：跳过触及下界的时间步">mask: skip steps at bound</option>
+                      <option value="floor" data-en="floor: clamp up to lower_bound" data-zh="floor：截断抬升至下界">floor: clamp up to lower_bound</option>
+                    </select>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-        </div>
-      </details>
+        </details>
 
-      <details class="card">
-        <summary><span class="sec-num">3</span><span class="sec-title"><span class="zh">掩膜：海冰 / 质控</span><span class="en">Mask: sea ice / QC</span></span><span class="sec-hint"><span class="zh">可选</span><span class="en">optional</span></span><span class="chev">▶</span></summary>
-        <div class="card-body">
-          <div class="field">
-            <label class="f-label" for="mask-mode"><span class="zh">掩膜方式</span><span class="en">Mask mode</span> <span class="f-key">mask</span></label>
-            <p class="f-help"><span class="zh">默认只跳过全 NaN 陆地格点，不额外剔除任何有效数据。</span><span class="en">Default: skip all-NaN land pixels only; valid ocean data stay unaltered.</span></p>
-            <select id="mask-mode">
-              <option value="" data-en="none" data-zh="none · 不启用">none</option>
-              <option value="aux" data-en="aux — sea-ice / QC variable" data-zh="aux — 海冰或质控变量">aux — sea-ice / QC variable</option>
-              <option value="values" data-en="values — value rules" data-zh="values — 数值规则">values — value rules</option>
-              <option value="file" data-en="file — external boolean mask" data-zh="file — 外部布尔掩膜">file — external boolean mask</option>
-            </select>
-            <div class="sub hidden" id="m-aux">
-              <div class="row2">
-                <div><span class="mini-label"><span class="f-key">aux</span> <span class="en">variable name</span><span class="zh">辅助变量名</span></span><input type="text" id="m-aux-var" value="ice" /></div>
-                <div><span class="mini-label"><span class="f-key">aux_file</span> <span class="en">separate file (optional)</span><span class="zh">独立文件（可选）</span></span><input type="text" id="m-aux-file" placeholder="sea_ice.nc" /></div>
+        <details class="card">
+          <summary>
+            <span class="sec-num">3</span>
+            <span class="sec-title"><span class="zh">掩膜过滤：海冰 / 质控 / ROI</span><span class="en">Mask: sea ice / QC / ROI</span></span>
+            <span class="sec-hint"><span class="zh">可选</span><span class="en">optional</span></span>
+            <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </summary>
+          <div class="card-body">
+            <div class="field">
+              <label class="f-label" for="mask-mode"><span class="zh">掩膜方式</span><span class="en">Mask mode</span> <span class="f-key">mask</span></label>
+              <p class="f-help"><span class="zh">默认只自动跳过全 NaN 陆地格点，不会改写或剔除任何有效海洋观测值。</span><span class="en">Default skips all-NaN land cells automatically and leaves valid ocean values untouched.</span></p>
+              <select id="mask-mode">
+                <option value="" data-en="none" data-zh="none：不启用掩膜">none</option>
+                <option value="aux" data-en="aux: sea-ice or QC variable" data-zh="aux：海冰或质控辅助变量">aux: sea-ice or QC variable</option>
+                <option value="values" data-en="values: custom value or range rules" data-zh="values：自定义数值或范围规则">values: custom value or range rules</option>
+                <option value="file" data-en="file: external boolean mask file" data-zh="file：外部布尔掩膜文件">file: external boolean mask file</option>
+              </select>
+              <div class="sub hidden" id="m-aux">
+                <div class="row2">
+                  <div><span class="mini-label"><span class="en">Aux variable</span><span class="zh">辅助变量名</span> <span class="f-key">aux</span></span><input type="text" id="m-aux-var" value="ice" /></div>
+                  <div><span class="mini-label"><span class="en">Separate file (optional)</span><span class="zh">独立辅助文件（可选）</span> <span class="f-key">aux_file</span></span><input type="text" id="m-aux-file" placeholder="sea_ice.nc" /></div>
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div><span class="mini-label"><span class="en">Exclude above</span><span class="zh">高于此值时屏蔽</span> <span class="f-key">aux_max</span></span><input type="number" id="m-aux-max" value="0.15" step="any" /></div>
+                  <div>
+                    <span class="mini-label"><span class="en">NaN meaning</span><span class="zh">aux 为 NaN 时的含义</span> <span class="f-key">aux_nan_as_valid</span> <span class="req">*</span></span>
+                    <select id="m-aux-nan">
+                      <option value="true" data-en="true: open ocean, keep (OISST)" data-zh="true：视为无冰开阔海面并保留（OISST）">true: open ocean, keep (OISST)</option>
+                      <option value="false" data-en="false: invalid, exclude" data-zh="false：视为无效数据并剔除">false: invalid, exclude</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div>
+                    <span class="mini-label"><span class="en">Granularity</span><span class="zh">屏蔽粒度</span> <span class="f-key">scope</span></span>
+                    <select id="m-scope">
+                      <option value="step" data-en="step: mask single time steps" data-zh="step：仅剔除满足条件的单步">step: mask single time steps</option>
+                      <option value="pixel" data-en="pixel: mask entire grid cells" data-zh="pixel：剔除整格点">pixel: mask entire grid cells</option>
+                    </select>
+                  </div>
+                  <div><span class="mini-label"><span class="en">Allowed fraction (pixel)</span><span class="zh">允许受遮挡比例（pixel 模式）</span> <span class="f-key">max_excluded_fraction</span></span><input type="number" id="m-maxex" value="0.0" step="any" min="0" max="1" /></div>
+                </div>
               </div>
-              <div class="row2" style="margin-top:8px">
-                <div><span class="mini-label"><span class="f-key">aux_max</span> <span class="en">exclude above</span><span class="zh">高于此值剔除</span></span><input type="number" id="m-aux-max" value="0.15" step="any" /></div>
+              <div class="sub hidden" id="m-values">
+                <div class="row2">
+                  <div><span class="mini-label"><span class="en">Value to exclude</span><span class="zh">需要剔除的特定值</span> <span class="f-key">exclude_value</span></span><input type="text" id="m-exval" placeholder="-1.8" /></div>
+                  <div><span class="mini-label"><span class="en">Target var (defaults to var)</span><span class="zh">目标变量（默认同 var）</span> <span class="f-key">data_var</span></span><input type="text" id="m-datavar" placeholder="sst / so / spco2 / ph" /></div>
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div><span class="mini-label"><span class="en">Exclude range low</span><span class="zh">剔除区间下限</span> <span class="f-key">exclude_range[0]</span></span><input type="text" id="m-exr0" placeholder="-999" /></div>
+                  <div><span class="mini-label"><span class="en">Exclude range high</span><span class="zh">剔除区间上限</span> <span class="f-key">exclude_range[1]</span></span><input type="text" id="m-exr1" placeholder="-2.0" /></div>
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div><span class="mini-label"><span class="en">Valid range low</span><span class="zh">有效区间下限</span> <span class="f-key">valid_range[0]</span></span><input type="text" id="m-vr0" placeholder="-2.0" /></div>
+                  <div><span class="mini-label"><span class="en">Valid range high</span><span class="zh">有效区间上限</span> <span class="f-key">valid_range[1]</span></span><input type="text" id="m-vr1" placeholder="40.0" /></div>
+                </div>
+              </div>
+              <div class="sub hidden" id="m-file">
+                <div class="row2">
+                  <div><span class="mini-label"><span class="en">Mask file</span><span class="zh">掩膜文件路径</span> <span class="f-key">file</span></span><input type="text" id="m-file-path" placeholder="roi_mask.nc" /></div>
+                  <div><span class="mini-label"><span class="en">Mask variable</span><span class="zh">文件内变量名</span> <span class="f-key">var</span></span><input type="text" id="m-file-var" placeholder="ocean_mask" /></div>
+                </div>
+                <div style="margin-top:8px">
+                  <label class="switch"><input type="checkbox" id="m-invert" /><span class="zh">反转掩膜含义（当文件中 True 表示剔除时开启）</span><span class="en">Invert mask polarity (enable when True means exclude)</span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="card">
+          <summary>
+            <span class="sec-num">4</span>
+            <span class="sec-title"><span class="zh">内存、精度与输出内容</span><span class="en">Memory, precision &amp; output</span></span>
+            <span class="sec-hint"><span class="zh">可选</span><span class="en">optional</span></span>
+            <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </summary>
+          <div class="card-body">
+            <div class="field">
+              <label class="f-label" for="memory_limit"><span class="zh">内存预算上限</span><span class="en">Memory budget</span> <span class="f-key">memory_limit</span></label>
+              <p class="f-help"><span class="zh">auto 会取系统可用内存的 80%（Linux 容器下自动识别 cgroup 限额）；需要限制内存占用时可填固定值（如 4GB、8GB）。</span><span class="en">auto allocates 80% of available RAM (cgroup-aware on Linux); specify a cap such as 4GB or 8GB only when needed.</span></p>
+              <input type="text" id="memory_limit" value="auto" />
+            </div>
+            <div class="field">
+              <div class="row2">
                 <div>
-                  <span class="mini-label"><span class="f-key">aux_nan_as_valid</span> <span class="en">NaN meaning</span><span class="zh">NaN 含义</span> <span class="req">*</span></span>
-                  <select id="m-aux-nan">
-                    <option value="true" data-en="true — open ocean, keep (OISST)" data-zh="true — 开阔海洋，保留（OISST）">true — open ocean, keep (OISST)</option>
-                    <option value="false" data-en="false — invalid, drop" data-zh="false — 视为无效，剔除">false — invalid, drop</option>
+                  <label class="f-label" for="clim_dtype"><span class="zh">气候态与阈值精度</span><span class="en">Climatology precision</span> <span class="f-key">clim_dtype</span></label>
+                  <select id="clim_dtype">
+                    <option value="float64">float64</option>
+                    <option value="float32" data-en="float32: half file size" data-zh="float32：体积与内存减半">float32: half file size</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="f-label" for="intensity_dtype"><span class="zh">强度时间序列精度</span><span class="en">Intensity precision</span> <span class="f-key">intensity_dtype</span></label>
+                  <select id="intensity_dtype">
+                    <option value="float64">float64</option>
+                    <option value="float32" data-en="float32: half file size" data-zh="float32：体积与内存减半">float32: half file size</option>
                   </select>
                 </div>
               </div>
-              <div class="row2" style="margin-top:8px">
+            </div>
+            <div class="field">
+              <label class="f-label"><span class="zh">输出网格内容</span><span class="en">Output grids</span></label>
+              <p class="f-help"><span class="zh">事件表始终都会写出；下方开关控制是否同时写出逐日和气候态格点场。</span><span class="en">The event table is always saved; toggle which gridded variables to include alongside it.</span></p>
+              <div class="toggles-wrap">
+                <label class="switch"><input type="checkbox" id="return_clim" checked /><span class="switch-text"><span><span class="zh">气候态与阈值</span><span class="en">Clim / thresholds</span></span><span class="f-key">return_clim</span></span></label>
+                <label class="switch"><input type="checkbox" id="return_intensity_ts" checked /><span class="switch-text"><span><span class="zh">逐日强度场</span><span class="en">Daily intensity</span></span><span class="f-key">return_intensity_ts</span></span></label>
+                <label class="switch"><input type="checkbox" id="return_daily_category_ts" checked /><span class="switch-text"><span><span class="zh">逐日等级场</span><span class="en">Daily category</span></span><span class="f-key">return_daily_category_ts</span></span></label>
+                <label class="switch"><input type="checkbox" id="return_event_category_ts" /><span class="switch-text"><span><span class="zh">事件峰值等级场</span><span class="en">Event peak category</span></span><span class="f-key">return_event_category_ts</span></span></label>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="card">
+          <summary>
+            <span class="sec-num">5</span>
+            <span class="sec-title"><span class="zh">高级参数</span><span class="en">Advanced</span></span>
+            <span class="sec-hint"><span class="zh">多数用户可跳过</span><span class="en">most users skip</span></span>
+            <span class="chev" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </summary>
+          <div class="card-body">
+            <div class="field">
+              <label class="f-label" for="squeeze_singleton"><span class="zh">移除长度为 1 的冗余维度</span><span class="en">Drop length-1 dims</span> <span class="f-key">squeeze_singleton</span></label>
+              <p class="f-help"><span class="zh">例如 NOAA OISST 带有 zlev=1 的深度维，在此处填入 zlev 即可。</span><span class="en">NOAA OISST includes a singleton zlev=1 depth dim; enter zlev to squeeze it out.</span></p>
+              <input type="text" id="squeeze_singleton" placeholder="false / true / zlev" />
+            </div>
+            <div class="field">
+              <div class="row2">
                 <div>
-                  <span class="mini-label"><span class="f-key">scope</span> <span class="en">masking granularity</span><span class="zh">屏蔽粒度</span></span>
-                  <select id="m-scope">
-                    <option value="step" data-en="step — single time steps" data-zh="step — 按时间步">step — single time steps</option>
-                    <option value="pixel" data-en="pixel — whole pixel" data-zh="pixel — 整像元">pixel — whole pixel</option>
+                  <label class="f-label" for="time_dim"><span class="zh">时间维度名</span><span class="en">Time dim</span> <span class="f-key">time_dim</span></label>
+                  <input type="text" id="time_dim" value="auto" />
+                </div>
+                <div>
+                  <label class="f-label" for="calendar"><span class="zh">时间日历</span><span class="en">Calendar</span> <span class="f-key">calendar</span></label>
+                  <select id="calendar">
+                    <option value="" data-en="auto-detect from file" data-zh="auto：从文件自动识别">auto-detect from file</option>
+                    <option value="standard">standard</option>
+                    <option value="gregorian">gregorian</option>
+                    <option value="noleap" data-en="noleap (365 days)" data-zh="noleap（365 天无闰日）">noleap (365 days)</option>
+                    <option value="360_day" data-en="360_day (12x30 days)" data-zh="360_day（每年 360 天）">360_day (12x30 days)</option>
+                    <option value="all_leap" data-en="all_leap (366 days)" data-zh="all_leap（每年 366 天）">all_leap (366 days)</option>
                   </select>
                 </div>
-                <div><span class="mini-label"><span class="f-key">max_excluded_fraction</span> <span class="en">(pixel)</span><span class="zh">（pixel 模式）</span></span><input type="number" id="m-maxex" value="0.0" step="any" min="0" max="1" /></div>
               </div>
             </div>
-            <div class="sub hidden" id="m-values">
+            <div class="field">
               <div class="row2">
-                <div><span class="mini-label"><span class="f-key">exclude_value</span> <span class="en">value to exclude</span><span class="zh">剔除数值</span></span><input type="text" id="m-exval" placeholder="-1.8" /></div>
-                <div><span class="mini-label"><span class="f-key">data_var</span> <span class="en">(defaults to var)</span><span class="zh">（默认同 var）</span></span><input type="text" id="m-datavar" placeholder="sst" /></div>
-              </div>
-              <div class="row2" style="margin-top:8px">
-                <div><span class="mini-label"><span class="f-key">exclude_range</span> <span class="en">low</span><span class="zh">下限</span></span><input type="text" id="m-exr0" placeholder="-999" /></div>
-                <div><span class="mini-label"><span class="f-key">exclude_range</span> <span class="en">high</span><span class="zh">上限</span></span><input type="text" id="m-exr1" placeholder="-2.0" /></div>
-              </div>
-              <div class="row2" style="margin-top:8px">
-                <div><span class="mini-label"><span class="f-key">valid_range</span> <span class="en">low</span><span class="zh">下限</span></span><input type="text" id="m-vr0" placeholder="-2.0" /></div>
-                <div><span class="mini-label"><span class="f-key">valid_range</span> <span class="en">high</span><span class="zh">上限</span></span><input type="text" id="m-vr1" placeholder="40.0" /></div>
+                <div>
+                  <label class="f-label" for="window_half_width"><span class="zh">气候态取样半窗</span><span class="en">Clim half-window</span> <span class="f-key">window_half_width</span></label>
+                  <input type="number" id="window_half_width" placeholder="5 (daily)" step="1" min="0" />
+                </div>
+                <div>
+                  <label class="f-label" for="smooth_width"><span class="zh">阈值平滑窗宽</span><span class="en">Smoothing width</span> <span class="f-key">smooth_width</span></label>
+                  <input type="number" id="smooth_width" placeholder="31 (daily)" step="1" min="1" />
+                </div>
               </div>
             </div>
-            <div class="sub hidden" id="m-file">
+            <div class="field">
               <div class="row2">
-                <div><span class="mini-label"><span class="f-key">file</span> <span class="en">mask file</span><span class="zh">掩膜文件</span></span><input type="text" id="m-file-path" placeholder="roi_mask.nc" /></div>
-                <div><span class="mini-label"><span class="f-key">var</span> <span class="en">variable in the file</span><span class="zh">文件内变量名</span></span><input type="text" id="m-file-var" placeholder="ocean_mask" /></div>
-              </div>
-              <div style="margin-top:8px">
-                <label class="switch"><input type="checkbox" id="m-invert" /><span class="zh">反转极性（True = 剔除）</span><span class="en">Invert polarity (True = exclude)</span></label>
+                <div>
+                  <label class="f-label" for="max_pad_length"><span class="zh">短缺测插值上限</span><span class="en">Max NaN pad</span> <span class="f-key">max_pad_length</span></label>
+                  <input type="number" id="max_pad_length" placeholder="0" step="1" min="0" />
+                </div>
+                <div>
+                  <label class="f-label" for="min_valid_fraction"><span class="zh">最低有效样本比例</span><span class="en">Min valid fraction</span> <span class="f-key">min_valid_fraction</span></label>
+                  <input type="number" id="min_valid_fraction" placeholder="0.0" step="any" min="0" max="1" />
+                </div>
               </div>
             </div>
+            <div class="field">
+              <label class="f-label" for="working_dtype"><span class="zh">计算缓冲精度</span><span class="en">Compute precision</span> <span class="f-key">working_dtype</span></label>
+              <select id="working_dtype">
+                <option value="" data-en="auto: match input encoding" data-zh="auto：跟随输入数据类型">auto: match input encoding</option>
+                <option value="float32" data-en="float32: halve tile RAM" data-zh="float32：读块内存减半">float32: halve tile RAM</option>
+                <option value="float64">float64</option>
+              </select>
+            </div>
           </div>
-        </div>
-      </details>
+        </details>
 
-      <details class="card">
-        <summary><span class="sec-num">4</span><span class="sec-title"><span class="zh">内存、精度与输出内容</span><span class="en">Memory, precision &amp; output</span></span><span class="sec-hint"><span class="zh">可选</span><span class="en">optional</span></span><span class="chev">▶</span></summary>
-        <div class="card-body">
-          <div class="field">
-            <label class="f-label" for="memory_limit"><span class="zh">内存上限</span><span class="en">Memory budget</span> <span class="f-key">memory_limit</span></label>
-            <p class="f-help"><span class="zh">auto 取可用内存的 80%（Linux 感知容器限额）；占用过多时再设固定值。</span><span class="en">auto uses 80% of available RAM (cgroup-aware on Linux); set a fixed budget only if it uses too much.</span></p>
-            <input type="text" id="memory_limit" value="auto" />
-          </div>
-          <div class="field">
-            <div class="row2">
-              <div>
-                <label class="f-label" for="clim_dtype"><span class="zh">气候态精度</span><span class="en">Clim precision</span> <span class="f-key">clim_dtype</span></label>
-                <select id="clim_dtype">
-                  <option value="float64">float64</option>
-                  <option value="float32" data-en="float32 — half size" data-zh="float32 — 体积减半">float32 — half size</option>
-                </select>
-              </div>
-              <div>
-                <label class="f-label" for="intensity_dtype"><span class="zh">强度场精度</span><span class="en">Intensity precision</span> <span class="f-key">intensity_dtype</span></label>
-                <select id="intensity_dtype">
-                  <option value="float64">float64</option>
-                  <option value="float32" data-en="float32 — half size" data-zh="float32 — 体积减半">float32 — half size</option>
-                </select>
-              </div>
-            </div>
-          </div>
-          <div class="field">
-            <label class="f-label"><span class="zh">输出内容</span><span class="en">Output content</span></label>
-            <p class="f-help"><span class="zh">事件表始终输出；以下开关控制附带的网格场。</span><span class="en">The event table is always written; these toggles control the extra grids.</span></p>
-            <div style="display:flex;flex-wrap:wrap;gap:10px 18px;margin-top:4px">
-              <label class="switch"><input type="checkbox" id="return_clim" checked /><span>clim / thresh <span class="f-key">return_clim</span></span></label>
-              <label class="switch"><input type="checkbox" id="return_intensity_ts" checked /><span class="zh">逐日强度 <span class="f-key">return_intensity_ts</span></span><span class="en">daily intensity <span class="f-key">return_intensity_ts</span></span></label>
-              <label class="switch"><input type="checkbox" id="return_daily_category_ts" checked /><span class="zh">逐日等级 <span class="f-key">return_daily_category_ts</span></span><span class="en">daily category <span class="f-key">return_daily_category_ts</span></span></label>
-              <label class="switch"><input type="checkbox" id="return_event_category_ts" /><span class="zh">事件峰值等级 <span class="f-key">return_event_category_ts</span></span><span class="en">event-category grid <span class="f-key">return_event_category_ts</span></span></label>
-            </div>
-          </div>
-        </div>
-      </details>
+      </div>
 
-      <details class="card">
-        <summary><span class="sec-num">5</span><span class="sec-title"><span class="zh">高级参数</span><span class="en">Advanced</span></span><span class="sec-hint"><span class="zh">多数用户不需要</span><span class="en">most users skip</span></span><span class="chev">▶</span></summary>
-        <div class="card-body">
-          <div class="field">
-            <label class="f-label" for="squeeze_singleton"><span class="zh">压缩长度为 1 的维度</span><span class="en">Drop length-1 dims</span> <span class="f-key">squeeze_singleton</span></label>
-            <p class="f-help"><span class="zh">OISST 文件带 zlev=1 维度，填 zlev。</span><span class="en">OISST files carry a zlev=1 dim; enter zlev.</span></p>
-            <input type="text" id="squeeze_singleton" placeholder="false / true / zlev" />
+      <div class="preview-col">
+        <div class="preview-card">
+          <div class="preview-head">
+            <span class="tdots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="preview-title">config.yaml</span>
+            <button class="btn" id="copy-btn" type="button"><span class="en">Copy YAML</span><span class="zh">复制 YAML</span></button>
+            <button class="btn primary" id="dl-btn" type="button"><span class="en">Download config</span><span class="zh">下载配置文件</span></button>
           </div>
-          <div class="field">
-            <div class="row2">
-              <div>
-                <label class="f-label" for="time_dim"><span class="zh">时间维度名</span><span class="en">Time dim</span> <span class="f-key">time_dim</span></label>
-                <input type="text" id="time_dim" value="auto" />
-              </div>
-              <div>
-                <label class="f-label" for="calendar"><span class="zh">日历类型</span><span class="en">Calendar</span> <span class="f-key">calendar</span></label>
-                <select id="calendar">
-                  <option value="" data-en="auto-detect from file" data-zh="auto · 自动从文件识别">auto-detect from file</option>
-                  <option value="standard">standard</option>
-                  <option value="gregorian">gregorian</option>
-                  <option value="noleap">noleap — 365 days</option>
-                  <option value="360_day">360_day — 12×30</option>
-                  <option value="all_leap">all_leap — 366 days</option>
-                </select>
-              </div>
-            </div>
+          <pre id="yaml"></pre>
+          <div class="warns" id="warns"></div>
+          <div class="run-hint">
+            <span class="en">After uploading config.yaml to your server, run:</span><span class="zh">将配置文件上传到服务器后运行：</span><br />
+            <code>marine-extremes-run config.yaml</code>
           </div>
-          <div class="field">
-            <div class="row2">
-              <div>
-                <label class="f-label" for="window_half_width"><span class="zh">气候态半窗</span><span class="en">Clim half-window</span> <span class="f-key">window_half_width</span></label>
-                <input type="number" id="window_half_width" placeholder="5 (daily)" step="1" min="0" />
-              </div>
-              <div>
-                <label class="f-label" for="smooth_width"><span class="zh">阈值平滑窗</span><span class="en">Smoothing width</span> <span class="f-key">smooth_width</span></label>
-                <input type="number" id="smooth_width" placeholder="31 (daily)" step="1" min="1" />
-              </div>
-            </div>
-          </div>
-          <div class="field">
-            <div class="row2">
-              <div>
-                <label class="f-label" for="max_pad_length"><span class="zh">缺测插值上限</span><span class="en">Max NaN pad</span> <span class="f-key">max_pad_length</span></label>
-                <input type="number" id="max_pad_length" placeholder="0" step="1" min="0" />
-              </div>
-              <div>
-                <label class="f-label" for="min_valid_fraction"><span class="zh">最低有效比例</span><span class="en">Min valid fraction</span> <span class="f-key">min_valid_fraction</span></label>
-                <input type="number" id="min_valid_fraction" placeholder="0.0" step="any" min="0" max="1" />
-              </div>
-            </div>
-          </div>
-          <div class="field">
-            <label class="f-label" for="working_dtype"><span class="zh">计算精度</span><span class="en">Compute precision</span> <span class="f-key">working_dtype</span></label>
-            <select id="working_dtype">
-              <option value="" data-en="auto — follow input" data-zh="auto — 跟随输入">auto — follow input</option>
-              <option value="float32" data-en="float32 — halve memory" data-zh="float32 — 内存减半">float32 — halve memory</option>
-              <option value="float64">float64</option>
-            </select>
-          </div>
-        </div>
-      </details>
-
-    </div>
-
-    <div class="preview-col">
-      <div class="preview-card">
-        <div class="preview-head">
-          <span class="tdots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span class="preview-title">config.yaml</span>
-          <button class="btn" id="copy-btn" type="button"><span class="en">Copy YAML</span><span class="zh">复制 YAML</span></button>
-          <button class="btn primary" id="dl-btn" type="button"><span class="en">Download config</span><span class="zh">下载配置文件</span></button>
-        </div>
-        <pre id="yaml"></pre>
-        <div class="warns" id="warns"></div>
-        <div class="run-hint">
-          <span class="en">After uploading, run on the server:</span><span class="zh">上传后在服务器终端运行：</span><br />
-          <code>marine-extremes-run config.yaml</code>
         </div>
       </div>
     </div>
-  </div>
 
-  <footer>
-    <span class="en">Parameter meanings and defaults follow the repo <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a> template.</span>
-    <span class="zh">参数含义与默认值以仓库 <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a> 模板为准。</span>
-    · <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">marine-extremes</a> · MIT
-  </footer>
+    <footer>
+      <div>
+        <span class="en">All parameter defaults and descriptions match the repository <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a> template.</span>
+        <span class="zh">所有参数含义与默认值均与仓库根目录 <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml" target="_blank" rel="noopener">config.yaml</a> 模板一致。</span>
+      </div>
+      <div><a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">marine-extremes</a> · MIT</div>
+    </footer>
+  </div>
 </div>
 
 <script>
@@ -621,7 +1120,7 @@ function buildConfig() {
     const curExt = dot > 0 ? base.slice(dot).toLowerCase() : "";
     if (wantExt && curExt !== wantExt) {
       cfg.out = known.includes(curExt) ? cfg.out.slice(0, cfg.out.length - curExt.length) + wantExt : cfg.out + wantExt;
-      warns.push(["out 扩展名已按所选格式改为 " + wantExt + "。", "The out extension was changed to " + wantExt + " to match the selected format."]);
+      warns.push(["out 文件后缀已按所选格式自动调整为 " + wantExt + "。", "The out extension was changed to " + wantExt + " to match the selected format."]);
     }
   }
 
@@ -635,7 +1134,7 @@ function buildConfig() {
   if (checked("rg-on")) {
     const lat0 = num("rg-lat0"), lat1 = num("rg-lat1"), lon0 = num("rg-lon0"), lon1 = num("rg-lon1");
     if ([lat0, lat1, lon0, lon1].every((v) => v !== null && isFinite(v))) cfg.region = { lat: [lat0, lat1], lon: [lon0, lon1] };
-    else warns.push(["region 四个界都要填数字。", "Fill all four region bounds with numbers."]);
+    else warns.push(["region 的四个边界都必须填写数字。", "Fill all four region bounds with numbers."]);
   }
 
   const kind = val("bkind");
@@ -655,7 +1154,7 @@ function buildConfig() {
     if (num("b-tclim") !== null && num("b-tclim") !== 0) b.climatology = num("b-tclim");
   } else if (kind === "external") {
     if (val("b-seas")) b.seas = val("b-seas");
-    else warns.push(["external 基线必须填 seas 气候态文件。", "External baseline requires the seas climatology file."]);
+    else warns.push(["external 基线需要填写 seas 气候态文件路径。", "External baseline requires the seas climatology file."]);
     if (val("b-xhi")) b.thresh_high = val("b-xhi");
     if (val("b-xlo")) b.thresh_low = val("b-xlo");
   }
@@ -689,14 +1188,14 @@ function buildConfig() {
     if (v0 || v1) m.valid_range = [v0 === "" ? null : Number(v0), v1 === "" ? null : Number(v1)];
     if (val("m-datavar")) m.data_var = val("m-datavar");
     if (Object.keys(m).length) cfg.mask = m;
-    else warns.push(["数值规则掩膜至少填一项。", "Value-rule mask needs at least one rule."]);
+    else warns.push(["数值规则掩膜至少需要填写一项条件。", "Value-rule mask needs at least one rule."]);
   } else if (mm === "file") {
     if (val("m-file-path")) {
       const m = { file: val("m-file-path") };
       if (val("m-file-var")) m.var = val("m-file-var");
       if (checked("m-invert")) m.invert_mask = true;
       cfg.mask = m;
-    } else warns.push(["外置掩膜必须填 file 路径。", "External mask requires the file path."]);
+    } else warns.push(["外部掩膜文件模式需要填写 file 路径。", "External mask requires the file path."]);
   }
 
   cfg.memory_limit = val("memory_limit") || "auto";
@@ -715,9 +1214,9 @@ function buildConfig() {
   if (num("min_valid_fraction") !== null && num("min_valid_fraction") !== 0) cfg.min_valid_fraction = num("min_valid_fraction");
   if (val("working_dtype")) cfg.working_dtype = val("working_dtype");
 
-  if (!cfg.data) warns.push(["data 输入路径必填。", "The data input path is required."]);
-  if (!cfg.out) warns.push(["out 输出路径必填。", "The out output path is required."]);
-  if (cfg.data && cfg.out && cfg.data === cfg.out) warns.push(["out 与 data 相同，运行会覆盖输入数据。", "out equals data; running this config would overwrite the input file."]);
+  if (!cfg.data) warns.push(["请填写 data 输入数据路径。", "The data input path is required."]);
+  if (!cfg.out) warns.push(["请填写 out 输出文件路径。", "The out output path is required."]);
+  if (cfg.data && cfg.out && cfg.data === cfg.out) warns.push(["out 与 data 路径相同，运行将会覆盖原输入文件。", "out equals data; running this config would overwrite the input file."]);
   return { cfg, warns };
 }
 

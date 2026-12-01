@@ -179,6 +179,7 @@ def test_mcp_v1_fastmcp_fallback_and_tool_error(monkeypatch: pytest.MonkeyPatch)
 
     class _FakeFastMCP:
         def __init__(self, name: str, instructions: str = "") -> None:
+            self.instructions = instructions
             self.tools: dict[str, object] = {}
 
         def tool(self):
@@ -196,6 +197,9 @@ def test_mcp_v1_fastmcp_fallback_and_tool_error(monkeypatch: pytest.MonkeyPatch)
         srv = mcp_server.create_mcp_server()
 
     assert set(srv.tools) == {"inspect_dataset", "run_config", "detect_extremes", "query_events", "summarize_result"}
+    assert "https://radianjayjay.github.io/marine-extremes/docs/config-builder.html" in srv.instructions
+    assert "/blob/main/docs/config-builder.html" not in srv.instructions
+    assert "Inspect unknown datasets first" not in srv.instructions
     with pytest.raises(_FakeToolError, match="does not exist"):
         srv.tools["inspect_dataset"](path="/nonexistent_fastmcp_test.nc")
 

@@ -227,7 +227,7 @@ def detect_extremes(
     max_gap: Annotated[int | None, _Field(description="Max non-exceeding gap merged between qualifying runs (None -> 2 daily, 0 monthly).")] = None,
     max_pad_length: Annotated[int, _Field(description="Max internal NaN gap linearly interpolated during event detection only (0 disables).")] = 0,
     min_valid_fraction: Annotated[float, _Field(description="Minimum finite sample fraction (0.0..1.0) per DOY pool (e.g., 0.5 near sea ice).")] = 0.0,
-    lower_bound: Annotated[float | None, _Field(description="Physical lower limit in data units (e.g., -1.8 degC / 271.35 K seawater freezing point, 0.0 salinity/O2).")] = None,
+    lower_bound: Annotated[float | None, _Field(description="Physical lower limit in data units (e.g., -1.8 degC / 271.35 K seawater freezing point, 0.0 for salinity, pCO2, or O2; omit for pH unless a domain cutoff applies).")] = None,
     bound_policy: Annotated[Literal["flag", "mask", "floor"], _Field(description="Handling when values reach `lower_bound`: 'flag', 'mask', or 'floor'.")] = "flag",
     compat: Annotated[Literal["standard", "m_mhw", "m_mhw_python", "oliver", "heatwaveR"], _Field(description="Cross-tool numerical convention preset.")] = "standard",
     memory_limit: Annotated[str, _Field(description="Memory budget ('auto' = 80% of available RAM; or e.g. '4GB', '8GB'; '10GB' enables single-pass pre-read on ~4 GB inputs).")] = "auto",
@@ -238,7 +238,7 @@ def detect_extremes(
     region: Annotated[dict[str, list[float]] | None, _Field(description="Optional 1D spatial subset mapping dim -> [min, max], e.g. {'lat': [-35, -25], 'lon': [145, 160]}.")] = None,
     sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
 ) -> dict[str, Any]:
-    """Detect high/low marine extremes (temperature MHW/MCS, salinity, pH, O2, CO2, etc.), write one self-contained file to ``out``, and return a compact summary."""
+    """Detect high/low marine extremes (temperature MHW/MCS, salinity, pH, O2, pCO2/CO2, etc.), write one self-contained file to ``out``, and return a compact summary. Use ``run_config`` for mask, ExternalClimatology, or out_format overrides."""
     if int(sample_limit) < 0:
         raise ValueError(f"sample_limit must be >= 0, got {sample_limit}")
     base = _build_baseline(
@@ -338,7 +338,7 @@ def query_events(
     result_path: Annotated[str, _Field(description="Saved marine-extremes output file (.nc, .mat, .zarr, .npz, .parquet, .feather, .csv).")],
     coords: Annotated[dict[str, Any] | None, _Field(description="Physical coordinates per spatial dim for O(1) CSR lookup (nearest match for numeric coords, exact for string coords; e.g., {'lat': -30.0, 'lon': 150.0}).")] = None,
     indices: Annotated[dict[str, int] | None, _Field(description="Zero-based integer indices per spatial dim for O(1) CSR lookup.")] = None,
-    event_type: Annotated[Literal["high", "low", "mhw", "mcs", "both"] | None, _Field(description="Filter by event direction: 'high'/'mhw' (upper extremes, positive intensity), 'low'/'mcs' (lower extremes such as cold spells, low pH, hypoxia, low salinity; negative intensity), or 'both'.")] = None,
+    event_type: Annotated[Literal["high", "low", "mhw", "mcs", "both"] | None, _Field(description="Filter by event direction: 'high'/'mhw' (upper extremes such as MHWs, high salinity, high pCO2, high pH; positive intensity), 'low'/'mcs' (lower extremes such as MCSs, low salinity, low pH, low pCO2, hypoxia; negative intensity), or 'both'.")] = None,
     min_duration: Annotated[int | None, _Field(description="Minimum event duration in time steps.")] = None,
     min_category: Annotated[int | None, _Field(description="Minimum Hobday peak category (1..4).")] = None,
     start_date: Annotated[str | int | None, _Field(description="Inclusive lower bound on `date_start` (YYYY, YYYY-MM, or YYYY-MM-DD).")] = None,
@@ -483,7 +483,8 @@ def create_mcp_server() -> Any:
         instructions=(
             "Detect and summarize upper-tail ('high') and lower-tail ('low') extremes across seawater temperature "
             "(MHWs/MCSs, aliases 'mhw'/'mcs'), salinity, pH, dissolved oxygen (hypoxia), CO2/pCO2, and chlorophyll. "
-            "Inspect unknown datasets first and write gridded detections to `out`. "
+            "Write gridded detections to `out`. Only call `inspect_dataset` when the user asks to inspect a file or "
+            "already gave explicit parameters for a direct `detect_extremes` call. "
             "Gridded `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts` store Hobday anomalies (`value - clim`), "
             "while `int_*_rel_thresh` event columns store threshold exceedance. For 'low' events, intensity metrics and "
             "gridded category/intensity series are negative (sort ascending to rank strongest), while `int_std`, `int_var`, "
@@ -493,18 +494,19 @@ def create_mcp_server() -> Any:
             "When the user has no explicit parameters, do NOT open, inspect, or search for the data file first; ask one question about how and where "
             "the job runs: the agent runs it here via `run_config`, or prepares config.yaml plus paste-ready commands "
             "for the user to run manually; on this node, or as a PBS (`qsub`) / Slurm (`sbatch`) job when a scheduler is "
-            "present (submit the job instead of running large grids on a login node). Then hand over the page right away; whenever the user can "
-            "open a local HTML file, collect science settings through the static config-builder page, not popups "
-            "or chat questions "
-            "(https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html): copy it locally, "
-            "pre-fill the data path exactly as the user typed it and any settings they already gave. "
+            "present (submit the job instead of running large grids on a login node). Then hand over the hosted "
+            "config-builder page right away (https://radianjayjay.github.io/marine-extremes/docs/config-builder.html); "
+            "for offline or local use, copy docs/config-builder.html "
+            "(https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/config-builder.html) and pre-fill "
+            "the data path verbatim plus any settings already given. Whenever the user can open a web page or local HTML "
+            "file, collect science settings through that page, not popups or chat questions. "
             "Let the user pick the variable, dates, and remaining settings from "
             "dropdowns and download one config.yaml (the page opens in English with a Chinese toggle at the top "
             "right). Fall back to short multiple-choice rounds (client elicitation/popups if available, otherwise "
             "numbered chat questions) only when the user cannot open the page or declines it: variable, event span, "
             "direction, baseline, compat, output, then one final advanced-settings question. "
             "Sanity-check the returned config text (out vs data, date format; baseline period is independent of the event span), then run it with `run_config`; "
-            "`mx.detect` validates variable, units, and date coverage at run time — relay any error and fix the config with the user; "
+            "`mx.detect` validates variable, units, and date coverage at run time; relay any error and fix the config with the user; "
             "they can later edit that single file and re-run."
         ),
     )

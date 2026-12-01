@@ -11,14 +11,14 @@
 
 `marine-extremes` 是一个用 Rust 加速的 Python 海洋极端事件检测库，对 1D 至 4D 海洋标量数据同时支持上尾高值事件（`"high"`）与下尾低值事件（`"low"`）识别。用于海水温度时，二者对应海洋热浪（MHW，别名 `"mhw"`）和海洋冷事件（MCS，别名 `"mcs"`）；同一套引擎也适用于盐度、酸度（pH）、溶解氧（低氧/缺氧）、二氧化碳（`pCO2`/`CO2`）和叶绿素等多要素，涵盖 1D 站点观测、3D 海表网格（NOAA OISST、OSTIA）、4D 带深度维海洋再分析数据（GLORYS、ORAS5、Argo）以及多日历 CMIP6 气候模式数据。
 
-项目总览与最新实测数据见 [图文总览页](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)，浏览器直接打开（默认英文，可切换中文）。GitHub 的文件页面显示的是 HTML 源码而不是渲染后的网页；也可以下载仓库后本地打开 `docs/marine_extremes_overview.html`（页面依赖同目录的 `docs/assets/` 素材）。
+项目总览与最新实测数据见 [图文总览页](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)，浏览器直接打开（默认英文，可切换中文）。GitHub 的文件页面显示的是 HTML 源码而不是渲染后的网页；`docs/marine_extremes_overview.html` 已自包含所有样式与矢量图，可单独下载后离线打开。
 
 不想手写 YAML：浏览器打开 [配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)（或下载 `docs/config-builder.html` 双击打开，离线可用），用下拉框点选参数，下载生成的 `config.yaml`，上传到服务器后运行 `marine-extremes-run config.yaml` 即可。页面默认英文，右上角可切换中文。
 
 ## 主要功能
 
 - Rust + Rayon 并行内核。通过 `py.detach()` 释放 Python GIL，跳过陆地格点，并在 `working_dtype="auto"` 下对 `float32`/打包 `int16` 数据使用紧凑 `float32` 读块与内部 `f64` 累加，内存减半且无精度漂移。
-- 单遍同时识别 MHW 与 MCS。设置 `event="both"` 只计算一次气候态，单次扫描同时输出高值与低值事件。
+- 单遍同时识别高值与低值极端事件。设置 `event="both"` 只计算一次气候态，单次扫描同时输出海温（MHW / MCS）、盐度、`pCO2`、酸度（pH）或溶解氧的高值与低值事件。
 - 受 `memory_limit` 约束的流式分块与单遍预读。可直接读取按年拆分的多文件 NetCDF 或 Zarr（如 `sst.day.mean.*.nc`）；当原始数组能放入 `memory_limit` 的 45% 时自动走单遍顺序预读，否则按空间或深度瓦片流式计算，避免爆内存。
 - 7 种单目标输出格式。只需指定 `out=...` 扩展名，即可输出单个不含伴随文件的结果：`.nc`、`.mat`（无 2 GB 限制的 v7.3 HDF5，结构体或兼容 `m_mhw1.0` 的 `detectc` 元胞布局）、`.zarr`、`.npz`、`.parquet`、`.feather` 或 `.csv`。
 - CSR 索引格点查表与列式分析。事件按展平格点索引有序存储，并在 `.nc`、`.mat`、`.zarr`、`.npz`、`.parquet` 中内嵌 `int64` CSR `grid_offsets`，支持磁盘懒加载 O(1) 单点查询 `res.events.sel(...)` / `isel(...)` 以及免扫描的 `count_map()`。
@@ -74,7 +74,7 @@
 | 能力维度 | `marine-extremes` | `heatwave3` | `m_mhw1.0` | `heatwaveR` | `marineHeatWaves` | `xmhw` | `mhw-detect` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 核心引擎 | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
-| 单遍同步 MHW + MCS | 支持 | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否 |
+| 单遍同步高/低值（MHW + MCS） | 支持 | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否（两遍） | 否 |
 | 内存有界流式分块 | 支持（`memory_limit`） | 部分（`16.18 GiB`；逐日需 `30.71 GiB`） | 否（全格点 double 阵列 `>40 GiB`） | 否（仅 1D） | 否（仅 1D） | Dask（`>1,800 s` 超时） | 手动 `mhw-cut`（CLI 缺陷） |
 | 网格维度 | 1D-4D | 3D-4D | 仅 3D | 仅 1D | 仅 1D | 3D | 3D |
 | 基线支持 | 固定 / 线性 / 二次 / 滑动 / 外部 | 固定 / 线性 | 固定 / 外部 | 固定 | 固定 / 外部 | 固定 | 固定 / 外部 |
@@ -189,6 +189,8 @@ curl -fsSL https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/s
 
 > “请使用 Python 库 `marine-extremes`（项目主页 https://github.com/Radianjayjay/marine-extremes ）帮我识别 MHW 和 MCS。我的 SST 文件（或按年拆分的 nc 文件夹）在 `data/sst_*.nc`，输出为 `.nc`（或 `.zarr` / `.mat` / `.npz`）文件保存到 `outputs/`。先问运行方式和位置，然后把配置生成器网页给我；不要打开或搜索我的数据文件，路径和设置我在网页上填。”
 
+（将示例中的 SST / MHW+MCS 替换为盐度、`pCO2`、pH 酸碱度、溶解氧等其他海洋标量及对应路径同样适用。）
+
 发送之后，Agent 会先问一个问题：运行方式（由 Agent 替你运行，还是生成文件和可粘贴命令由你自己上传执行），以及在哪运行（当前节点、SSH 计算节点，还是 PBS/Slurm 作业）。接下来不再连环弹窗，而是立刻把 [配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) 网页交给你，路径按你写的原样填好：点开链接（本地副本则双击打开），填变量名和日期，用下拉框点选其余设置（事件时间范围、检测方向、气候态基线、兼容口径 `compat`、输出路径；高级选项就在同一页的折叠分区里），点下载，把生成的 `config.yaml` 交回即可。Agent 不会提前打开或搜索你的数据文件；变量名、单位、日期覆盖范围由 `mx.detect` 在运行时校验，有问题会直接报出来。检测用 `marine-extremes-run config.yaml` 运行；以后改参数只需改这一个文件再重跑，或在网页上重新生成。无图形界面的纯终端环境下，Agent 会退回弹窗选择题方式。遇到耗时较长的大网格任务时，Agent 会在后台启动，确认进程或作业正常跑起来后立即交还控制权，并询问是否设定定期巡检。若你在提问中已经写全参数或要求按默认值执行，则会跳过问答直接开跑。
 
 如果暂不安装 Skill 文件，也可以直接发一段简短指令，让 Agent 先提问、马上把配置网页交给你：
@@ -287,7 +289,7 @@ agent 会为你生成两个文件：
 | 参数名 | 默认值 | 可选值与含义 |
 | --- | --- | --- |
 | `data` | 必填 | 输入路径、通配符、路径序列、`xarray.DataArray`、`xarray.Dataset`、`pandas.Series` 或 `numpy.ndarray`。 |
-| `var` | `None` | 精确变量名（如 `sst`、`thetao`、`so`、`ph`、`o2`、`spco2`）、CF `standard_name` 或常用海洋别名（`"sst"`、`"temp"`、`"salinity"`、`"chlorophyll"`、`"oxygen"`）。单科学变量文件可省略；多变量文件（如含 `sst`、`anom`、`err`、`ice` 的 OISST）必须指定。 |
+| `var` | `None` | 精确变量名（如 `sst`、`thetao`、`so`、`ph`、`o2`、`spco2`）、CF `standard_name` 或常用海洋别名（`"sst"`、`"temp"`、`"salinity"`、`"chlorophyll"`、`"oxygen"`、`"ph"`、`"pco2"` / `"co2"`）。单科学变量文件可省略；多变量文件（如含 `sst`、`anom`、`err`、`ice` 的 OISST）必须指定。 |
 | `time` | `None` | 一维时间坐标数组。传入原始 `numpy.ndarray` 时必填；传入 `pandas.Series` 时可用它替换默认索引。 |
 | `time_dim` | `"auto"` | 时间维度名。`"auto"` 依次检查 CF `axis="T"`、`cartesian_axis="T"`、`standard_name="time"`、CF 时间单位、`datetime` 类型及常见名（`time`、`valid_time`、`time_counter`、`ocean_time`、`t`、`date`、`dates`）。 |
 | `squeeze_singleton` | `False` | 压缩长度为 1 的非时间维：`False` 保留全部维度；`True` 压缩所有长度为 1 的非时间维；传入维度名（如 `"zlev"`）或名称列表仅压缩指定维度（长度不为 1 时报错）。 |
@@ -317,7 +319,7 @@ agent 会为你生成两个文件：
 | --- | --- | --- |
 | `max_pad_length` | `0` | 仅在事件检测阶段对内部短 `NaN` 缺测做线性插值的最大步长（不影响气候态估计，也不填充首尾或更长缺测）；`0` 关闭插值。 |
 | `min_valid_fraction` | `0.0` | 某日序取样窗内要求的最少有效像元比例（`0.0` 至 `1.0`，海冰边缘常用如 `0.5`）。低于阈值时该日气候态与阈值记为 `NaN`，且循环平滑阶段不会向邻日扩散 `NaN`。 |
-| `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位看起来是开尔文而阈值像摄氏度，会自动发出 `UserWarning`。 |
+| `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、`pCO2`、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位看起来是开尔文而阈值像摄氏度，会自动发出 `UserWarning`。 |
 | `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 将 `clim <= lb + 1e-9` 或 `thresh <= lb + 1e-9` 的步长按缺测跳过；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
 | `mask` | `None` | 可选布尔掩膜（`numpy.ndarray` 或 `xr.DataArray`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外裁剪（仅自动跳过全 NaN 陆地格点）；静态空间掩膜会在 `0 ms` 内跳过 `False` 像元，时变或 Dask 分块掩膜严格受 `memory_limit` 约束按瓦片惰性求值。 |
 | `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`，要求一维数值坐标（如 `{"lat": [-35, -25], "lon": [145, 160]}`）；升序或降序坐标均可。裁剪发生在分块之前，区域任务只读取和计算选中的网格。`DataArray` 掩膜会随区域同步裁剪；numpy 掩膜须已匹配裁剪后的网格。 |
@@ -363,7 +365,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `FixedBaseline(start=None, end=None, clim_data=None, clim_time=None, clim_var=None)` | 经典 Hobday et al. (2016) 固定参考期气候态，`start`/`end` 省略时默认取全时段；传入 `clim_data`（可选 `clim_time`、`clim_var`）可用外部数据集计算气候态，适合跨情景检测（如 CMIP6 历史期基准用于 SSP 未来情景）。 |
 | `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None)` | 在 `fit_period`（默认全时段，忽略 `NaN`）上逐像元拟合线性（`"linear"`）或二次（`"quadratic"`）OLS 趋势，保留均值并减去趋势项后再按 `(start, end)` 求气候态与事件，回归系数保存在 `res.trend`。 |
 | `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | 多年滑动窗口气候态（如 11 年或 31 年）。`center=True` 使用对称中心窗，`center=False` 使用向后滑动窗；`boundary="clamp"` 在起止边缘保持 `window_years` 宽度，`"shrink"` 收缩边缘可用年数。同样支持外置 `clim_data`、`clim_time`、`clim_var`。 |
-| `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | 直接指定标量或空间网格阈值（`float`、`numpy.ndarray` 或 `xr.DataArray`）及基准 `climatology`，适合珊瑚白化温度或盐度固定阈值检测。 |
+| `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | 直接指定标量或空间网格阈值（`float`、`numpy.ndarray` 或 `xr.DataArray`）及基准 `climatology`，适合珊瑚白化温度、盐度、pH、`pCO2` 或低氧固定阈值检测。 |
 | `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | 复用内存数组或 NetCDF/Zarr 文件中已算好的季节气候态 `seas` 与高低阈值（支持 `doy`、`(year, doy)` 或 `time` 维度布局），可直接用 `ExternalClimatology.from_dataset(clim_ds)` 从 `mx.compute_climatology(...)` 构造。 |
 
 ## 跨工具兼容预设
@@ -404,8 +406,8 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `thresh_high` | 与 `clim` 相同 | `float64` 或 `float32` | 上阈值曲线（`event` 为 `"high"` 或 `"both"` 时生成）。 |
 | `thresh_low` | 与 `clim` 相同 | `float64` 或 `float32` | 下阈值曲线（`event` 为 `"low"` 或 `"both"` 时生成）。 |
 | `intensity_ts` | `(*spatial, time)` | `float64` 或 `float32` | 合并 Hobday 强度（事件内 `value - clim`，非事件有效步 `0.0`，陆地/缺失 `NaN`；有效超阈值步覆盖对向事件间隙，纯间隙重叠时高事件优先；相对阈值超额在事件表 `int_*_rel_thresh` 列）。 |
-| `intensity_high_ts` | `(*spatial, time)` | `float64` 或 `float32` | 高值/MHW 方向 Hobday 强度（`value - clim`，正值；仅高值事件内非零，`event` 为 `"high"` 或 `"both"` 时输出）。 |
-| `intensity_low_ts` | `(*spatial, time)` | `float64` 或 `float32` | 低值/MCS 方向 Hobday 强度（`value - clim`，负值；仅低值事件内非零，被下界掩膜时记 `NaN`，`event` 为 `"low"` 或 `"both"` 时输出）。 |
+| `intensity_high_ts` | `(*spatial, time)` | `float64` 或 `float32` | 高值方向 Hobday 强度（`value - clim`，正值；如热浪 MHW、高盐、高 `pCO2`；仅高值事件内非零，`event` 为 `"high"` 或 `"both"` 时输出）。 |
+| `intensity_low_ts` | `(*spatial, time)` | `float64` 或 `float32` | 低值方向 Hobday 强度（`value - clim`，负值；如冷事件 MCS、低 pH、低氧；仅低值事件内非零，被下界掩膜时记 `NaN`，`event` 为 `"low"` 或 `"both"` 时输出）。 |
 | `daily_category_ts` | `(*spatial, time)` | `int8` | 逐时间步 Hobday (2018) 等级：高值 `+1..+4`，低值 `-1..-4`，非事件 `0`，陆地或缺失 `-128`（`mx.CATEGORY_MISSING`，由包内部通过 `missing_value_code` 属性声明；刻意不设 NetCDF `_FillValue`，避免 `xarray` 打开时把 1 字节整数升格为浮点导致内存暴涨）。 |
 | `event_category_ts` | `(*spatial, time)` | `int8` | 与 `daily_category_ts` 编码一致，但将每次事件的峰值等级填满该事件持续期间的所有时间步（由 `return_event_category_ts=True` 开启）。 |
 | `trend_intercept`、`trend_slope_per_step`、`trend_quadratic_per_step2` | `(*spatial)` | `float64` | `DetrendedBaseline` 输出的逐像元 OLS 趋势系数（内存中汇集在 `res.trend` 的 `intercept`、`slope_per_step`、`quadratic_per_step2`）。 |
@@ -471,8 +473,8 @@ marine-extremes/
 │   └── bench_global_scale.py         # 合成全球规模吞吐量基准脚本
 ├── docs/
 │   ├── figures/                      # 双语 README 性能与精度对比图表
-│   ├── assets/                       # 总览页面的样式、脚本与图标素材
-│   ├── marine_extremes_overview.html # 图文总览页面（含最新实测数据）
+│   ├── assets/                       # 旧版页面素材（自包含总览页不再依赖）
+│   ├── marine_extremes_overview.html # 图文总览页面（单文件自包含，离线可用）
 │   └── config-builder.html           # 静态双语 config.yaml 生成器（离线可用）
 └── .github/workflows/                # 多 Python 版本 CI 与跨平台 PyPI 自动发布流程
 ```
@@ -524,13 +526,13 @@ python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.9) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.10) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.9},
+  version   = {0.1.10},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

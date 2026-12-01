@@ -470,6 +470,32 @@ def test_var_resolution_exact_standard_name_aliases_and_errors(
     ds_temp_plain = xr.Dataset({"thetao": (("time", "lat"), np.ones((5, 2)))}, coords={"time": dates, "lat": [0, 1]})
     assert cf_mod.select_dataset_var(ds_temp_plain, "temp").name == "thetao"
 
+    # Alias "ph" -> phos (via standard_name) and ph_total (without standard_name)
+    ds_ph_std = xr.Dataset(
+        {"phos": (("time", "lat"), np.full((5, 2), 8.1), {"standard_name": "sea_water_ph_reported_on_total_scale"})},
+        coords={"time": dates, "lat": [0, 1]},
+    )
+    assert cf_mod.select_dataset_var(ds_ph_std, "ph").name == "phos"
+    ds_ph_plain = xr.Dataset({"ph_total": (("time", "lat"), np.full((5, 2), 8.1))}, coords={"time": dates, "lat": [0, 1]})
+    assert cf_mod.select_dataset_var(ds_ph_plain, "ph").name == "ph_total"
+
+    # Aliases "pco2" and "co2" -> spco2 (with and without standard_name)
+    ds_pco2_std = xr.Dataset(
+        {
+            "spco2": (
+                ("time", "lat"),
+                np.full((5, 2), 400.0),
+                {"standard_name": "surface_partial_pressure_of_carbon_dioxide_in_sea_water"},
+            )
+        },
+        coords={"time": dates, "lat": [0, 1]},
+    )
+    assert cf_mod.select_dataset_var(ds_pco2_std, "pco2").name == "spco2"
+    assert cf_mod.select_dataset_var(ds_pco2_std, "co2").name == "spco2"
+    ds_pco2_plain = xr.Dataset({"spco2": (("time", "lat"), np.full((5, 2), 400.0))}, coords={"time": dates, "lat": [0, 1]})
+    assert cf_mod.select_dataset_var(ds_pco2_plain, "pco2").name == "spco2"
+    assert cf_mod.select_dataset_var(ds_pco2_plain, "co2").name == "spco2"
+
     # Case-colliding alias variables (SST vs Sst) raise ValueError instead of silent dict overwrite
     ds_case_ambig = xr.Dataset(
         {

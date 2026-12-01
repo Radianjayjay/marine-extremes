@@ -2,6 +2,20 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.10] - 2026-12-01
+
+Multi-variable ocean extremes clarity, standalone Apple-aesthetic web pages, CF aliases for `ph` and `pco2`/`co2`, and MCP workflow/link fixes.
+
+### Added
+- Built-in CF variable aliases in `marine_extremes.cf` for ocean acidity (`"ph"`, `"acidity"`, `"sea_water_ph"` -> `ph`, `ph_total`, `phos`, and CF total/free/seawater scale `standard_name`s) and carbon dioxide partial pressure (`"pco2"`, `"co2"`, `"spco2"` -> `spco2`, `pco2`, `fco2`, and CF partial-pressure/fugacity `standard_name`s), with regression tests in `tests/test_cf_resolution.py`.
+
+### Changed
+- Redesigned `docs/marine_extremes_overview.html` and `docs/config-builder.html` into a unified, self-contained, zero-network design (`marine_extremes_overview.html` no longer depends on `docs/assets/`), with refined EN/ZH copy, line breaks, and explicit multi-variable positioning across temperature (MHW/MCS), salinity, `pCO2`, pH, dissolved oxygen, and any scalar ocean field while keeping NOAA OISST v2.1 benchmark numbers attributed to the global SST run.
+- Updated `config.yaml` comments, `skills/marine-extremes/SKILL.md`, `README.md`, and `README.zh-CN.md` to use variable-neutral high/low extreme wording (noting negative intensities/categories for low events), document the new `ph` and `pco2`/`co2` CF aliases, and remove the stale `docs/assets/` dependency note for the overview page.
+
+### Fixed
+- Resolved contradictory instructions in `marine_extremes.mcp_server` (`"Inspect unknown datasets first"` vs. the default no-probe config-builder workflow), replaced the GitHub `/blob/main/docs/config-builder.html` source link with the hosted GitHub Pages URL (`https://radianjayjay.github.io/marine-extremes/docs/config-builder.html`) plus raw download fallback, and aligned MCP tool descriptions with multi-variable usage.
+
 ## [0.1.9] - 2026-11-30
 
 Docs & web release: the agent workflow starts with no dataset probe, the overview page is redesigned and bilingual, and the config builder shares its palette. No detection or I/O behavior changes.

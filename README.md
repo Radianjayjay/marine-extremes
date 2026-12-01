@@ -11,14 +11,14 @@
 
 `marine-extremes` is a Rust-accelerated Python package for detecting upper-tail (`"high"`) and lower-tail (`"low"`) extremes across 1D to 4D scalar ocean variables. For seawater temperature, these correspond to marine heatwaves (MHWs, alias `"mhw"`) and marine cold spells (MCSs, alias `"mcs"`); the same engine works on salinity, ocean acidity (pH), dissolved oxygen (hypoxia and deoxygenation), carbon dioxide (`pCO2` / `CO2`), and chlorophyll across 1D station records, 3D surface grids (NOAA OISST, OSTIA), 4D depth-resolved reanalyses (GLORYS, ORAS5, Argo), and multi-calendar CMIP6 simulations.
 
-See the [illustrated overview](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html) with the latest benchmark numbers — it opens right in your browser (English with a 中文 toggle). GitHub's file view shows HTML source code, not the rendered page; you can also download the repo and open `docs/marine_extremes_overview.html` locally (it loads the `docs/assets/` folder beside it).
+See the [illustrated overview](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html) with the latest benchmark numbers — it opens right in your browser (English with a 中文 toggle). GitHub's file view shows HTML source code, not the rendered page; `docs/marine_extremes_overview.html` is a standalone single-file page, so you can also download it and open it locally offline.
 
 No YAML editing needed: open the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) in your browser (or download `docs/config-builder.html` and double-click it — it works offline), pick your settings from dropdowns, download the generated `config.yaml`, upload it to your server, and run `marine-extremes-run config.yaml`. The page opens in English with a 中文 toggle.
 
 ## What it does
 
 - Parallel Rust core with Rayon. Releases the Python GIL (`py.detach()`), skips land pixels, and uses a `float32` tile fast path (`working_dtype="auto"`) with internal `f64` accumulation so memory drops by half without precision loss.
-- Single-pass MHW and MCS detection. Setting `event="both"` computes the climatology once and detects upper and lower events together.
+- Single-pass high and low extreme detection. Setting `event="both"` computes climatology once and detects upper-tail and lower-tail extremes together across temperature (MHW / MCS), salinity, `pCO2`, pH, and dissolved oxygen.
 - Memory-bounded out-of-core streaming. Reads multi-file NetCDF or Zarr globs (for example `sst.day.mean.*.nc`) in spatial or depth tiles under a chosen `memory_limit`, or switches to single-pass pre-read when the raw array fits inside 45% of `memory_limit`.
 - Single-target output across seven formats. Passing `out=...` writes one standalone `.nc`, `.mat` (v7.3 HDF5 without the 2 GB cap, in struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet`, `.feather`, or `.csv` target with no sidecar files.
 - CSR-indexed grid lookup and columnar analytics. Events are stored sorted by flattened grid index alongside `int64` CSR `grid_offsets` inside `.nc`, `.mat`, `.zarr`, `.npz`, and `.parquet`, giving O(1) lazy disk-backed `res.events.sel(...)` / `isel(...)` and zero-scan `count_map()`.
@@ -74,7 +74,7 @@ With `heatwave3` and `xmhw`, 290-300 days of the year agree to `0.0 °C`; `<= 0.
 | Capability | `marine-extremes` | `heatwave3` | `m_mhw1.0` | `heatwaveR` | `marineHeatWaves` | `xmhw` | `mhw-detect` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Core engine | Rust + Rayon | C++ + OpenMP | MATLAB | R + Rcpp | Python | xarray + Dask | Python + Numba |
-| Single-pass MHW + MCS | Yes | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No |
+| Single-pass high + low (MHW + MCS) | Yes | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No (2 passes) | No |
 | Memory-bounded streaming | Yes (`memory_limit`) | Partial (`16.18 GiB`; daily needs `30.71 GiB`) | No (`>40 GiB` full-grid doubles) | No (1D) | No (1D) | Dask (`>1,800 s` timeout) | Manual `mhw-cut` (CLI bugs) |
 | Grid dimensions | 1D-4D | 3D-4D | 3D | 1D | 1D | 3D | 3D |
 | Baselines | Fixed / Linear / Quad / Moving / Ext | Fixed / Linear | Fixed / Ext | Fixed | Fixed / Ext | Fixed | Fixed / Ext |
@@ -189,6 +189,8 @@ Once installed, talk to your agent in plain language without memorizing paramete
 
 > "Use `marine-extremes` (https://github.com/Radianjayjay/marine-extremes) to detect MHWs and MCSs from my SST file (or yearly NetCDF folder) at `data/sst_*.nc`, and save the output as `.nc` (or `.zarr` / `.mat` / `.npz`) under `outputs/`. Ask how and where the job runs, then give me the config-builder page; don't open or search for my data file — I'll fill in the path and settings on the page."
 
+(Swap SST / MHW+MCS in that prompt for salinity, `pCO2`, pH, dissolved oxygen, or any other scalar ocean variable and its path.)
+
 You do not need to mention `var`, `squeeze_singleton`, `lower_bound`, or `memory_limit` in your prompt. The skill asks one question first — how the job runs (the agent runs it for you, or prepares files and paste-ready commands for you to upload yourself) and where (the current node, an SSH compute node, or a PBS/Slurm job) — then immediately hands you the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) web page with your path as typed: open the link (or double-click the local copy), fill in the variable and dates and pick the remaining settings from dropdowns (event span, direction, baseline, `compat`, output; advanced options are collapsed sections on the same page), click Download, and give the generated `config.yaml` back. The agent does not open or search for your data beforehand; `mx.detect` checks the variable name, units, and date coverage when the job runs and reports any mismatch. Detection runs with `marine-extremes-run config.yaml`; to change anything later, edit that single file and re-run, or regenerate it on the page. On headless terminals without a GUI the agent falls back to popup multiple-choice questions. For long gridded runs the agent launches in the background, checks startup, and asks whether to set up periodic progress check-ins; if you already specified all choices or asked for defaults, it runs immediately.
 
 If you have not installed the skill file yet, you can still send a short plain-language request and point the agent to the package:
@@ -287,7 +289,7 @@ Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`
 | Parameter | Default | Options and meaning |
 | --- | --- | --- |
 | `data` | Required | Input path, glob pattern, path sequence, `xarray.DataArray`, `xarray.Dataset`, `pandas.Series`, or `numpy.ndarray`. |
-| `var` | `None` | Exact variable name in the file (for example `sst`, `thetao`, `so`, `ph`, `o2`, `spco2`), CF `standard_name`, or built-in marine alias (`"sst"`, `"temp"`, `"salinity"`, `"chlorophyll"`, `"oxygen"`). Optional when only one science variable exists; required for multi-variable datasets such as NOAA OISST (`sst`, `anom`, `err`, `ice`). |
+| `var` | `None` | Exact variable name in the file (for example `sst`, `thetao`, `so`, `ph`, `o2`, `spco2`), CF `standard_name`, or built-in marine alias (`"sst"`, `"temp"`, `"salinity"`, `"chlorophyll"`, `"oxygen"`, `"ph"`, `"pco2"` / `"co2"`). Optional when only one science variable exists; required for multi-variable datasets such as NOAA OISST (`sst`, `anom`, `err`, `ice`). |
 | `time` | `None` | 1D coordinate array of timestamps. Required for raw `numpy.ndarray` inputs and optional override for `pandas.Series`. |
 | `time_dim` | `"auto"` | Name of the time dimension. `"auto"` checks CF `axis="T"`, `cartesian_axis="T"`, `standard_name="time"`, CF time units, datetime dtypes, and common names (`time`, `valid_time`, `time_counter`, `ocean_time`, `t`, `date`, `dates`). |
 | `squeeze_singleton` | `False` | Drop length-1 non-time dimensions before detection: `False` keeps all dims; `True` drops every length-1 non-time dim; a name (such as `"zlev"`) or list of names drops those specific dims and raises `ValueError` if their length is not `1`. |
@@ -317,7 +319,7 @@ For `"low"` (`"mcs"`, low pH, low oxygen, low salinity) events, intensity column
 | --- | --- | --- |
 | `max_pad_length` | `0` | Maximum internal `NaN` run length (in steps) linearly interpolated during event detection only (does not fill climatology estimation, leading/trailing `NaN`s, or longer gaps). `0` disables interpolation. |
 | `min_valid_fraction` | `0.0` | Minimum finite sample fraction (`0.0` to `1.0`) required in a DOY pool to compute climatology and thresholds (for example `0.5` near seasonal sea ice). Sparse DOYs become `NaN` without leaking into neighbors during circular smoothing. |
-| `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
+| `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, `pCO2`, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
 | `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where `clim <= lb + 1e-9` or `thresh <= lb + 1e-9`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
 | `mask` | `None` | Optional boolean mask (`numpy.ndarray` or `xr.DataArray`, `True=keep`, `False=exclude`), also accepted by `compute_climatology(...)`. Default `None` applies no extra masking (only all-NaN land pixels are skipped automatically); static spatial masks skip `False` pixels in `0 ms`, and time-varying or Dask-backed masks are applied lazily tile-by-tile within `memory_limit`. |
 | `region` | `None` | Optional spatial subset mapping dim -> `[min, max]` on 1D numeric coordinates (e.g. `{"lat": [-35, -25], "lon": [145, 160]}`); ascending or descending coords both work. Slicing happens before tiling, so regional runs read and compute only the selected grid. `DataArray` masks are sliced with the region; numpy masks must already match the sliced grid. |
@@ -363,7 +365,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `FixedBaseline(start=None, end=None, clim_data=None, clim_time=None, clim_var=None)` | Fixed climatology period (classic Hobday et al., 2016). `start` and `end` default to the full series. Pass `clim_data` (with optional `clim_time` and `clim_var`) to derive climatology and thresholds from an external dataset (such as a CMIP6 historical run applied to SSP projections). |
 | `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None)` | Fits per-pixel OLS trends (`method="linear"` or `"quadratic"`, ignoring `NaN`s) over `fit_period` (defaults to the full series), removes the trend while preserving the mean level, runs fixed climatology on `(start, end)` and detection, and stores regression coefficients in `res.trend`. |
 | `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | Sliding multi-year climatology window (for example 11-year or 31-year). `center=True` centers the window symmetrically on each year (`center=False` uses trailing windows). `boundary="clamp"` keeps constant `window_years` width near series edges; `"shrink"` shortens edge windows to available years. Optionally accepts external `clim_data`, `clim_time`, and `clim_var`. |
-| `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | Explicit constant or spatial thresholds (`float`, `numpy.ndarray`, or `xr.DataArray`) paired with a reference `climatology` (scalar or spatial array), suited to fixed coral bleaching or salinity thresholds. |
+| `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | Explicit constant or spatial thresholds (`float`, `numpy.ndarray`, or `xr.DataArray`) paired with a reference `climatology` (scalar or spatial array), suited to coral bleaching temperature, salinity, pH, `pCO2`, or hypoxia thresholds. |
 | `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | Reuses precomputed `seas`, `thresh_high`, and `thresh_low` arrays or NetCDF/Zarr file paths laid out by `doy`, `(year, doy)`, or `time`. Call `ExternalClimatology.from_dataset(clim_ds)` to build directly from `mx.compute_climatology(...)`. |
 
 ## Cross-tool compatibility profiles
@@ -404,8 +406,8 @@ Grid-capable outputs (`.nc`, `.mat`, `.zarr`, `.npz`) store the enabled variable
 | `thresh_high` | Same as `clim` | `float64` or `float32` | Upper percentile or physical threshold (written when `event` is `"high"` or `"both"`). |
 | `thresh_low` | Same as `clim` | `float64` or `float32` | Lower percentile or physical threshold (written when `event` is `"low"` or `"both"`). |
 | `intensity_ts` | `(*spatial, time)` | `float64` or `float32` | Combined Hobday intensity (`value - clim`) inside active high or low events, `0.0` on non-event active steps, and `NaN` on land or missing steps (active exceedance overrides opposite-tail gaps; high wins on gap ties; threshold-relative exceedance is stored in event columns `int_*_rel_thresh`). |
-| `intensity_high_ts` | `(*spatial, time)` | `float64` or `float32` | High-tail / MHW Hobday intensity (`value - clim`, positive) inside active high events, `0.0` on non-event steps, and `NaN` on land/missing (written when `event` is `"high"` or `"both"`). |
-| `intensity_low_ts` | `(*spatial, time)` | `float64` or `float32` | Low-tail / MCS Hobday intensity (`value - clim`, negative) inside active low events, `0.0` on non-event steps, and `NaN` on land/missing/masked steps (written when `event` is `"low"` or `"both"`). |
+| `intensity_high_ts` | `(*spatial, time)` | `float64` or `float32` | High-tail Hobday intensity (`value - clim`, positive; e.g., MHWs, high salinity, high `pCO2`) inside active high events, `0.0` on non-event steps, and `NaN` on land/missing (written when `event` is `"high"` or `"both"`). |
+| `intensity_low_ts` | `(*spatial, time)` | `float64` or `float32` | Low-tail Hobday intensity (`value - clim`, negative; e.g., MCSs, low pH, low oxygen) inside active low events, `0.0` on non-event steps, and `NaN` on land/missing/masked steps (written when `event` is `"low"` or `"both"`). |
 | `daily_category_ts` | `(*spatial, time)` | `int8` | Hobday (2018) step severity: `+1..+4` high, `-1..-4` low, `0` non-event, `-128` (`mx.CATEGORY_MISSING`) land/missing via `missing_value_code` attribute (NetCDF `_FillValue` is omitted so `xarray` keeps compact `int8` instead of upcasting to float). |
 | `event_category_ts` | `(*spatial, time)` | `int8` | Same severity codes assigned across all steps of an event using its peak signed category (enabled via `return_event_category_ts=True`). |
 | `trend_intercept`, `trend_slope_per_step`, `trend_quadratic_per_step2` | `(*spatial)` | `float64` | OLS regression coefficients saved by `DetrendedBaseline` (`res.trend` dataset exposes `intercept`, `slope_per_step`, `quadratic_per_step2`). |
@@ -471,8 +473,8 @@ marine-extremes/
 │   └── bench_global_scale.py         # Synthetic global-scale throughput benchmark
 ├── docs/
 │   ├── figures/                      # Bilingual README speed & accuracy figures
-│   ├── assets/                       # Kit assets for the overview page (CSS/JS/icons)
-│   ├── marine_extremes_overview.html # Illustrated HTML overview with live benchmarks
+│   ├── assets/                       # Legacy kit assets (unused by the self-contained overview)
+│   ├── marine_extremes_overview.html # Self-contained illustrated overview with live benchmarks (offline)
 │   └── config-builder.html           # Static bilingual config.yaml generator (offline)
 └── .github/workflows/                # Multi-Python CI & cross-platform PyPI release workflows
 ```
@@ -524,13 +526,13 @@ Bug fixes, calendar or I/O adapters, parity tests, and documentation edits are w
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.9) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.10) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.9},
+  version   = {0.1.10},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

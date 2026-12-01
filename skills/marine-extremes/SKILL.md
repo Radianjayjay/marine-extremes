@@ -68,7 +68,7 @@ When asked to run detection without explicit parameters, ask the execution-mode 
 Fallback, only when the user cannot open a web page (headless terminal, no GUI) or declines it: use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity / T3 Code, `request_user_input` in Codex), one popup per setting group below; if unavailable, send one compact numbered choice list in chat and wait. Put the recommended option first, skip items already known. Every answer maps to a key in `config.yaml` (bilingual template: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml). Do not generate a Python run script for config-expressible settings.
 
 **Fallback group A: data and detection** (skip items already known):
-1. `var`: ask for the variable name (suggest `sst` for temperature files); if the user is unsure, run once and let the error's available-variable list guide the choice.
+1. `var`: ask for the variable name (e.g. `sst`/`thetao` for temperature, `so` for salinity, `spco2` for `pCO2`, `ph` for pH, `o2` for oxygen); if the user is unsure, run once and let the error's available-variable list guide the choice.
 2. `detect_period` (event span): ask:
    - Full record `(Recommended)`: omit `detect_period`.
    - Sub-span: ask start/end dates. Independent of the climatology period (e.g. 1982-2011 climatology but only 2010-2011 events).
@@ -94,7 +94,7 @@ Fallback, only when the user cannot open a web page (headless terminal, no GUI) 
 1. `lower_bound` and `bound_policy` *(adapt for the units and variable type the user states)*:
    - Celsius SST: `lower_bound: -1.8, bound_policy: flag` `(Recommended)`, `mask` / `floor`, or omit.
    - Kelvin SST (OSTIA/ERA5): `lower_bound: 271.35, bound_policy: flag`, or omit.
-   - Non-temperature scalars: `lower_bound: 0` for non-negative fields (salinity, dissolved oxygen, chlorophyll), or omit for pH/CO2 unless a domain cutoff applies.
+   - Non-temperature scalars: `lower_bound: 0` for non-negative fields (salinity, `pCO2`, dissolved oxygen, chlorophyll), or omit for pH unless a domain cutoff applies.
 2. `mask`: sea-ice/QC aux variable (`aux`, `aux_max`, `aux_nan_as_valid`, `scope`), value rules (`exclude_value`, `exclude_range`, `valid_range`), or an external mask file. See config.yaml section 4.
 3. `working_dtype`, `clim_dtype`, `intensity_dtype`, and return fields:
    - Fast & compact: `clim_dtype: float32, intensity_dtype: float32`. For `moving` + `return_clim: true`, float32 halves the 4D `(..., year, doy)` cube size and write time.
@@ -181,7 +181,7 @@ res = mx.detect(
   `counts = res.events.count_map()`
 - **Reopen saved output**: `res = mx.open("outputs/oisst_mhw.nc")` (use `with mx.open(...) as res:` or call `res.close()` when done)
 - **Date columns rule**: `date_start`/`date_peak`/`date_end` normalize to midnight `datetime64[ns]` (`1678..2261` Gregorian; extract years via `.dt.year`, never `.str[:4]`), `datetime64[s]` out of range, or ISO strings for non-Gregorian `cftime`.
-- **Filter small/medium tables**: `res.events.filter(event_type="mhw", min_duration=5, min_category=2)`
+- **Filter small/medium tables**: `res.events.filter(event_type="high", min_duration=5, min_category=2)` (use `event_type="low"` for lower-tail extremes; `"mhw"`/`"mcs"` remain supported as temperature aliases)
 - **Climatology only**: `clim_ds = mx.compute_climatology(data, var=..., baseline=..., mask=...)`
 - **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`.
 
@@ -193,7 +193,7 @@ res = mx.detect(
 | Cross-scenario (e.g. historical -> SSP) | `baseline=mx.FixedBaseline("1982-01-01", "2014-12-31", clim_data=hist_nc)` |
 | Detrended baseline (linear / quadratic OLS) | `baseline=mx.DetrendedBaseline("linear")` (coefficients in `res.trend`) |
 | 11-yr or 30/31-yr centered moving baseline | `baseline=mx.MovingBaseline(window_years=11, center=True, boundary="clamp")` (or `window_years=31` / `30`) |
-| Physical/ecological threshold | `baseline=mx.FixedThreshold(threshold_high=29.0, climatology=27.0)` (scalar or static spatial-only `DataArray`; use `ExternalClimatology` for seasonal clim) |
+| Physical/ecological threshold | `baseline=mx.FixedThreshold(threshold_high=29.0, climatology=27.0)` (scalar or static spatial-only `DataArray`, e.g. coral bleaching temperature, salinity, pH, `pCO2`, or hypoxia thresholds; use `ExternalClimatology` for seasonal clim) |
 | Precomputed climatology | `baseline=mx.ExternalClimatology.from_dataset(clim_ds)` |
 | Monthly Jacox (2020) mode | `freq="monthly"` (defaults: `window_half_width=0, smooth_width=1, min_duration=1, max_gap=0`) |
 | Match reference tool conventions | `compat="standard"` \| `"m_mhw"` \| `"m_mhw_python"` \| `"oliver"` \| `"heatwaveR"` |
@@ -202,11 +202,11 @@ res = mx.detect(
 
 1. **Multi-variable files never auto-guess `var`**:
    - **NOAA OISST** contains `sst`, `anom`, `err`, `ice` plus `zlev=1`. Always pass `var="sst", squeeze_singleton="zlev"`.
-   - **ARMOR3D / multi-var models** require explicit `var="thetao"` / `"ugo"` / `"so"` or `standard_name`.
+   - **ARMOR3D / multi-var models** require explicit `var="thetao"` / `"ugo"` / `"so"` / `"ph"` / `"spco2"` / `"o2"` or `standard_name`.
    - Single-science-variable files with CF bounds/ancillary vars (CMIP6 `tos`, OSTIA, ERA5 SST) work cleanly with `var=None` and `time_dim="auto"`.
 2. **Kelvin vs. Celsius (`lower_bound` safety)**:
    - **OSTIA** (`units="kelvin"`) and **ERA5** (`units="K"`) store Kelvin! Passing `lower_bound=-1.8` on Kelvin triggers a `UserWarning`. Either convert `da = da - 273.15` (and update `da.attrs["units"] = "degC"`) or pass `lower_bound=271.35`.
-   - All-NaN land pixels are skipped automatically; with `mask=None`, valid ocean data remain unaltered. When sea-ice masking is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array) and pass it to `mx.detect(..., mask=...)`. The generic controls `min_valid_fraction`, `max_pad_length`, and `lower_bound` (`bound_policy="flag" | "mask" | "floor"`) also apply.
+   - All-NaN land pixels are skipped automatically; with `mask=None`, valid ocean data remain unaltered (see `mx.build_mask(...)` above when sea-ice, QC, or value filtering is needed). Generic controls `min_valid_fraction`, `max_pad_length`, and `lower_bound` (`bound_policy="flag" | "mask" | "floor"`) also apply.
 3. **Large grids & multi-agency timestamps**:
    - Pass `out=...`; `memory_limit="auto"` (default) budgets 80% of available RAM. Use `"4GB"`/`"8GB"` when the run must leave RAM for other jobs, or `"10GB"` (`>= 2.3x` raw uncompressed array size) on ~4 GB inputs for single-pass pre-read.
    - Never call `res.events.to_pandas()` on huge global catalogs just to compute totals or check one point; use `res.summary()`, `res.events.sel(...)`, `res.events.count_map()`, or `res.events.iter_chunks()`.

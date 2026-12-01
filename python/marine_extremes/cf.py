@@ -42,6 +42,25 @@ _ALIAS_SPECS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("mole_concentration_of_dissolved_molecular_oxygen_in_sea_water", "mass_concentration_of_oxygen_in_sea_water"),
         ("o2", "oxygen", "doxy"),
     ),
+    (
+        ("ph", "acidity", "sea_water_ph"),
+        (
+            "sea_water_ph_reported_on_total_scale",
+            "sea_water_ph_reported_on_free_scale",
+            "sea_water_ph_reported_on_seawater_scale",
+            "sea_water_ph",
+        ),
+        ("ph", "ph_total", "ph_t", "ph_free", "ph_sws", "ph_insitu", "phos"),
+    ),
+    (
+        ("pco2", "co2", "spco2"),
+        (
+            "surface_partial_pressure_of_carbon_dioxide_in_sea_water",
+            "partial_pressure_of_carbon_dioxide_in_sea_water",
+            "fugacity_of_carbon_dioxide_in_sea_water",
+        ),
+        ("spco2", "pco2", "pco2_sw", "fco2", "fco2_sw", "co2"),
+    ),
 )
 
 # Normalized lowercase alias -> (CF standard_names, common dataset variable names)

@@ -16,8 +16,8 @@
 # Replace with your file path | 替换为你的文件路径
 data: data/OISST_1982_2025.nc
 
-# Variable name; optional when the file has only one
-# 变量名；文件只有一个变量时可省略
+# Variable name (e.g. sst, thetao, so, spco2, ph, o2); optional when the file has only one
+# 变量名（如 sst、thetao、so、spco2、ph、o2）；文件只有一个科学变量时可省略
 var: sst
 
 # Output file; the extension picks the format
@@ -50,12 +50,12 @@ out: outputs/oisst_mhw_mcs.nc
 # ===== 2. Detection =====
 # ===== 2. 检测设置 =====
 
-# Which extremes to detect
-# 检测哪类极端事件
+# Which extremes to detect (low-event intensities and categories are negative)
+# 检测哪类极端事件（低值事件的强度与等级为负值）
 # Options 可选值:
-#   high  marine heatwaves only | 只检测海洋热浪
-#   low   marine cold spells only | 只检测海洋冷事件
-#   both  both in one pass | 一次运行同时检测两者
+#   high  upper-tail extremes (e.g. MHW, high salinity, high pCO2, high pH) | 只检测高值事件（热浪 MHW、高盐、高 pCO2、高 pH）
+#   low   lower-tail extremes (e.g. MCS, low salinity, low pCO2, low pH, hypoxia) | 只检测低值事件（冷事件 MCS、低盐、低 pCO2、低 pH、低氧）
+#   both  high + low in one pass | 一遍同时检测高值与低值事件
 event: both
 
 # Report events only in this span; independent of the climatology period
@@ -93,12 +93,12 @@ baseline:
 #   monthly monthly data, Jacox 2020 defaults | 月数据，Jacox 2020 默认值
 freq: daily
 
-# MHW threshold percentile (0-1 or 1-100)
-# 热浪阈值分位数（0-1 或 1-100）
+# Upper-tail threshold percentile for high events / MHW (0-1 or 1-100)
+# 高值事件（如热浪 MHW）上阈值分位数（0-1 或 1-100）
 pctile_high: 0.90
 
-# MCS threshold percentile (0-1 or 1-100)
-# 冷事件阈值分位数（0-1 或 1-100）
+# Lower-tail threshold percentile for low events / MCS (0-1 or 1-100)
+# 低值事件（如冷事件 MCS）下阈值分位数（0-1 或 1-100）
 pctile_low: 0.10
 
 # Min event length in time steps
@@ -116,7 +116,7 @@ max_gap: 2
 # Typical values 常用值:
 #   -1.8    seawater temperature, Celsius | 海温，摄氏度
 #   271.35  seawater temperature, Kelvin | 海温，开尔文
-#   0       salinity or dissolved oxygen | 盐度或溶解氧
+#   0       salinity, pCO2, or dissolved oxygen (omit for pH unless needed) | 盐度、pCO2 或溶解氧（pH 通常留空）
 # lower_bound: -1.8
 
 # What to do below lower_bound

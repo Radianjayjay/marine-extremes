@@ -1,565 +1,1748 @@
 <!doctype html>
-<html lang="en" data-type="software" data-radius="sharp" data-ground="sky" data-buttons="solid" data-motion>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>marine-extremes: marine heatwave and cold-spell detection</title>
-<meta name="description" content="Detect MHW and MCS from ocean temperature in one pass with a Rust core: 44 years of global OISST in 28.94 s, 7 single-file output formats, 5 cross-tool compatibility presets.">
+<title>marine-extremes: high and low marine extreme event detection</title>
+<meta name="description" content="Detect high and low marine extremes across temperature (MHW/MCS), salinity, pCO2, pH, dissolved oxygen, and other ocean variables in one pass with a Rust core. Global 44-year OISST SST finishes in 28.94 s.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="marine-extremes: marine heatwave and cold-spell detection">
-<meta property="og:description" content="44 years of global OISST, MHW+MCS in one pass, 28.94 s. Pick options in the config builder, run one command.">
+<meta property="og:title" content="marine-extremes: high and low marine extreme event detection">
+<meta property="og:description" content="Detect high and low extremes across temperature (MHW/MCS), salinity, pCO2, pH, O2, and any ocean scalar in one pass. 44-year global OISST SST runs in 28.94 s.">
 <meta property="og:image" content="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#eef0f3">
-<meta name="site-kind" content="software">
-<meta name="page-type" content="software">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Albert+Sans:wght@400..700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/system.css">
-<link rel="stylesheet" href="assets/ui/cards.css">
-<link rel="stylesheet" href="assets/motion/motion.css">
-<link rel="stylesheet" href="assets/backgrounds/backgrounds.css">
-<link rel="stylesheet" href="assets/layout/layout.css">
-<link rel="stylesheet" href="assets/icons/icon.css">
-<link rel="stylesheet" href="assets/ui/base.css">
-<link rel="stylesheet" href="assets/ui/terminal-run/fragment.css">
-<link rel="stylesheet" href="assets/diagrams/diagram.css">
+<meta name="theme-color" content="#ffffff">
 <style>
-:root {
-  --p-bg: #eef0f3; --p-surface: #e2e5ea; --p-ink: #0b0c0e; --p-muted: #5d6470;
-  --p-accent: #1f2de6; --p-accent-ink: #ffffff; --p-action: #1f2de6; --p-action-ink: #ffffff;
-  --p-inv-bg: #0b0c0e; --p-inv-surface: #17181a; --p-inv-ink: #eef0f3; --p-inv-muted: #8e8f92;
-  --p-inv-accent: #eef0f3; --p-inv-accent-ink: #0b0c0e; --p-inv-action: #eef0f3; --p-inv-action-ink: #0b0c0e;
-  --font-display: "Albert Sans", system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif;
-  --font-text: "Albert Sans", system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif;
-  --font-mono: "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --display-weight: 500; --display-tracking: -0.025em; --display-tracking-xl: -0.035em;
-}
+  :root {
+    --bg-white: #ffffff;
+    --bg-gray: #f5f5f7;
+    --bg-pill-track: #e8e8ed;
+    --bg-dark: #000000;
+    --bg-dark-card: #161617;
+    --bg-dark-bar: #212124;
 
-/* hero collage: the lit sky frame, the run window cut by its right and bottom, one result card */
-.hero__art { background:
-    radial-gradient(70% 60% at 18% 12%, color-mix(in oklab, var(--ground-surface) 80%, white), transparent 70%),
-    radial-gradient(60% 50% at 90% 100%, color-mix(in oklab, var(--ground-bg) 80%, var(--ground-accent)), transparent 70%),
-    var(--ground-bg); }
-.hero__art > .ly-piece--main { padding-right: var(--ly-cut-room); }
-.hero__art .ui-term { width: 100%; max-width: none; }
-.hero__art > .ly-piece--note { left: var(--s-6); bottom: var(--s-6); width: 300px; z-index: 2; }
-.hero__proof { font-size: var(--t-small); color: var(--muted); }
-.d-card { background: var(--card); color: var(--ink); border-radius: var(--r-md); padding: 14px 16px; text-align: left;
-          box-shadow: 0 0 0 1px color-mix(in oklab, var(--ink) 8%, transparent), 0 18px 44px -20px rgb(0 0 0 / .35); }
-.d-card h5 { margin: 0 0 4px; font: 500 14px/1.3 var(--font-text); }
-.d-card__row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.d-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: var(--r-sm);
-          font-size: 13px; font-weight: 500; background: color-mix(in oklab, var(--accent) 10%, var(--card)); color: var(--accent); white-space: nowrap; }
-.d-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.d-note__line { display: flex; align-items: center; gap: 10px; padding: 7px 0; font-size: 13px; color: var(--muted);
-                 border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent); }
-.d-note__line b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
-.d-note__line i { width: 18px; height: 18px; border-radius: 50%; flex: none; display: grid; place-items: center;
-                   background: color-mix(in oklab, var(--accent) 10%, var(--card)); color: var(--accent); font-style: normal; font-size: 12px; font-weight: 700; }
-@media (max-width: 1023px) { .hero__art > .ly-piece--note { left: var(--s-4); bottom: var(--s-4); width: 270px; } }
+    --ink: #1d1d1f;
+    --ink-muted: #6e6e73;
+    --ink-subtle: #86868b;
+    --ink-dark: #f5f5f7;
+    --ink-dark-muted: #a1a1a6;
 
-/* workflow: one terminal across the wrap on the page's lit ground */
-#workflow .frame { padding: clamp(20px, 3vw, 40px); }
-#workflow .ui-term { width: min(100%, 880px); }
-@media (max-width: 639px) {
-  #workflow .ui-term__dim { display: none; }
-  .hero__art .ui-term__dim { display: none; }
-  #workflow .ui-term__n, .hero__art .ui-term__n { display: none; }
-  #workflow .ui-term__t, .hero__art .ui-term__t { margin-left: auto; }
-  .hero__art > .ly-piece--main { width: calc(100% - var(--s-4)); padding-right: 0; }
-  .ui-term__cmd .ui-term__cwd, .ui-term__cmd .ui-term__up { display: none; }
-}
-@media (min-width: 640px) and (max-width: 1023px) { #workflow { --h: 2; } }
+    --apple-blue: #0071e3;
+    --apple-blue-hover: #0077ed;
+    --apple-blue-active: #0068d1;
+    --link-blue: #0066cc;
+    --link-blue-dark: #2997ff;
 
-/* detection mechanism: one drawn time series, the page's own colours */
-#detect .chart { background: var(--card); border-radius: var(--r-lg); border: 1px solid var(--line); }
-#detect .chart svg { display: block; width: 100%; height: auto; }
-#detect .rows { margin-top: var(--s-5); }
-#detect .rows > li { padding-block: var(--s-3); }
-@media (min-width: 1024px) { #detect .rows { columns: 2; column-gap: var(--gutter); } #detect .rows > li { break-inside: avoid; } }
-@media (max-width: 639px) {
-  #detect .rows > li > p { display: none; }
-  #detect .chart svg text { display: none; }
-  #detect .chart svg { aspect-ratio: 1240 / 820; height: auto; }
-  #detect .rows > li:last-child { border-bottom: 0; padding-bottom: 0; }
-  #detect .wrap { justify-content: space-between; }
-}
+    --mhw-warm: #ff3b30;
+    --mhw-warm-soft: rgba(255, 59, 48, 0.14);
+    --mcs-cool: #0071e3;
+    --mcs-cool-soft: rgba(0, 113, 227, 0.14);
+    --ok-green: #1d8348;
+    --ok-green-dark: #30d158;
 
-/* benchmarks: two bar charts on cards, one measure */
-#bench .panel { --p-h: 360px; padding: 20px 26px; background-image: none; background-color: color-mix(in oklab, var(--ink) 5%, var(--card)); }
-#bench .panel::before { display: none; }
-#bench .bars { display: grid; gap: 9px; align-content: start; height: 100%; }
-#bench .bar { display: grid; gap: 5px; }
-#bench .bar__label { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; line-height: 1.3; }
-#bench .bar__label b { font-weight: 500; }
-#bench .bar__label .num { font-family: var(--font-mono); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
-#bench .bar__track { height: 10px; border-radius: var(--r-sm); background: color-mix(in oklab, var(--ink) 6%, transparent); overflow: hidden; }
-#bench .bar__track i { display: block; height: 100%; width: var(--v); border-radius: inherit; background: var(--muted); }
-#bench .bar--us .bar__track i { background: var(--accent); }
-#bench .bar--us .bar__label .num { color: var(--accent); font-weight: 500; }
-#bench .bar--fail .bar__track i { background: repeating-linear-gradient(-45deg, var(--muted) 0 4px, transparent 4px 8px); opacity: .7; }
-#bench .bench-note { font-size: var(--t-small); color: var(--muted); margin-top: var(--s-3); }
-@media (max-width: 639px) {
-  #bench { --hm: 2; }
-  #bench .panel { --p-h: 0px; padding: 16px 14px; }
-  #bench .bars { gap: 10px; }
-  #bench .bar__label { font-size: 12px; }
-  #bench .card > .panel { margin-top: 16px; }
-  #bench .bar__label { flex-wrap: wrap; }
-  #bench .bar__label .num { margin-left: auto; }
-  #bench .card h3 { font-size: 16px; line-height: 22px; }
-  #bench .card > p { font-size: 13px; }
-  #bench .d-note__line { padding: 5px 0; font-size: 12px; }
-  #bench .bench-note { margin-top: var(--s-3); }
-}
-@media (min-width: 640px) and (max-width: 1023px) { #bench { --h: 2; } }
+    --line-light: rgba(0, 0, 0, 0.08);
+    --line-soft: rgba(0, 0, 0, 0.05);
+    --line-dark: rgba(255, 255, 255, 0.10);
 
-/* formats: eight rows beside the data-flow diagram */
-#formats { align-content: start; }
-#formats > .wrap { height: auto; }
-#formats .grid.fill { flex: none; }
-#formats .rows .rows__value { font-family: var(--font-mono); font-size: 13px; }
-#formats .rows > li { padding-block: 3px; }
-#formats .rows > li > p { font-size: 13px; line-height: 1.35; margin-top: 2px; }
-#formats .dg-panel { --p-h: 380px; position: relative; background-image: none; background-color: color-mix(in oklab, var(--ink) 4%, var(--card)); }
-#formats .bench-note { margin-top: var(--s-3); font-size: var(--t-small); color: var(--muted); }
-#formats { --g-screen: 100svh; }
-@media (max-width: 1023px) {
-  #formats { --g-screen: 200svh; display: flex; flex-direction: column; }
-  #formats > .wrap { flex: 1 0 auto; height: auto; min-height: 0; }
-  #formats .grid.fill { flex: none; }
-  #formats .dg-panel { --p-h: 340px; margin-top: var(--s-5); }
-}
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-/* compatibility presets */
-#compat { align-content: stretch; }
-#compat > .wrap { height: 100%; }
-#compat .rows.fill { flex: 1 0 auto; display: flex; flex-direction: column; justify-content: space-between; }
-#compat .rows.fill > li { flex: none; }
-footer.closing { padding-top: 24px; }
-#compat .rows .rows__value { font-size: 13px; }
-#compat .rows > li { padding-block: var(--s-2); }
-#compat .rows > li > p { font-size: 13px; line-height: 1.4; }
-#compat .compat-note { font-size: var(--t-small); color: var(--muted); margin-top: var(--s-4); }
-#compat { --g-screen: 100svh; }
-@media (max-width: 1023px) {
-  #compat { display: flex; flex-direction: column; }
-  #compat > .wrap { flex: 1 0 auto; height: auto; min-height: 0; }
-  #compat .rows.fill { flex: none; }
-}
+    --ease-apple: cubic-bezier(0.25, 0.1, 0.25, 1);
+    --radius-card: 24px;
+    --radius-card-lg: 28px;
+    --radius-win: 22px;
+    --radius-sm: 14px;
+    --max-w: 1120px;
+  }
 
-/* the statement moment: five words, no picture */
-#statement .wrap { justify-content: center; }
-#statement .mo-la__type { max-width: none; font-size: clamp(48px, 9vw, 128px); }
-@media (max-width: 639px) { #statement .mo-la__type { font-size: clamp(30px, 8.6vw, 40px); } }
+  *, *::before, *::after { box-sizing: border-box; }
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 68px;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background: var(--bg-white);
+    color: var(--ink);
+    font-size: 17px;
+    line-height: 1.5;
+    letter-spacing: -0.022em;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+  body.lang-zh { letter-spacing: 0; }
+  body.lang-en .zh { display: none !important; }
+  body.lang-zh .en { display: none !important; }
 
-/* the close: the name across the wrap */
-.close__word { font-size: clamp(48px, 9.6vw, 138px); line-height: 1; }
-@media (max-width: 639px) { .close__word { font-size: clamp(28px, 8.4vw, 40px); } }
-@media (max-width: 379px) {
-  .nav__logo { font-size: 15px; }
-  .nav:not(.is-open) .nav__actions .btn { padding-inline: 8px; font-size: 12px; }
-  .nav__bar { gap: 6px; }
-  .nav__logo .mark { display: none; }
-}
-@media (max-width: 639px) { .nav:not(.is-open) .nav__actions .btn { padding-inline: 10px; } }
-.footer__legal .credits { font-size: var(--t-small); color: var(--muted); }
+  a { color: var(--link-blue); text-decoration: none; transition: color 180ms var(--ease-apple), opacity 180ms var(--ease-apple); }
+  a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.25);
+  }
 
-/* language toggle: EN and ZH spans, one visible at a time */
-body.lang-en .zh { display: none; }
-body.lang-zh .en { display: none; }
-.lang-toggle { display: flex; border: 1px solid var(--line-strong); border-radius: var(--r-btn); overflow: hidden; background: var(--card); flex: none; }
-.lang-toggle button { border: 0; background: transparent; color: var(--muted); font: 500 13px/1 var(--font-text); height: 32px; padding: 0 12px; cursor: pointer; transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease); }
-.lang-toggle button.on { background: var(--action); color: var(--action-ink); border-radius: var(--r-btn); }
-.nav .lang-toggle { margin-left: auto; }
-.nav.is-open .nav__actions .lang-toggle { justify-self: center; order: 3; }
-@media (max-width: 639px) {
-  .nav:not(.is-open) .lang-toggle { display: none; }
-  .nav:not(.is-open) .nav__actions .btn { padding-inline: 8px; font-size: 12px; }
-  .nav:not(.is-open) .nav__bar { gap: 6px; }
-  .nav:not(.is-open) .nav__logo { font-size: 16px; }
-}
-@media (max-width: 379px) {
-  .nav:not(.is-open) .nav__bar { gap: 4px; }
-  .nav:not(.is-open) .nav__logo { font-size: 15px; }
-  .nav:not(.is-open) .nav__actions .btn { padding-inline: 6px; font-size: 11px; }
-  .nav:not(.is-open) .nav__toggle { width: 36px; height: 36px; }
-}
+  .wrap {
+    width: min(100% - 48px, var(--max-w));
+    margin-inline: auto;
+  }
+  @media (max-width: 640px) { .wrap { width: min(100% - 32px, var(--max-w)); } }
 
-/* EN terminal lines: the kit's fixed widths were cut for CJK */
-body.lang-en .ui-term__log .ui-term__path { flex-basis: 36ch; }
-body.lang-en .hero__art .ui-term__log .ui-term__path { flex-basis: 28ch; }
-body.lang-en .ui-term__key { width: 104px; }
-#statement .mo-la__sub { color: color-mix(in oklab, var(--ink) 84%, var(--muted)); }
-#detect .rows > li > p { font-size: 13px; line-height: 1.35; margin-top: 2px; }
-#detect .rows > li { padding-block: var(--s-2); }
-#detect .rows { margin-top: var(--s-4); }
-#detect .chart { padding-block: 12px; }
-#detect .chart svg { max-height: 244px; }
-#formats .dg .dg-node--core, #formats .dg[data-tier] .dg-node--core { border-radius: var(--r-btn); }
-#formats .dg .dg-node--core::before, #formats .dg .dg-node--core::after,
-#formats .dg[data-tier] .dg-node--core::before, #formats .dg[data-tier] .dg-node--core::after { border-radius: var(--r-btn); }
-#formats .dg .dg-node--core.is-accent { border-radius: var(--r-btn); }
+  /* Skip link */
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    background: var(--apple-blue);
+    color: #ffffff;
+    padding: 8px 14px;
+    border-radius: 980px;
+    font-size: 13px;
+    font-weight: 500;
+    z-index: 200;
+  }
+  .skip-link:focus { left: 16px; }
+
+  /* Sticky frosted Apple navigation */
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    background: rgba(255, 255, 255, 0.78);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--line-light);
+  }
+  .nav__bar {
+    height: 52px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .nav__logo {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--ink);
+    font-weight: 600;
+    font-size: 17px;
+    letter-spacing: -0.02em;
+    flex-shrink: 0;
+  }
+  .nav__logo:hover { text-decoration: none; opacity: 0.8; }
+  .nav__mark {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: linear-gradient(145deg, #0a84ff, #0051a8);
+    display: grid;
+    place-items: center;
+    box-shadow: 0 2px 6px rgba(0, 113, 227, 0.25);
+  }
+  .nav__links {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    margin-left: 20px;
+  }
+  .nav__link {
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 400;
+    letter-spacing: -0.01em;
+    opacity: 0.82;
+    white-space: nowrap;
+  }
+  .nav__link:hover { opacity: 1; text-decoration: none; }
+
+  /* Segmented Apple Pill Language Toggle */
+  .lang-toggle {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 980px;
+    background: var(--bg-pill-track);
+    flex-shrink: 0;
+  }
+  .lang-toggle button {
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    height: 26px;
+    padding: 0 12px;
+    border-radius: 980px;
+    cursor: pointer;
+    transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple);
+  }
+  .lang-toggle button.on {
+    background: #ffffff;
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 1px 1px rgba(0, 0, 0, 0.04);
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 980px;
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-size: 15px;
+    line-height: 1;
+    padding: 12px 22px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    text-decoration: none !important;
+    white-space: nowrap;
+    transition: background-color 180ms var(--ease-apple), border-color 180ms var(--ease-apple), transform 180ms var(--ease-apple), color 180ms var(--ease-apple);
+  }
+  .btn--sm { font-size: 12.5px; padding: 8px 15px; }
+  .btn--primary { background: var(--apple-blue); color: #ffffff; }
+  .btn--primary:hover { background: var(--apple-blue-hover); }
+  .btn--primary:active { background: var(--apple-blue-active); transform: scale(0.985); }
+  .btn--ghost {
+    background: transparent;
+    color: var(--link-blue);
+    border-color: transparent;
+    padding-inline: 14px;
+  }
+  .btn--ghost:hover { color: var(--apple-blue); }
+  .btn--outline {
+    background: transparent;
+    color: var(--apple-blue);
+    border-color: var(--apple-blue);
+  }
+  .btn--outline:hover { background: rgba(0, 113, 227, 0.08); }
+  .btn__chev { width: 14px; height: 14px; transition: transform 180ms var(--ease-apple); }
+  .btn:hover .btn__chev { transform: translateX(2px); }
+
+  .nav__toggle {
+    display: none;
+    width: 34px;
+    height: 34px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    border-radius: 980px;
+    cursor: pointer;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .nav__drawer {
+    display: none;
+    border-top: 1px solid var(--line-light);
+    background: rgba(255, 255, 255, 0.96);
+    padding: 14px 20px 18px;
+  }
+  .nav.is-open .nav__drawer { display: block; }
+  .nav__drawer-links {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .nav__drawer-links a {
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 500;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .nav__drawer-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 900px) {
+    .nav__links { display: none; }
+    .nav__toggle { display: inline-flex; }
+  }
+  @media (max-width: 560px) {
+    .nav__bar .lang-toggle { display: none; }
+    .nav__cta-top { padding: 7px 12px; font-size: 12px; }
+    .nav__bar { gap: 8px; }
+    .nav__logo { margin-right: auto; font-size: 15.5px; }
+  }
+
+  /* Hero Section (Apple.com centered stage) */
+  .hero {
+    padding: clamp(56px, 8vw, 96px) 0 clamp(64px, 8vw, 100px);
+    background:
+      radial-gradient(65% 45% at 50% 0%, rgba(0, 113, 227, 0.055), transparent 70%),
+      var(--bg-white);
+    text-align: center;
+  }
+  .hero__eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    padding: 5px 14px;
+    border-radius: 980px;
+    margin-bottom: 20px;
+    letter-spacing: -0.01em;
+  }
+  .hero__dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--apple-blue);
+  }
+  .hero__h1 {
+    margin: 0 auto;
+    max-width: 24ch;
+    text-wrap: balance;
+    font-size: clamp(40px, 6vw, 72px);
+    font-weight: 700;
+    line-height: 1.06;
+    letter-spacing: -0.036em;
+    color: var(--ink);
+  }
+  body.lang-zh .hero__h1 {
+    max-width: 22ch;
+    line-height: 1.14;
+    letter-spacing: -0.02em;
+  }
+  .hero__sub {
+    margin: 22px auto 0;
+    max-width: 700px;
+    text-wrap: pretty;
+    font-size: clamp(18px, 2vw, 21px);
+    line-height: 1.5;
+    font-weight: 400;
+    color: var(--ink-muted);
+    letter-spacing: -0.015em;
+  }
+  .hero__cta {
+    margin-top: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px 18px;
+    flex-wrap: wrap;
+  }
+  .hero__spec {
+    margin: 18px 0 0;
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: break-word;
+    font-family: var(--font-mono);
+    color: var(--ink-subtle);
+  }
+  .hero__tags {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 16px;
+  }
+  .hero__tag {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    border-radius: 980px;
+    padding: 4px 12px;
+    line-height: 1.4;
+  }
+
+  /* macOS Window Component */
+  .hero__stage {
+    margin: clamp(40px, 5vw, 58px) auto 0;
+    max-width: 900px;
+    text-align: left;
+  }
+  .mac-win {
+    background: var(--bg-dark-card);
+    color: var(--ink-dark);
+    border-radius: var(--radius-win);
+    overflow: hidden;
+    box-shadow:
+      0 32px 72px -24px rgba(0, 0, 0, 0.32),
+      0 8px 24px -12px rgba(0, 0, 0, 0.18),
+      0 0 0 1px rgba(255, 255, 255, 0.09) inset;
+  }
+  .mac-win__bar {
+    height: 46px;
+    padding: 0 16px;
+    background: var(--bg-dark-bar);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .mac-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+  .mac-dots i { width: 11px; height: 11px; border-radius: 50%; display: block; }
+  .mac-dots i:nth-child(1) { background: #ff5f57; }
+  .mac-dots i:nth-child(2) { background: #febc2e; }
+  .mac-dots i:nth-child(3) { background: #28c840; }
+  .mac-win__title {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--ink-dark-muted);
+    margin-left: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mac-win__pill {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-dark);
+    background: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 3px 10px;
+    border-radius: 980px;
+    flex-shrink: 0;
+  }
+  .term-body {
+    padding: 20px 24px 22px;
+    font-family: var(--font-mono);
+    font-size: 13.5px;
+    line-height: 1.65;
+    font-variant-numeric: tabular-nums;
+  }
+  @media (max-width: 640px) {
+    .term-body { padding: 16px; font-size: 12px; }
+  }
+  .term-cmd {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #ffffff;
+    font-weight: 500;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .term-cmd .prompt { color: #5ac8fa; }
+  .term-progress {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .term-track {
+    flex: 1;
+    height: 6px;
+    border-radius: 980px;
+    background: rgba(255, 255, 255, 0.10);
+    overflow: hidden;
+  }
+  .term-track i {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, #0071e3, #2997ff, #5ac8fa);
+  }
+  .term-progress-lbl {
+    font-size: 12px;
+    color: var(--ink-dark-muted);
+    white-space: nowrap;
+  }
+  .term-rows {
+    display: grid;
+    gap: 6px;
+  }
+  .term-row {
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1.4fr) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0;
+  }
+  .term-tick {
+    width: 15px;
+    height: 15px;
+    color: var(--ok-green-dark);
+  }
+  .term-step { color: #f5f5f7; }
+  .term-detail { color: var(--ink-dark-muted); text-align: right; }
+  .term-time { color: #64d2ff; text-align: right; min-width: 46px; }
+  @media (max-width: 640px) {
+    .term-row { grid-template-columns: 16px minmax(0, 1fr) auto; }
+    .term-detail { display: none; }
+  }
+  .term-footer {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    font-size: 12.5px;
+  }
+  .term-kv { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; color: var(--ink-dark-muted); }
+  .term-kv strong { color: #ffffff; font-weight: 500; }
+  .term-done {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ok-green-dark);
+    font-weight: 600;
+  }
+
+  /* 4-tile hero stat strip */
+  .stat-strip {
+    margin-top: 18px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 820px) { .stat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .stat-card {
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    border-radius: 20px;
+    padding: 20px 18px;
+    text-align: left;
+    transition: transform 220ms var(--ease-apple), box-shadow 220ms var(--ease-apple);
+  }
+  .stat-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 12px 26px -18px rgba(0, 0, 0, 0.16);
+  }
+  .stat-card__num {
+    font-size: clamp(24px, 2.5vw, 32px);
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+  .stat-card__num--blue { color: var(--apple-blue); }
+  .stat-card__lbl {
+    margin-top: 6px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--ink-muted);
+  }
+
+  /* Sections */
+  .sec { padding: clamp(72px, 9vw, 112px) 0; }
+  .sec--gray { background: var(--bg-gray); }
+  .sec--white { background: var(--bg-white); }
+  .sec--dark {
+    background:
+      radial-gradient(60% 42% at 50% 0%, rgba(0, 113, 227, 0.20), transparent 72%),
+      var(--bg-dark);
+    color: var(--ink-dark);
+  }
+  .sec-head {
+    max-width: 780px;
+    margin-bottom: clamp(32px, 4vw, 48px);
+  }
+  .sec-head--center {
+    margin-inline: auto;
+    text-align: center;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: clamp(32px, 4.2vw, 48px);
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.03em;
+    text-wrap: balance;
+  }
+  body.lang-zh .sec-head h2 { letter-spacing: -0.015em; line-height: 1.2; }
+  .sec-head h2 .muted {
+    display: block;
+    margin-top: 6px;
+    color: var(--ink-muted);
+    font-weight: 600;
+  }
+  .sec--dark .sec-head h2 .muted { color: var(--ink-dark-muted); }
+  .sec-head p {
+    margin: 16px 0 0;
+    font-size: 18px;
+    line-height: 1.55;
+    text-wrap: pretty;
+    color: var(--ink-muted);
+  }
+  .sec--dark .sec-head p { color: var(--ink-dark-muted); }
+
+  /* Bento Grids & Cards */
+  .bento-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+    margin-bottom: 22px;
+  }
+  @media (max-width: 860px) { .bento-3 { grid-template-columns: 1fr; } }
+  .bento-card {
+    background: var(--bg-white);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-card);
+    padding: 26px 24px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.025), 0 12px 30px -22px rgba(0, 0, 0, 0.10);
+    transition: transform 220ms var(--ease-apple), box-shadow 220ms var(--ease-apple);
+  }
+  .bento-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 14px 34px -22px rgba(0, 0, 0, 0.14);
+  }
+  .bento-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--apple-blue);
+    background: rgba(0, 113, 227, 0.10);
+    padding: 3px 10px;
+    border-radius: 980px;
+    margin-bottom: 14px;
+  }
+  .bento-card h3 {
+    margin: 0 0 8px;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .bento-card p {
+    margin: 0;
+    font-size: 14.5px;
+    line-height: 1.58;
+    text-wrap: pretty;
+    color: var(--ink-muted);
+  }
+  .bento-card code {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    background: var(--bg-gray);
+    color: var(--ink);
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  /* Detection SVG frame + Baselines grid */
+  .detect-shell {
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-card-lg);
+    padding: clamp(14px, 2.2vw, 24px);
+    margin-bottom: 24px;
+  }
+  .detect-canvas {
+    background: var(--bg-white);
+    border-radius: 18px;
+    border: 1px solid var(--line-soft);
+    padding: clamp(10px, 1.5vw, 18px);
+    box-shadow: 0 4px 20px -12px rgba(0, 0, 0, 0.08);
+  }
+  .detect-canvas svg { display: block; width: 100%; height: auto; }
+  .baselines-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+  @media (max-width: 960px) { .baselines-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .baselines-grid { grid-template-columns: 1fr; } }
+  .base-card {
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    border-radius: 20px;
+    padding: 22px 22px;
+    transition: transform 220ms var(--ease-apple);
+  }
+  .base-card:hover { transform: translateY(-2px); }
+  .base-card__top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .base-card__name {
+    font-family: var(--font-mono);
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .base-card__tag {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--apple-blue);
+    background: rgba(0, 113, 227, 0.10);
+    padding: 3px 9px;
+    border-radius: 980px;
+  }
+  .base-card p {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+  }
+
+  /* Dark Pro Benchmark Showcase */
+  .bench-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+  }
+  @media (max-width: 940px) { .bench-grid { grid-template-columns: 1fr; } }
+  .dark-card {
+    background: var(--bg-dark-card);
+    border: 1px solid var(--line-dark);
+    border-radius: var(--radius-card-lg);
+    padding: clamp(22px, 3vw, 32px);
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 24px 48px -24px rgba(0, 0, 0, 0.6);
+  }
+  .dark-card h3 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink-dark);
+  }
+  .dark-card__sub {
+    margin: 6px 0 22px;
+    font-size: 14px;
+    line-height: 1.45;
+    color: var(--ink-dark-muted);
+  }
+  .bars { display: grid; gap: 13px; }
+  .bar { display: grid; gap: 6px; }
+  .bar__label {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    font-size: 13.5px;
+    line-height: 1.35;
+  }
+  .bar__label b { font-weight: 500; color: var(--ink-dark); }
+  .bar__label .num {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--ink-dark-muted);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar__track {
+    height: 10px;
+    border-radius: 980px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .bar__track i {
+    display: block;
+    height: 100%;
+    width: var(--v);
+    border-radius: inherit;
+    background: rgba(255, 255, 255, 0.34);
+  }
+  .bar--us .bar__label b { color: #ffffff; font-weight: 600; }
+  .bar--us .bar__label .num { color: #64d2ff; font-weight: 600; }
+  .bar--us .bar__track i {
+    background: linear-gradient(90deg, #0071e3, #2997ff, #5ac8fa);
+    box-shadow: 0 0 14px rgba(41, 151, 255, 0.45);
+  }
+  .bar--fail .bar__track i {
+    background: repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.28) 0 5px, rgba(255, 255, 255, 0.08) 5px 10px);
+  }
+  .dark-notes {
+    margin-top: 22px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line-dark);
+    display: grid;
+    gap: 10px;
+  }
+  .dark-note {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 13.5px;
+    color: var(--ink-dark-muted);
+  }
+  .dark-note b { color: #ffffff; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .dark-note__icon {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(48, 209, 88, 0.16);
+    color: var(--ok-green-dark);
+    display: inline-grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .bench-foot {
+    margin: 22px 0 0;
+    padding: 16px 20px;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--line-dark);
+    font-size: 13.5px;
+    line-height: 1.65;
+    text-wrap: pretty;
+    color: var(--ink-dark-muted);
+  }
+
+  /* Formats 2-column layout */
+  .split-2 {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 20px;
+    align-items: stretch;
+  }
+  @media (max-width: 920px) { .split-2 { grid-template-columns: 1fr; } }
+  .spec-list-card {
+    background: var(--bg-white);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-card);
+    padding: 6px 24px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.025);
+  }
+  .spec-row {
+    padding: 15px 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px 14px;
+  }
+  .spec-row + .spec-row { border-top: 1px solid var(--line-soft); }
+  .spec-row__name { font-size: 15.5px; font-weight: 600; color: var(--ink); }
+  .spec-row__badge {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--apple-blue);
+    background: rgba(0, 113, 227, 0.09);
+    padding: 4px 10px;
+    border-radius: 980px;
+    white-space: nowrap;
+  }
+  .spec-row__desc {
+    grid-column: 1 / -1;
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--ink-muted);
+  }
+  .diagram-card {
+    background: var(--bg-white);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-card);
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.025);
+  }
+  .diagram-card svg { display: block; width: 100%; height: auto; }
+  .sec-note {
+    margin: 20px 0 0;
+    font-size: 14px;
+    line-height: 1.6;
+    text-wrap: pretty;
+    color: var(--ink-muted);
+  }
+
+  /* Keynote Statement Band */
+  .statement {
+    background:
+      radial-gradient(50% 60% at 50% 50%, rgba(0, 113, 227, 0.18), transparent 72%),
+      var(--bg-dark);
+    color: var(--ink-dark);
+    padding: clamp(88px, 12vw, 148px) 0;
+    text-align: center;
+  }
+  .statement h2 {
+    margin: 0 auto;
+    max-width: 24ch;
+    text-wrap: balance;
+    font-size: clamp(38px, 6.2vw, 76px);
+    font-weight: 700;
+    line-height: 1.06;
+    letter-spacing: -0.036em;
+    background: linear-gradient(180deg, #ffffff 30%, #a1a1a6 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  body.lang-zh .statement h2 { max-width: 20ch; letter-spacing: -0.02em; line-height: 1.16; }
+  .statement p {
+    margin: 20px auto 0;
+    max-width: 660px;
+    font-size: clamp(17px, 2vw, 20px);
+    line-height: 1.5;
+    color: var(--ink-dark-muted);
+  }
+
+  /* Compatibility Tech Specs */
+  .compat-card {
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-card);
+    padding: 6px 28px;
+  }
+  @media (max-width: 640px) { .compat-card { padding: 4px 18px; } }
+  .compat-row {
+    padding: 18px 0;
+    display: grid;
+    grid-template-columns: 170px 230px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px 18px;
+  }
+  .compat-row + .compat-row { border-top: 1px solid var(--line-light); }
+  .compat-row__name {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .compat-row__spec {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--ink);
+    background: var(--bg-white);
+    border: 1px solid var(--line-soft);
+    padding: 5px 11px;
+    border-radius: 980px;
+    justify-self: start;
+    white-space: nowrap;
+  }
+  .compat-row__desc {
+    margin: 0;
+    font-size: 14.5px;
+    line-height: 1.45;
+    color: var(--ink-muted);
+  }
+  @media (max-width: 860px) {
+    .compat-row { grid-template-columns: 1fr; gap: 6px; }
+  }
+
+  /* Closing CTA */
+  .cta-box {
+    background: var(--bg-gray);
+    border: 1px solid var(--line-soft);
+    border-radius: 32px;
+    padding: clamp(44px, 6vw, 72px) clamp(24px, 5vw, 64px);
+    text-align: center;
+  }
+  .cta-box h2 {
+    margin: 0;
+    font-size: clamp(32px, 4.5vw, 52px);
+    font-weight: 700;
+    letter-spacing: -0.032em;
+    text-wrap: balance;
+    color: var(--ink);
+  }
+  .cta-box p {
+    margin: 14px auto 0;
+    max-width: 520px;
+    font-size: 18px;
+    color: var(--ink-muted);
+  }
+  .cta-box__btns {
+    margin-top: 26px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 12px 18px;
+    flex-wrap: wrap;
+  }
+
+  /* Apple Directory Footer */
+  .footer {
+    background: var(--bg-gray);
+    border-top: 1px solid var(--line-light);
+    padding: 56px 0 36px;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+  }
+  .footer__grid {
+    display: grid;
+    grid-template-columns: 1.6fr repeat(4, minmax(0, 1fr));
+    gap: 28px 24px;
+    padding-bottom: 36px;
+    border-bottom: 1px solid var(--line-light);
+  }
+  @media (max-width: 860px) { .footer__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 480px) { .footer__grid { grid-template-columns: 1fr; } }
+  .footer__brand { font-size: 16px; font-weight: 600; color: var(--ink); display: inline-block; margin-bottom: 8px; }
+  .footer__lede { margin: 0; font-size: 13px; color: var(--ink-muted); max-width: 28ch; }
+  .footer__col h3 {
+    margin: 0 0 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .footer__col ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+  .footer__col a { color: var(--ink-muted); }
+  .footer__col a:hover { color: var(--ink); }
+  .footer__legal {
+    padding-top: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .footer__legal a { color: var(--ink-muted); }
 </style>
-<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
-<script src="assets/backgrounds/backgrounds.js"></script>
-<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
-<link rel="modulepreload" href="assets/moments/moments.js">
-<link rel="modulepreload" href="assets/moments/lib.js">
 </head>
 <body class="lang-en">
 
-<header class="nav">
+<a class="skip-link" href="#top"><span class="en">Skip to content</span><span class="zh" aria-hidden="true">跳到正文</span></a>
+
+<header class="nav" id="site-nav">
   <div class="wrap nav__bar">
-    <a class="skip-link" href="#top"><span class="en">Skip to content</span><span class="zh" aria-hidden="true">跳到正文</span></a>
-    <a class="nav__logo" href="#top">marine-extremes</a>
+    <a class="nav__logo" href="#top">
+      <span class="nav__mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <path d="M1.5 9.5C3 6.5 4.8 6.5 6.3 9.5C7.8 12.5 9.6 12.5 11.1 9.5C12.2 7.3 13.4 6.8 14.5 7.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M1.5 5C3 3.4 4.8 3.4 6.3 5C7.8 6.6 9.6 6.6 11.1 5" stroke="rgba(255,255,255,0.65)" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <span>marine-extremes</span>
+    </a>
+
     <nav class="nav__links" aria-label="Main navigation" data-en="Main navigation" data-zh="主导航">
-      <div class="nav__item">
-        <a class="nav__link" href="#workflow"><span class="en">Usage</span><span class="zh" aria-hidden="true">用法</span> <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
-        <div class="nav__menu">
-          <div class="wrap grid">
-            <div class="menu-col span-4">
-              <p class="t-label"><span class="en">Run</span><span class="zh" aria-hidden="true">运行</span></p>
-              <a href="#workflow"><span class="en">Run from a config file</span><span class="zh" aria-hidden="true">配置文件运行</span><span><span class="en">Built on the web page, one command</span><span class="zh" aria-hidden="true">网页生成，一条命令</span></span></a>
-              <a href="#workflow"><span class="en">Let an AI agent drive</span><span class="zh" aria-hidden="true">AI 代理接管</span><span><span class="en">Asks how you run, then hands you the page</span><span class="zh" aria-hidden="true">先问运行方式，再交网页</span></span></a>
-            </div>
-            <div class="menu-col span-4">
-              <p class="t-label"><span class="en">Results</span><span class="zh" aria-hidden="true">结果</span></p>
-              <a href="#formats"><span class="en">Output formats</span><span class="zh" aria-hidden="true">输出格式</span><span><span class="en">7 single files, 5 query interfaces</span><span class="zh" aria-hidden="true">7 种单文件，5 个查询接口</span></span></a>
-              <a href="#detect"><span class="en">Detection rules</span><span class="zh" aria-hidden="true">判定机制</span><span><span class="en">Thresholds, events and 5 baselines</span><span class="zh" aria-hidden="true">阈值、事件与 5 种基线</span></span></a>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div class="nav__item"><a class="nav__link" href="#bench"><span class="en">Benchmarks</span><span class="zh" aria-hidden="true">实测</span></a></div>
-      <div class="nav__item"><a class="nav__link" href="#compat"><span class="en">Compatibility</span><span class="zh" aria-hidden="true">兼容</span></a></div>
-      <div class="nav__item"><a class="nav__link" href="https://github.com/Radianjayjay/marine-extremes">GitHub</a></div>
+      <a class="nav__link" href="#workflow"><span class="en">Workflow</span><span class="zh" aria-hidden="true">快速上手</span></a>
+      <a class="nav__link" href="#detect"><span class="en">Detection</span><span class="zh" aria-hidden="true">判定机制</span></a>
+      <a class="nav__link" href="#bench"><span class="en">Benchmarks</span><span class="zh" aria-hidden="true">性能实测</span></a>
+      <a class="nav__link" href="#formats"><span class="en">Formats</span><span class="zh" aria-hidden="true">输出格式</span></a>
+      <a class="nav__link" href="#compat"><span class="en">Compatibility</span><span class="zh" aria-hidden="true">兼容预设</span></a>
+      <a class="nav__link" href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
     </nav>
-    <div class="lang-toggle">
+
+    <div class="lang-toggle" role="group" aria-label="Language" data-en="Language" data-zh="语言">
       <button id="lang-en" class="on" type="button">English</button>
       <button id="lang-zh" type="button">中文</button>
     </div>
-    <div class="nav__actions">
-      <a class="btn btn--primary" href="config-builder.html"><span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span></a>
+
+    <a class="btn btn--primary btn--sm nav__cta-top" href="config-builder.html">
+      <span class="en">Config builder</span><span class="zh" aria-hidden="true">配置生成器</span>
+    </a>
+
+    <button class="nav__toggle" id="nav-toggle" type="button" aria-expanded="false" aria-label="Menu" data-en="Menu" data-zh="菜单">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2.5 5.5h13M2.5 12.5h13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+
+  <div class="nav__drawer" id="nav-drawer">
+    <div class="nav__drawer-links">
+      <a href="#workflow"><span class="en">Workflow</span><span class="zh" aria-hidden="true">快速上手</span></a>
+      <a href="#detect"><span class="en">Detection rules &amp; 5 baselines</span><span class="zh" aria-hidden="true">判定机制与 5 种基线</span></a>
+      <a href="#bench"><span class="en">Global benchmarks</span><span class="zh" aria-hidden="true">性能实测</span></a>
+      <a href="#formats"><span class="en">7 output formats</span><span class="zh" aria-hidden="true">7 种单文件输出</span></a>
+      <a href="#compat"><span class="en">Compatibility presets</span><span class="zh" aria-hidden="true">兼容预设</span></a>
+      <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
     </div>
-    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu" data-en="Menu" data-zh="菜单"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+    <div class="nav__drawer-foot">
+      <div class="lang-toggle">
+        <button id="lang-en-m" class="on" type="button">English</button>
+        <button id="lang-zh-m" type="button">中文</button>
+      </div>
+      <a class="btn btn--primary btn--sm" href="config-builder.html"><span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span></a>
+    </div>
   </div>
 </header>
 
 <main id="top">
-  <section class="hero hero--collage" data-enter aria-labelledby="hero-h">
-    <div class="wrap"><div class="hero-text grid hero__grid">
-      <div class="hero__text span-5">
-        <h1 id="hero-h"><span class="en">MHW and MCS, detected in one pass</span><span class="zh" aria-hidden="true">MHW 与 MCS 海洋极端事件检测库</span></h1>
-        <p class="hero__lead"><span class="en">marine-extremes detects marine heatwaves and cold-spells from ocean temperature and other scalar fields with a Rust core: 44 years of global OISST in 28.94 s, peak memory 3.66 GiB. Pick options on a web page, download config.yaml, run one command.</span><span class="zh" aria-hidden="true">marine-extremes 用 Rust 内核从海温等标量数据中单遍识别 MHW 与 MCS：全球 OISST 44 年 28.94 秒跑完，峰值内存 3.66 GiB。网页点选生成 config.yaml，一条命令运行。</span></p>
-        <div class="btn-row">
-          <a class="btn btn--primary" href="config-builder.html"><span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span><svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
-          <a class="btn btn--secondary" href="#bench"><span class="en">See global benchmarks</span><span class="zh" aria-hidden="true">看全球实测</span></a>
-        </div>
-        <p class="hero__proof">Python 3.11+ · Rust + Rayon · pip install marine-extremes</p>
+  <!-- 1. Centered Apple Hero -->
+  <section class="hero" aria-labelledby="hero-h">
+    <div class="wrap">
+      <div class="hero__eyebrow">
+        <span class="hero__dot" aria-hidden="true"></span>
+        <span>marine-extremes · v0.1.10</span>
       </div>
-      <div class="hero__art span-6 start-7" role="img" aria-label="A terminal runs marine-extremes-run config.yaml over global OISST; a result card beside it lists time, memory and event counts" data-en="A terminal runs marine-extremes-run config.yaml over global OISST; a result card beside it lists time, memory and event counts" data-zh="终端里 marine-extremes-run 读 config.yaml 跑完全球 OISST，旁边的结果卡列出耗时、内存与事件数">
-        <div class="ly-piece ly-piece--main" aria-hidden="true">
-          <div class="ui ui-panel ui-term" data-ui="terminal-run">
-            <div class="ui-term__head">
-              <span class="ui-dots"><i></i><i></i><i></i></span>
-              <span class="ui-term__title">oisst/global</span>
-              <span class="ui-meta">bash</span>
-              <span class="ui-spacer"></span>
-              <span class="ui-chip ui-chip--plain ui-term__branch">v0.1.8</span>
+      <h1 id="hero-h" class="hero__h1">
+        <span class="en">Marine extremes.<br>High and low in one pass.</span>
+        <span class="zh" aria-hidden="true">多要素海洋极端事件，<br>高值低值一遍检出。</span>
+      </h1>
+      <p class="hero__sub">
+        <span class="en">Detect high and low extreme events across seawater temperature (MHW / MCS), salinity, pCO2, pH, dissolved oxygen, or any other scalar ocean variable with a parallel Rust core.<br>Global 44-year OISST SST finishes in 28.94 s at 3.66 GiB peak RAM. Pick your settings on the web, download config.yaml, and run one command.</span>
+        <span class="zh" aria-hidden="true">基于 Rust + Rayon 并行内核，一次扫描同时识别高值与低值海洋极端事件，适用于海温（MHW / MCS）、盐度、pCO2、酸碱度（pH）、溶解氧等任意海洋标量参数。<br>44 年全球 OISST 海温实测 28.94 秒算完，峰值内存 3.66 GiB；在网页选好参数导出 config.yaml，一行命令即可运行。</span>
+      </p>
+      <div class="hero__cta">
+        <a class="btn btn--primary" href="config-builder.html">
+          <span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span>
+          <svg class="btn__chev" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </a>
+        <a class="btn btn--ghost" href="#bench">
+          <span class="en">See global benchmarks</span><span class="zh" aria-hidden="true">查看性能实测</span>
+          <svg class="btn__chev" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </a>
+      </div>
+      <p class="hero__spec">Python 3.11+ · Rust + Rayon · pip install "marine-extremes[io]"</p>
+      <div class="hero__tags" aria-label="Supported ocean variables">
+        <span class="hero__tag"><span class="en">Temperature (MHW / MCS)</span><span class="zh" aria-hidden="true">海温（MHW / MCS）</span></span>
+        <span class="hero__tag"><span class="en">Salinity</span><span class="zh" aria-hidden="true">盐度</span></span>
+        <span class="hero__tag">pCO2</span>
+        <span class="hero__tag"><span class="en">pH (acidity)</span><span class="zh" aria-hidden="true">酸碱度（pH）</span></span>
+        <span class="hero__tag"><span class="en">Dissolved O2</span><span class="zh" aria-hidden="true">溶解氧</span></span>
+        <span class="hero__tag"><span class="en">Any ocean scalar</span><span class="zh" aria-hidden="true">任意海洋标量</span></span>
+      </div>
+
+      <!-- Hero macOS Terminal Product Showcase -->
+      <div class="hero__stage">
+        <div class="mac-win" role="img" aria-label="A terminal runs marine-extremes-run config.yaml over global OISST in 28.94 s" data-en="A terminal runs marine-extremes-run config.yaml over global OISST in 28.94 s" data-zh="终端执行 marine-extremes-run config.yaml，在 28.94 秒内完成全球 OISST 检测">
+          <div class="mac-win__bar">
+            <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="mac-win__title">oisst/global · bash</span>
+            <span class="mac-win__pill">v0.1.10</span>
+          </div>
+          <div class="term-body" aria-hidden="true">
+            <div class="term-cmd"><span class="prompt">$</span><span>marine-extremes-run config.yaml</span></div>
+            <div class="term-progress">
+              <span class="term-track"><i></i></span>
+              <span class="term-progress-lbl"><span class="en">4 of 4 steps</span><span class="zh" aria-hidden="true">已完成 4 / 4 步</span></span>
             </div>
-            <div class="ui-term__screen" data-term-screen>
-              <div class="ui-term__track" data-term-track>
-                <div class="ui-term__ln ui-term__cmd"><span class="ui-term__cwd">~/<span class="ui-term__up">oisst/</span>global</span><span class="ui-term__sig">$</span><span class="ui-term__typed" data-term-cmd>marine-extremes-run config.yaml</span></div>
-                <div class="ui-term__ln ui-term__meter" data-term-out data-term-meter><span class="ui-term__bar" style="--p:1"><i></i></span><span class="ui-term__count" data-term-count data-en="4 of 4 steps" data-zh="4 of 4 步">4 of 4 steps</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path"><span class="en">Read OISST 1982–2025</span><span class="zh" aria-hidden="true">读取 OISST 1982–2025</span></span><span class="ui-term__n"><span class="en">16,071 days</span><span class="zh" aria-hidden="true">16,071 天</span></span><span class="ui-term__t">1.2s</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path"><span class="en">Clim + thresh 1982–2011</span><span class="zh" aria-hidden="true">气候态与阈值 1982–2011</span></span><span class="ui-term__n"><span class="en">42,602 cells</span><span class="zh" aria-hidden="true">42,602 格点</span></span><span class="ui-term__t">9.8s</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path"><span class="en">One-pass MHW + MCS</span><span class="zh" aria-hidden="true">单遍检测 MHW + MCS</span></span><span class="ui-term__n"><span class="en">7,554,466 events</span><span class="zh" aria-hidden="true">7,554,466 条</span></span><span class="ui-term__t">14.1s</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path"><span class="en">Write outputs/oisst.nc</span><span class="zh" aria-hidden="true">写 outputs/oisst.nc</span></span><span class="ui-term__n"><span class="en">single file</span><span class="zh" aria-hidden="true">单文件</span></span><span class="ui-term__t">3.8s</span></div>
-                <div class="ui-term__ln ui-term__gap" data-term-out aria-hidden="true"></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key"><span class="en">Events</span><span class="zh" aria-hidden="true">事件</span></span><span class="ui-term__val">4.38M MHW + 3.17M MCS</span></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key"><span class="en">Peak memory</span><span class="zh" aria-hidden="true">峰值内存</span></span><span class="ui-term__val">3.66 GiB</span><span class="ui-term__dim">memory_limit=auto</span></div>
-                <div class="ui-term__ln ui-term__done" data-term-out data-term-done><span class="ui-term__ok"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 8.3 2.4 2.4 4.6-5"/></svg></span><b><span class="en">Done</span><span class="zh" aria-hidden="true">完成</span></b><span class="ui-term__dim">28.94s</span></div>
-                <div class="ui-term__ln ui-term__cmd" data-term-next><span class="ui-term__cwd">~/<span class="ui-term__up">oisst/</span>global</span><span class="ui-term__sig">$</span><span class="ui-term__typed"></span><i class="ui-term__caret" aria-hidden="true"></i></div>
+            <div class="term-rows">
+              <div class="term-row">
+                <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="term-step"><span class="en">Read OISST 1982–2025</span><span class="zh" aria-hidden="true">读取 OISST 1982–2025</span></span>
+                <span class="term-detail"><span class="en">16,071 days</span><span class="zh" aria-hidden="true">16,071 天</span></span>
+                <span class="term-time">1.2s</span>
+              </div>
+              <div class="term-row">
+                <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="term-step"><span class="en">Clim + thresh 1982–2011</span><span class="zh" aria-hidden="true">气候态与阈值 1982–2011</span></span>
+                <span class="term-detail"><span class="en">42,602 cells</span><span class="zh" aria-hidden="true">42,602 个海洋格点</span></span>
+                <span class="term-time">9.8s</span>
+              </div>
+              <div class="term-row">
+                <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="term-step"><span class="en">One-pass MHW + MCS</span><span class="zh" aria-hidden="true">单遍检出 MHW + MCS</span></span>
+                <span class="term-detail"><span class="en">7,554,466 events</span><span class="zh" aria-hidden="true">7,554,466 次事件</span></span>
+                <span class="term-time">14.1s</span>
+              </div>
+              <div class="term-row">
+                <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="term-step"><span class="en">Write outputs/oisst.nc</span><span class="zh" aria-hidden="true">写入 outputs/oisst.nc</span></span>
+                <span class="term-detail"><span class="en">single file</span><span class="zh" aria-hidden="true">单个完整文件</span></span>
+                <span class="term-time">3.8s</span>
               </div>
             </div>
-          </div>
-        </div>
-        <div class="ly-piece ly-piece--note d-card" aria-hidden="true" data-ly-steps="700">
-          <div class="d-card__row"><h5><span class="en">This run</span><span class="zh" aria-hidden="true">本次运行</span></h5><span class="d-chip" data-step data-step-at="3"><span class="en">Written</span><span class="zh" aria-hidden="true">已写盘</span></span></div>
-          <div class="d-note__line" data-step><i>✓</i><span>MHW <b>4,381,833</b><span class="en"> events</span><span class="zh" aria-hidden="true"> 条</span></span></div>
-          <div class="d-note__line" data-step><i>✓</i><span>MCS <b>3,172,633</b><span class="en"> events</span><span class="zh" aria-hidden="true"> 条</span></span></div>
-          <div class="d-note__line" data-step><i>✓</i><span>outputs/oisst.nc · <b>28.94 s</b></span></div>
-        </div>
-      </div>
-    </div></div>
-  </section>
-
-  <section class="section" id="workflow" aria-labelledby="workflow-h">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="workflow-h"><span class="en">One config file runs the globe. <span class="muted">Pick on the web, run on the command line.</span></span><span class="zh" aria-hidden="true">一个配置文件跑完全球。 <span class="muted">网页点选，命令行运行。</span></span></h2>
-        <p><span class="en">Type your data path into the config builder, download config.yaml and upload it to your server. An AI agent asks only how and where you run, then hands you the page; it never searches your disk.</span><span class="zh" aria-hidden="true">把数据路径填进配置生成器，下载 config.yaml 上传到服务器；AI 代理只问运行方式和位置，随后把网页交给你，不搜索你的磁盘。</span></p>
-      </div>
-      <div class="frame frame--lit fill" data-visual data-ui-pause-host role="img" aria-label="Terminal demo: after installing marine-extremes, marine-extremes-run config.yaml reads data, builds climatology, detects in one pass and writes one file" data-en="Terminal demo: after installing marine-extremes, marine-extremes-run config.yaml reads data, builds climatology, detects in one pass and writes one file" data-zh="终端演示：安装 marine-extremes 后运行 marine-extremes-run config.yaml，读数据、算气候态、单遍检测、写单文件">
-          <div class="ui ui-panel ui-term" data-ui="terminal-run" data-ui-loop>
-            <div class="ui-term__head">
-              <span class="ui-dots"><i></i><i></i><i></i></span>
-              <span class="ui-term__title">hpc/oisst</span>
-              <span class="ui-meta">bash</span>
-              <span class="ui-spacer"></span>
-              <span class="ui-chip ui-chip--plain ui-term__branch">config.yaml</span>
-            </div>
-            <div class="ui-term__screen" data-term-screen>
-              <div class="ui-term__track" data-term-track>
-                <div class="ui-term__ln ui-term__cmd"><span class="ui-term__cwd">~/<span class="ui-term__up">hpc/</span>oisst</span><span class="ui-term__sig">$</span><span class="ui-term__typed" data-term-cmd>marine-extremes-run config.yaml</span></div>
-                <div class="ui-term__ln ui-term__meter" data-term-out data-term-meter><span class="ui-term__bar" style="--p:1"><i></i></span><span class="ui-term__count" data-term-count data-en="4 of 4 steps" data-zh="4 of 4 步">4 of 4 steps</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">data: sst.day.mean.*.nc</span><span class="ui-term__n"><span class="en">44 files</span><span class="zh" aria-hidden="true">44 个文件</span></span><span class="ui-term__t">0.9s</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">baseline: fixed 1982–2011</span><span class="ui-term__n">90% / 10%</span><span class="ui-term__t">9.6s</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path"><span class="en">event: both · one pass</span><span class="zh" aria-hidden="true">event: both · 单遍</span></span><span class="ui-term__n"><span class="en">7,554,466 events</span><span class="zh" aria-hidden="true">7,554,466 条</span></span><span class="ui-term__t">14.6s</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">out: outputs/oisst.nc</span><span class="ui-term__n"><span class="en">grids + events</span><span class="zh" aria-hidden="true">网格 + 事件</span></span><span class="ui-term__t">3.8s</span></div>
-                <div class="ui-term__ln ui-term__gap" data-term-out aria-hidden="true"></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key"><span class="en">Land skipped</span><span class="zh" aria-hidden="true">跳过陆地</span></span><span class="ui-term__val"><span class="en">22,558 cells</span><span class="zh" aria-hidden="true">22,558 格点</span></span><span class="ui-term__dim"><span class="en">all-NaN cells auto-skipped</span><span class="zh" aria-hidden="true">全 NaN 自动跳过</span></span></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key"><span class="en">Peak memory</span><span class="zh" aria-hidden="true">峰值内存</span></span><span class="ui-term__val">3.66 GiB</span><span class="ui-term__dim"><span class="en">streamed in tiles</span><span class="zh" aria-hidden="true">流式分块</span></span></div>
-                <div class="ui-term__ln ui-term__done" data-term-out data-term-done><span class="ui-term__ok"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 8.3 2.4 2.4 4.6-5"/></svg></span><b><span class="en">Done</span><span class="zh" aria-hidden="true">完成</span></b><span class="ui-term__dim">28.94s</span></div>
-                <div class="ui-term__ln ui-term__cmd" data-term-next><span class="ui-term__cwd">~/<span class="ui-term__up">hpc/</span>oisst</span><span class="ui-term__sig">$</span><span class="ui-term__typed"></span><i class="ui-term__caret" aria-hidden="true"></i></div>
+            <div class="term-footer">
+              <div class="term-kv">
+                <span><span class="en">Events:</span><span class="zh" aria-hidden="true">事件数：</span> <strong>4.38M MHW + 3.17M MCS</strong></span>
+                <span><span class="en">Peak RAM:</span><span class="zh" aria-hidden="true">峰值内存：</span> <strong>3.66 GiB</strong></span>
               </div>
+              <span class="term-done">✓ <span class="en">Done</span><span class="zh" aria-hidden="true">已完成</span> · 28.94s</span>
             </div>
           </div>
-      </div>
-    </div>
-  </section>
+        </div>
 
-  <section class="section" id="detect" aria-labelledby="detect-h">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="detect-h"><span class="en">Detection rules and 5 baselines. <span class="muted">Hobday 2016 definition, scanned day by day.</span></span><span class="zh" aria-hidden="true">判定机制与 5 种基线。 <span class="muted">按 Hobday 2016 定义，逐日扫描。</span></span></h2>
-      </div>
-      <div class="chart" role="img" aria-label="Detection sketch: temperature above the 90% threshold for 5+ days is an MHW, below the 10% threshold an MCS; segments at most 2 days apart merge" data-en="Detection sketch: temperature above the 90% threshold for 5+ days is an MHW, below the 10% threshold an MCS; segments at most 2 days apart merge" data-zh="判定示意：观测温度越过 90% 阈值持续 5 天以上记为 MHW，低于 10% 阈值记为 MCS，间隔不超过 2 天的片段合并">
-        <svg viewBox="0 0 1240 300" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <line x1="60" y1="70" x2="1200" y2="70" stroke="var(--line)" stroke-dasharray="3 4"/>
-          <line x1="60" y1="150" x2="1200" y2="150" stroke="var(--line)" stroke-dasharray="3 4"/>
-          <line x1="60" y1="230" x2="1200" y2="230" stroke="var(--line)" stroke-dasharray="3 4"/>
-          <path d="M 180 96 Q 240 30 300 88 L 330 98 Q 380 40 430 92 L 430 100 L 180 104 Z" fill="var(--accent)" fill-opacity="0.16"/>
-          <path d="M 760 208 Q 830 262 900 206 Z" fill="var(--accent)" fill-opacity="0.16"/>
-          <path d="M 60 104 Q 340 84 620 100 T 1200 92" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="6 4"/>
-          <text x="66" y="94" font-size="13" fill="var(--accent)" font-weight="500"><tspan class="en">thresh_high (90%)</tspan><tspan class="zh" aria-hidden="true">thresh_high（90%）</tspan></text>
-          <path d="M 60 152 Q 340 132 620 148 T 1200 140" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="3 4"/>
-          <text x="66" y="142" font-size="13" fill="var(--muted)"><tspan class="en">clim (climatology)</tspan><tspan class="zh" aria-hidden="true">clim（气候态）</tspan></text>
-          <path d="M 60 206 Q 340 186 620 202 T 1200 194" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="6 4"/>
-          <text x="66" y="226" font-size="13" fill="var(--accent)" font-weight="500"><tspan class="en">thresh_low (10%)</tspan><tspan class="zh" aria-hidden="true">thresh_low（10%）</tspan></text>
-          <line x1="60" y1="272" x2="1200" y2="272" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="7 4"/>
-          <text x="1196" y="266" text-anchor="end" font-size="13" fill="var(--muted)"><tspan class="en">lower_bound (freezing guard: flag / mask / floor)</tspan><tspan class="zh" aria-hidden="true">lower_bound（冰点守卫 flag / mask / floor）</tspan></text>
-          <path d="M 60 156 L 130 146 L 180 96 Q 240 26 300 88 L 316 104 L 330 98 Q 380 36 430 92 L 480 136 L 540 128 L 580 120 L 620 140 L 700 168 L 760 208 Q 830 264 900 206 L 960 160 L 1040 142 L 1110 88 L 1200 76" fill="none" stroke="var(--ink)" stroke-width="2.2"/>
-          <rect x="300" y="88" width="30" height="18" rx="3" fill="none" stroke="var(--accent)" stroke-width="1.2"/>
-          <text x="315" y="72" text-anchor="middle" font-size="13" fill="var(--accent)" font-weight="500"><tspan class="en">gap≤2 merge</tspan><tspan class="zh" aria-hidden="true">gap≤2 合并</tspan></text>
-          <circle cx="240" cy="52" r="4" fill="var(--accent)"/>
-          <text x="240" y="38" text-anchor="middle" font-size="13.5" fill="var(--accent)" font-weight="500"><tspan class="en">MHW · ≥5 days · Cat I–IV</tspan><tspan class="zh" aria-hidden="true">MHW · 持续≥5 天 · Cat I–IV</tspan></text>
-          <circle cx="580" cy="120" r="4" fill="none" stroke="var(--muted)" stroke-width="1.8"/>
-          <text x="580" y="104" text-anchor="middle" font-size="13" fill="var(--muted)"><tspan class="en">max_pad_length pads the detection period only</tspan><tspan class="zh" aria-hidden="true">max_pad_length 仅检测期插值</tspan></text>
-          <circle cx="830" cy="238" r="4" fill="var(--accent)"/>
-          <text x="830" y="258" text-anchor="middle" font-size="13.5" fill="var(--accent)" font-weight="500"><tspan class="en">MCS · negative anomaly</tspan><tspan class="zh" aria-hidden="true">MCS · 负距平</tspan></text>
-          <rect x="1108" y="70" width="60" height="46" rx="4" fill="none" stroke="var(--muted)" stroke-dasharray="3 3"/>
-          <text x="1104" y="62" text-anchor="end" font-size="13" fill="var(--muted)"><tspan class="en">truncated_end flag</tspan><tspan class="zh" aria-hidden="true">truncated_end 标记</tspan></text>
-          <text x="630" y="294" text-anchor="middle" font-size="13" fill="var(--muted)"><tspan class="en">time axis · daily or monthly · duration &lt; min_duration dropped</tspan><tspan class="zh" aria-hidden="true">时间轴 · 日尺度或月尺度 · duration &lt; min_duration 丢弃</tspan></text>
-        </svg>
-      </div>
-      <ul class="rows">
-        <li><span class="rows__name">FixedBaseline</span><span class="rows__value"><span class="en">Fixed period</span><span class="zh" aria-hidden="true">固定基准期</span></span><p><span class="en">Classic 30-year reference; swap in external clim_data for cross-scenario runs.</span><span class="zh" aria-hidden="true">经典 30 年参考期，可换外置 clim_data 跨情景检测。</span></p></li>
-        <li><span class="rows__name">DetrendedBaseline</span><span class="rows__value"><span class="en">Detrended</span><span class="zh" aria-hidden="true">去趋势</span></span><p><span class="en">Linear or quadratic OLS detrend keeps the mean, then builds climatology.</span><span class="zh" aria-hidden="true">线性或二次 OLS 去趋势保均值，再算气候态。</span></p></li>
-        <li><span class="rows__name">MovingBaseline</span><span class="rows__value"><span class="en">Moving window</span><span class="zh" aria-hidden="true">滑动窗口</span></span><p><span class="en">11- or 31-year window, centered or trailing, clamp/shrink at the edges.</span><span class="zh" aria-hidden="true">11 或 31 年窗，居中或尾随，clamp/shrink 边界。</span></p></li>
-        <li><span class="rows__name">FixedThreshold</span><span class="rows__value"><span class="en">Absolute threshold</span><span class="zh" aria-hidden="true">绝对阈值</span></span><p><span class="en">Physical or ecological limits: coral bleaching temperature, salinity bounds.</span><span class="zh" aria-hidden="true">珊瑚白化温度、高低盐度等物理生态阈值。</span></p></li>
-        <li><span class="rows__name">ExternalClimatology</span><span class="rows__value"><span class="en">External climatology</span><span class="zh" aria-hidden="true">外部气候态</span></span><p><span class="en">Reuse compute_climatology() output or an external file directly.</span><span class="zh" aria-hidden="true">直接复用 compute_climatology() 或外部文件。</span></p></li>
-      </ul>
-    </div>
-  </section>
-
-  <section class="section ground-inverse" id="bench" data-moment="line-carries-colour" data-moment-opts='{"from": "base"}' aria-labelledby="bench-h">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="bench-h"><span class="en">Measured on global OISST. <span class="muted">1982–2025, 16,071 days.</span></span><span class="zh" aria-hidden="true">全球 OISST 实测。 <span class="muted">覆盖 1982–2025，共 16,071 天。</span></span></h2>
-        <p><span class="en">28-core Xeon Gold 6132 · 220 GiB compute node; each of 7 tools timed in its own subprocess; 42,602 ocean cells.</span><span class="zh" aria-hidden="true">28 核 Xeon Gold 6132 · 220 GiB 计算节点，7 个工具各自独立子进程实测；海洋格点 42,602 个。</span></p>
-      </div>
-      <div class="grid fill">
-        <article class="card card--row span-6">
-          <h3><span class="en">7 tools, one global dataset</span><span class="zh" aria-hidden="true">7 个工具跑同一份全球数据</span></h3>
-          <p><span class="en">Wall-clock time for the same MHW+MCS detection; ours runs in one pass.</span><span class="zh" aria-hidden="true">单遍 MHW+MCS 对比各工具完成同一检测的墙钟耗时。</span></p>
-          <div class="panel" role="img" aria-label="Runtime bars: marine-extremes 28.94 s; heatwave3 two passes 227.86 s; marineHeatWaves 430.86 s; MATLAB detectc 889.55 s; mhw-detect 511.83 s; heatwaveR 524.02 s; xmhw unfinished after 1802 s" data-en="Runtime bars: marine-extremes 28.94 s; heatwave3 two passes 227.86 s; marineHeatWaves 430.86 s; MATLAB detectc 889.55 s; mhw-detect 511.83 s; heatwaveR 524.02 s; xmhw unfinished after 1802 s" data-zh="耗时条形图：marine-extremes 28.94 秒，heatwave3 两遍 227.86 秒，marineHeatWaves 430.86 秒，MATLAB detectc 889.55 秒，mhw-detect 511.83 秒，heatwaveR 524.02 秒，xmhw 超过 1802 秒未完成">
-            <div class="bars" aria-hidden="true">
-              <div class="bar bar--us"><span class="bar__label"><b><span class="en">marine-extremes · one pass, both</span><span class="zh" aria-hidden="true">marine-extremes · 单遍 Both</span></b><span class="num">28.94s · 3.66GiB</span></span><span class="bar__track"><i style="--v:2%"></i></span></div>
-              <div class="bar"><span class="bar__label"><b><span class="en">heatwave3 · two passes</span><span class="zh" aria-hidden="true">heatwave3 · 两遍</span></b><span class="num">227.86s · 16.18GiB</span></span><span class="bar__track"><i style="--v:12.6%"></i></span></div>
-              <div class="bar"><span class="bar__label"><b><span class="en">marineHeatWaves.py · 28 cores</span><span class="zh" aria-hidden="true">marineHeatWaves.py · 28 核</span></b><span class="num">430.86s · 13.26GiB</span></span><span class="bar__track"><i style="--v:23.9%"></i></span></div>
-              <div class="bar"><span class="bar__label"><b><span class="en">mhw-detect · 28 cores</span><span class="zh" aria-hidden="true">mhw-detect · 28 核</span></b><span class="num">511.83s · 8.99GiB</span></span><span class="bar__track"><i style="--v:28.4%"></i></span></div>
-              <div class="bar"><span class="bar__label"><b><span class="en">heatwaveR · 28 cores</span><span class="zh" aria-hidden="true">heatwaveR · 28 核</span></b><span class="num">524.02s · 20.92GiB</span></span><span class="bar__track"><i style="--v:29.1%"></i></span></div>
-              <div class="bar"><span class="bar__label"><b><span class="en">MATLAB m_mhw1.0 · two passes</span><span class="zh" aria-hidden="true">MATLAB m_mhw1.0 · 两遍</span></b><span class="num">889.55s · 40.22GiB</span></span><span class="bar__track"><i style="--v:49.4%"></i></span></div>
-              <div class="bar bar--fail"><span class="bar__label"><b><span class="en">xmhw · Dask, 28 processes</span><span class="zh" aria-hidden="true">xmhw · Dask 28 进程</span></b><span class="num"><span class="en">&gt;1802s unfinished</span><span class="zh" aria-hidden="true">&gt;1802s 未完成</span></span><span class="bar__track"><i style="--v:100%"></i></span></div>
-            </div>
+        <div class="stat-strip">
+          <div class="stat-card">
+            <div class="stat-card__num stat-card__num--blue">28.94 s</div>
+            <div class="stat-card__lbl"><span class="en">Global OISST SST 1982–2025, one-pass MHW + MCS</span><span class="zh" aria-hidden="true">44 年全球 OISST 海温同时检出 MHW 与 MCS</span></div>
           </div>
-        </article>
-        <article class="card card--row span-6">
-          <h3><span class="en">The native 0.25° grid runs too</span><span class="zh" aria-hidden="true">0.25° 原生网格也跑得动</span></h3>
-          <p><span class="en">691,150 ocean cells, 125 GB input; streaming tiles keep memory bounded.</span><span class="zh" aria-hidden="true">691,150 个海洋格点、125 GB 输入，流式分块内存有界。</span></p>
-          <div class="panel" role="img" aria-label="Runtime bars for 0.25° global MHW+MCS: parquet streamed at 16GB 1080.83 s peak 5.13GiB; nc streamed at 32GB 1024.64 s peak 15GiB; auto full pre-read 2354.44 s peak 124.4GiB; all three find 123,147,189 events" data-en="Runtime bars for 0.25° global MHW+MCS: parquet streamed at 16GB 1080.83 s peak 5.13GiB; nc streamed at 32GB 1024.64 s peak 15GiB; auto full pre-read 2354.44 s peak 124.4GiB; all three find 123,147,189 events" data-zh="耗时条形图：0.25 度全球 MHW+MCS，16GB 流式 parquet 1080.83 秒峰值 5.13GiB，32GB 流式 nc 1024.64 秒峰值 15GiB，auto 全预读 2354.44 秒峰值 124.4GiB，事件数同为 123,147,189 条">
-            <div class="bars" aria-hidden="true">
-              <div class="bar bar--us"><span class="bar__label"><b><span class="en">.parquet · 16GB streamed</span><span class="zh" aria-hidden="true">.parquet · 16GB 流式</span></b><span class="num">1080.83s · 5.13GiB</span></span><span class="bar__track"><i style="--v:45.9%"></i></span></div>
-              <div class="bar bar--us"><span class="bar__label"><b><span class="en">.nc · 32GB streamed</span><span class="zh" aria-hidden="true">.nc · 32GB 流式</span></b><span class="num">1024.64s · 15.00GiB</span></span><span class="bar__track"><i style="--v:43.5%"></i></span></div>
-              <div class="bar"><span class="bar__label"><b><span class="en">.parquet · auto, full pre-read</span><span class="zh" aria-hidden="true">.parquet · auto 全预读</span></b><span class="num">2354.44s · 124.40GiB</span></span><span class="bar__track"><i style="--v:100%"></i></span></div>
-              <div class="d-note__line"><i>✓</i><span><span class="en">All three modes agree: <b>123,147,189</b> events</span><span class="zh" aria-hidden="true">三种模式事件数一致：<b>123,147,189</b> 条</span></span></div>
-              <div class="d-note__line"><i>✓</i><span><span class="en">heatwave3 reshape needs ~<b>267 GiB</b>, over the node limit</span><span class="zh" aria-hidden="true">heatwave3 重组需约 <b>267 GiB</b>，超出节点上限</span></span></div>
-              <div class="d-note__line"><i>✓</i><span><span class="en">m_mhw1.0 needs <b>&gt;620 GiB</b>, cannot run</span><span class="zh" aria-hidden="true">m_mhw1.0 需 <b>&gt;620 GiB</b>，无法运行</span></span></div>
-            </div>
+          <div class="stat-card">
+            <div class="stat-card__num">3.66 GiB</div>
+            <div class="stat-card__lbl"><span class="en">Peak memory with memory_limit=auto</span><span class="zh" aria-hidden="true">默认 memory_limit=auto 峰值内存</span></div>
           </div>
-        </article>
-      </div>
-      <p class="bench-note"><span class="en">Against MATLAB detectc.m on 619 Tasman Sea cells: 70,852 / 70,852 events identical, climatology error 2.1e-14 °C. mhw-detect sets SST&lt;0 °C to NaN and misses 17.4% of cold-water heatwaves.</span><span class="zh" aria-hidden="true">与 MATLAB detectc.m 在塔斯曼海 619 格点对比：70,852 / 70,852 条事件零差，气候态误差 2.1e-14 °C。mhw-detect 将 SST&lt;0 °C 置 NaN，漏检 17.4% 冷海热浪。</span></p>
-    </div>
-  </section>
-
-  <section class="section bg-mist" id="formats" aria-labelledby="formats-h">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="formats-h"><span class="en">7 single-file outputs. <span class="muted">Name the out suffix; no side files.</span></span><span class="zh" aria-hidden="true">7 种单文件输出。 <span class="muted">指定 out 后缀即可，无附带文件。</span></span></h2>
-      </div>
-      <div class="grid fill">
-        <ul class="rows span-6">
-          <li><span class="rows__name">NetCDF</span><span class="rows__value">.nc</span><p><span class="en">Grids + /events subgroup; xarray and MATLAB ncread read it directly.</span><span class="zh" aria-hidden="true">网格 + /events 子组，xarray 与 MATLAB ncread 直读。</span></p></li>
-          <li><span class="rows__name"><span class="en">MATLAB struct</span><span class="zh" aria-hidden="true">MATLAB 结构体</span></span><span class="rows__value">.mat v73</span><p><span class="en">v7.3 HDF5; load and matfile both work, no 2 GB cap.</span><span class="zh" aria-hidden="true">v7.3 HDF5，load 与 matfile 均可，无 2 GB 上限。</span></p></li>
-          <li><span class="rows__name"><span class="en">MATLAB detectc cell</span><span class="zh" aria-hidden="true">MATLAB detectc 元胞</span></span><span class="rows__value">.mat detectc</span><p><span class="en">Also v7.3; MHW{i,j} layout plugs into m_mhw1.0 scripts.</span><span class="zh" aria-hidden="true">同为 v7.3，MHW{i,j} 布局接 m_mhw1.0 脚本。</span></p></li>
-          <li><span class="rows__name">Zarr</span><span class="rows__value">.zarr</span><p><span class="en">One zstd-chunked store; lazy reads for Dask and the cloud.</span><span class="zh" aria-hidden="true">zstd 分块单存储，Dask 与云端懒读。</span></p></li>
-          <li><span class="rows__name">NumPy</span><span class="rows__value">.npz</span><p><span class="en">np.load with no extra dependency; packs small and mid grids.</span><span class="zh" aria-hidden="true">np.load 零额外依赖，中小网格全打包。</span></p></li>
-          <li><span class="rows__name">Parquet / Feather</span><span class="rows__value">.parquet .feather</span><p><span class="en">Event table with CSR offsets inside; Pandas, Polars, DuckDB, R.</span><span class="zh" aria-hidden="true">纯事件表内嵌 CSR 偏移，Pandas、Polars、DuckDB、R 直读。</span></p></li>
-          <li><span class="rows__name">CSV</span><span class="rows__value">.csv</span><p><span class="en">Plain standard table; Excel and any language.</span><span class="zh" aria-hidden="true">标准纯表，Excel 与任何语言通用。</span></p></li>
-        </ul>
-        <div class="panel dg-panel span-6 start-7">
-          <div class="dg" data-diagram>
-            <script type="application/json">
-            {"layout":"bowtie","alt":"Station, sea-surface grid and reanalysis data flow into detect(), out to MATLAB, xarray, R and Pandas.",
-             "sources":[{"label":"Station 1D","icon":"ui:thermometer","sub":"Argo · in situ"},{"label":"Surface 3D","icon":"ui:globe","sub":"OISST · OSTIA"},{"label":"Reanalysis 4D","icon":"ui:layers","sub":"GLORYS · CMIP6"}],
-             "core":{"label":"detect()","icon":"rust","tone":"accent"},
-             "targets":[{"label":"MATLAB","icon":"ui:file-code","sub":".mat v7.3"},{"label":"xarray","icon":"python","sub":".nc .zarr"},{"label":"R","icon":"ui:table-2","sub":"Arrow direct"},{"label":"Pandas","icon":"ui:database","sub":".parquet"}],
-             "motion":{"pulse":"none"}}
-            </script>
+          <div class="stat-card">
+            <div class="stat-card__num">7,554,466</div>
+            <div class="stat-card__lbl"><span class="en">4,381,833 MHW + 3,172,633 MCS detected</span><span class="zh" aria-hidden="true">4,381,833 次热浪 + 3,172,633 次冷事件</span></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card__num">7.9×</div>
+            <div class="stat-card__lbl"><span class="en">Faster than 2-pass heatwave3 (227.86 s)</span><span class="zh" aria-hidden="true">快于两遍运行的 heatwave3（227.86 s）</span></div>
           </div>
         </div>
       </div>
-      <p class="bench-note"><span class="en">An explicit out_format rewrites a conflicting out suffix, so the file name matches its content. .nc/.mat/.zarr/.npz/.parquet embed a CSR index: res.events.sel() reads one cell from disk in O(1), and mx.open() reopens any single file.</span><span class="zh" aria-hidden="true">显式 out_format 会改写冲突的 out 后缀，文件名与内容一致；.nc/.mat/.zarr/.npz/.parquet 内嵌 CSR 索引，res.events.sel() 磁盘 O(1) 查格点，mx.open() 单文件重开。</span></p>
     </div>
   </section>
 
-  <section class="section statement" id="statement" data-moment="letters-assemble" data-moment-opts='{"spread": 0.8}' aria-labelledby="statement-h">
+  <!-- 2. Workflow Bento Section -->
+  <section class="sec sec--gray" id="workflow" aria-labelledby="workflow-h">
     <div class="wrap">
-      <h2 id="statement-h" class="mo-la__type" data-en="MHW and MCS in one pass" data-zh="单遍识别 MHW 与 MCS">MHW and MCS in one pass</h2>
-      <p class="mo-la__sub"><span class="en">event="both" builds climatology once and scans once for warm and cold events; memory and disk never double.</span><span class="zh" aria-hidden="true">event="both" 只算一次气候态，一次扫描同时输出高温与低温事件，内存与磁盘都不翻倍。</span></p>
-    </div>
-  </section>
-
-  <section class="section bg-band" id="compat" aria-labelledby="compat-h">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="compat-h"><span class="en">5 cross-tool compatibility presets. <span class="muted">Quantiles, inequalities and leap days aligned item by item.</span></span><span class="zh" aria-hidden="true">5 套跨工具兼容预设。 <span class="muted">逐项对齐分位数、不等号与闰日。</span></span></h2>
+      <div class="sec-head">
+        <h2 id="workflow-h">
+          <span class="en">One config file runs the globe. <span class="muted">Pick on the web, run from the command line.</span></span>
+          <span class="zh" aria-hidden="true">一份配置文件跑完全球 <span class="muted">网页点选参数，终端一行运行</span></span>
+        </h2>
+        <p>
+          <span class="en">Enter your data path in the config builder, download config.yaml, and upload it to your server.<br>With an AI agent, it asks only how and where you run, hands you the page, and never scans your disk.</span>
+          <span class="zh" aria-hidden="true">在配置生成器里填好数据路径，下载 config.yaml 上传到服务器即可运行。<br>如果交给 AI 助手操作，它只会先问运行方式和节点，再直接交出配置页，不会提前扫描硬盘找文件。</span>
+        </p>
       </div>
-      <ul class="rows fill">
-        <li><span class="rows__name">standard</span><span class="rows__value">Type-7 · &gt;/&lt; · ddof 1</span><p><span class="en">Recommended default: Hobday 2016 with sample std, leap days interp_59_61.</span><span class="zh" aria-hidden="true">默认推荐，Hobday 2016 定义加样本标准差，闰日 interp_59_61。</span></p></li>
-        <li><span class="rows__name">m_mhw</span><span class="rows__value">Type-5 · ≥/≤ · ddof 1</span><p><span class="en">MATLAB m_mhw1.0 detectc.m; 70,852 Tasman Sea events identical.</span><span class="zh" aria-hidden="true">MATLAB m_mhw1.0 detectc.m，塔斯曼海 70,852 条事件零差。</span></p></li>
-        <li><span class="rows__name">m_mhw_python</span><span class="rows__value">Type-7 · ≥/≤ · ddof 1</span><p><span class="en">The Python port of m_mhw; aligned event by event.</span><span class="zh" aria-hidden="true">Python 移植版 m_mhw，逐事件对齐。</span></p></li>
-        <li><span class="rows__name">oliver</span><span class="rows__value">Type-7 · &gt;/&lt; · ddof 0</span><p><span class="en">ecjoliver/marineHeatWaves.py; shared-cell error ~1e-14 °C.</span><span class="zh" aria-hidden="true">ecjoliver/marineHeatWaves.py，共享格点误差约 1e-14 °C。</span></p></li>
-        <li><span class="rows__name">heatwaveR</span><span class="rows__value">Type-7 · &gt;/&lt; · heatwaver_series</span><p><span class="en">R heatwaveR leap-day series alignment; identical event by event.</span><span class="zh" aria-hidden="true">R heatwaveR 的闰日序列对齐，逐事件一致。</span></p></li>
-      </ul>
-      <p class="compat-note"><span class="en">Versus heatwave3 and xmhw, climatology differs by 0.0 °C on 290–300 days of the year; differences ≤0.008 °C appear only within ±15 days of Jan 1 and Feb 29, at the smoothing edges.</span><span class="zh" aria-hidden="true">与 heatwave3、xmhw 相比全年 290–300 天气候态差 0.0 °C；≤0.008 °C 的差异只出现在 1 月 1 日与 2 月 29 日前后 ±15 天的平滑边界。</span></p>
+
+      <div class="bento-3">
+        <article class="bento-card">
+          <span class="bento-num">01</span>
+          <h3><span class="en">Visual config builder</span><span class="zh" aria-hidden="true">可视化配置页</span></h3>
+          <p><span class="en">Set your file path, variable (SST, salinity, pCO2, pH, O2, etc.), baseline, mask, and output format, then export one <code>config.yaml</code> offline.</span><span class="zh" aria-hidden="true">按需填入数据路径、目标变量（海温、盐度、pCO2、pH、溶解氧等）、基线、掩膜与输出格式，浏览器离线导出单个 <code>config.yaml</code>。</span></p>
+        </article>
+        <article class="bento-card">
+          <span class="bento-num">02</span>
+          <h3><span class="en">One command, streamed</span><span class="zh" aria-hidden="true">一行命令流式运行</span></h3>
+          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. Skips <code>22,558</code> all-NaN land cells in <code>0 ms</code> and streams tiles inside <code>memory_limit=auto</code>.</span><span class="zh" aria-hidden="true">终端执行 <code>marine-extremes-run config.yaml</code> 即可开始。<code>22,558</code> 个全 NaN 陆地格点以 <code>0 ms</code> 自动跳过，大网格按 <code>memory_limit=auto</code> 分块计算。</span></p>
+        </article>
+        <article class="bento-card">
+          <span class="bento-num">03</span>
+          <h3><span class="en">Works with AI agents</span><span class="zh" aria-hidden="true">配合 AI 助手使用</span></h3>
+          <p><span class="en">No upfront disk scans or trial probes: the agent confirms where you run, hands over the config page, and validates variables and dates at runtime.</span><span class="zh" aria-hidden="true">不提前扫描或读取数据文件：AI 助手只确认运行环境并交出配置页，变量名、单位与日期范围在运行时自动校验。</span></p>
+        </article>
+      </div>
+
+      <div class="mac-win" role="img" aria-label="Terminal workflow demo reading 44 yearly files and writing outputs/oisst.nc" data-en="Terminal workflow demo reading 44 yearly files and writing outputs/oisst.nc" data-zh="终端工作流示例：读取 44 个逐年文件，单文件写入 outputs/oisst.nc">
+        <div class="mac-win__bar">
+          <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="mac-win__title">hpc/oisst · config.yaml</span>
+          <span class="mac-win__pill">Rayon</span>
+        </div>
+        <div class="term-body" aria-hidden="true">
+          <div class="term-cmd"><span class="prompt">$</span><span>marine-extremes-run config.yaml</span></div>
+          <div class="term-rows">
+            <div class="term-row">
+              <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="term-step">data: sst.day.mean.*.nc</span>
+              <span class="term-detail"><span class="en">44 files</span><span class="zh" aria-hidden="true">44 个逐年文件</span></span>
+              <span class="term-time">0.9s</span>
+            </div>
+            <div class="term-row">
+              <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="term-step">baseline: fixed 1982–2011</span>
+              <span class="term-detail">90% / 10%</span>
+              <span class="term-time">9.6s</span>
+            </div>
+            <div class="term-row">
+              <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="term-step"><span class="en">event: both · one pass</span><span class="zh" aria-hidden="true">event: both · 单遍检测</span></span>
+              <span class="term-detail"><span class="en">7,554,466 events</span><span class="zh" aria-hidden="true">7,554,466 次事件</span></span>
+              <span class="term-time">14.6s</span>
+            </div>
+            <div class="term-row">
+              <svg class="term-tick" viewBox="0 0 16 16" fill="none"><path d="m3.2 8.4 3 3 6.6-6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="term-step">out: outputs/oisst.nc</span>
+              <span class="term-detail"><span class="en">grids + events</span><span class="zh" aria-hidden="true">格点场 + 事件表</span></span>
+              <span class="term-time">3.8s</span>
+            </div>
+          </div>
+          <div class="term-footer">
+            <div class="term-kv">
+              <span><span class="en">Land skipped:</span><span class="zh" aria-hidden="true">跳过陆地：</span> <strong><span class="en">22,558 cells</span><span class="zh" aria-hidden="true">22,558 个格点</span></strong></span>
+              <span><span class="en">Peak memory:</span><span class="zh" aria-hidden="true">峰值内存：</span> <strong>3.66 GiB</strong></span>
+            </div>
+            <span class="term-done">✓ <span class="en">Done</span><span class="zh" aria-hidden="true">已完成</span> · 28.94s</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Detection Rules & 5 Baselines -->
+  <section class="sec sec--white" id="detect" aria-labelledby="detect-h">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="detect-h">
+          <span class="en">Detection rules and 5 baselines. <span class="muted">Hobday (2016) definition, scanned day by day.</span></span>
+          <span class="zh" aria-hidden="true">判定机制与 5 种基线 <span class="muted">按 Hobday (2016) 标准逐日检测</span></span>
+        </h2>
+        <p>
+          <span class="en">The same percentile and fixed-threshold rules apply to any ocean scalar.<br>High events cross the upper threshold (MHW, high salinity, high pCO2, high pH); low events drop below the lower threshold (MCS, low salinity, low pH, low O2) with negative intensity and category.</span>
+          <span class="zh" aria-hidden="true">同一套分位阈值与绝对阈值规则适用于任意海洋标量参数。<br>观测值越过上阈值记为高值事件（如热浪 MHW、高盐、高 pCO2、高 pH）；低于下阈值记为低值事件（如冷事件 MCS、低盐、低 pH 酸化、低氧），低值事件的强度与等级均带负号。</span>
+        </p>
+      </div>
+
+      <div class="detect-shell">
+        <div class="detect-canvas" role="img" aria-label="Detection sketch: any ocean variable above the 90% threshold for 5+ days is a high event (such as MHW, high salinity, or high pCO2), below the 10% threshold a low event (such as MCS, low pH, or low O2); segments at most 2 days apart merge" data-en="Detection sketch: any ocean variable above the 90% threshold for 5+ days is a high event (such as MHW, high salinity, or high pCO2), below the 10% threshold a low event (such as MCS, low pH, or low O2); segments at most 2 days apart merge" data-zh="判定原理示意：任意海洋变量超过 90% 分位阈值且持续 5 天以上记为高值事件（如 MHW、高盐、高 pCO2），低于 10% 分位阈值记为低值事件（如 MCS、低 pH、低氧），间隔不超过 2 天的片段自动合并">
+          <svg viewBox="0 0 1120 330" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <g stroke="rgba(0,0,0,0.06)" stroke-dasharray="3 4">
+              <line x1="48" y1="74" x2="1084" y2="74"/>
+              <line x1="48" y1="162" x2="1084" y2="162"/>
+              <line x1="48" y1="246" x2="1084" y2="246"/>
+            </g>
+
+            <!-- MHW warm shaded region -->
+            <path d="M 164 114 Q 218 40 272 106 L 272 110 L 164 114 Z" fill="#ff3b30" fill-opacity="0.14"/>
+            <path d="M 302 115 Q 348 44 394 108 L 394 113 L 302 113 Z" fill="#ff3b30" fill-opacity="0.14"/>
+            <!-- MCS cool shaded region -->
+            <path d="M 688 220 Q 752 280 816 218 L 816 210 L 688 212 Z" fill="#0071e3" fill-opacity="0.14"/>
+
+            <!-- Threshold & climatology lines -->
+            <path d="M 48 118 Q 320 98 580 114 T 1084 106" fill="none" stroke="#ff3b30" stroke-width="1.8" stroke-dasharray="6 4"/>
+            <text x="54" y="106" font-size="13" fill="#d70015" font-weight="600" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">thresh_high (90%)</tspan><tspan class="zh" aria-hidden="true">thresh_high（90% 阈值）</tspan>
+            </text>
+
+            <path d="M 48 164 Q 320 144 580 160 T 1084 152" fill="none" stroke="#6e6e73" stroke-width="1.4" stroke-dasharray="3 4"/>
+            <text x="54" y="153" font-size="12.5" fill="#6e6e73" font-weight="500" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">clim (climatology)</tspan><tspan class="zh" aria-hidden="true">clim（季节气候态）</tspan>
+            </text>
+
+            <path d="M 48 218 Q 320 198 580 214 T 1084 206" fill="none" stroke="#0071e3" stroke-width="1.8" stroke-dasharray="6 4"/>
+            <text x="54" y="236" font-size="13" fill="#0066cc" font-weight="600" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">thresh_low (10%)</tspan><tspan class="zh" aria-hidden="true">thresh_low（10% 阈值）</tspan>
+            </text>
+
+            <line x1="48" y1="286" x2="1084" y2="286" stroke="#86868b" stroke-width="1.2" stroke-dasharray="7 4"/>
+            <text x="54" y="278" text-anchor="start" font-size="12.5" fill="#6e6e73" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">lower_bound (physical limit: flag / mask / floor)</tspan><tspan class="zh" aria-hidden="true">lower_bound（物理下界：flag / mask / floor）</tspan>
+            </text>
+
+            <!-- Observed signal -->
+            <path d="M 48 168 L 114 158 L 164 114 Q 218 40 272 106 L 287 121 L 302 115 Q 348 44 394 108 L 438 148 L 494 140 L 530 132 L 566 154 L 634 182 L 688 220 Q 752 280 816 218 L 872 174 L 942 154 L 1004 102 L 1084 90" fill="none" stroke="#1d1d1f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+            <!-- Gap merge badge -->
+            <rect x="272" y="102" width="30" height="22" rx="6" fill="#ffffff" stroke="#ff3b30" stroke-width="1.3"/>
+            <text x="287" y="88" text-anchor="middle" font-size="12.5" fill="#d70015" font-weight="600" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">gap ≤ 2 merge</tspan><tspan class="zh" aria-hidden="true">间隔 ≤ 2 天合并</tspan>
+            </text>
+
+            <!-- MHW peak marker -->
+            <circle cx="218" cy="75" r="4.5" fill="#ff3b30"/>
+            <text x="240" y="42" text-anchor="middle" font-size="13.5" fill="#d70015" font-weight="600" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">High event (MHW / high S / pCO2) · ≥ 5 days · Cat I–IV</tspan><tspan class="zh" aria-hidden="true">高值事件（MHW / 高盐 / 高 pCO2）· ≥ 5 天 · I–IV 级</tspan>
+            </text>
+
+            <!-- Pad marker -->
+            <circle cx="530" cy="132" r="4.5" fill="#ffffff" stroke="#6e6e73" stroke-width="2"/>
+            <text x="530" y="90" text-anchor="middle" font-size="12.5" fill="#6e6e73" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">max_pad_length pads detection only</tspan><tspan class="zh" aria-hidden="true">max_pad_length（仅在检测期插值短缺测）</tspan>
+            </text>
+
+            <!-- MCS peak marker -->
+            <circle cx="752" cy="250" r="4.5" fill="#0071e3"/>
+            <text x="752" y="274" text-anchor="middle" font-size="13.5" fill="#0066cc" font-weight="600" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">Low event (MCS / low pH / O2) · negative intensity</tspan><tspan class="zh" aria-hidden="true">低值事件（MCS / 低 pH / 低氧）· 强度与等级为负</tspan>
+            </text>
+
+            <!-- Truncated end -->
+            <rect x="1002" y="82" width="58" height="46" rx="8" fill="none" stroke="#86868b" stroke-dasharray="3 3"/>
+            <text x="994" y="72" text-anchor="end" font-size="12.5" fill="#6e6e73" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">truncated_end flag</tspan><tspan class="zh" aria-hidden="true">truncated_end（末端截断标记）</tspan>
+            </text>
+
+            <text x="566" y="314" text-anchor="middle" font-size="12.5" fill="#6e6e73" font-family="ui-sans-serif, -apple-system, sans-serif">
+              <tspan class="en">time axis · daily or monthly · runs shorter than min_duration are dropped</tspan><tspan class="zh" aria-hidden="true">时间轴（日尺度或月尺度；短于 min_duration 的片段不计入事件）</tspan>
+            </text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="baselines-grid">
+        <div class="base-card">
+          <div class="base-card__top">
+            <span class="base-card__name">FixedBaseline</span>
+            <span class="base-card__tag"><span class="en">Fixed period</span><span class="zh" aria-hidden="true">固定基准期</span></span>
+          </div>
+          <p><span class="en">Classic 30-year reference; swap in external clim_data for cross-scenario runs.</span><span class="zh" aria-hidden="true">经典 Hobday 30 年固定参考期；支持传入外部 clim_data 做跨情景检测。</span></p>
+        </div>
+        <div class="base-card">
+          <div class="base-card__top">
+            <span class="base-card__name">DetrendedBaseline</span>
+            <span class="base-card__tag"><span class="en">Detrended</span><span class="zh" aria-hidden="true">去趋势</span></span>
+          </div>
+          <p><span class="en">Linear or quadratic OLS detrend preserves the mean, then computes climatology.</span><span class="zh" aria-hidden="true">先做线性或二次 OLS 去趋势并保留均值水平，再计算气候态与阈值。</span></p>
+        </div>
+        <div class="base-card">
+          <div class="base-card__top">
+            <span class="base-card__name">MovingBaseline</span>
+            <span class="base-card__tag"><span class="en">Moving window</span><span class="zh" aria-hidden="true">滑动窗口</span></span>
+          </div>
+          <p><span class="en">11- or 31-year window, centered or trailing, with clamp or shrink at record edges.</span><span class="zh" aria-hidden="true">11 年或 31 年滑动窗口，支持对称中心窗或向后滑动窗，边界可选 clamp 或 shrink。</span></p>
+        </div>
+        <div class="base-card">
+          <div class="base-card__top">
+            <span class="base-card__name">FixedThreshold</span>
+            <span class="base-card__tag"><span class="en">Absolute threshold</span><span class="zh" aria-hidden="true">绝对阈值</span></span>
+          </div>
+          <p><span class="en">Physical or ecological limits: coral bleaching temperature, salinity, pH, pCO2, or hypoxia thresholds.</span><span class="zh" aria-hidden="true">直接设定物理或生态阈值，如珊瑚白化温度、盐度、酸碱度（pH）、pCO2 或低氧临界值。</span></p>
+        </div>
+        <div class="base-card">
+          <div class="base-card__top">
+            <span class="base-card__name">ExternalClimatology</span>
+            <span class="base-card__tag"><span class="en">External climatology</span><span class="zh" aria-hidden="true">外部气候态</span></span>
+          </div>
+          <p><span class="en">Reuse compute_climatology() output or an external NetCDF/Zarr file directly.</span><span class="zh" aria-hidden="true">直接复用 compute_climatology() 的输出，或读取现成的气候态文件。</span></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. Dark Pro Showcase: Benchmarks -->
+  <section class="sec sec--dark" id="bench" aria-labelledby="bench-h">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="bench-h">
+          <span class="en">Measured on global OISST. <span class="muted">1982–2025, 16,071 days.</span></span>
+          <span class="zh" aria-hidden="true">全球 OISST 实测 <span class="muted">1982–2025 年，共 16,071 天</span></span>
+        </h2>
+        <p>
+          <span class="en">28-core Xeon Gold 6132 · 220 GiB compute node; each of 7 tools timed in its own subprocess; 42,602 ocean cells.</span>
+          <span class="zh" aria-hidden="true">28 核 Xeon Gold 6132（220 GiB 内存）计算节点，7 个工具均在独立子进程中实测，共 42,602 个有效海洋格点。</span>
+        </p>
+      </div>
+
+      <div class="bench-grid">
+        <article class="dark-card">
+          <h3><span class="en">7 tools, one global dataset</span><span class="zh" aria-hidden="true">7 个工具同场全球实测</span></h3>
+          <p class="dark-card__sub"><span class="en">Wall-clock time for the same global OISST SST (MHW + MCS) task; marine-extremes runs in one pass.</span><span class="zh" aria-hidden="true">同一份全球 OISST 海温（MHW + MCS）检测任务的墙钟耗时；marine-extremes 单遍同时完成。</span></p>
+          <div class="bars" role="img" aria-label="Runtime bars: marine-extremes 28.94 s; heatwave3 two passes 227.86 s; marineHeatWaves 430.86 s; mhw-detect 511.83 s; heatwaveR 524.02 s; MATLAB detectc 889.55 s; xmhw unfinished after 1802 s" data-en="Runtime bars: marine-extremes 28.94 s; heatwave3 two passes 227.86 s; marineHeatWaves 430.86 s; mhw-detect 511.83 s; heatwaveR 524.02 s; MATLAB detectc 889.55 s; xmhw unfinished after 1802 s" data-zh="耗时条形图：marine-extremes 28.94 秒，heatwave3 两遍 227.86 秒，marineHeatWaves 430.86 秒，mhw-detect 511.83 秒，heatwaveR 524.02 秒，MATLAB detectc 889.55 秒，xmhw 超过 1802 秒未完成">
+            <div class="bar bar--us"><span class="bar__label"><b><span class="en">marine-extremes · one pass, both</span><span class="zh" aria-hidden="true">marine-extremes（单遍同时检出）</span></b><span class="num">28.94s · 3.66GiB</span></span><span class="bar__track"><i style="--v:2%"></i></span></div>
+            <div class="bar"><span class="bar__label"><b><span class="en">heatwave3 · two passes</span><span class="zh" aria-hidden="true">heatwave3（分两遍运行）</span></b><span class="num">227.86s · 16.18GiB</span></span><span class="bar__track"><i style="--v:12.6%"></i></span></div>
+            <div class="bar"><span class="bar__label"><b><span class="en">marineHeatWaves.py · 28 cores</span><span class="zh" aria-hidden="true">marineHeatWaves.py（28 核并行）</span></b><span class="num">430.86s · 13.26GiB</span></span><span class="bar__track"><i style="--v:23.9%"></i></span></div>
+            <div class="bar"><span class="bar__label"><b><span class="en">mhw-detect · 28 cores</span><span class="zh" aria-hidden="true">mhw-detect（28 核并行）</span></b><span class="num">511.83s · 8.99GiB</span></span><span class="bar__track"><i style="--v:28.4%"></i></span></div>
+            <div class="bar"><span class="bar__label"><b><span class="en">heatwaveR · 28 cores</span><span class="zh" aria-hidden="true">heatwaveR（28 核并行）</span></b><span class="num">524.02s · 20.92GiB</span></span><span class="bar__track"><i style="--v:29.1%"></i></span></div>
+            <div class="bar"><span class="bar__label"><b><span class="en">MATLAB m_mhw1.0 · two passes</span><span class="zh" aria-hidden="true">MATLAB m_mhw1.0（分两遍运行）</span></b><span class="num">889.55s · 40.22GiB</span></span><span class="bar__track"><i style="--v:49.4%"></i></span></div>
+            <div class="bar bar--fail"><span class="bar__label"><b><span class="en">xmhw · Dask, 28 processes</span><span class="zh" aria-hidden="true">xmhw（Dask 28 进程）</span></b><span class="num"><span class="en">&gt;1802s unfinished</span><span class="zh" aria-hidden="true">&gt;1802s 超时未完成</span></span></span><span class="bar__track"><i style="--v:100%"></i></span></div>
+          </div>
+        </article>
+
+        <article class="dark-card">
+          <h3><span class="en">Native 0.25° global grid</span><span class="zh" aria-hidden="true">0.25° 高分辨率全球网格同样可跑</span></h3>
+          <p class="dark-card__sub"><span class="en">691,150 ocean cells, 125 GB input; tiled streaming keeps RAM within budget.</span><span class="zh" aria-hidden="true">691,150 个海洋格点、125 GB 原始输入，按瓦片流式计算将内存稳控在预算内。</span></p>
+          <div class="bars" role="img" aria-label="Runtime bars for 0.25° global MHW+MCS: nc streamed at 32GB 1024.64 s peak 15GiB; parquet streamed at 16GB 1080.83 s peak 5.13GiB; auto full pre-read 2354.44 s peak 124.4GiB; all three find 123,147,189 events" data-en="Runtime bars for 0.25° global MHW+MCS: nc streamed at 32GB 1024.64 s peak 15GiB; parquet streamed at 16GB 1080.83 s peak 5.13GiB; auto full pre-read 2354.44 s peak 124.4GiB; all three find 123,147,189 events" data-zh="耗时条形图：0.25 度全球 MHW+MCS，32GB 流式 nc 1024.64 秒峰值 15GiB，16GB 流式 parquet 1080.83 秒峰值 5.13GiB，auto 全量预读 2354.44 秒峰值 124.4GiB，检出事件数同为 123,147,189 条">
+            <div class="bar bar--us"><span class="bar__label"><b><span class="en">.nc · 32GB streamed</span><span class="zh" aria-hidden="true">.nc（32 GB 流式分块）</span></b><span class="num">1024.64s · 15.00GiB</span></span><span class="bar__track"><i style="--v:43.5%"></i></span></div>
+            <div class="bar bar--us"><span class="bar__label"><b><span class="en">.parquet · 16GB streamed</span><span class="zh" aria-hidden="true">.parquet（16 GB 流式分块）</span></b><span class="num">1080.83s · 5.13GiB</span></span><span class="bar__track"><i style="--v:45.9%"></i></span></div>
+            <div class="bar"><span class="bar__label"><b><span class="en">.parquet · auto, full pre-read</span><span class="zh" aria-hidden="true">.parquet（auto 全量预读）</span></b><span class="num">2354.44s · 124.40GiB</span></span><span class="bar__track"><i style="--v:100%"></i></span></div>
+          </div>
+          <div class="dark-notes">
+            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">All three modes agree: <b>123,147,189</b> events</span><span class="zh" aria-hidden="true">三种模式检出事件数完全一致：<b>123,147,189</b> 条</span></span></div>
+            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">heatwave3 reshape needs ~<b>267 GiB</b> RAM (over node limit)</span><span class="zh" aria-hidden="true">heatwave3 重排数组需约 <b>267 GiB</b> 内存，超出节点上限</span></span></div>
+            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">MATLAB m_mhw1.0 needs <b>&gt;620 GiB</b> RAM (cannot run)</span><span class="zh" aria-hidden="true">MATLAB m_mhw1.0 需 <b>&gt;620 GiB</b> 内存，无法完成运行</span></span></div>
+          </div>
+        </article>
+      </div>
+
+      <p class="bench-foot">
+        <span class="en">Against MATLAB detectc.m on 619 Tasman Sea cells: 70,852 / 70,852 events identical, climatology error 2.1e-14 °C.<br>Note: mhw-detect sets SST &lt; 0 °C to NaN and misses 17.4% of cold-water heatwaves.</span>
+        <span class="zh" aria-hidden="true">在塔斯曼海 619 个格点上与 MATLAB detectc.m 逐条核对：70,852 条事件完全一致，气候态最大误差 2.1e-14 °C。<br>另注：mhw-detect 会直接将低于 0 °C 的海温置为 NaN，导致冷水海域漏检 17.4% 的热浪事件。</span>
+      </p>
+    </div>
+  </section>
+
+  <!-- 5. Output Formats & Data Flow -->
+  <section class="sec sec--gray" id="formats" aria-labelledby="formats-h">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="formats-h">
+          <span class="en">7 single-file outputs. <span class="muted">Picked from the out suffix, with no sidecar files.</span></span>
+          <span class="zh" aria-hidden="true">7 种单文件输出 <span class="muted">按 out 后缀自动识别，无额外伴随文件</span></span>
+        </h2>
+      </div>
+
+      <div class="split-2">
+        <div class="spec-list-card">
+          <div class="spec-row">
+            <span class="spec-row__name">NetCDF</span>
+            <span class="spec-row__badge">.nc</span>
+            <p class="spec-row__desc"><span class="en">Grids + /events subgroup; xarray and MATLAB ncread read it directly.</span><span class="zh" aria-hidden="true">同时包含格点场与 /events 子组，xarray 和 MATLAB ncread 都能直接读取。</span></p>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__name"><span class="en">MATLAB struct</span><span class="zh" aria-hidden="true">MATLAB 结构体</span></span>
+            <span class="spec-row__badge">.mat v73</span>
+            <p class="spec-row__desc"><span class="en">HDF5 v7.3 file; load and matfile both work, with no 2 GB cap.</span><span class="zh" aria-hidden="true">基于 HDF5 v7.3 格式，load 和 matfile 均可读取，无 2 GB 文件大小限制。</span></p>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__name"><span class="en">MATLAB detectc cell</span><span class="zh" aria-hidden="true">MATLAB detectc 元胞</span></span>
+            <span class="spec-row__badge">.mat detectc</span>
+            <p class="spec-row__desc"><span class="en">Also HDF5 v7.3; the MHW{i,j} layout drops straight into m_mhw1.0 scripts.</span><span class="zh" aria-hidden="true">同为 v7.3 HDF5 格式，以 MHW{i,j} 元胞布局保存，可直接对接 m_mhw1.0 脚本。</span></p>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__name">Zarr</span>
+            <span class="spec-row__badge">.zarr</span>
+            <p class="spec-row__desc"><span class="en">Single zstd-chunked store built for lazy Dask and cloud reads.</span><span class="zh" aria-hidden="true">zstd 压缩分块单存储目录，支持 Dask 和云端按块懒读取。</span></p>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__name">NumPy</span>
+            <span class="spec-row__badge">.npz</span>
+            <p class="spec-row__desc"><span class="en">Reads with np.load and zero extra dependencies; packs small and mid grids.</span><span class="zh" aria-hidden="true">不依赖 NetCDF/Zarr 库，np.load 即可读取，适合中小规模网格。</span></p>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__name">Parquet / Feather</span>
+            <span class="spec-row__badge">.parquet .feather</span>
+            <p class="spec-row__desc"><span class="en">Event table with CSR offsets embedded for Pandas, Polars, DuckDB, and R.</span><span class="zh" aria-hidden="true">仅存事件表并内嵌 CSR 索引，Pandas、Polars、DuckDB 与 R 均可直接分析。</span></p>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__name">CSV</span>
+            <span class="spec-row__badge">.csv</span>
+            <p class="spec-row__desc"><span class="en">Plain tabular export compatible with Excel and any data tool.</span><span class="zh" aria-hidden="true">通用纯文本事件表，适合 Excel 及各类脚本工具快速查看。</span></p>
+          </div>
+        </div>
+
+        <div class="diagram-card">
+          <svg viewBox="0 0 540 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Station, sea-surface grid and reanalysis data flow into detect(), out to MATLAB, xarray, R and Pandas." data-en="Station, sea-surface grid and reanalysis data flow into detect(), out to MATLAB, xarray, R and Pandas." data-zh="站点、海表网格与再分析数据进入 detect()，输出到 MATLAB、xarray、R 与 Pandas。">
+            <defs>
+              <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#0a84ff"/>
+                <stop offset="100%" stop-color="#0051a8"/>
+              </linearGradient>
+              <filter id="coreShadow" x="-20%" y="-20%" width="140%" height="140%">
+                <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#0071e3" flood-opacity="0.28"/>
+              </filter>
+            </defs>
+
+            <!-- Connectors: Sources -> Core -->
+            <g fill="none" stroke="rgba(0,0,0,0.16)" stroke-width="1.6">
+              <path d="M 164 88 C 204 88, 206 185, 226 185"/>
+              <path d="M 164 185 L 226 185"/>
+              <path d="M 164 282 C 204 282, 206 185, 226 185"/>
+              <!-- Core -> Targets -->
+              <path d="M 322 185 C 348 185, 346 62, 376 62"/>
+              <path d="M 322 185 C 348 185, 346 144, 376 144"/>
+              <path d="M 322 185 C 348 185, 346 226, 376 226"/>
+              <path d="M 322 185 C 348 185, 346 308, 376 308"/>
+            </g>
+
+            <!-- Source Nodes (Left) -->
+            <g font-family="ui-sans-serif, -apple-system, sans-serif">
+              <rect x="14" y="54" width="150" height="68" rx="16" fill="#f5f5f7" stroke="rgba(0,0,0,0.06)"/>
+              <text x="89" y="83" text-anchor="middle" font-size="14" font-weight="600" fill="#1d1d1f"><tspan class="en">Station 1D</tspan><tspan class="zh" aria-hidden="true">站点序列 1D</tspan></text>
+              <text x="89" y="103" text-anchor="middle" font-size="12" fill="#6e6e73"><tspan class="en">Argo · in situ</tspan><tspan class="zh" aria-hidden="true">Argo · 站位观测</tspan></text>
+
+              <rect x="14" y="151" width="150" height="68" rx="16" fill="#f5f5f7" stroke="rgba(0,0,0,0.06)"/>
+              <text x="89" y="180" text-anchor="middle" font-size="14" font-weight="600" fill="#1d1d1f"><tspan class="en">Surface 3D</tspan><tspan class="zh" aria-hidden="true">海表网格 3D</tspan></text>
+              <text x="89" y="200" text-anchor="middle" font-size="12" fill="#6e6e73"><tspan class="en">OISST · BGC grids</tspan><tspan class="zh" aria-hidden="true">OISST · 卫星与 BGC</tspan></text>
+
+              <rect x="14" y="248" width="150" height="68" rx="16" fill="#f5f5f7" stroke="rgba(0,0,0,0.06)"/>
+              <text x="89" y="277" text-anchor="middle" font-size="14" font-weight="600" fill="#1d1d1f"><tspan class="en">Reanalysis 4D</tspan><tspan class="zh" aria-hidden="true">三维深海 4D</tspan></text>
+              <text x="89" y="297" text-anchor="middle" font-size="12" fill="#6e6e73">GLORYS · CMIP6</text>
+            </g>
+
+            <!-- Core Hub -->
+            <rect x="226" y="139" width="96" height="92" rx="22" fill="url(#coreGrad)" filter="url(#coreShadow)"/>
+            <text x="274" y="180" text-anchor="middle" font-size="14.5" font-weight="700" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">detect()</text>
+            <text x="274" y="202" text-anchor="middle" font-size="11.5" font-weight="500" fill="rgba(255,255,255,0.85)" font-family="ui-sans-serif, -apple-system, sans-serif">Rust · Rayon</text>
+
+            <!-- Target Nodes (Right) -->
+            <g font-family="ui-sans-serif, -apple-system, sans-serif">
+              <rect x="376" y="30" width="150" height="64" rx="16" fill="#f5f5f7" stroke="rgba(0,0,0,0.06)"/>
+              <text x="451" y="58" text-anchor="middle" font-size="14" font-weight="600" fill="#1d1d1f">MATLAB</text>
+              <text x="451" y="77" text-anchor="middle" font-size="12" fill="#6e6e73" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">.mat v7.3</text>
+
+              <rect x="376" y="112" width="150" height="64" rx="16" fill="#f5f5f7" stroke="rgba(0,0,0,0.06)"/>
+              <text x="451" y="140" text-anchor="middle" font-size="14" font-weight="600" fill="#1d1d1f">xarray</text>
+              <text x="451" y="159" text-anchor="middle" font-size="12" fill="#6e6e73" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">.nc · .zarr</text>
+
+              <rect x="376" y="194" width="150" height="64" rx="16" fill="#f5f5f7" stroke="rgba(0,0,0,0.06)"/>
+              <text x="451" y="222" text-anchor="middle" font-size="14" font-weight="600" fill="#1d1d1f">R / Polars</text>
+              <text x="451" y="241" text-anchor="middle" font-size="12" fill="#6e6e73"><tspan class="en">Arrow direct</tspan><tspan class="zh" aria-hidden="true">Arrow 直读</tspan></text>
+
+              <rect x="376" y="276" width="150" height="64" rx="16" fill="#f5f5f7" stroke="rgba(0,0,0,0.06)"/>
+              <text x="451" y="304" text-anchor="middle" font-size="14" font-weight="600" fill="#1d1d1f">Pandas / DuckDB</text>
+              <text x="451" y="323" text-anchor="middle" font-size="12" fill="#6e6e73" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">.parquet</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <p class="sec-note">
+        <span class="en">Setting out_format explicitly updates any conflicting out extension so the filename matches its contents.<br>Files in .nc, .mat, .zarr, .npz, and .parquet include a CSR index: res.events.sel() reads one cell from disk in O(1), and mx.open() reopens any file.</span>
+        <span class="zh" aria-hidden="true">如果显式指定 out_format，程序会自动把冲突的 out 后缀改写一致，保证文件名与实际格式对应。<br>.nc、.mat、.zarr、.npz 与 .parquet 均内嵌 CSR 索引：res.events.sel() 可直接从磁盘 O(1) 读取单格点事件，mx.open() 可单文件重开。</span>
+      </p>
+    </div>
+  </section>
+
+  <!-- 6. Keynote Statement Pause -->
+  <section class="statement" id="statement" aria-labelledby="statement-h">
+    <div class="wrap">
+      <h2 id="statement-h">
+        <span class="en">High and low extremes.<br>In one pass.</span>
+        <span class="zh" aria-hidden="true">高值与低值事件，<br>多要素一遍检出。</span>
+      </h2>
+      <p>
+        <span class="en">Setting event="both" builds climatology once and detects upper- and lower-tail events in a single scan across temperature (MHW / MCS), salinity, pCO2, pH, or dissolved oxygen, so memory and disk stay flat.</span>
+        <span class="zh" aria-hidden="true">设置 event="both" 后只计算一次气候态，单次遍历同时检出上尾高值与下尾低值事件；无论是海温（MHW / MCS）、盐度、pCO2、酸碱度（pH）还是溶解氧，内存和磁盘占用都不翻倍。</span>
+      </p>
+    </div>
+  </section>
+
+  <!-- 7. Compatibility Presets -->
+  <section class="sec sec--white" id="compat" aria-labelledby="compat-h">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="compat-h">
+          <span class="en">5 cross-tool compatibility presets. <span class="muted">Quantiles, inequalities, and leap days aligned item by item.</span></span>
+          <span class="zh" aria-hidden="true">5 套跨工具兼容预设 <span class="muted">分位数算法、阈值不等号与闰日规则逐项对齐</span></span>
+        </h2>
+      </div>
+
+      <div class="compat-card">
+        <div class="compat-row">
+          <span class="compat-row__name">standard</span>
+          <span class="compat-row__spec">Type-7 · &gt;/&lt; · ddof 1</span>
+          <p class="compat-row__desc"><span class="en">Recommended default: Hobday (2016) with sample standard deviation and interp_59_61 leap days.</span><span class="zh" aria-hidden="true">默认推荐：采用 Hobday (2016) 标准口径、样本标准差与 interp_59_61 闰日插值。</span></p>
+        </div>
+        <div class="compat-row">
+          <span class="compat-row__name">m_mhw</span>
+          <span class="compat-row__spec">Type-5 · ≥/≤ · ddof 1</span>
+          <p class="compat-row__desc"><span class="en">Matches MATLAB m_mhw1.0 detectc.m; 70,852 Tasman Sea events match exactly.</span><span class="zh" aria-hidden="true">对齐 MATLAB m_mhw1.0（detectc.m）；塔斯曼海 70,852 条事件完全一致。</span></p>
+        </div>
+        <div class="compat-row">
+          <span class="compat-row__name">m_mhw_python</span>
+          <span class="compat-row__spec">Type-7 · ≥/≤ · ddof 1</span>
+          <p class="compat-row__desc"><span class="en">Matches the Python port of m_mhw event for event.</span><span class="zh" aria-hidden="true">对齐 m_mhw Python 移植版口径，逐事件一致。</span></p>
+        </div>
+        <div class="compat-row">
+          <span class="compat-row__name">oliver</span>
+          <span class="compat-row__spec">Type-7 · &gt;/&lt; · ddof 0</span>
+          <p class="compat-row__desc"><span class="en">Matches ecjoliver/marineHeatWaves.py (~1e-14 °C on shared cells).</span><span class="zh" aria-hidden="true">对齐 ecjoliver/marineHeatWaves.py，共享格点差异约 1e-14 °C。</span></p>
+        </div>
+        <div class="compat-row">
+          <span class="compat-row__name">heatwaveR</span>
+          <span class="compat-row__spec">Type-7 · &gt;/&lt; · heatwaver_series</span>
+          <p class="compat-row__desc"><span class="en">Matches R heatwaveR leap-day series alignment event for event.</span><span class="zh" aria-hidden="true">对齐 R heatwaveR 的闰日序列规则，逐事件一致。</span></p>
+        </div>
+      </div>
+
+      <p class="sec-note">
+        <span class="en">Compared with heatwave3 and xmhw, climatology matches to 0.0 °C on 290–300 days of the year.<br>Differences ≤0.008 °C occur only within ±15 days of Jan 1 and Feb 29 at the circular smoothing edges.</span>
+        <span class="zh" aria-hidden="true">与 heatwave3、xmhw 对比，全年 290–300 天的气候态差异为 0.0 °C。<br>≤0.008 °C 的微小差异仅出现在 1 月 1 日与 2 月 29 日前后 ±15 天的循环平滑边界区。</span>
+      </p>
+    </div>
+  </section>
+
+  <!-- 8. Closing CTA -->
+  <section class="sec sec--white" id="contact" style="padding-top: 0;" aria-labelledby="close-h">
+    <div class="wrap">
+      <div class="cta-box">
+        <h2 id="close-h"><span class="en">Start with your data.</span><span class="zh" aria-hidden="true">从你的数据开始</span></h2>
+        <p><span class="en">Pick your options in the builder to download config.yaml.<br>One command handles the run.</span><span class="zh" aria-hidden="true">在网页里选好参数生成 config.yaml，<br>剩下的交给一行命令。</span></p>
+        <div class="cta-box__btns">
+          <a class="btn btn--primary" href="config-builder.html">
+            <span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span>
+            <svg class="btn__chev" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </a>
+          <a class="btn btn--outline" href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
     </div>
   </section>
 </main>
 
-<footer class="footer closing" id="contact" aria-labelledby="close-h">
+<footer class="footer">
   <div class="wrap">
-    <div class="closing__cta close--word">
-      <div class="section-head--split">
-        <div><h2 id="close-h"><span class="en">Start with your data</span><span class="zh" aria-hidden="true">从你的数据开始</span></h2><p class="t-lead"><span class="en">Pick your way to a config.yaml; one command does the rest.</span><span class="zh" aria-hidden="true">点选出 config.yaml，剩下的交给一条命令。</span></p></div>
-        <a class="btn btn--primary" href="config-builder.html"><span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span><svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+    <div class="footer__grid">
+      <div>
+        <a class="footer__brand" href="#top">marine-extremes</a>
+        <p class="footer__lede"><span class="en">Rust-accelerated detection of high and low marine extremes across temperature (MHW / MCS), salinity, pCO2, pH, dissolved oxygen, and other ocean variables.</span><span class="zh" aria-hidden="true">Rust 加速的多要素海洋极端事件检测库，支持海温（MHW / MCS）、盐度、pCO2、酸碱度（pH）、溶解氧等高值与低值事件识别。</span></p>
       </div>
-      <p class="close__word" aria-hidden="true">marine-extremes</p>
+      <div class="footer__col">
+        <h3><span class="en">Usage</span><span class="zh" aria-hidden="true">快速上手</span></h3>
+        <ul>
+          <li><a href="#workflow"><span class="en">Config run</span><span class="zh" aria-hidden="true">配置运行</span></a></li>
+          <li><a href="#detect"><span class="en">Detection rules</span><span class="zh" aria-hidden="true">判定机制</span></a></li>
+          <li><a href="#formats"><span class="en">Output formats</span><span class="zh" aria-hidden="true">输出格式</span></a></li>
+        </ul>
+      </div>
+      <div class="footer__col">
+        <h3><span class="en">Benchmarks</span><span class="zh" aria-hidden="true">性能实测</span></h3>
+        <ul>
+          <li><a href="#bench"><span class="en">Global runtimes</span><span class="zh" aria-hidden="true">全球耗时</span></a></li>
+          <li><a href="#bench"><span class="en">0.25° grid</span><span class="zh" aria-hidden="true">0.25° 高分辨率网格</span></a></li>
+          <li><a href="#compat"><span class="en">Numerical accuracy</span><span class="zh" aria-hidden="true">数值精度</span></a></li>
+        </ul>
+      </div>
+      <div class="footer__col">
+        <h3><span class="en">Compatibility</span><span class="zh" aria-hidden="true">跨工具兼容</span></h3>
+        <ul>
+          <li><a href="#compat"><span class="en">5 presets</span><span class="zh" aria-hidden="true">5 套兼容预设</span></a></li>
+          <li><a href="#formats">MATLAB v7.3</a></li>
+        </ul>
+      </div>
+      <div class="footer__col">
+        <h3><span class="en">Project</span><span class="zh" aria-hidden="true">项目链接</span></h3>
+        <ul>
+          <li><a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></li>
+          <li><a href="https://pypi.org/project/marine-extremes/" target="_blank" rel="noopener">PyPI</a></li>
+          <li><a href="https://doi.org/10.5281/zenodo.24579203" target="_blank" rel="noopener">Zenodo DOI</a></li>
+        </ul>
+      </div>
     </div>
-    <div class="closing__links">
-      <div class="grid">
-        <div class="span-4 stack-4">
-          <a class="nav__logo" href="#top">marine-extremes</a>
-          <p class="footer__lede"><span class="en">Rust-accelerated marine extreme event detection.</span><span class="zh" aria-hidden="true">Rust 加速的海洋极端事件检测。</span></p>
-        </div>
-        <div class="span-2 footer__col"><h3><span class="en">Usage</span><span class="zh" aria-hidden="true">用法</span></h3><ul><li><a href="#workflow"><span class="en">Config run</span><span class="zh" aria-hidden="true">配置运行</span></a></li><li><a href="#detect"><span class="en">Detection rules</span><span class="zh" aria-hidden="true">判定机制</span></a></li><li><a href="#formats"><span class="en">Output formats</span><span class="zh" aria-hidden="true">输出格式</span></a></li></ul></div>
-        <div class="span-2 footer__col"><h3><span class="en">Benchmarks</span><span class="zh" aria-hidden="true">实测</span></h3><ul><li><a href="#bench"><span class="en">Global runtimes</span><span class="zh" aria-hidden="true">全球耗时</span></a></li><li><a href="#bench"><span class="en">0.25° grid</span><span class="zh" aria-hidden="true">0.25° 网格</span></a></li><li><a href="#compat"><span class="en">Numerical accuracy</span><span class="zh" aria-hidden="true">数值精度</span></a></li></ul></div>
-        <div class="span-2 footer__col"><h3><span class="en">Compatibility</span><span class="zh" aria-hidden="true">兼容</span></h3><ul><li><a href="#compat"><span class="en">5 presets</span><span class="zh" aria-hidden="true">5 套预设</span></a></li><li><a href="#formats">MATLAB v7.3</a></li></ul></div>
-        <div class="span-2 footer__col"><h3><span class="en">Project</span><span class="zh" aria-hidden="true">项目</span></h3><ul><li><a href="https://github.com/Radianjayjay/marine-extremes">GitHub</a></li><li><a href="https://pypi.org/project/marine-extremes/">PyPI</a></li><li><a href="https://doi.org/10.5281/zenodo.24579203">Zenodo DOI</a></li></ul></div>
-      </div>
-      <div class="footer__legal">
-        <span>© 2026 marine-extremes · MIT · <a href="https://doi.org/10.5281/zenodo.24579203">10.5281/zenodo.24579203</a></span>
-        <div class="socials"></div>
-        <details class="credits"><summary><span class="en">Icons from gilbarbara/logos (CC0) and Lucide (ISC)</span><span class="zh" aria-hidden="true">图标来自 gilbarbara/logos（CC0）与 Lucide（ISC）</span></summary><p><span class="en">Python and Rust marks from gilbarbara/logos (CC0-1.0); interface icons from Lucide (ISC). Product names and logos are trademarks of their owners.</span><span class="zh" aria-hidden="true">Python 与 Rust 标志来自 gilbarbara/logos（CC0-1.0）；界面图标来自 Lucide（ISC）。产品名与标志是其所有者的商标。</span></p></details>
-      </div>
+    <div class="footer__legal">
+      <span>© 2026 marine-extremes · MIT · <a href="https://doi.org/10.5281/zenodo.24579203" target="_blank" rel="noopener">10.5281/zenodo.24579203</a></span>
+      <span><span class="en">Self-contained · Works online or offline</span><span class="zh" aria-hidden="true">单文件独立页面 · 在线离线均可用</span></span>
     </div>
   </div>
 </footer>
 
-<script type="module" src="assets/system.js"></script>
-<script type="module" src="assets/motion/motion.js"></script>
-<script type="module" src="assets/layout/layout.js"></script>
-<script type="module" src="assets/diagrams/mount.js"></script>
-<script type="application/json" id="dg-specs">
-[
-{"layout":"bowtie","alt":"Station, sea-surface grid and reanalysis data flow into detect(), out to MATLAB, xarray, R and Pandas.",
- "sources":[{"label":"Station 1D","icon":"ui:thermometer","sub":"Argo · in situ"},{"label":"Surface 3D","icon":"ui:globe","sub":"OISST · OSTIA"},{"label":"Reanalysis 4D","icon":"ui:layers","sub":"GLORYS · CMIP6"}],
- "core":{"label":"detect()","icon":"rust","tone":"accent"},
- "targets":[{"label":"MATLAB","icon":"ui:file-code","sub":".mat v7.3"},{"label":"xarray","icon":"python","sub":".nc .zarr"},{"label":"R","icon":"ui:table-2","sub":"Arrow direct"},{"label":"Pandas","icon":"ui:database","sub":".parquet"}],
- "motion":{"pulse":"none"}},
-{"layout":"bowtie","alt":"站点、海表网格与再分析数据进入 detect()，输出到 MATLAB、xarray、R 与 Pandas。",
- "sources":[{"label":"站点 1D","icon":"ui:thermometer","sub":"Argo · 观测"},{"label":"海表 3D","icon":"ui:globe","sub":"OISST · OSTIA"},{"label":"再分析 4D","icon":"ui:layers","sub":"GLORYS · CMIP6"}],
- "core":{"label":"detect()","icon":"rust","tone":"accent"},
- "targets":[{"label":"MATLAB","icon":"ui:file-code","sub":".mat v7.3"},{"label":"xarray","icon":"python","sub":".nc .zarr"},{"label":"R","icon":"ui:table-2","sub":"Arrow 直读"},{"label":"Pandas","icon":"ui:database","sub":".parquet"}],
- "motion":{"pulse":"none"}}
-]
-</script>
-<script type="module">
-const stEl = document.getElementById('statement');
-const stH = document.getElementById('statement-h');
-const dgEl = document.querySelector('[data-diagram]');
-const dgSpecs = JSON.parse(document.getElementById('dg-specs').textContent);
+<script>
+"use strict";
 const meta = {
-  en: { lang: 'en', title: 'marine-extremes: marine heatwave and cold-spell detection' },
-  zh: { lang: 'zh-CN', title: 'marine-extremes：海洋极端事件检测库' },
+  en: { lang: "en", title: "marine-extremes: high and low marine extreme event detection" },
+  zh: { lang: "zh-CN", title: "marine-extremes：多要素海洋极端事件检测库" }
 };
-async function setLang(lang) {
-  document.body.classList.toggle('lang-en', lang === 'en');
-  document.body.classList.toggle('lang-zh', lang === 'zh');
-  document.getElementById('lang-en').classList.toggle('on', lang === 'en');
-  document.getElementById('lang-zh').classList.toggle('on', lang === 'zh');
+const navEl = document.getElementById("site-nav");
+const toggleEl = document.getElementById("nav-toggle");
+
+function setLang(lang) {
+  const isZh = lang === "zh";
+  document.body.classList.toggle("lang-en", !isZh);
+  document.body.classList.toggle("lang-zh", isZh);
+  ["lang-en", "lang-en-m"].forEach((id) => { const b = document.getElementById(id); if (b) b.classList.toggle("on", !isZh); });
+  ["lang-zh", "lang-zh-m"].forEach((id) => { const b = document.getElementById(id); if (b) b.classList.toggle("on", isZh); });
   document.documentElement.lang = meta[lang].lang;
   document.title = meta[lang].title;
-  document.querySelectorAll('[data-en][data-zh]').forEach(el => {
-    const v = el.getAttribute('data-' + lang);
-    if (el.hasAttribute('aria-label')) el.setAttribute('aria-label', v);
+  document.querySelectorAll("[data-en][data-zh]").forEach((el) => {
+    const v = el.getAttribute("data-" + lang);
+    if (el.hasAttribute("aria-label")) el.setAttribute("aria-label", v);
     else el.textContent = v;
   });
-  document.querySelectorAll('span.en, tspan.en').forEach(el => el.setAttribute('aria-hidden', lang === 'zh' ? 'true' : 'false'));
-  document.querySelectorAll('span.zh, tspan.zh').forEach(el => el.setAttribute('aria-hidden', lang === 'en' ? 'true' : 'false'));
-  try { localStorage.setItem('mx-lang', lang); } catch {}
-  const [dg, moments] = await Promise.all([import('./assets/diagrams/diagram.js'), import('./assets/moments/moments.js')]);
-  const old = await stEl.__momentP;
-  try { old?.destroy?.(); } catch {}
-  const spec = dgSpecs[lang === 'zh' ? 1 : 0];
-  dgEl.setAttribute('aria-label', spec.alt);
-  dg.default.mount(dgEl, spec);
-  delete stEl.__moment; delete stEl.__momentP;
-  stEl.removeAttribute('data-moment-mounted');
-  stH.removeAttribute('aria-label');
-  stH.textContent = stH.getAttribute('data-' + lang);
-  moments.mount(stEl);
+  document.querySelectorAll("span.en, tspan.en").forEach((el) => el.setAttribute("aria-hidden", isZh ? "true" : "false"));
+  document.querySelectorAll("span.zh, tspan.zh").forEach((el) => el.setAttribute("aria-hidden", isZh ? "false" : "true"));
+  try { localStorage.setItem("mx-lang", lang); } catch {}
 }
-document.getElementById('lang-en').addEventListener('click', () => setLang('en'));
-document.getElementById('lang-zh').addEventListener('click', () => setLang('zh'));
-let saved = 'en';
-try { saved = localStorage.getItem('mx-lang') === 'zh' ? 'zh' : 'en'; } catch {}
-if (saved === 'zh') setLang('zh');
+
+["lang-en", "lang-en-m"].forEach((id) => {
+  const b = document.getElementById(id);
+  if (b) b.addEventListener("click", () => setLang("en"));
+});
+["lang-zh", "lang-zh-m"].forEach((id) => {
+  const b = document.getElementById(id);
+  if (b) b.addEventListener("click", () => setLang("zh"));
+});
+
+toggleEl.addEventListener("click", () => {
+  const open = navEl.classList.toggle("is-open");
+  toggleEl.setAttribute("aria-expanded", String(open));
+});
+document.querySelectorAll("#nav-drawer a").forEach((a) => {
+  a.addEventListener("click", () => {
+    navEl.classList.remove("is-open");
+    toggleEl.setAttribute("aria-expanded", "false");
+  });
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && navEl.classList.contains("is-open")) {
+    navEl.classList.remove("is-open");
+    toggleEl.setAttribute("aria-expanded", "false");
+  }
+});
+
+let saved = "en";
+try { saved = localStorage.getItem("mx-lang") === "zh" ? "zh" : "en"; } catch {}
+setLang(saved);
 </script>
 </body>
 </html>
