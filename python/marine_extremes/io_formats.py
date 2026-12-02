@@ -45,6 +45,7 @@ from marine_extremes.catalog import (
     empty_event_table,
     encode_event_type_codes,
     event_type_to_arrow_dict,
+    format_event_entries,
     is_str_dtype,
     to_str_list,
 )
@@ -53,11 +54,11 @@ from marine_extremes.streaming import SpatialTile
 
 CATEGORY_MISSING: int = int(_core.CATEGORY_MISSING)
 
-OutFormat = Literal["netcdf", "mat", "mat_detectc", "zarr", "npz", "parquet", "feather", "csv"]
+OutFormat = Literal["netcdf", "mat", "mat_detectc", "zarr", "npz", "parquet", "feather", "csv", "csv_entries"]
 MatLayout = Literal["v73", "detectc"]
 
 GRID_CAPABLE_FORMATS: frozenset[str] = frozenset({"netcdf", "mat", "mat_detectc", "zarr", "npz"})
-TABULAR_ONLY_FORMATS: frozenset[str] = frozenset({"parquet", "feather", "csv"})
+TABULAR_ONLY_FORMATS: frozenset[str] = frozenset({"parquet", "feather", "csv", "csv_entries"})
 
 TREND_VAR_KEYS: tuple[tuple[str, str], ...] = (
     ("intercept", "trend_intercept"),
@@ -625,13 +626,14 @@ def resolve_out_format(
             "parquet": "parquet", "pq": "parquet",
             "feather": "feather", "ipc": "feather", "arrow": "feather",
             "csv": "csv",
+            "csv_entries": "csv_entries", "entries": "csv_entries",
         }
         if f in aliases:
             return aliases[f]
         raise ValueError(
             f"Unsupported out_format='{out_format}'. Supported formats: "
             "'netcdf' (.nc), 'mat' (.mat v7.3), 'mat_detectc' (.mat v7.3 cell), 'zarr' (.zarr), "
-            "'npz' (.npz), 'parquet' (.parquet), 'feather' (.feather), 'csv' (.csv)."
+            "'npz' (.npz), 'parquet' (.parquet), 'feather' (.feather), 'csv' (.csv), 'csv_entries' (.csv)."
         )
 
     suffix = Path(path).suffix.lower()
@@ -654,6 +656,7 @@ _FORMAT_TO_EXT: dict[OutFormat, str] = {
     "parquet": ".parquet",
     "feather": ".feather",
     "csv": ".csv",
+    "csv_entries": ".csv",
 }
 
 
@@ -2431,6 +2434,58 @@ class _CsvAdapter:
         return None, catalog, {}, []
 
 
+class _CsvEntriesWriter:
+    """Chronological human-readable CSV writer ('YYYYMMDD-YYYYMMDD', '5°N, 170°W')."""
+
+    writes_grids: bool = False
+
+    def __init__(self, path: Path, spec: OutputSpec) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.spec = spec
+        self._tmp_path = _staging_path(path, self)
+        self._finalized = False
+        # shortcut: buffers events in RAM for chronological sort, switch to external merge sort if entries exceed RAM
+        self._chunks: list[pa.Table] = []
+        self._schema: pa.Schema | None = None
+        self.canonical_table: pa.Table | None = None
+
+    def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
+        return
+
+    def write_empty_tile(self, tile: SpatialTile) -> None:
+        return
+
+    def write_events_table(self, tbl: pa.Table) -> None:
+        if self._schema is None:
+            self._schema = tbl.schema
+        if tbl.num_rows > 0:
+            self._chunks.append(tbl)
+
+    def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
+        schema = self._schema or empty_schema
+        assert schema is not None
+        full = pa.concat_tables(self._chunks) if self._chunks else schema.empty_table()
+        self.canonical_table = full
+        df_entries = format_event_entries(full, self.spec.spatial_dims, sort_by="time")
+        df_entries.to_csv(self._tmp_path, index=False, encoding="utf-8")
+        os.replace(self._tmp_path, self.path)
+        self._finalized = True
+
+    def close(self) -> None:
+        self._chunks.clear()
+        if not self._finalized:
+            _cleanup_path(self._tmp_path)
+
+
+class _CsvEntriesAdapter:
+    def create_writer(self, path: Path, spec: OutputSpec) -> _CsvEntriesWriter:
+        return _CsvEntriesWriter(path, spec)
+
+    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        return _CsvAdapter().open(path, events_in_memory=events_in_memory)
+
+
 _FORMAT_ADAPTERS: dict[OutFormat, Any] = {
     "netcdf": _NetCDFAdapter(),
     "mat": _MatV73Adapter(),
@@ -2440,6 +2495,7 @@ _FORMAT_ADAPTERS: dict[OutFormat, Any] = {
     "parquet": _ParquetAdapter(),
     "feather": _FeatherAdapter(),
     "csv": _CsvAdapter(),
+    "csv_entries": _CsvEntriesAdapter(),
 }
 
 
@@ -2696,10 +2752,27 @@ class FileResultSink(_BaseResultSink):
     def finalize(self, cal_det: CalendarInfo) -> DetectResult:
         assert self._writer is not None
         schema = self._resolve_empty_schema(cal_det)
+        canonical_tbl: pa.Table | None = None
         try:
             self._writer.finalize(schema, self._offsets)
+            if isinstance(self._writer, _CsvEntriesWriter):
+                canonical_tbl = self._writer.canonical_table
         finally:
             self.close()
+        if self.fmt == "csv_entries":
+            cal = self.spec.attrs.get("calendar")
+            dres = self.spec.attrs.get("date_resolution")
+            tbl = canonical_tbl if canonical_tbl is not None else schema.empty_table()
+            cat = EventCatalog(
+                tbl,
+                self._offsets,
+                self.spec.spatial_dims,
+                self.spec.spatial_shape,
+                self.spec.spatial_coords,
+                calendar=cal,
+                date_resolution=dres,
+            )
+            return DetectResult(events=cat, metadata=dict(self.spec.attrs), out_path=self.path)
         if self.fmt == "csv":
             # CSV files do not embed full spatial metadata/empty cells; preserve the run's full grid here.
             cal = self.spec.attrs.get("calendar")

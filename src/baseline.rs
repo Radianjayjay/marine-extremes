@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::compat::{CompatConfig, DetrendOrder, Feb29Mode, MovingBoundary, SmoothNanPolicy};
+use crate::compat::{CompatConfig, DetrendOrder, Feb29Mode, MovingBoundary, SmoothNanPolicy, ThresholdMethod};
 use crate::quantile::{quantile_sorted, sort_finite};
 
 /// A precomputed sample reference into a 1D pixel time series.
@@ -513,8 +513,9 @@ pub fn build_moving_schedule(
 pub fn compute_pixel_climatology(
     clim_values: &[f64],
     plan: &WindowPlan,
-    pctile_high: f64,
-    pctile_low: f64,
+    param_high: f64,
+    param_low: f64,
+    threshold_method: ThresholdMethod,
     smooth_width: usize,
     min_valid_fraction: f64,
     compat: &CompatConfig,
@@ -525,8 +526,8 @@ pub fn compute_pixel_climatology(
     let mut raw_high = vec![f64::NAN; l];
     let mut raw_low = vec![f64::NAN; l];
 
-    let need_high = pctile_high.is_finite();
-    let need_low = pctile_low.is_finite();
+    let need_high = param_high.is_finite();
+    let need_low = param_low.is_finite();
 
     for d in 0..l {
         if plan.interp_feb29_after && d == 59 {
@@ -570,14 +571,31 @@ pub fn compute_pixel_climatology(
             continue;
         }
 
-        raw_seas[d] = sum / (valid as f64);
+        let mean = sum / (valid as f64);
+        raw_seas[d] = mean;
         if need_high || need_low {
-            sort_finite(scratch);
-            if need_high {
-                raw_high[d] = quantile_sorted(scratch, pctile_high, compat.quantile_method);
-            }
-            if need_low {
-                raw_low[d] = quantile_sorted(scratch, pctile_low, compat.quantile_method);
+            match threshold_method {
+                ThresholdMethod::Percentile => {
+                    sort_finite(scratch);
+                    if need_high {
+                        raw_high[d] = quantile_sorted(scratch, param_high, compat.quantile_method);
+                    }
+                    if need_low {
+                        raw_low[d] = quantile_sorted(scratch, param_low, compat.quantile_method);
+                    }
+                }
+                ThresholdMethod::Std => {
+                    if valid > compat.var_ddof {
+                        let sum_sq: f64 = scratch.iter().map(|&v| { let dv = v - mean; dv * dv }).sum();
+                        let sd = (sum_sq / ((valid - compat.var_ddof) as f64)).sqrt();
+                        if need_high {
+                            raw_high[d] = mean + param_high * sd;
+                        }
+                        if need_low {
+                            raw_low[d] = mean - param_low * sd;
+                        }
+                    }
+                }
             }
         }
     }

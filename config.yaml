@@ -36,6 +36,7 @@ out: outputs/oisst_mhw_mcs.nc
 #   parquet     events table, columnar | 事件表，列式存储
 #   feather     events table, Arrow IPC | 事件表，Arrow IPC
 #   csv         events table, plain text | 事件表，纯文本
+#   csv_entries chronological entries (YYYYMMDD-YYYYMMDD, 5°N, 170°W) | 按时间排序的事件条目（YYYYMMDD-YYYYMMDD, 5°N, 170°W）
 # out_format: netcdf
 
 # MAT file layout
@@ -62,8 +63,8 @@ event: both
 # 只输出此时段内的事件；与气候态时段独立
 # detect_period: ["2010-01-01", "2011-12-31"]
 
-# Spatial subset: dim -> [min, max] on 1D numeric coordinates; speeds up regional runs
-# 空间子区域：维度 -> [最小值, 最大值]，要求一维数值坐标；只跑一个海域时大幅提速
+# Spatial subset: dim -> [min, max] (lon uses [west, east]; auto-matches lat/latitude, lon/longitude, and wraps 180°/0°)
+# 空间子区域：维度 -> [最小值, 最大值]（经度按 [西界, 东界]，自动匹配 lat/latitude、lon/longitude，支持 0–360°/-180–180° 与跨 180°/0° 经线）
 # region: {lat: [-35.0, -25.0], lon: [145.0, 160.0]}
 
 # Climatology baseline; other kinds in section 3
@@ -93,6 +94,13 @@ baseline:
 #   monthly monthly data, Jacox 2020 defaults | 月数据，Jacox 2020 默认值
 freq: daily
 
+# Threshold calculation rule
+# 阈值计算方式
+# Options 可选值:
+#   percentile climatological quantiles (Hobday 2016 / Jacox 2020) | 气候态分位数（Hobday 2016 / Jacox 2020）
+#   std        climatological mean +/- k * std (e.g. monthly mean +/- 1 sigma) | 气候态均值 +/- k 倍标准差（如月尺度均值 +/- 1σ）
+# threshold_method: percentile
+
 # Upper-tail threshold percentile for high events / MHW (0-1 or 1-100)
 # 高值事件（如热浪 MHW）上阈值分位数（0-1 或 1-100）
 pctile_high: 0.90
@@ -100,6 +108,11 @@ pctile_high: 0.90
 # Lower-tail threshold percentile for low events / MCS (0-1 or 1-100)
 # 低值事件（如冷事件 MCS）下阈值分位数（0-1 或 1-100）
 pctile_low: 0.10
+
+# Std multipliers used when threshold_method: std (mean + std_high * std, mean - std_low * std)
+# threshold_method: std 时的标准差倍数（均值 + std_high * std、均值 - std_low * std）
+# std_high: 1.0
+# std_low: 1.0
 
 # Min event length in time steps
 # 事件最短持续步数

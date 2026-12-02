@@ -30,8 +30,8 @@ keywords:
   - xarray
   - netcdf
 license: MIT
-version: "0.1.11"
-date-released: "2026-12-01"
+version: "0.1.12"
+date-released: "2026-12-03"
 contact:
   - family-names: "Ren"
     given-names: "Jie"

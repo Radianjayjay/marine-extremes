@@ -69,6 +69,8 @@ CF_VAR_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 _COMMON_TIME_DIM_NAMES: frozenset[str] = frozenset({"time", "valid_time", "time_counter", "ocean_time", "t", "date", "dates"})
+LAT_DIM_NAMES: frozenset[str] = frozenset({"lat", "latitude", "nav_lat"})
+LON_DIM_NAMES: frozenset[str] = frozenset({"lon", "longitude", "nav_lon"})
 _KELVIN_UNITS: frozenset[str] = frozenset({"degk", "deg_k", "degree_k", "degrees_k", "kelvin", "kelvins", "degree_kelvin", "degrees_kelvin", "°k", "°_k"})
 _CELSIUS_UNITS: frozenset[str] = frozenset({"degc", "deg_c", "degree_c", "degrees_c", "degree_celsius", "degrees_celsius", "celsius", "°c", "°_c"})
 _CF_ACCESSOR_ERRORS = (KeyError, ValueError, TypeError, AttributeError)

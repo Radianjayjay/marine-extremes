@@ -285,6 +285,9 @@ def test_config_builder_fields_are_detect_params():
     params = set(inspect.signature(detect).parameters)
     ui_only = {
         "data", "yaml", "warns", "monthly-note", "dp-sub", "rg-sub", "lb-sub", "fld-mat_layout",
+        "fld-freq", "fld-threshold-method", "fld-pctiles", "fld-pctile-high", "fld-pctile-low",
+        "fld-stds", "fld-std-high", "fld-std-low", "fld-max-gap", "fld-compat", "fld-calendar",
+        "fld-clim-windows", "fld-max-pad",
         "copy-btn", "dl-btn", "lang-zh", "lang-en", "dp-on", "dp-start", "dp-end", "rg-on",
         "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on", "lb-val", "bkind", "b-start", "b-end",
         "b-window", "b-center", "b-boundary", "b-method", "b-dstart", "b-dend", "b-thi", "b-tlo",
@@ -315,6 +318,224 @@ def test_config_builder_language_toggle():
             assert cjk.search(zh), f"data-zh has no Chinese: {zh}"
     assert 'setLang("en")' in html, "page must default to English"
     assert "querySelectorAll(\"option[data-en]\")" in html, "setLang must swap option texts"
+
+
+def test_config_builder_yaml_serialization_and_edge_cases():
+    """Generated YAML from config-builder.html must survive PyYAML on globs, Windows paths, and bad inputs."""
+    import re
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available in PATH")
+
+    html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    script = re.search(r"<script[^>]*>(.*?)</script>", html, re.S).group(1)
+
+    # Extract default form values/checked flags directly from HTML so the stub mirrors the real page.
+    defaults: dict[str, dict[str, object]] = {}
+    for m in re.finditer(r'<(input|select)\b([^>]*)>', html):
+        tag, attrs = m.group(1), m.group(2)
+        id_m = re.search(r'\bid="([^"]+)"', attrs)
+        if not id_m:
+            continue
+        fid = id_m.group(1)
+        if tag == "input":
+            val_m = re.search(r'\bvalue="([^"]*)"', attrs)
+            defaults[fid] = {
+                "value": val_m.group(1) if val_m else "",
+                "checked": bool(re.search(r'\bchecked\b', attrs)),
+            }
+        else:
+            sel_block = html[m.end(): html.find("</select>", m.end())]
+            opt_sel = re.search(r'<option\b[^>]*\bselected\b[^>]*\bvalue="([^"]*)"', sel_block) or re.search(
+                r'<option\b[^>]*\bvalue="([^"]*)"[^>]*\bselected\b', sel_block
+            )
+            opt_first = re.search(r'<option\b[^>]*\bvalue="([^"]*)"', sel_block)
+            defaults[fid] = {"value": (opt_sel or opt_first).group(1) if (opt_sel or opt_first) else "", "checked": False}
+
+    harness = r"""
+const vm = require("vm");
+const defaults = __DEFAULTS__;
+const scriptSrc = __SCRIPT__;
+
+function makeEl(id) {
+  const init = defaults[id] || {};
+  const classes = new Set();
+  return {
+    id,
+    value: init.value ?? "",
+    checked: Boolean(init.checked),
+    innerHTML: "",
+    textContent: "",
+    classList: {
+      toggle(c, force) { if (force === undefined) { classes.has(c) ? classes.delete(c) : classes.add(c); } else if (force) { classes.add(c); } else { classes.delete(c); } },
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    addEventListener() {},
+    appendChild() {},
+    setAttribute() {},
+    getAttribute() { return ""; },
+  };
+}
+
+function runScenario(overrides) {
+  const els = {};
+  const getEl = (id) => (els[id] ||= makeEl(id));
+  const ctx = {
+    console,
+    setTimeout,
+    clearTimeout,
+    URLSearchParams,
+    document: {
+      documentElement: { lang: "en" },
+      body: { classList: makeEl("_body").classList },
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      createElement: () => makeEl("_tmp"),
+    },
+    window: { location: { search: "" } },
+    localStorage: { getItem: () => null, setItem() {} },
+    module: { exports: {} },
+  };
+  vm.runInNewContext(scriptSrc, ctx);
+  for (const [k, v] of Object.entries(overrides)) {
+    const el = getEl(k);
+    if (typeof v === "boolean") el.checked = v;
+    else el.value = String(v);
+  }
+  const { cfg, warns } = ctx.module.exports.buildConfig();
+  ctx.module.exports.syncVisibility();
+  const yamlText = ctx.module.exports.emitYaml(cfg);
+  return {
+    yamlText,
+    warns,
+    matLayoutHidden: getEl("fld-mat_layout").classList.contains("hidden"),
+    compatHidden: getEl("fld-compat").classList.contains("hidden"),
+    climWinHidden: getEl("fld-clim-windows").classList.contains("hidden"),
+    pctilesHidden: getEl("fld-pctiles").classList.contains("hidden"),
+    stdsHidden: getEl("fld-stds").classList.contains("hidden"),
+  };
+}
+
+function runMonthlyToggleScenario(extraOverrides) {
+  const els = {};
+  const getEl = (id) => (els[id] ||= makeEl(id));
+  const ctx = {
+    console, setTimeout, clearTimeout, URLSearchParams,
+    document: {
+      documentElement: { lang: "en" },
+      body: { classList: makeEl("_body").classList },
+      getElementById: getEl, querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, createElement: () => makeEl("_tmp"),
+    },
+    window: { location: { search: "" } },
+    localStorage: { getItem: () => null, setItem() {} },
+    module: { exports: {} },
+  };
+  vm.runInNewContext(scriptSrc, ctx);
+  getEl("freq").value = "monthly";
+  ctx.module.exports.onFreqChange();
+  for (const [k, v] of Object.entries(extraOverrides || {})) {
+    const el = getEl(k);
+    if (typeof v === "boolean") el.checked = v;
+    else el.value = String(v);
+  }
+  ctx.module.exports.syncVisibility();
+  const { cfg, warns } = ctx.module.exports.buildConfig();
+  return {
+    yamlText: ctx.module.exports.emitYaml(cfg),
+    warns,
+    bkindHidden: getEl("bkind").classList.contains("hidden"),
+    bFixedHidden: getEl("b-fixed").classList.contains("hidden"),
+    bMovingHidden: getEl("b-moving").classList.contains("hidden"),
+    compatHidden: getEl("fld-compat").classList.contains("hidden"),
+    maxGapHidden: getEl("fld-max-gap").classList.contains("hidden"),
+    calendarHidden: getEl("fld-calendar").classList.contains("hidden"),
+    climWinHidden: getEl("fld-clim-windows").classList.contains("hidden"),
+    maxPadHidden: getEl("fld-max-pad").classList.contains("hidden"),
+    pctilesHidden: getEl("fld-pctiles").classList.contains("hidden"),
+    stdsHidden: getEl("fld-stds").classList.contains("hidden"),
+    stdLowHidden: getEl("fld-std-low").classList.contains("hidden"),
+  };
+}
+
+const results = {
+  globStar: runScenario({ data: "*.nc" }),
+  globBracket: runScenario({ data: "[12]*.nc" }),
+  yamlDotNan: runScenario({ data: ".nan" }),
+  matDetectc: runScenario({ out: "outputs/res.nc", out_format: "mat_detectc", mat_layout: "detectc" }),
+  matV73Detectc: runScenario({ out: "outputs/res.nc", out_format: "mat", mat_layout: "detectc" }),
+  winPath: runScenario({ out: "C:\\v1.0\\result", out_format: "mat" }),
+  badMaskNums: runScenario({ "mask-mode": "values", "m-exval": "-2.0 C", "m-exr0": "abc", "m-exr1": "-2" }),
+  emptyMinDur: runScenario({ min_duration: "" }),
+  monthlyStd: runMonthlyToggleScenario({ bkind: "moving", calendar: "noleap", out_format: "mat_detectc", std_low: "1.5" }),
+  monthlyHighOnly: runMonthlyToggleScenario({ event: "high", std_low: "" }),
+  csvEntries: runScenario({ out: "outputs/res.nc", out_format: "csv_entries" }),
+};
+process.stdout.write(JSON.stringify(results));
+"""
+    code = harness.replace("__DEFAULTS__", json.dumps(defaults)).replace("__SCRIPT__", json.dumps(script))
+    proc = subprocess.run([node, "-e", code], capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout)
+
+    # 1. Globs starting with '*' / '[' and YAML special float '.nan' stay quoted strings under PyYAML.
+    assert yaml.safe_load(res["globStar"]["yamlText"])["data"] == "*.nc"
+    assert yaml.safe_load(res["globBracket"]["yamlText"])["data"] == "[12]*.nc"
+    assert yaml.safe_load(res["yamlDotNan"]["yamlText"])["data"] == ".nan"
+
+    # 2. mat_detectc hides #fld-mat_layout and omits mat_layout; mat exposes it and emits detectc.
+    assert res["matDetectc"]["matLayoutHidden"] is True
+    parsed_dc = yaml.safe_load(res["matDetectc"]["yamlText"])
+    assert parsed_dc["out_format"] == "mat_detectc"
+    assert "mat_layout" not in parsed_dc
+
+    assert res["matV73Detectc"]["matLayoutHidden"] is False
+    parsed_mat = yaml.safe_load(res["matV73Detectc"]["yamlText"])
+    assert parsed_mat["out_format"] == "mat"
+    assert parsed_mat["mat_layout"] == "detectc"
+
+    # 3. Windows path with dot in parent folder appends .mat cleanly and round-trips through PyYAML.
+    parsed_win = yaml.safe_load(res["winPath"]["yamlText"])
+    assert parsed_win["out"] == r"C:\v1.0\result.mat"
+
+    # 4. Non-numeric value-mask fields and empty min_duration warn instead of emitting NaN / null.
+    assert "NaN" not in res["badMaskNums"]["yamlText"]
+    assert len(res["badMaskNums"]["warns"]) >= 2
+    assert "min_duration" not in yaml.safe_load(res["emptyMinDur"]["yamlText"])
+    assert res["emptyMinDur"]["warns"]
+
+    # 5. Monthly toggle hides baseline.kind (shows start/end only), defaults to std (1σ), hides all daily-only controls.
+    ms = res["monthlyStd"]
+    assert ms["bkindHidden"] is True and ms["bFixedHidden"] is False and ms["bMovingHidden"] is True
+    assert ms["compatHidden"] is True and ms["maxGapHidden"] is True
+    assert ms["calendarHidden"] is True and ms["climWinHidden"] is True and ms["maxPadHidden"] is True
+    assert ms["pctilesHidden"] is True and ms["stdsHidden"] is False
+    parsed_ms = yaml.safe_load(ms["yamlText"])
+    assert parsed_ms["freq"] == "monthly"
+    assert parsed_ms["baseline"] == {"kind": "fixed", "start": "1982-01-01", "end": "2011-12-31"}
+    assert parsed_ms["data"] == "data/SST_monthly_1982_2025.nc"
+    assert parsed_ms["threshold_method"] == "std"
+    assert parsed_ms["std_high"] == 1.0 and parsed_ms["std_low"] == 1.5
+    assert parsed_ms["min_duration"] == 1
+    for daily_key in ("pctile_high", "pctile_low", "max_gap", "compat", "calendar", "out_format"):
+        assert daily_key not in parsed_ms
+
+    # 5b. High-only event hides & omits std_low without warning even if std_low is blank.
+    mh = res["monthlyHighOnly"]
+    assert mh["stdLowHidden"] is True and not mh["warns"]
+    parsed_mh = yaml.safe_load(mh["yamlText"])
+    assert parsed_mh["std_high"] == 1.0 and "std_low" not in parsed_mh
+
+    # 6. csv_entries rewrites .nc -> .csv and emits out_format: csv_entries.
+    parsed_ce = yaml.safe_load(res["csvEntries"]["yamlText"])
+    assert parsed_ce["out"] == "outputs/res.csv"
+    assert parsed_ce["out_format"] == "csv_entries"
 
 
 def test_out_format_rewrites_conflicting_extension(sample_nc, tmp_path):
@@ -493,3 +714,247 @@ def test_detect_region_slices_full_grid_mask(sample_nc, tmp_path):
         out=str(tmp_path / "reg_nomask.nc"),
     ) as res:
         assert len(res.events) > 0
+
+
+def test_monthly_std_threshold_fixed_detrended_moving_and_config(tmp_path):
+    """Monthly input with mean +/- k*std detects exact months across baselines and YAML config."""
+    times = pd.date_range("2000-01-01", periods=20 * 12, freq="MS")
+    rng = np.random.default_rng(7)
+    months = np.arange(len(times)) % 12
+    base_curve = 18.0 + 4.0 * np.sin(2.0 * np.pi * months / 12.0)
+    vals = base_curve + rng.normal(0.0, 0.5, size=len(times))
+    # Inject a strong warm event in 2015-07 (idx = 15*12 + 6) and cold event in 2016-01 (idx = 16*12)
+    vals[15 * 12 + 6] += 4.5
+    vals[16 * 12 + 0] -= 4.5
+    da = xr.DataArray(
+        vals[:, None, None],
+        dims=("time", "lat", "lon"),
+        coords={"time": times, "lat": [5.0], "lon": [190.0]},
+        name="sst",
+    )
+
+    # Exact climatology check (ddof=1 default and ddof=0 via oliver)
+    clim_ds = mx.compute_climatology(
+        da, baseline=("2000-01-01", "2014-12-31"), freq="monthly",
+        threshold_method="std", std_high=1.0, std_low=1.5,
+    )
+    ref_mat = vals[: 15 * 12].reshape(15, 12)
+    np.testing.assert_allclose(clim_ds["seas"].values[0, 0], ref_mat.mean(axis=0), rtol=1e-12)
+    np.testing.assert_allclose(clim_ds["thresh_high"].values[0, 0], ref_mat.mean(axis=0) + 1.0 * ref_mat.std(axis=0, ddof=1), rtol=1e-12)
+    np.testing.assert_allclose(clim_ds["thresh_low"].values[0, 0], ref_mat.mean(axis=0) - 1.5 * ref_mat.std(axis=0, ddof=1), rtol=1e-12)
+
+    clim_ddof0 = mx.compute_climatology(
+        da, baseline=("2000-01-01", "2014-12-31"), freq="monthly",
+        threshold_method="std", std_high=1.0, std_low=1.0, compat="oliver",
+    )
+    np.testing.assert_allclose(clim_ddof0["thresh_high"].values[0, 0], ref_mat.mean(axis=0) + ref_mat.std(axis=0, ddof=0), rtol=1e-12)
+
+    # Detection via FixedBaseline, DetrendedBaseline, MovingBaseline, and YAML config
+    nc_path = tmp_path / "monthly.nc"
+    da.to_dataset().to_netcdf(nc_path)
+    cfg = {
+        "data": str(nc_path),
+        "var": "sst",
+        "out": str(tmp_path / "monthly_entries.csv"),
+        "out_format": "csv_entries",
+        "freq": "monthly",
+        "event": "both",
+        "baseline": {"kind": "fixed", "start": "2000-01-01", "end": "2014-12-31"},
+        "threshold_method": "std",
+        "std_high": 1.0,
+        "std_low": 1.0,
+        "min_duration": 1,
+        "max_gap": 0,
+    }
+    cfg_path = tmp_path / "monthly.yaml"
+    cfg_path.write_text(yaml.dump(cfg))
+    with run_from_config(cfg_path) as res:
+        assert res.metadata["threshold_method"] == "std"
+        df = res.events.to_pandas()
+        assert ((df["event_type"] == "high") & (df["date_start"].astype(str).str.startswith("2015-07"))).any()
+        assert ((df["event_type"] == "low") & (df["date_start"].astype(str).str.startswith("2016-01"))).any()
+
+    with mx.detect(da, freq="monthly", event="both", baseline=mx.DetrendedBaseline("linear"), threshold_method="std", std_high=1.0, std_low=1.0) as r_det:
+        assert len(r_det.events) > 0
+    with mx.detect(da, freq="monthly", event="both", baseline=mx.MovingBaseline(window_years=11), threshold_method="std", std_high=1.0, std_low=1.0) as r_mov:
+        assert len(r_mov.events) > 0
+
+    with pytest.raises(ValueError, match="threshold_method"):
+        mx.detect(da, freq="monthly", threshold_method="zscore")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="std_high"):
+        mx.detect(da, freq="monthly", threshold_method="std", std_high=0.0)
+
+    # Single-year monthly pool (valid == 1) with ddof=1 leaves std thresholds NaN while seas stays finite
+    one_yr = da.isel(time=slice(0, 12))
+    c_one = mx.compute_climatology(one_yr, freq="monthly", threshold_method="std", std_high=1.0, std_low=1.0)
+    assert np.all(np.isfinite(c_one["seas"].values))
+    assert np.all(np.isnan(c_one["thresh_high"].values))
+    assert np.all(np.isnan(c_one["thresh_low"].values))
+
+
+def test_region_aliases_and_longitude_wraparound(tmp_path):
+    """region resolves lat/latitude & lon/longitude aliases, converts 0..360/-180..180, and wraps 180°/0°."""
+    times = pd.date_range("2010-01-01", periods=120)
+    rng = np.random.default_rng(11)
+
+    # 1. 0..360 longitude with latitude/longitude dim names
+    lats = np.array([-20.0, -10.0, 0.0, 10.0, 20.0])
+    lons_360 = np.arange(0.0, 360.0, 10.0)
+    da_360 = xr.DataArray(
+        20.0 + rng.normal(0.0, 0.5, (len(times), len(lats), len(lons_360))),
+        dims=("time", "latitude", "longitude"),
+        coords={"time": times, "latitude": lats, "longitude": lons_360},
+        name="sst",
+    )
+    # Alias lat/lon + negative bounds [-170, -120] on 0..360 grid -> [190..240]
+    with mx.detect(da_360, region={"lat": [-10.0, 10.0], "lon": [-170.0, -120.0]}, memory_limit="1GB") as r1:
+        assert r1.events.spatial_dims == ("latitude", "longitude")
+        np.testing.assert_allclose(r1.events.spatial_coords["latitude"], [-10.0, 0.0, 10.0])
+        np.testing.assert_allclose(r1.events.spatial_coords["longitude"], [190.0, 200.0, 210.0, 220.0, 230.0, 240.0])
+
+    # Wrap across prime meridian [350, 20] on 0..360 grid -> [350, 0, 10, 20]
+    with mx.detect(da_360, region={"lat": [0.0, 10.0], "lon": [350.0, 20.0]}, memory_limit="1GB") as r2:
+        np.testing.assert_allclose(r2.events.spatial_coords["longitude"], [350.0, 0.0, 10.0, 20.0])
+
+    # 2. -180..180 longitude wrapping across antimeridian [170, -170] with matching DataArray mask
+    lons_180 = np.arange(-175.0, 180.0, 10.0)
+    da_180 = xr.DataArray(
+        20.0 + rng.normal(0.0, 0.5, (len(times), len(lats), len(lons_180))),
+        dims=("time", "latitude", "longitude"),
+        coords={"time": times, "latitude": lats, "longitude": lons_180},
+        name="sst",
+    )
+    # Alias mask dims (lat/lon) against latitude/longitude data dims + descending lon wraparound
+    mask_alias = xr.DataArray(
+        np.ones((len(lats), len(lons_180)), dtype=bool),
+        dims=("lat", "lon"),
+        coords={"lat": lats, "lon": lons_180},
+    )
+    with mx.detect(da_180, region={"lat": [0.0, 10.0], "lon": [170.0, -170.0]}, mask=mask_alias, memory_limit="1GB") as r3:
+        np.testing.assert_allclose(r3.events.spatial_coords["longitude"], [175.0, -175.0])
+
+    da_desc = da_180.isel(longitude=slice(None, None, -1))
+    with mx.detect(da_desc, region={"lat": [0.0, 10.0], "lon": [170.0, -170.0]}, memory_limit="1GB") as r4:
+        np.testing.assert_allclose(r4.events.spatial_coords["longitude"], [175.0, -175.0])
+
+
+def test_csv_entries_and_to_entries_chronological_format(tmp_path):
+    """csv_entries and EventCatalog.to_entries() export chronological YYYYMMDD-YYYYMMDD + N/S/E/W rows."""
+    times = pd.date_range("2001-01-01", periods=365)
+    vals = np.full((365, 2, 2), 20.0)
+    # Create an earlier event on pixel (1, 1) and a later event on pixel (0, 0) to verify chronological sort
+    vals[10:16, 1, 1] = 28.0  # 20010111-20010116 at -33.5°S, 150.5°E
+    vals[40:46, 0, 0] = 29.0  # 20010210-20010215 at 5°N, 170°W (lon=190.0)
+    da = xr.DataArray(
+        vals,
+        dims=("time", "lat", "lon"),
+        coords={"time": times, "lat": [5.0, -33.5], "lon": [190.0, 150.5]},
+        name="sst",
+    )
+    out_csv = tmp_path / "events_entries.nc"
+    with mx.detect(
+        da, event="high", baseline=mx.FixedThreshold(threshold_high=25.0, climatology=20.0),
+        out=out_csv, out_format="csv_entries",
+    ) as res:
+        assert res.out_path == tmp_path / "events_entries.csv"
+        assert len(res.events) == 2
+        df_disk = pd.read_csv(res.out_path)
+        assert list(df_disk["period"]) == ["20010111-20010116", "20010210-20010215"]
+        assert list(df_disk["location"]) == ["33.5°S, 150.5°E", "5°N, 170°W"]
+        pd.testing.assert_frame_equal(df_disk, res.events.to_entries(), check_dtype=False)
+
+    # 1D station (no lat/lon) omits location column cleanly
+    with mx.detect(
+        vals[:, 0, 0], time=times, event="high",
+        baseline=mx.FixedThreshold(threshold_high=25.0, climatology=20.0),
+        out=tmp_path / "station_entries.csv", out_format="entries",
+    ) as res_1d:
+        df_1d = pd.read_csv(res_1d.out_path)
+        assert "location" not in df_1d.columns
+        assert list(df_1d["period"]) == ["20010210-20010215"]
+
+    # Reopening csv_entries via mx.open() parses YYYYMMDD integer dates cleanly (including pre-1000 years)
+    with mx.open(tmp_path / "events_entries.csv") as reopened:
+        assert len(reopened.events) == 2
+        assert str(reopened.events.to_pandas()["date_start"].iloc[0]).startswith("2001-01-11")
+    from marine_extremes.calendar import parse_csv_date_series
+    early = parse_csv_date_series(pd.Series([5000101, 5000110]), calendar="noleap")
+    assert early.to_pylist() == ["0500-01-01", "0500-01-10"]
+
+    # Zero events, string coordinates, and projected x/y coordinates never crash or emit fake degrees
+    with mx.detect(
+        da, event="high", baseline=mx.FixedThreshold(threshold_high=99.0, climatology=20.0),
+        out=tmp_path / "empty_entries.csv", out_format="csv_entries",
+    ) as res_empty:
+        assert len(res_empty.events) == 0
+        assert len(pd.read_csv(res_empty.out_path)) == 0
+
+    da_str = xr.DataArray(
+        vals[:, :, 0], dims=("time", "lat"), coords={"time": times, "lat": ["A", "B"]}, name="sst"
+    )
+    with mx.detect(da_str, event="high", baseline=mx.FixedThreshold(threshold_high=25.0, climatology=20.0)) as r_str:
+        e_str = r_str.events.to_entries()
+        assert "location" not in e_str.columns and len(e_str) == 1
+
+    da_xy = xr.DataArray(
+        vals, dims=("time", "y", "x"),
+        coords={"time": times, "y": [500000.0, 600000.0], "x": [100000.0, 200000.0]}, name="sst",
+    )
+    with mx.detect(da_xy, event="high", baseline=mx.FixedThreshold(threshold_high=25.0, climatology=20.0)) as r_xy:
+        assert "location" not in r_xy.events.to_entries().columns
+
+
+def test_run_from_config_region_preslices_aux_mask_including_wrap(tmp_path, monkeypatch):
+    """run_from_config pre-slices lazy mask.aux by region (including wrapped lon) before build_mask."""
+    import marine_extremes.config as cfg_mod
+
+    times = pd.date_range("2000-01-01", "2002-12-31", freq="D")
+    nt = len(times)
+    lats = np.arange(-20.0, 80.0, 10.0)   # 10 lats
+    lons = np.arange(0.0, 360.0, 10.0)    # 36 lons in 0..360
+    rng = np.random.default_rng(7)
+    sst = 20.0 + rng.normal(0.0, 0.3, size=(nt, lats.size, lons.size))
+    sst[40:50, 8:10, 0] = 28.0   # lat=60,70 lon=0
+    sst[40:50, 8:10, 35] = 28.0  # lat=60,70 lon=350 (-10)
+    ice = np.full((nt, lats.size, lons.size), np.nan, dtype=np.float32)
+    ice[:, 9, 0] = 0.5  # mask out lat=70, lon=0
+
+    nc_path = tmp_path / "global_ice.nc"
+    xr.Dataset(
+        {
+            "sst": (("time", "lat", "lon"), sst),
+            "ice": (("time", "lat", "lon"), ice),
+        },
+        coords={"time": times, "lat": lats, "lon": lons},
+    ).to_netcdf(nc_path)
+
+    seen_aux_shapes: list[tuple[int, ...]] = []
+    orig_build_mask = cfg_mod.build_mask
+
+    def spy_build_mask(*args, **kwargs):
+        if kwargs.get("aux") is not None:
+            seen_aux_shapes.append(tuple(kwargs["aux"].shape))
+        return orig_build_mask(*args, **kwargs)
+
+    monkeypatch.setattr(cfg_mod, "build_mask", spy_build_mask)
+
+    cfg_path = tmp_path / "wrap_ice.yaml"
+    out_path = tmp_path / "wrap_ice.parquet"
+    cfg_path.write_text(
+        f"data: {nc_path}\n"
+        "var: sst\n"
+        f"out: {out_path}\n"
+        "event: high\n"
+        "region: {lat: [60, 70], lon: [-10, 10]}\n"
+        "baseline:\n  kind: threshold\n  threshold_high: 25.0\n  climatology: 20.0\n"
+        "mask:\n  aux: ice\n  aux_max: 0.15\n  aux_nan_as_valid: true\n  scope: step\n",
+        encoding="utf-8",
+    )
+
+    with mx.run_from_config(cfg_path) as res:
+        # Must pre-slice to (nt, 2 lats, 3 lons: 350, 0, 10) BEFORE build_mask evaluates ice
+        assert seen_aux_shapes == [(nt, 2, 3)]
+        df = res.events.to_pandas()
+        # lat=60,70 at lon=350 (2 events) + lat=60 at lon=0 (1 event); lat=70 at lon=0 is ice-masked
+        assert len(df) == 3
+        assert not ((df["lat"] == 70.0) & (df["lon"] == 0.0)).any()

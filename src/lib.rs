@@ -22,6 +22,7 @@ use baseline::{
 };
 use compat::{
     BoundPolicy, CompatConfig, DetrendOrder, EventMode, Feb29Mode, MovingBoundary, SmoothNanPolicy,
+    ThresholdMethod,
 };
 use detect::{detect_pixel_with_curves, DetectParams, EventRecord, CATEGORY_MISSING};
 use quantile::QuantileMethod;
@@ -174,6 +175,14 @@ fn parse_detrend_order(s: &str) -> PyResult<DetrendOrder> {
         "linear" => Ok(DetrendOrder::Linear),
         "quadratic" => Ok(DetrendOrder::Quadratic),
         _ => Err(PyValueError::new_err(format!("Unsupported detrend_order: '{s}'"))),
+    }
+}
+
+fn parse_threshold_method(s: &str) -> PyResult<ThresholdMethod> {
+    match s {
+        "percentile" => Ok(ThresholdMethod::Percentile),
+        "std" => Ok(ThresholdMethod::Std),
+        _ => Err(PyValueError::new_err(format!("Unsupported threshold_method: '{s}'"))),
     }
 }
 
@@ -581,6 +590,7 @@ struct FixedPlan {
     year_len: usize,
     pctile_high: f64,
     pctile_low: f64,
+    threshold_method: ThresholdMethod,
     smooth_width: usize,
     min_valid_fraction: f64,
     compat: CompatConfig,
@@ -610,6 +620,7 @@ impl FixedPlan {
             &self.plan,
             self.pctile_high,
             self.pctile_low,
+            self.threshold_method,
             self.smooth_width,
             self.min_valid_fraction,
             &self.compat,
@@ -654,7 +665,7 @@ impl FixedPlan {
         smooth_nan_policy, *, det_doys=None, event_mode="high", min_duration=5, max_gap=2,
         max_pad_length=0, lower_bound=None, bound_policy="flag", strict_inequality=true,
         var_ddof=1, detrend_order="none", fit_mask=None, clim_slice_start=0,
-        clim_slice_stop=None, det_slice_start=0, det_slice_stop=None
+        clim_slice_stop=None, det_slice_start=0, det_slice_stop=None, threshold_method="percentile"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -686,6 +697,7 @@ impl FixedPlan {
         clim_slice_stop: Option<usize>,
         det_slice_start: usize,
         det_slice_stop: Option<usize>,
+        threshold_method: &str,
     ) -> PyResult<Self> {
         let c_years = clim_years.as_slice().map_err(|_| PyValueError::new_err("clim_years must be contiguous"))?;
         let c_doys = clim_doys.as_slice().map_err(|_| PyValueError::new_err("clim_doys must be contiguous"))?;
@@ -709,6 +721,7 @@ impl FixedPlan {
             event_mode, min_duration, max_gap, max_pad_length, lower_bound, bound_policy,
         )?;
         let det_ord = parse_detrend_order(detrend_order)?;
+        let tm = parse_threshold_method(threshold_method)?;
 
         let fit_mask_vec = match fit_mask {
             Some(ref arr) => arr.as_slice().map_err(|_| PyValueError::new_err("fit_mask must be contiguous"))?.to_vec(),
@@ -743,6 +756,7 @@ impl FixedPlan {
             year_len,
             pctile_high,
             pctile_low,
+            threshold_method: tm,
             smooth_width,
             min_valid_fraction,
             compat,
@@ -778,7 +792,7 @@ impl FixedPlan {
                         |(scratch, row_buf), (p, ((so, ho), lo))| {
                             let res = compute_pixel_climatology(
                                 mat.row_f64(p, row_buf), &self.plan, self.pctile_high, self.pctile_low,
-                                self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
                             );
                             so.copy_from_slice(&res.seas);
                             ho.copy_from_slice(&res.thresh_high);
@@ -832,7 +846,7 @@ impl FixedPlan {
                             to.copy_from_slice(&coeffs);
                             let res = compute_pixel_climatology(
                                 &det_full[c0..c1], &self.plan, self.pctile_high, self.pctile_low,
-                                self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
                             );
                             so.copy_from_slice(&res.seas);
                             ho.copy_from_slice(&res.thresh_high);
@@ -955,6 +969,7 @@ struct MovingPlan {
     year_len: usize,
     pctile_high: f64,
     pctile_low: f64,
+    threshold_method: ThresholdMethod,
     smooth_width: usize,
     min_valid_fraction: f64,
     compat: CompatConfig,
@@ -970,7 +985,8 @@ impl MovingPlan {
         pctile_high, pctile_low, window_half_width, smooth_width, min_valid_fraction,
         quantile_method, feb29_mode, smooth_nan_policy, *, det_doys=None,
         event_mode="high", min_duration=5, max_gap=2, max_pad_length=0,
-        lower_bound=None, bound_policy="flag", strict_inequality=true, var_ddof=1
+        lower_bound=None, bound_policy="flag", strict_inequality=true, var_ddof=1,
+        threshold_method="percentile"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -999,6 +1015,7 @@ impl MovingPlan {
         bound_policy: &str,
         strict_inequality: bool,
         var_ddof: usize,
+        threshold_method: &str,
     ) -> PyResult<Self> {
         let c_years = clim_years.as_slice().map_err(|_| PyValueError::new_err("clim_years must be contiguous"))?;
         let c_doys = clim_doys.as_slice().map_err(|_| PyValueError::new_err("clim_doys must be contiguous"))?;
@@ -1024,6 +1041,7 @@ impl MovingPlan {
             None => Vec::new(),
         };
         let bnd = parse_moving_boundary(boundary)?;
+        let tm = parse_threshold_method(threshold_method)?;
         let (compat, detect_params) = parse_compat_and_detect(
             quantile_method, feb29_mode, smooth_nan_policy, strict_inequality, var_ddof,
             event_mode, min_duration, max_gap, max_pad_length, lower_bound, bound_policy,
@@ -1040,6 +1058,7 @@ impl MovingPlan {
             year_len,
             pctile_high,
             pctile_low,
+            threshold_method: tm,
             smooth_width,
             min_valid_fraction,
             compat,
@@ -1085,7 +1104,7 @@ impl MovingPlan {
                                 .map(|w| {
                                     compute_pixel_climatology(
                                         row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
-                                        self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                        self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
                                     )
                                 })
                                 .collect();
@@ -1149,7 +1168,7 @@ impl MovingPlan {
                         .map(|w| {
                             compute_pixel_climatology(
                                 c_row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
-                                self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
                             )
                         })
                         .collect();

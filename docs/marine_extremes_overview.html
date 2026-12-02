@@ -1060,7 +1060,7 @@
       <a href="#workflow"><span class="en">Workflow</span><span class="zh" aria-hidden="true">怎么用</span></a>
       <a href="#detect"><span class="en">Detection &amp; 5 baselines</span><span class="zh" aria-hidden="true">怎么判定与 5 种基线</span></a>
       <a href="#bench"><span class="en">Global benchmarks</span><span class="zh" aria-hidden="true">实测表现</span></a>
-      <a href="#formats"><span class="en">7 single-file outputs</span><span class="zh" aria-hidden="true">7 种单文件输出</span></a>
+      <a href="#formats"><span class="en">Single-file outputs</span><span class="zh" aria-hidden="true">多种单文件输出</span></a>
       <a href="#compat"><span class="en">Compatibility presets</span><span class="zh" aria-hidden="true">口径对齐</span></a>
       <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
     </div>
@@ -1080,15 +1080,15 @@
     <div class="wrap">
       <div class="hero__eyebrow">
         <span class="hero__dot" aria-hidden="true"></span>
-        <span>marine-extremes · v0.1.11</span>
+        <span>marine-extremes · v0.1.12</span>
       </div>
       <h1 id="hero-h" class="hero__h1">
         <span class="en">Find marine extremes fast.<br>High and low, one scan.</span>
         <span class="zh" aria-hidden="true">海洋极端事件检测，<br>高值低值一次跑完。</span>
       </h1>
       <p class="hero__sub">
-        <span class="en">Give it daily or monthly ocean data, whether temperature (MHWs and MCSs), salinity, pCO2, pH, or dissolved oxygen, and a parallel Rust core does the heavy lifting.<br>A full 44-year global OISST run finishes in 28.94 s using 3.66 GiB of RAM. Pick your options in the browser, save config.yaml, and run one command.</span>
-        <span class="zh" aria-hidden="true">海温（热浪和冷事件）、盐度、pCO2、pH、溶解氧，只要是海洋标量时间序列，丢给它就能算，底层用 Rust 并行扛住计算量。<br>44 年全球 OISST 海温 28.94 秒就能跑完，峰值内存 3.66 GiB。网页里点完参数导出 config.yaml，服务器上一行命令直接开跑。</span>
+        <span class="en">Run daily or monthly extreme detection on temperature (MHWs and MCSs), salinity, pCO2, pH, dissolved oxygen, or any other ocean scalar with a parallel Rust core.<br>A 44-year global OISST run finishes in 28.94 s using 3.66 GiB of RAM. Pick your options in the browser, save config.yaml, and run one command.</span>
+        <span class="zh" aria-hidden="true">支持海温（热浪与冷事件）、盐度、pCO2、pH、溶解氧等日尺度或月尺度海洋标量数据，底层采用 Rust 并行计算。<br>44 年全球 OISST 海温 28.94 秒完成，峰值内存 3.66 GiB。在网页选好参数导出 config.yaml，服务器上用一行命令即可运行。</span>
       </p>
       <div class="hero__cta">
         <a class="btn btn--primary" href="config-builder.html">
@@ -1116,7 +1116,7 @@
           <div class="mac-win__bar">
             <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="mac-win__title">oisst/global · bash</span>
-            <span class="mac-win__pill">v0.1.11</span>
+            <span class="mac-win__pill">v0.1.12</span>
           </div>
           <div class="term-body" aria-hidden="true">
             <div class="term-cmd"><span class="prompt">$</span><span>marine-extremes-run config.yaml</span></div>
@@ -1200,17 +1200,17 @@
         <article class="bento-card">
           <span class="bento-num">01</span>
           <h3><span class="en">Pick in the browser</span><span class="zh" aria-hidden="true">网页里点选参数</span></h3>
-          <p><span class="en">Fill in your path, pick your variable (SST, salinity, pCO2, pH, O2, or anything else), choose a baseline, mask, and output format, and save one <code>config.yaml</code> without leaving the page.</span><span class="zh" aria-hidden="true">填好文件路径，选定变量（海温、盐度、pCO2、pH、溶解氧都可以）、基线、掩膜和输出格式，整个过程不传数据出本地，点一下下载 <code>config.yaml</code>。</span></p>
+          <p><span class="en">Switch between daily and monthly time scales, enter your path and variable (SST, salinity, pCO2, pH, O2, or another scalar), set a region, baseline, mask, and output format, and save one <code>config.yaml</code> locally.</span><span class="zh" aria-hidden="true">在页面顶部切换日尺度或月尺度，填入路径与变量（海温、盐度、pCO2、pH、溶解氧均可），设好区域、基线、掩膜和输出格式，本地直接导出 <code>config.yaml</code>。</span></p>
         </article>
         <article class="bento-card">
           <span class="bento-num">02</span>
           <h3><span class="en">Stream straight through</span><span class="zh" aria-hidden="true">一行命令流式计算</span></h3>
-          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. It skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code> and streams large grids tile by tile inside <code>memory_limit=auto</code>.</span><span class="zh" aria-hidden="true">终端跑一句 <code>marine-extremes-run config.yaml</code>。<code>22,558</code> 个纯 NaN 陆地格点花 <code>0 ms</code> 自动绕开，大网格按 <code>memory_limit=auto</code> 分块计算，不怕把内存撑爆。</span></p>
+          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. It skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code>, crops 1D <code>region</code> boxes (including across 180° or 0° longitude) and matching masks upfront, and streams large grids under <code>memory_limit=auto</code>.</span><span class="zh" aria-hidden="true">运行 <code>marine-extremes-run config.yaml</code>。<code>22,558</code> 个纯 NaN 陆地格点在 <code>0 ms</code> 内跳过，1D <code>region</code>（支持跨 180°/0° 经线）与配套掩膜在读块前先裁剪，大网格按 <code>memory_limit=auto</code> 分块控制内存。</span></p>
         </article>
         <article class="bento-card">
           <span class="bento-num">03</span>
-          <h3><span class="en">Built for AI workflows</span><span class="zh" aria-hidden="true">搭配 AI 助手更省心</span></h3>
-          <p><span class="en">No upfront disk scans or dry runs: the assistant checks where your job runs, gives you the config page, and lets <code>mx.detect</code> check variable names, units, and dates when the run starts.</span><span class="zh" aria-hidden="true">不用担心助手提前扫描文件或偷跑测试：它只确认在哪跑、由谁跑，然后发配置页给你，变量名、单位和日期留到运行时再去校验。</span></p>
+          <h3><span class="en">Works with AI assistants</span><span class="zh" aria-hidden="true">配合 AI 助手使用</span></h3>
+          <p><span class="en">No upfront disk scans or trial runs: the assistant asks where the job runs, opens the config page for you, and lets <code>mx.detect</code> validate variable names, units, and dates when the job starts.</span><span class="zh" aria-hidden="true">不提前扫描磁盘或试跑数据：助手先确认运行方式和节点，随后给出配置页，变量名、单位和日期留到运行时由 <code>mx.detect</code> 自动校验。</span></p>
         </article>
       </div>
 
@@ -1265,12 +1265,12 @@
     <div class="wrap">
       <div class="sec-head">
         <h2 id="detect-h">
-          <span class="en">How events are caught, and 5 ways to set the baseline. <span class="muted">Classic Hobday (2016) rules, scanned day by day.</span></span>
-          <span class="zh" aria-hidden="true">事件怎么认，5 种基线怎么选 <span class="muted">沿用 Hobday (2016) 规则，逐日扫描</span></span>
+          <span class="en">How events are caught, and 5 ways to set the baseline. <span class="muted">Hobday (2016), Jacox (2020), or mean ± k·σ.</span></span>
+          <span class="zh" aria-hidden="true">事件如何判定，5 类基线如何选择 <span class="muted">支持 Hobday (2016)、Jacox (2020) 与均值 ± k·σ</span></span>
         </h2>
         <p>
-          <span class="en">The same percentile and fixed-threshold rules work across any ocean scalar.<br>Cross the upper line and you get a high event (MHW, high salinity, high pCO2, or high pH); dip below the lower line and you get a low event (MCS, low salinity, low pH, or hypoxia), reported with negative intensity and category.</span>
-          <span class="zh" aria-hidden="true">不管分析哪种海洋要素，分位数阈值和绝对阈值都按同一套逻辑判定。<br>冲过上阈值算高值事件（热浪 MHW、高盐、高 pCO2 或高 pH），掉到下阈值以下算低值事件（冷事件 MCS、低盐、低 pH 酸化或低氧），低值事件的强度和等级都会带负号。</span>
+          <span class="en">The same percentile, standard-deviation (<code>threshold_method="std"</code>), and fixed-threshold rules apply to daily and monthly ocean scalars.<br>Values above the upper threshold produce high events (MHW, high salinity, high pCO2, high pH); values below the lower threshold produce low events (MCS, low salinity, low pH, hypoxia) with negative intensity and category.</span>
+          <span class="zh" aria-hidden="true">分位数阈值、标准差阈值（<code>threshold_method="std"</code>）和绝对阈值都使用同一套判定逻辑，适用于日尺度与月尺度数据。<br>高于上阈值记为高值事件（热浪 MHW、高盐、高 pCO2、高 pH），低于下阈值记为低值事件（冷事件 MCS、低盐、低 pH、低氧），低值事件的强度和等级带负号。</span>
         </p>
       </div>
 
@@ -1377,14 +1377,14 @@
             <span class="base-card__name">FixedThreshold</span>
             <span class="base-card__tag"><span class="en">Absolute threshold</span><span class="zh" aria-hidden="true">物理绝对阈值</span></span>
           </div>
-          <p><span class="en">Tests straight against fixed cutoffs you supply, such as coral bleaching limits, salinity, pH, pCO2, or hypoxia thresholds.</span><span class="zh" aria-hidden="true">手上有明确的生态或物理临界值时最省事，比如珊瑚白化温度、低氧阈值、酸化 pH 或盐度红线，直接填数值就测。</span></p>
+          <p><span class="en">Tests directly against fixed cutoffs you supply, such as coral bleaching limits, salinity, pH, pCO2, or hypoxia thresholds.</span><span class="zh" aria-hidden="true">按给定的生态或物理临界值直接判别，如珊瑚白化温度、低氧阈值、酸化 pH 或盐度红线。</span></p>
         </div>
         <div class="base-card">
           <div class="base-card__top">
             <span class="base-card__name">ExternalClimatology</span>
             <span class="base-card__tag"><span class="en">Precomputed</span><span class="zh" aria-hidden="true">复用外部气候态</span></span>
           </div>
-          <p><span class="en">Loads a climatology cube you already saved from compute_climatology() or an existing NetCDF or Zarr file.</span><span class="zh" aria-hidden="true">手里已经有现成的气候态文件，或者前面用 compute_climatology() 存过一套，直接读进来测事件，省去重复计算。</span></p>
+          <p><span class="en">Loads a climatology cube you already saved from compute_climatology() or an existing NetCDF or Zarr file.</span><span class="zh" aria-hidden="true">直接读取已有的气候态文件或 <code>compute_climatology()</code> 的输出，跳过重复计算。</span></p>
         </div>
       </div>
     </div>
@@ -1428,16 +1428,16 @@
             <div class="bar"><span class="bar__label"><b><span class="en">.parquet · auto, full pre-read</span><span class="zh" aria-hidden="true">.parquet（auto 全量预读）</span></b><span class="num">2354.44s · 124.40GiB</span></span><span class="bar__track"><i style="--v:100%"></i></span></div>
           </div>
           <div class="dark-notes">
-            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">All three runs return the exact same <b>123,147,189</b> events</span><span class="zh" aria-hidden="true">三种模式结果分毫不差，都是 <b>123,147,189</b> 条事件</span></span></div>
-            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">heatwave3 array reshaping asks for ~<b>267 GiB</b> RAM, past the 220 GiB node ceiling</span><span class="zh" aria-hidden="true">heatwave3 光数组重排就要约 <b>267 GiB</b> 内存，超过节点 220 GiB 上限</span></span></div>
-            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">MATLAB m_mhw1.0 needs <b>&gt;620 GiB</b> RAM and cannot finish on this host</span><span class="zh" aria-hidden="true">MATLAB m_mhw1.0 需要 <b>&gt;620 GiB</b> 内存，根本跑不起来</span></span></div>
+            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">All three runs return the exact same <b>123,147,189</b> events</span><span class="zh" aria-hidden="true">三种模式结果完全一致，均为 <b>123,147,189</b> 条事件</span></span></div>
+            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">heatwave3 array reshaping asks for ~<b>267 GiB</b> RAM, past the 220 GiB node ceiling</span><span class="zh" aria-hidden="true">heatwave3 仅数组重排就需要约 <b>267 GiB</b> 内存，超过节点 220 GiB 上限</span></span></div>
+            <div class="dark-note"><span class="dark-note__icon" aria-hidden="true">✓</span><span><span class="en">MATLAB m_mhw1.0 needs <b>&gt;620 GiB</b> RAM and cannot finish on this host</span><span class="zh" aria-hidden="true">MATLAB m_mhw1.0 需要 <b>&gt;620 GiB</b> 内存，超出该节点内存上限</span></span></div>
           </div>
         </article>
       </div>
 
       <p class="bench-foot">
-        <span class="en">Checked against MATLAB detectc.m across 619 Tasman Sea cells: all 70,852 events match and climatologies agree to 2.1e-14 °C.<br>One catch from the benchmark: mhw-detect treats SST &lt; 0 °C as NaN, dropping 17.4% of polar and cold-water heatwaves.</span>
-        <span class="zh" aria-hidden="true">拿塔斯曼海 619 个海洋格点跟 MATLAB detectc.m 逐条核对：70,852 条事件全部对上，气候态最大差值只有 2.1e-14 °C。<br>测试中还发现一个坑：mhw-detect 会直接把低于 0 °C 的海温置成 NaN，冷水海域里 17.4% 的热浪会被漏掉。</span>
+        <span class="en">Checked against MATLAB detectc.m across 619 Tasman Sea cells: all 70,852 events match and climatologies agree to 2.1e-14 °C.<br>Note from the benchmark: mhw-detect treats SST &lt; 0 °C as NaN, dropping 17.4% of polar and cold-water heatwaves.</span>
+        <span class="zh" aria-hidden="true">在塔斯曼海 619 个海洋格点上与 MATLAB detectc.m 逐条核对：70,852 条事件全部一致，气候态最大差值为 2.1e-14 °C。<br>此外，测试中发现 mhw-detect 会将低于 0 °C 的海温置为 NaN，导致冷水海域漏检 17.4% 的热浪。</span>
       </p>
     </div>
   </section>
@@ -1447,8 +1447,8 @@
     <div class="wrap">
       <div class="sec-head">
         <h2 id="formats-h">
-          <span class="en">7 single-file outputs. <span class="muted">Pick the suffix you want, get one clean output.</span></span>
-          <span class="zh" aria-hidden="true">7 种单文件输出 <span class="muted">后缀写成什么就出什么，不留一地副文件</span></span>
+          <span class="en">Single-file outputs. <span class="muted">Pick the suffix you want, get one clean output.</span></span>
+          <span class="zh" aria-hidden="true">多种单文件输出 <span class="muted">按后缀导出单个文件，不留零散副文件</span></span>
         </h2>
       </div>
 
@@ -1485,9 +1485,9 @@
             <p class="spec-row__desc"><span class="en">Columnar event tables with embedded CSR grid offsets for Pandas, Polars, DuckDB, and R.</span><span class="zh" aria-hidden="true">纯事件表格式，并在元数据里嵌了 CSR 索引，Pandas、Polars、DuckDB 和 R 都能直接查。</span></p>
           </div>
           <div class="spec-row">
-            <span class="spec-row__name">CSV</span>
-            <span class="spec-row__badge">.csv</span>
-            <p class="spec-row__desc"><span class="en">Plain text table when you want to inspect rows in Excel or a quick script.</span><span class="zh" aria-hidden="true">标准纯文本表格，适合拉到 Excel 里瞄一眼数据或快速对接简单脚本。</span></p>
+            <span class="spec-row__name">CSV / CSV entries</span>
+            <span class="spec-row__badge">.csv · csv_entries</span>
+            <p class="spec-row__desc"><span class="en">Plain text event table, or <code>csv_entries</code> sorted chronologically with <code>YYYYMMDD-YYYYMMDD</code> and <code>5°N, 170°W</code> columns.</span><span class="zh" aria-hidden="true">纯文本事件表，或选 <code>csv_entries</code> 按时间排序输出 <code>YYYYMMDD-YYYYMMDD</code> 与 <code>5°N, 170°W</code> 条目。</span></p>
           </div>
         </div>
 
@@ -1559,7 +1559,7 @@
 
       <p class="sec-note">
         <span class="en">Setting out_format rewrites any conflicting out suffix automatically so the filename always matches its contents.<br>Files in .nc, .mat, .zarr, .npz, and .parquet include a CSR index: res.events.sel() pulls one grid cell off disk in O(1), and mx.open() reopens any saved output.</span>
-        <span class="zh" aria-hidden="true">显式指定了 out_format 时，程序会把冲突的 out 后缀顺手改过来，不至于文件后缀和内容货不对板。<br>.nc、.mat、.zarr、.npz 和 .parquet 都带有 CSR 索引，res.events.sel() 不用扫整张表就能直接从盘上挑出一个格点，重开结果用 mx.open() 就好。</span>
+        <span class="zh" aria-hidden="true">显式指定 out_format 时，程序会自动修正冲突的 out 后缀，保证后缀与文件内容一致。<br>.nc、.mat、.zarr、.npz 和 .parquet 均带 CSR 索引，res.events.sel() 无需扫描整表即可直接从磁盘读取单个格点，mx.open() 可重新打开任意已保存结果。</span>
       </p>
     </div>
   </section>
@@ -1597,7 +1597,7 @@
         <div class="compat-row">
           <span class="compat-row__name">m_mhw</span>
           <span class="compat-row__spec">Type-5 · ≥/≤ · ddof 1</span>
-          <p class="compat-row__desc"><span class="en">Matches MATLAB m_mhw1.0 detectc.m; all 70,852 Tasman Sea events match.</span><span class="zh" aria-hidden="true">照着 MATLAB m_mhw1.0（detectc.m）的脾气对齐，塔斯曼海 70,852 条事件完全一致。</span></p>
+          <p class="compat-row__desc"><span class="en">Matches MATLAB m_mhw1.0 detectc.m; all 70,852 Tasman Sea events match.</span><span class="zh" aria-hidden="true">对齐 MATLAB m_mhw1.0（detectc.m）的口径，塔斯曼海 70,852 条事件完全一致。</span></p>
         </div>
         <div class="compat-row">
           <span class="compat-row__name">m_mhw_python</span>
@@ -1627,8 +1627,8 @@
   <section class="sec sec--white" id="contact" style="padding-top: 0;" aria-labelledby="close-h">
     <div class="wrap">
       <div class="cta-box">
-        <h2 id="close-h"><span class="en">Ready to run on your data?</span><span class="zh" aria-hidden="true">拿自己的数据试一把</span></h2>
-        <p><span class="en">Pick your options in the browser and download config.yaml.<br>One terminal command runs the rest.</span><span class="zh" aria-hidden="true">在网页上选好参数下载 config.yaml，<br>剩下的交给服务器终端里的一行命令。</span></p>
+        <h2 id="close-h"><span class="en">Ready to run on your data?</span><span class="zh" aria-hidden="true">用自己的数据开始运行</span></h2>
+        <p><span class="en">Pick your options in the browser and download config.yaml.<br>One terminal command runs the rest.</span><span class="zh" aria-hidden="true">在网页中选好参数并下载 config.yaml，<br>在终端运行一行命令即可。</span></p>
         <div class="cta-box__btns">
           <a class="btn btn--primary" href="config-builder.html">
             <span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span>

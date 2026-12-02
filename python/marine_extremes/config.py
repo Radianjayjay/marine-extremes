@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
+import xarray as xr
 import yaml
 
 from marine_extremes.api import detect
@@ -20,7 +21,7 @@ from marine_extremes.cf import select_dataset_var
 from marine_extremes.compat import CompatProfile
 from marine_extremes.masking import build_mask
 from marine_extremes.result import DetectResult
-from marine_extremes.streaming import open_path_dataset
+from marine_extremes.streaming import open_path_dataset, resolve_region_dim, slice_region
 
 _BASELINE_KEYS: dict[str, frozenset[str]] = {
     "fixed": frozenset({"kind", "start", "end", "clim_data", "clim_time", "clim_var"}),
@@ -142,12 +143,30 @@ def _open_and_select(
     return select_dataset_var(ds, var)
 
 
+def _slice_da_for_region(arr: Any, region: dict[str, list[float]] | None, time_dim: str | None) -> Any:
+    """Pre-slice a lazy DataArray by `region` before eager mask evaluation."""
+    if region is None or not isinstance(arr, xr.DataArray):
+        return arr
+    t_dim = time_dim if (time_dim and time_dim != "auto") else ("time" if "time" in arr.dims else None)
+    sub_reg: dict[str, list[float]] = {}
+    for raw_d, b in region.items():
+        if raw_d == t_dim:
+            continue
+        try:
+            d = str(resolve_region_dim(arr, raw_d, time_dim=t_dim))
+        except ValueError:
+            continue
+        sub_reg[d] = b
+    return slice_region(arr, sub_reg, time_dim=t_dim) if sub_reg else arr
+
+
 def _parse_mask(
     raw: dict[str, Any] | None,
     ds: Any = None,
     data: Any = None,
     *,
     default_var: str | None = None,
+    region: dict[str, list[float]] | None = None,
     closers: list[Any] | None = None,
 ) -> Any:
     if raw is None:
@@ -182,6 +201,11 @@ def _parse_mask(
             raise ValueError("mask with exclude_value/exclude_range/valid_range requires data or dataset.")
         data = select_dataset_var(ds, raw.get("data_var", default_var))
 
+    mask_tdim = raw.get("time_dim", "auto")
+    mask_arr = _slice_da_for_region(mask_arr, region, mask_tdim)
+    aux = _slice_da_for_region(aux, region, mask_tdim)
+    data = _slice_da_for_region(data, region, mask_tdim)
+
     return build_mask(
         data=data,
         mask=mask_arr,
@@ -196,7 +220,7 @@ def _parse_mask(
         valid_range=raw.get("valid_range"),
         scope=raw.get("scope", "step"),
         max_excluded_fraction=raw.get("max_excluded_fraction", 0.0),
-        time_dim=raw.get("time_dim", "auto"),
+        time_dim=mask_tdim,
     )
 
 
@@ -239,7 +263,14 @@ def run_from_config(path: str | Path) -> DetectResult:
                 ds, _ = open_path_dataset(data)
                 closers.append(ds)
         mask = (
-            _parse_mask(mask_cfg, ds, data=None, default_var=var, closers=closers)
+            _parse_mask(
+                mask_cfg,
+                ds,
+                data=None,
+                default_var=var,
+                region=detect_kwargs.get("region"),
+                closers=closers,
+            )
             if mask_cfg is not None
             else None
         )

@@ -11,27 +11,27 @@
 
 [English](README.md) | **简体中文**
 
-`marine-extremes` 是一个用 Rust 加速的 Python 海洋极端事件检测库，对 1D 至 4D 海洋标量数据同时抓上尾高值（`"high"`）和下尾低值（`"low"`）事件。用在海温上时，高值就是海洋热浪（MHW，别名 `"mhw"`），低值就是海洋冷事件（MCS，别名 `"mcs"`）；同一套引擎也直接适用于盐度、酸碱度（pH）、溶解氧（低氧/缺氧）、二氧化碳分压（`pCO2`/`CO2`）和叶绿素等要素，从 1D 站点观测、3D 海表网格（NOAA OISST、OSTIA）、4D 带深度维海洋再分析数据（GLORYS、ORAS5、Argo）到多日历 CMIP6 气候模式都能处理。
+`marine-extremes` 是一个由 Rust 加速的 Python 海洋极端事件检测库，面向 1D 至 4D 海洋标量数据，同时检测上尾高值（`"high"`）和下尾低值（`"low"`）事件。用于海温时，高值对应海洋热浪（MHW，别名 `"mhw"`），低值对应海洋冷事件（MCS，别名 `"mcs"`）；同一套引擎也适用于盐度、酸碱度（pH）、溶解氧（低氧/缺氧）、二氧化碳分压（`pCO2`/`CO2`）和叶绿素，覆盖 1D 站点观测、3D 海表网格（NOAA OISST、OSTIA）、4D 带深度维海洋再分析数据（GLORYS、ORAS5、Argo）以及多日历 CMIP6 气候模式。
 
-| 在线交互网页 | 打开能干什么 |
+| 在线页面 | 用途 |
 | --- | --- |
-| **[图文总览与完整实测网页](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)** | 图文讲清 1D-4D 多要素流程、完整 NOAA OISST v2.1 真机实测表和基线/格式对照（默认英文，右上角切换中文；GitHub 仓库点 HTML 只会显示源码，需要离线看的同学直接下载 `docs/marine_extremes_overview.html` 单文件就能打开）。 |
-| **[可视化配置生成器（免手写 YAML）](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)** | 点下拉框选好参数、右侧同屏对照参数说明，导出一个 `config.yaml` 上传服务器就能跑（支持中英切换，单文件 `docs/config-builder.html` 同样可以离线使用）。 |
+| **[图文总览与完整实测网页](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)** | 展示 1D-4D 多要素流程、完整 NOAA OISST v2.1 真机实测结果以及基线、格式和兼容口径对照（默认英文，右上角可切中文；GitHub 仓库视图会直接显示 HTML 源码，离线查看请下载 `docs/marine_extremes_overview.html`）。 |
+| **[可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)** | 顶部可切换日尺度与月尺度，下拉选择参数并随时打开内置参数参考弹窗，右侧实时预览并导出 `config.yaml`，上传到服务器后直接运行（支持中英切换，`docs/config-builder.html` 可离线打开）。 |
 
 ## 主要功能
 
-- **Rust 并行核心：** 借助 Rayon 释放 Python GIL（`py.detach()`），自动跳过全 NaN 陆地格点，并在 `working_dtype="auto"` 下用紧凑 `float32` 瓦片读数、内核按 `f64` 累加，内存少占一半也不丢精度。
-- **高值低值一次扫完：** 设成 `event="both"` 后气候态只算一遍，单次扫描把海温（MHW / MCS）、盐度、`pCO2`、pH 或溶解氧的上尾高值与下尾低值一起算出来。
-- **按内存上限分块或预读：** 直接读按年拆分的 NetCDF 或 Zarr（比如 `sst.day.mean.*.nc`）。只要原数组能放进 `memory_limit` 的 45% 就自动单遍顺序预读，放不下时就按空间或深度瓦片流式计算，避免把机器撑爆。
-- **7 种格式都是单个完整文件：** 写好 `out=...` 的后缀就能直接导出 `.nc`、`.mat`（无 2 GB 限制的 v7.3 HDF5，可选结构体或兼容 `m_mhw1.0` 的 `detectc` 元胞布局）、`.zarr`、`.npz`、`.parquet`、`.feather` 或 `.csv`，不散落伴随文件。
-- **O(1) 单格点查表与汇总：** 事件表按展平格点有序存放，`.nc`、`.mat`、`.zarr`、`.npz` 和 `.parquet` 里都嵌了 `int64` CSR 偏移（`grid_offsets`）；`res.events.sel(...)` 不用扫整张表就能直接从盘里抽出单格点，`count_map()` 也能零扫描出空间计数图。
-- **五类气候态基线：** 内置 `FixedBaseline`（支持传外部 `clim_data` 做跨情景对照）、`DetrendedBaseline`（线性或二次 OLS 去趋势）、`MovingBaseline`（多年滑窗，边缘可选 `clamp`/`shrink`）、`FixedThreshold` 和 `ExternalClimatology`。
-- **支持 CMIP6 多日历和月尺度：** 公历以及 `cftime` 各种日历（`standard`、`proleptic_gregorian`、`noleap`/`365_day`、`360_day`、`all_leap`/`366_day`）都能直接用，逐月数据用 `freq="monthly"` 会自动切到 Jacox et al. (2020) 默认设置。
-- **五套跨工具兼容预设：** 传 `compat="standard"`、`"m_mhw"`、`"m_mhw_python"`、`"oliver"` 或 `"heatwaveR"`，就能把分位数规则、不等号、2 月 29 日处理和方差 `ddof` 对齐到对应工具。
-- **缺测插补与物理下界保护：** 提供只在检测阶段起作用的 `max_pad_length` 短缺测插值、`min_valid_fraction` 稀疏采样过滤（循环平滑不向外渗透 `NaN`）、`truncated_start`/`truncated_end` 边界标记和 `lower_bound`（`flag`/`mask`/`floor`）。全 NaN 陆地像元默认 `0 ms` 绕过，去海冰和质控都通过 `mx.build_mask(...)` 按需显式开启。
-- **惰性掩膜构造：** 用 `mx.build_mask(...)` 可以从现有布尔数组、海冰密集度辅助变量或数值区间规则生成 `step` / `pixel` 粒度的惰性掩膜，传给 `mx.detect(..., mask=...)` 或 `mx.compute_climatology(..., mask=...)`。
-- **自动识别 CF 元数据：** 内置轻量 CF 解析器（也支持接入 `cf-xarray`），会自动认出 `valid_time`、`time_counter`、`ocean_time` 等时间维、绕开 `*_bnds`/`grid_mapping` 等辅助变量、匹配 `standard_name` 与海洋变量别名，遇到开尔文和摄氏度 `lower_bound` 冲突还会给出提醒。
-- **自带 Agent Skill 与 MCP 服务：** 附带编程助手技能文件 [skills/marine-extremes/SKILL.md](skills/marine-extremes/SKILL.md) 以及可选本地 stdio MCP 服务（`marine-extremes-mcp`），提供 `inspect_dataset`、`run_config`、`detect_extremes`、`query_events` 和 `summarize_result` 五个接口。
+- **Rust 并行核心：** 基于 Rayon 释放 Python GIL（`py.detach()`），自动跳过全 NaN 陆地格点；`working_dtype="auto"` 默认用 `float32` 瓦片读入、内核按 `f64` 累加，在保持精度的同时把内存占用降到约一半。
+- **高值低值单遍检出：** 设 `event="both"` 时气候态只算一遍，单次扫描即可同时输出海温（MHW / MCS）、盐度、`pCO2`、pH 或溶解氧的上尾和下尾事件。
+- **有界流式计算与区域裁剪：** 直接读取按年拆分的 NetCDF 或 Zarr（如 `sst.day.mean.*.nc`）。原数组小于 `memory_limit` 的 45% 时自动单遍顺序预读，否则按空间或深度分块流式处理。指定 `region` 时会在读块前先裁剪 1D 空间框，自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev` 别名，处理 `0-360°` 与 `-180-180°` 经度换算及跨 `180°`/`0°` 经线，并同步预裁剪配套掩膜。
+- **多格式单文件输出：** 按 `out=...` 后缀输出单个 `.nc`、`.mat`（无 2 GB 上限的 v7.3 HDF5，可选结构体或兼容 `m_mhw1.0` 的 `detectc` 元胞布局）、`.zarr`、`.npz`、`.parquet`、`.feather` 或 `.csv` 文件，不生成伴随副文件；另支持 `out_format="csv_entries"` 与 `res.events.to_entries()`，按时间排序导出 `YYYYMMDD-YYYYMMDD` 和 `5°N, 170°W` 条目表。
+- **O(1) 单格点检索与汇总：** 事件表按展平格点有序存储，`.nc`、`.mat`、`.zarr`、`.npz` 和 `.parquet` 内嵌 `int64` CSR 偏移（`grid_offsets`）；`res.events.sel(...)` 可直接从磁盘读取单个格点，`count_map()` 无需扫表即可生成空间计数图。
+- **五类气候态基线：** 提供 `FixedBaseline`（支持外部 `clim_data` 跨情景对照）、`DetrendedBaseline`（线性或二次 OLS 去趋势）、`MovingBaseline`（多年滑窗，边缘可选 `clamp`/`shrink`）、`FixedThreshold` 和 `ExternalClimatology`。
+- **多日历、月尺度与标准差阈值：** 支持公历与 CMIP6 `cftime` 日历（`standard`、`proleptic_gregorian`、`noleap`/`365_day`、`360_day`、`all_leap`/`366_day`），支持 `freq="monthly"` 月尺度检测（Jacox et al., 2020），并在 `threshold_method="percentile"` 之外提供 `threshold_method="std"`（气候态均值 ± k 倍标准差，参数 `std_high` / `std_low`）。
+- **五套跨工具兼容预设：** 通过 `compat="standard"`、`"m_mhw"`、`"m_mhw_python"`、`"oliver"` 或 `"heatwaveR"` 对齐分位数插值、阈值不等号、2 月 29 日处理与方差 `ddof`。
+- **缺测插补与物理下界处理：** 支持仅作用于检测阶段的 `max_pad_length` 短缺测插值、`min_valid_fraction` 稀疏采样过滤（循环平滑不向外渗透 `NaN`）、`truncated_start`/`truncated_end` 边界标记和 `lower_bound`（`flag`/`mask`/`floor`）。全 NaN 陆地像元默认 `0 ms` 跳过，去海冰和质控通过 `mx.build_mask(...)` 按需显式开启。
+- **惰性掩膜构造：** `mx.build_mask(...)` 可将布尔数组、海冰密集度辅助变量或数值区间规则转为 `step` / `pixel` 粒度惰性掩膜，传入 `mx.detect(..., mask=...)` 或 `mx.compute_climatology(..., mask=...)`。
+- **CF 元数据解析：** 内置轻量 CF 解析器（可选接入 `cf-xarray`），自动识别 `valid_time`、`time_counter`、`ocean_time` 等时间维，跳过 `*_bnds`/`grid_mapping` 等辅助变量，匹配 `standard_name` 与海洋变量别名，并在开尔文数据搭配摄氏度 `lower_bound` 时发出提醒。
+- **Agent Skill 与 MCP 服务：** 附带编程助手技能文档 [skills/marine-extremes/SKILL.md](skills/marine-extremes/SKILL.md) 及可选本地 stdio MCP 服务（`marine-extremes-mcp`），提供 `inspect_dataset`、`run_config`、`detect_extremes`、`query_events` 和 `summarize_result` 五个工具。
 
 ## 性能与精度验证
 
@@ -39,9 +39,9 @@
 
 ![marine-extremes 跨工具数值精度与逐事件一致性验证](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_zh.png)
 
-所有测试都在双路 Intel Xeon Gold 6132 节点（28 核，220 GiB 内存）上开独立子进程跑完，直接输入未裁剪的完整全球 NOAA OISST v2.1 海温（1982–2025 年）。在 `1°` 全球网格（`16,071 × 181 × 360`，`42,602` 个海洋格点外加 `22,558` 个全 NaN 陆地格点在 `0 ms` 内自动跳过）上，单遍同步测完 MHW 和 MCS 耗时 `28.94 s`（内存预读 `3.66 GiB`）或 `46.99 s`（`.parquet` 流式 `1.44 GiB`）；同样的双尾任务 `heatwave3 1.5.0` 跑了 `227.86 s`（`16.18 GiB`），MATLAB `m_mhw1.0` 跑了 `889.55 s`（`40.23 GiB`）。换成 `0.25°` 原生全球网格（`16,071 × 720 × 1440`，`691,150` 个海洋格点，检出 `123,147,189` 条事件）时，`.parquet` 流式跑完用了 `18.0 分钟`、峰值内存仅 `5.13 GiB` PSS（`.nc` 流式检测 `17.1 分钟`、峰值 `15.00 GiB` PSS），而 `heatwave3` 光数组重排就要约 `267 GiB`、MATLAB `m_mhw1.0` 超过 `620 GiB`，都在这台 220 GiB 节点上直接爆内存了。
+所有测试都在双路 Intel Xeon Gold 6132 节点（28 核，220 GiB 内存）上以独立子进程完成，输入为未裁剪的完整全球 NOAA OISST v2.1 海温（1982–2025 年）。在 `1°` 全球网格（`16,071 × 181 × 360`，`42,602` 个海洋格点外加 `22,558` 个全 NaN 陆地格点在 `0 ms` 内跳过）上，单遍检测 MHW 和 MCS 耗时 `28.94 s`（内存预读 `3.66 GiB`）或 `46.99 s`（`.parquet` 流式 `1.44 GiB`）；同样的双尾任务 `heatwave3 1.5.0` 用时 `227.86 s`（`16.18 GiB`），MATLAB `m_mhw1.0` 用时 `889.55 s`（`40.23 GiB`）。在 `0.25°` 原生全球网格（`16,071 × 720 × 1440`，`691,150` 个海洋格点，检出 `123,147,189` 条事件）上，`.parquet` 流式耗时 `18.0 分钟`、峰值内存 `5.13 GiB` PSS（`.nc` 流式检测 `17.1 分钟`、峰值 `15.00 GiB` PSS）；相比之下，`heatwave3` 仅数组重排就需要约 `267 GiB`，MATLAB `m_mhw1.0` 超过 `620 GiB`，均超出了 220 GiB 节点内存上限。
 
-精度方面，我们在塔斯曼海 `635` 个海洋格点上启用对应 `compat` 预设逐条比对：与 MATLAB `m_mhw1.0`、`marineHeatWaves.py` 以及 `mhw-detect` 事件起止 `100%` 一致，气候态误差只有 `~1e-14 °C`；与 `heatwave3` 和 `xmhw` 相比，全年 `290–300` 天的气候态完全相同（`0.0 °C`），只有 1 月 1 日和 2 月 29 日前后 `±15` 天跨年平滑边界有不超过 `0.008 °C` 的细微差异。各配置的细分表格、进阶基线耗时和能力对照可以在 [图文总览页实测章节](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html#bench) 查看，本地也可以直接跑 `python examples/bench_oisst_global.py <你的OISST文件.nc>` 复现。
+精度方面，我们在塔斯曼海 `635` 个海洋格点上启用对应 `compat` 预设逐条比对：与 MATLAB `m_mhw1.0`、`marineHeatWaves.py` 以及 `mhw-detect` 的事件起止 `100%` 一致，气候态差值约 `1e-14 °C`；与 `heatwave3` 和 `xmhw` 相比，全年 `290–300` 天的气候态完全相同（`0.0 °C`），仅在 1 月 1 日和 2 月 29 日前后 `±15` 天跨年平滑边界有不超过 `0.008 °C` 的细微差异。各配置的细分表格、进阶基线耗时和能力对照见 [图文总览页实测章节](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html#bench)，本地也可运行 `python examples/bench_oisst_global.py <你的OISST文件.nc>` 复现。
 
 ## 安装
 
@@ -188,37 +188,37 @@ pip install "marine-extremes[io,mcp]"
 | --- | --- |
 | `inspect_dataset` | 检测前查看变量名、维度、1D 坐标范围（提示多维曲线坐标）、CF 日历、单长度维与开尔文/摄氏度提醒。 |
 | `run_config` | 从一个 `config.yaml` 运行检测（所有 `detect()` 参数集中在这一个文件，与 `marine-extremes-run` 命令行一致），返回元数据、警告与样本行。 |
-| `detect_extremes` | 按固定、去趋势、滑动或固定阈值基线流式检测（支持 1D `region` 裁剪、`clim_dtype` 与分方向 `intensity_high_ts` / `intensity_low_ts`），将结果写入单个 `out` 文件，返回元数据、警告与最多 50 条样本行，并拒绝覆盖输入文件或非 Zarr 目录。 |
+| `detect_extremes` | 按固定、去趋势、滑动或固定阈值基线流式检测（支持 `percentile` / `std` 阈值、带经度绕回的 1D `region` 裁剪、`clim_dtype`、分方向 `intensity_high_ts` / `intensity_low_ts` 与 `out_format="csv_entries"`），将结果写入单个 `out` 文件，返回元数据、警告与最多 50 条样本行，并拒绝覆盖输入文件或非 Zarr 目录。 |
 | `query_events` | 用 CSR 索引按 `coords` 或 `indices` 做 O(1) 单点查询，或按事件类型、持续天数、等级与 `YYYY` / `YYYY-MM` / `YYYY-MM-DD` 日期分块筛选，支持 Top-K 排序（最多 500 条）和 `limit=0` 计数。 |
 | `summarize_result` | 按有界分块统计像元覆盖、事件类型/等级/起始年份分布、持续时间与最大绝对强度，不把整张事件表载入内存。 |
 
-`detect_extremes` 会直接把格点场写进 `out` 文件，只把摘要信息和少量样本行返回给对话窗口，不用担心大数组把上下文挤满。像 0.25° 全球多十年这类重活耗时比较长，建议让助手生成脚本挂到后台跑，不要在 MCP 一次调用里硬等，免得客户端超时。
+`detect_extremes` 会直接把格点场写入 `out` 文件，只向对话返回摘要信息和少量样本行，避免大数组挤占上下文。0.25° 全球多十年这类长任务建议由助手生成脚本在后台运行，不要在单次 MCP 调用中同步等待，以免客户端超时。
 
 ### 远程服务器（只有 SSH 终端 + 文件传输工具）
 
-如果数据放在只能用 SSH 终端和文件传输工具登录的服务器上，服务器上不需要装任何 AI 工具，也不用折腾 `~/.ssh/config`，只要给服务器装好 `marine-extremes` 就够了。
+如果数据存放在仅通过 SSH 终端和 SFTP 访问的服务器上，服务器端无需安装 AI 工具，也无需配置 `~/.ssh/config`，只需安装 `marine-extremes` 包。
 
-跟本地助手这样说：
+给本地助手发送这段话即可：
 
 > “我的数据在服务器上，我只会用 SSH 终端和文件传输工具访问，你看不到那些文件，不要在本地找。请用 `marine-extremes`（https://github.com/Radianjayjay/marine-extremes ）：给我配置生成器网页选参数，然后生成安装脚本和 config.yaml，我自己上传并粘贴执行命令。”
 
-助手会准备好两个文件：
+助手会生成两个文件：
 
-- `setup_marine_extremes.sh`：一次性环境准备脚本，自动找好或新建 Python 环境并装上 `marine-extremes[io]`（碰到老版 HPC 系统还会先锁定 `pyarrow<21`，免得现场编译 C++ 源码）。
-- `config.yaml`：按你在网页上选的结果生成好的配置文件（含数据路径、基线、掩膜和输出格式）。
+- `setup_marine_extremes.sh`：一次性环境准备脚本，自动检测或创建 Python 环境并安装 `marine-extremes[io]`（在老版 HPC 系统上先锁定 `pyarrow<21`，避免触发源码编译）。
+- `config.yaml`：包含你在网页上选好的数据路径、基线、掩膜和输出设置。
 
-你需要做的只有四步：
+后续只需四步：
 
-1. 用文件传输工具把两个文件传到服务器工作目录。
-2. SSH 连上后执行一次 `bash setup_marine_extremes.sh`。
-3. 运行 `marine-extremes-run config.yaml`（或 `python -m marine_extremes.config config.yaml`）；大作业可以挂后台：`nohup marine-extremes-run config.yaml > run.log 2>&1 &`。
-4. 等 `run.log` 显示跑完了，把输出文件和 `run.log` 下载回本地给助手做后续分析。
+1. 用文件传输工具把两个文件上传到服务器工作目录。
+2. 在 SSH 终端中执行一次 `bash setup_marine_extremes.sh`。
+3. 运行 `marine-extremes-run config.yaml`（或 `python -m marine_extremes.config config.yaml`）；长任务可挂后台：`nohup marine-extremes-run config.yaml > run.log 2>&1 &`。
+4. 待 `run.log` 显示完成后，下载输出文件和 `run.log` 回本地分析。
 
-以后要调参数，直接改 `config.yaml` 再跑一遍就行，不用改 Python 代码。如果中途报错，把 `run.log` 里的报错信息贴给助手，让它给出下一条命令。
+以后调整参数只需修改 `config.yaml` 重跑，不用改 Python 脚本。若中途报错，把 `run.log` 末尾的报错贴回给助手，由它给出修正命令。
 
 ## 输入、参数与输出参考
 
-`mx.detect()` 和 `mx.compute_climatology()` 支持单个 NetCDF、多文件通配符、Zarr、`xarray`、`pandas.Series` 和 `numpy.ndarray` 七类输入及公历/CMIP6 `cftime` 多日历；算法上内置五类基线（`FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology`）、五套跨工具 `compat` 预设、`mx.build_mask(...)` 惰性掩膜，以及七种单目标输出格式（`.nc`、`.mat` v7.3 / `detectc`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。
+`mx.detect()` 和 `mx.compute_climatology()` 支持单个 NetCDF、多文件通配符、Zarr、`xarray`、`pandas.Series` 和 `numpy.ndarray` 输入以及公历/CMIP6 `cftime` 多日历；支持五类基线（`FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology`）、分位数或标准差阈值（`threshold_method="percentile" | "std"`）、带别名匹配与跨经线绕回的 1D `region` 裁剪、五套跨工具 `compat` 预设、`mx.build_mask(...)` 惰性掩膜，以及 `.nc`、`.mat`（v7.3 / `detectc`）、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv` 和 `csv_entries` 单目标输出。
 
 完整的输入形式、参数可选项与输出字段说明都在 [docs/reference.zh-CN.md](docs/reference.zh-CN.md) 里：
 
@@ -227,7 +227,7 @@ pip install "marine-extremes[io,mcp]"
 - [基线类型](docs/reference.zh-CN.md#基线类型) 与 [跨工具兼容预设](docs/reference.zh-CN.md#跨工具兼容预设)
 - [输出格式、格点变量与事件表字段说明](docs/reference.zh-CN.md#输出格式)
 
-想一边改配置一边对照这些说明，可以直接打开内置同屏参考面板的 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，或者翻阅根目录带双语注释的 [config.yaml](config.yaml)。
+想一边改配置一边查阅这些说明，可以直接打开带内置参数参考弹窗（支持分节浏览、全文搜索和表单项跳转）的 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，或者翻阅根目录带双语注释的 [config.yaml](config.yaml)。
 
 ## 项目结构
 
@@ -255,7 +255,7 @@ marine-extremes/
 │   ├── cf.py                         # 内置轻量 CF 解析与可选 cf-xarray 支持
 │   ├── compat.py                     # 跨工具数值兼容预设
 │   ├── config.py                     # YAML/JSON 配置加载器与 marine-extremes-run 命令行
-│   ├── io_formats.py                 # OutputSpec、ResultSink 抽象与 8 套单文件格式适配器
+│   ├── io_formats.py                 # OutputSpec、ResultSink 抽象与单文件格式适配器（含 csv_entries）
 │   ├── masking.py                    # 显式惰性布尔掩膜构造器（build_mask）与输入掩膜校验适配
 │   ├── mcp_server.py                 # 可选本地 stdio MCP 服务（5 个 AI 工具接口）
 │   ├── result.py                     # DetectResult 结果容器（save、to_mat、open、to_dataset）
@@ -301,9 +301,9 @@ python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 ## 常见问题（Issues）
 
-各家工具算出来偶尔差几个零头，通常不是 bug，而是默认规则不同：比如分位数用 Type-5 Hazen 还是 Type-7、判定用 `>=` 还是 `>`、闰年 2 月 29 日怎么算、事件方差取 `ddof=0` 还是 `1`，以及跨年窗口怎么绕回。MATLAB `m_mhw1.0`、Python `marineHeatWaves` / `xmhw`、R `heatwaveR` 和 C++ `heatwave3` 各有一套习惯。要对齐哪家的口径，直接传 `compat="m_mhw"`、`"oliver"`、`"heatwaveR"` 或 `"standard"` 就行（详见[跨工具兼容预设](docs/reference.zh-CN.md#跨工具兼容预设)和[性能与精度验证](#性能与精度验证)）。
+不同极端事件工具的结果常有细微差异，原因在于默认约定不同：分位数采用 Type-5 Hazen 还是 Type-7、判定用 `>=` 还是 `>`、闰年 2 月 29 日如何处理、事件方差取 `ddof=0` 还是 `1`，以及跨年窗口如何绕回。MATLAB `m_mhw1.0`、Python `marineHeatWaves` / `xmhw`、R `heatwaveR` 和 C++ `heatwave3` 各有惯例。要对齐特定工具的口径，传入 `compat="m_mhw"`、`"oliver"`、`"heatwaveR"` 或 `"standard"` 即可（详见[跨工具兼容预设](docs/reference.zh-CN.md#跨工具兼容预设)和[性能与精度验证](#性能与精度验证)）。
 
-碰到 bug、冷门日历边界或读写兼容问题，欢迎去 [GitHub Issues](https://github.com/Radianjayjay/marine-extremes/issues) 提 issue，顺手附上 `marine-extremes` 版本、Python/系统环境和最小复现代码。
+遇到 bug、日历边界或读写兼容问题，欢迎在 [GitHub Issues](https://github.com/Radianjayjay/marine-extremes/issues) 提交 issue，并附上 `marine-extremes` 版本、Python/系统环境和最小复现代码。
 
 ## 参与贡献
 
@@ -323,13 +323,13 @@ python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.11) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.12) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.11},
+  version   = {0.1.12},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

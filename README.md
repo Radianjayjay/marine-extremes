@@ -11,27 +11,27 @@
 
 **English** | [简体中文](https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md)
 
-`marine-extremes` is a Rust-accelerated Python package for finding upper-tail (`"high"`) and lower-tail (`"low"`) extremes across 1D to 4D ocean records. On temperature, that means marine heatwaves (MHWs, `"mhw"`) and marine cold spells (MCSs, `"mcs"`); the same engine works just as directly on salinity, acidity (pH), dissolved oxygen (hypoxia and deoxygenation), `pCO2` / `CO2`, and chlorophyll across station time series, surface grids (NOAA OISST, OSTIA), depth-resolved reanalyses (GLORYS, ORAS5, Argo), and multi-calendar CMIP6 runs.
+`marine-extremes` is a Rust-accelerated Python package for detecting upper-tail (`"high"`) and lower-tail (`"low"`) extremes across 1D to 4D ocean records. For temperature, those are marine heatwaves (MHWs, `"mhw"`) and marine cold spells (MCSs, `"mcs"`). The same engine also runs on salinity, acidity (pH), dissolved oxygen (hypoxia and deoxygenation), `pCO2` / `CO2`, and chlorophyll across station time series, surface grids (NOAA OISST, OSTIA), depth-resolved reanalyses (GLORYS, ORAS5, Argo), and multi-calendar CMIP6 models.
 
-| Interactive Web Pages | What they give you |
+| Web pages | Contents |
 | --- | --- |
-| **[Illustrated Overview & Full Benchmarks](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)** | Interactive figures covering 1D-4D workflows, full NOAA OISST v2.1 benchmark tables, and baseline/API guides (opens in English with a 中文 toggle; GitHub's repo viewer shows raw HTML source, so download standalone `docs/marine_extremes_overview.html` if you want to open it offline). |
-| **[Visual Config Builder (No YAML)](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)** | Pick dataset options from dropdowns, browse the side-by-side parameter reference while editing, export `config.yaml`, and run `marine-extremes-run config.yaml` (English / 中文 toggle; standalone `docs/config-builder.html` also runs offline). |
+| **[Overview & Full Benchmarks](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)** | 1D-4D workflow diagrams, full NOAA OISST v2.1 benchmark tables, and baseline, format, and compatibility summaries (English default with a 中文 toggle; download `docs/marine_extremes_overview.html` for offline use, since GitHub's repo viewer displays raw HTML). |
+| **[Visual Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)** | Switch between daily and monthly time scales, pick dataset options from dropdowns, open the built-in parameter reference modal while previewing `config.yaml`, download one file, and run `marine-extremes-run config.yaml` (English / 中文 toggle; `docs/config-builder.html` also works offline). |
 
 ## What it does
 
-- **Rust parallel core with Rayon:** Detection releases the Python GIL (`py.detach()`), skips all-NaN land pixels automatically, and defaults to compact `float32` input tiles (`working_dtype="auto"`) while accumulating internally in `f64`, cutting memory use roughly in half without losing precision.
-- **High and low events in one scan:** Setting `event="both"` computes climatology once and detects both tails together across temperature (MHW / MCS), salinity, `pCO2`, pH, and dissolved oxygen.
-- **Streaming under a memory cap:** Multi-file NetCDF or Zarr globs (like `sst.day.mean.*.nc`) run tile by tile under your `memory_limit`, or switch to a single-pass pre-read automatically when the raw array fits inside 45% of that budget.
-- **Single-file output across seven formats:** Passing `out=...` writes one standalone target in `.nc`, `.mat` (HDF5 v7.3 without the 2 GB ceiling, either struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet`, `.feather`, or `.csv` with no stray sidecar files.
-- **Fast point lookup and summary stats:** Saved `.nc`, `.mat`, `.zarr`, `.npz`, and `.parquet` files store events sorted by grid cell alongside `int64` CSR `grid_offsets`, so `res.events.sel(...)` / `isel(...)` pull a single cell from disk in O(1) and `count_map()` skips table scans.
-- **Five baseline models:** Choose `FixedBaseline` (including external `clim_data`), `DetrendedBaseline` (linear or quadratic OLS detrending), `MovingBaseline` (sliding multi-year window with `clamp` or `shrink` edges), `FixedThreshold`, or `ExternalClimatology`.
-- **CMIP6 calendars and monthly detection:** Handles Gregorian and `cftime` calendars (`standard`, `proleptic_gregorian`, `noleap`/`365_day`, `360_day`, `all_leap`/`366_day`) along with `freq="monthly"` mode (Jacox et al., 2020).
+- **Rust parallel core (Rayon):** Releases the Python GIL (`py.detach()`), skips all-NaN land pixels automatically, and defaults to compact `float32` input tiles (`working_dtype="auto"`) with internal `f64` accumulation, roughly halving memory use without losing precision.
+- **High and low events in one pass:** With `event="both"`, climatology is computed once and both tails are scanned together across temperature (MHW / MCS), salinity, `pCO2`, pH, and dissolved oxygen.
+- **Bounded-memory streaming and regional slicing:** Multi-file NetCDF or Zarr globs (such as `sst.day.mean.*.nc`) run tile by tile under `memory_limit`, or switch to a single-pass pre-read when the array fits inside 45% of that budget. `region` crops 1D spatial boxes before reading tiles, matching `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev` aliases, converting `0-360°` and `-180-180°` longitudes, wrapping across `180°` or `0°`, and pre-slicing matching masks.
+- **Single-file output across formats:** Passing `out=...` writes one target in `.nc`, `.mat` (HDF5 v7.3 without the 2 GB cap, either struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet`, `.feather`, or `.csv` (plus `out_format="csv_entries"` / `res.events.to_entries()` for chronological `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` rows) with no sidecar files.
+- **Fast point lookup and summary stats:** `.nc`, `.mat`, `.zarr`, `.npz`, and `.parquet` outputs store events sorted by grid cell alongside `int64` CSR `grid_offsets`, so `res.events.sel(...)` and `isel(...)` read one cell from disk in O(1) and `count_map()` needs no table scan.
+- **Five baseline models:** `FixedBaseline` (including external `clim_data`), `DetrendedBaseline` (linear or quadratic OLS detrending), `MovingBaseline` (sliding multi-year window with `clamp` or `shrink` edges), `FixedThreshold`, and `ExternalClimatology`.
+- **Percentile or standard-deviation thresholds across daily and monthly data:** Supports Gregorian and CMIP6 `cftime` calendars (`standard`, `proleptic_gregorian`, `noleap`/`365_day`, `360_day`, `all_leap`/`366_day`), `freq="monthly"` mode (Jacox et al., 2020), and `threshold_method="std"` (`mean ± k * std` via `std_high` / `std_low`) alongside `threshold_method="percentile"`.
 - **Cross-tool compatibility presets:** Pass `compat="standard"`, `"m_mhw"`, `"m_mhw_python"`, `"oliver"`, or `"heatwaveR"` to match the quantile interpolation rule, threshold inequality, Feb 29 alignment, and variance `ddof` of your reference toolbox.
 - **Missing-data and physical-bound safeguards:** Supports detection-only `max_pad_length` interpolation, `min_valid_fraction` filtering (without NaN bleed during circular smoothing), `truncated_start`/`truncated_end` flags, and `lower_bound` handling (`flag`, `mask`, or `floor` with zero-division guards). All-NaN land pixels are skipped in `0 ms`, and sea-ice or QC masking stays opt-in via `mx.build_mask(...)`.
-- **Lazy masking helper:** `mx.build_mask(...)` turns boolean arrays, sea-ice concentration variables, or value/range rules into lazy `step` or `pixel` masks for `mx.detect(..., mask=...)` and `mx.compute_climatology(..., mask=...)`.
+- **Lazy masking helper:** `mx.build_mask(...)` builds lazy `step` or `pixel` masks from boolean arrays, sea-ice concentration variables, or value/range rules for `mx.detect(..., mask=...)` and `mx.compute_climatology(..., mask=...)`.
 - **CF-aware variable matching:** Built-in CF metadata resolution (with optional `cf-xarray` support) infers non-`time` axes (`valid_time`, `time_counter`, `ocean_time`), skips `*_bnds`/`grid_mapping`/`ancillary_variables`, matches `standard_name` and marine aliases, and warns if units look Kelvin while `lower_bound` looks Celsius.
-- **Ready for AI workflows:** Includes an Agent Skill ([skills/marine-extremes/SKILL.md](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) exposing `inspect_dataset`, `run_config`, `detect_extremes`, `query_events`, and `summarize_result`.
+- **AI agent skill and MCP server:** Ships with an Agent Skill ([skills/marine-extremes/SKILL.md](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) providing `inspect_dataset`, `run_config`, `detect_extremes`, `query_events`, and `summarize_result`.
 
 ## Benchmarks and verification
 
@@ -188,7 +188,7 @@ If a desktop client does not inherit your Conda/virtualenv `PATH`, point directl
 | --- | --- |
 | `inspect_dataset` | Inspect variables, dims, 1D coordinate ranges (flagging curvilinear grids), CF calendar, singleton dims, and Kelvin vs. Celsius notes before running detection. |
 | `run_config` | Run detection from one `config.yaml` (every `detect()` setting in a single file, same as the `marine-extremes-run` CLI). Returns metadata, warnings, and sample rows. |
-| `detect_extremes` | Run streamed detection across fixed, detrended, moving, or fixed-threshold baselines (`region` slicing, `clim_dtype`, split `intensity_high_ts` / `intensity_low_ts`) into one `out` file. Returns metadata, warnings, and up to 50 sample rows while refusing to overwrite inputs or non-Zarr dirs. |
+| `detect_extremes` | Run streamed detection across fixed, detrended, moving, or fixed-threshold baselines (supporting `percentile` or `std` thresholds, `region` slicing with longitude wraparound, `clim_dtype`, split `intensity_high_ts` / `intensity_low_ts`, and `out_format="csv_entries"`) into one `out` file. Returns metadata, warnings, and up to 50 sample rows while refusing to overwrite inputs or non-Zarr dirs. |
 | `query_events` | Look up one grid cell in O(1) via CSR `coords` or `indices`, or filter in chunks (type, duration, category, `YYYY` / `YYYY-MM` / `YYYY-MM-DD` dates) with top-k sorting (up to 500 rows) or `limit=0` counts. |
 | `summarize_result` | Aggregate pixel coverage, counts by type, category, and start year, duration stats, and peak absolute intensity in bounded chunks without loading the full table. |
 
@@ -218,7 +218,7 @@ Want to tweak parameters later? Edit `config.yaml` and run the same command agai
 
 ## Inputs, parameters, and outputs
 
-`mx.detect()` and `mx.compute_climatology()` accept NetCDF files, multi-file globs, Zarr stores, `xarray` objects, `pandas.Series`, and `numpy.ndarray` across Gregorian and CMIP6 `cftime` calendars. You get five baseline models (`FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, `ExternalClimatology`), five cross-tool `compat` presets, opt-in masking via `mx.build_mask(...)`, and single-target output across seven formats (`.nc`, `.mat` v7.3 / `detectc`, `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`).
+`mx.detect()` and `mx.compute_climatology()` accept NetCDF files, multi-file globs, Zarr stores, `xarray` objects, `pandas.Series`, and `numpy.ndarray` across Gregorian and CMIP6 `cftime` calendars. They support five baseline models (`FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, `ExternalClimatology`), percentile or standard-deviation thresholds (`threshold_method="percentile" | "std"`), 1D `region` cropping with alias matching and longitude wraparound, five cross-tool `compat` presets, opt-in masking via `mx.build_mask(...)`, and single-target output across `.nc`, `.mat` (v7.3 / `detectc`), `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`, and `csv_entries`.
 
 Full tables and schema definitions live in [docs/reference.md](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md):
 
@@ -227,7 +227,7 @@ Full tables and schema definitions live in [docs/reference.md](https://github.co
 - [Baselines](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#baselines) and [cross-tool compatibility profiles](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#cross-tool-compatibility-profiles)
 - [Output formats, gridded variables, and event catalog columns](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#output-formats)
 
-You can also browse those exact docs right beside the YAML editor in the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) or edit the commented [config.yaml](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) template.
+You can also open those exact tables inside the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) reference modal (with section tabs, full-text search, and field jump links) or edit the commented [config.yaml](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) template.
 
 ## Project structure
 
@@ -255,7 +255,7 @@ marine-extremes/
 │   ├── cf.py                         # Built-in lightweight CF resolver & optional cf-xarray support
 │   ├── compat.py                     # Cross-tool compatibility presets
 │   ├── config.py                     # YAML/JSON config loader & marine-extremes-run CLI
-│   ├── io_formats.py                 # OutputSpec, ResultSink seam & 8 single-file format adapters
+│   ├── io_formats.py                 # OutputSpec, ResultSink seam & single-file format adapters (including csv_entries)
 │   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask) & input mask normalization
 │   ├── mcp_server.py                 # Optional stdio MCP server (5 tools for AI clients)
 │   ├── result.py                     # DetectResult container (save, to_mat, open, to_dataset)
@@ -323,13 +323,13 @@ Send pull requests for bug fixes, calendar or I/O adapters, parity tests, or doc
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.11) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.12) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.11},
+  version   = {0.1.12},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

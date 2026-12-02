@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from marine_extremes.cf import resolve_time_dim, select_dataset_var
+from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim, select_dataset_var
 
 _MEM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?i?b?)?\s*$", re.IGNORECASE)
 _MEM_UNITS = {
@@ -120,20 +120,79 @@ def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
             raise ValueError(f"Refusing to overwrite non-Zarr directory '{out_str}' with Zarr output.")
 
 
+_REGION_ALIAS_GROUPS: tuple[tuple[frozenset[str], str, str], ...] = (
+    (LAT_DIM_NAMES | {"y"}, "latitude", "Y"),
+    (LON_DIM_NAMES | {"x"}, "longitude", "X"),
+    (frozenset({"depth", "lev", "zlev", "z", "deptht", "olevel"}), "depth", "Z"),
+)
+
+
+def resolve_region_dim(da: xr.DataArray, dim: str, *, time_dim: Any) -> Any:
+    """Resolve a region key against exact dims or common CF spatial aliases (lat/latitude, lon/longitude, depth/lev)."""
+    if dim in da.dims:
+        return dim
+    key = str(dim).strip().lower()
+    for names, std_name, axis in _REGION_ALIAS_GROUPS:
+        if key not in names:
+            continue
+        hits = [
+            d for d in da.dims
+            if d != time_dim and (
+                str(d).strip().lower() in names
+                or (
+                    d in da.coords
+                    and (
+                        str(da.coords[d].attrs.get("standard_name", "")).strip().lower() == std_name
+                        or str(da.coords[d].attrs.get("axis", "")).strip().upper() == axis
+                    )
+                )
+            )
+        ]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise ValueError(f"Ambiguous region alias '{dim}' matching dims {hits}; use an exact dim name.")
+    raise ValueError(f"Region dimension '{dim}' not in variable dims {da.dims}")
+
+
+def _is_longitude_dim(da: xr.DataArray, dim: Any) -> bool:
+    if str(dim).strip().lower() in LON_DIM_NAMES:
+        return True
+    if dim not in da.coords:
+        return False
+    attrs = da.coords[dim].attrs
+    if str(attrs.get("standard_name", "")).strip().lower() == "longitude":
+        return True
+    return (
+        str(attrs.get("axis", "")).strip().upper() == "X"
+        and "degree" in str(attrs.get("units", "")).lower()
+    )
+
+
+def _norm_lon(val: float, *, is_0_360: bool) -> float:
+    if is_0_360:
+        return val % 360.0 if (val < 0.0 or val > 360.0) else val
+    return ((val + 180.0) % 360.0) - 180.0 if (val > 180.0 or val < -180.0) else val
+
+
 def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: Any) -> xr.DataArray:
-    """Slice ascending or descending monotonic 1D numeric spatial coordinates by [min, max] bounds."""
-    for dim, bounds in region.items():
+    """Slice 1D monotonic spatial coordinates by [min, max] bounds (supports lat/lon aliases and lon wraparound)."""
+    for raw_dim, bounds in region.items():
+        if raw_dim == time_dim:
+            raise ValueError(
+                f"Cannot slice time dimension '{raw_dim}' via `region`; use `detect_period` "
+                "(MCP: `detect_start`/`detect_end`) instead."
+            )
+        dim = resolve_region_dim(da, raw_dim, time_dim=time_dim)
         if dim == time_dim:
             raise ValueError(
                 f"Cannot slice time dimension '{dim}' via `region`; use `detect_period` "
                 "(MCP: `detect_start`/`detect_end`) instead."
             )
-        if dim not in da.dims:
-            raise ValueError(f"Region dimension '{dim}' not in variable dims {da.dims}")
         if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
-            raise ValueError(f"Region bounds for '{dim}' must be [min, max], got {bounds!r}")
+            raise ValueError(f"Region bounds for '{raw_dim}' must be [min, max], got {bounds!r}")
         if any(isinstance(b, bool) for b in bounds):
-            raise TypeError(f"Region bounds for '{dim}' must be numeric, got {bounds!r}")
+            raise TypeError(f"Region bounds for '{raw_dim}' must be numeric, got {bounds!r}")
         if dim not in da.coords or da.coords[dim].dims != (dim,):
             raise ValueError(f"Region slicing requires a 1D coordinate matching '{dim}'.")
         vals = np.asarray(da.coords[dim].values)
@@ -141,7 +200,7 @@ def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: 
             raise ValueError(f"Region slicing requires a numeric coordinate for '{dim}', got dtype {vals.dtype}.")
         b0, b1 = float(bounds[0]), float(bounds[1])
         if not (math.isfinite(b0) and math.isfinite(b1)):
-            raise ValueError(f"Region bounds for '{dim}' must be finite, got {bounds!r}.")
+            raise ValueError(f"Region bounds for '{raw_dim}' must be finite, got {bounds!r}.")
         vf = vals.astype(np.float64, copy=False)
         if not np.all(np.isfinite(vf)):
             raise ValueError(f"Coordinate '{dim}' contains non-finite values and cannot be sliced via `region`.")
@@ -149,9 +208,34 @@ def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: 
             diffs = np.diff(vf)
             if not (np.all(diffs >= 0) or np.all(diffs <= 0)):
                 raise ValueError(f"Coordinate '{dim}' is not monotonic and cannot be sliced via `region`.")
-        lo, hi = sorted((b0, b1))
-        sl = slice(hi, lo) if (vf.size >= 2 and vf[0] > vf[-1]) else slice(lo, hi)
-        da = da.sel({dim: sl})
+        desc = vf.size >= 2 and vf[0] > vf[-1]
+        if _is_longitude_dim(da, dim) and vf.size > 0:
+            vmin, vmax = float(vf.min()), float(vf.max())
+            is_0_360 = vmin >= -1e-6 and vmax > 180.0 + 1e-6
+            if b0 <= b1 and (b1 - b0) >= 360.0 - 1e-9:
+                continue
+            if b0 <= b1 and b0 >= vmin - 1e-9 and b1 <= vmax + 1e-9:
+                sl = slice(b1, b0) if desc else slice(b0, b1)
+                da = da.sel({dim: sl})
+            else:
+                m0 = _norm_lon(b0, is_0_360=is_0_360)
+                m1 = _norm_lon(b1, is_0_360=is_0_360)
+                if m0 <= m1:
+                    sl = slice(m1, m0) if desc else slice(m0, m1)
+                    da = da.sel({dim: sl})
+                else:
+                    p1 = da.sel({dim: slice(vmax, m0) if desc else slice(m0, vmax)})
+                    p2 = da.sel({dim: slice(m1, vmin) if desc else slice(vmin, m1)})
+                    if p1.sizes[dim] > 0 and p2.sizes[dim] > 0:
+                        da = xr.concat([p1, p2], dim=dim)
+                    elif p1.sizes[dim] > 0:
+                        da = p1
+                    else:
+                        da = p2
+        else:
+            lo, hi = sorted((b0, b1))
+            sl = slice(hi, lo) if desc else slice(lo, hi)
+            da = da.sel({dim: sl})
         if da.sizes[dim] == 0:
             raise ValueError(f"Region {bounds} selected 0 grid points along '{dim}'.")
     return da

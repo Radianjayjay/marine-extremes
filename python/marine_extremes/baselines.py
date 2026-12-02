@@ -154,6 +154,7 @@ class RunContext:
     event_raw: str
     p_hi: float
     p_lo: float
+    threshold_method: Literal["percentile", "std"]
     w_half: int
     sm_w: int
     min_dur: int
@@ -169,8 +170,20 @@ class RunContext:
     writes_grids: bool
 
 
-def _validate_percentiles(ev_mode: str, event_raw: str, p_hi: float, p_lo: float) -> None:
-    """Verify required upper/lower percentiles are finite and ordered for the requested mode."""
+def _validate_percentiles(
+    ev_mode: str,
+    event_raw: str,
+    p_hi: float,
+    p_lo: float,
+    threshold_method: str = "percentile",
+) -> None:
+    """Verify required upper/lower threshold parameters for percentile or std mode."""
+    if threshold_method == "std":
+        if ev_mode in ("high", "both") and (math.isnan(p_hi) or p_hi <= 0.0):
+            raise ValueError(f"event='{event_raw}' with threshold_method='std' requires std_high > 0.")
+        if ev_mode in ("low", "both") and (math.isnan(p_lo) or p_lo <= 0.0):
+            raise ValueError(f"event='{event_raw}' with threshold_method='std' requires std_low > 0.")
+        return
     if ev_mode in ("high", "both") and math.isnan(p_hi):
         raise ValueError(f"event='{event_raw}' requires a non-None pctile_high.")
     if ev_mode in ("low", "both") and math.isnan(p_lo):
@@ -415,7 +428,7 @@ class _PreparedFixed(PreparedBaseline):
 
     def __init__(self, base: FixedBaseline, ctx: RunContext) -> None:
         super().__init__(ctx)
-        _validate_percentiles(ctx.ev_mode, ctx.event_raw, ctx.p_hi, ctx.p_lo)
+        _validate_percentiles(ctx.ev_mode, ctx.event_raw, ctx.p_hi, ctx.p_lo, ctx.threshold_method)
         self._ext_opened: OpenedInput | None = None
         try:
             if base.clim_data is not None:
@@ -463,6 +476,7 @@ class _PreparedFixed(PreparedBaseline):
                 bound_policy=ctx.bound_policy,
                 strict_inequality=ctx.prof.strict_inequality,
                 var_ddof=ctx.prof.var_ddof,
+                threshold_method=ctx.threshold_method,
             )
         except BaseException:
             self.close()
@@ -521,7 +535,7 @@ class _PreparedDetrended(PreparedBaseline):
 
     def __init__(self, base: DetrendedBaseline, ctx: RunContext) -> None:
         super().__init__(ctx)
-        _validate_percentiles(ctx.ev_mode, ctx.event_raw, ctx.p_hi, ctx.p_lo)
+        _validate_percentiles(ctx.ev_mode, ctx.event_raw, ctx.p_hi, ctx.p_lo, ctx.threshold_method)
         f_start, f_end = base.fit_period if base.fit_period is not None else (None, None)
         fit_mask = build_period_mask(ctx.cal_full, f_start, f_end)
         if not np.any(fit_mask):
@@ -559,6 +573,7 @@ class _PreparedDetrended(PreparedBaseline):
             clim_slice_stop=clim_slice.stop,
             det_slice_start=ctx.det_slice.start,
             det_slice_stop=ctx.det_slice.stop,
+            threshold_method=ctx.threshold_method,
         )
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
@@ -591,7 +606,7 @@ class _PreparedMoving(PreparedBaseline):
 
     def __init__(self, base: MovingBaseline, ctx: RunContext) -> None:
         super().__init__(ctx)
-        _validate_percentiles(ctx.ev_mode, ctx.event_raw, ctx.p_hi, ctx.p_lo)
+        _validate_percentiles(ctx.ev_mode, ctx.event_raw, ctx.p_hi, ctx.p_lo, ctx.threshold_method)
         self._ext_opened: OpenedInput | None = None
         try:
             if base.clim_data is not None:
@@ -628,6 +643,7 @@ class _PreparedMoving(PreparedBaseline):
                 bound_policy=ctx.bound_policy,
                 strict_inequality=ctx.prof.strict_inequality,
                 var_ddof=ctx.prof.var_ddof,
+                threshold_method=ctx.threshold_method,
             )
             self.moving_years = self._plan.unique_years
         except BaseException:
@@ -1025,6 +1041,7 @@ def run_climatology_only(
     prof: CompatProfile,
     p_hi: float,
     p_lo: float,
+    threshold_method: Literal["percentile", "std"] = "percentile",
     w_half: int,
     sm_w: int,
     min_valid_fraction: float,
@@ -1034,7 +1051,13 @@ def run_climatology_only(
     """Compute climatology and upper/lower thresholds using the compiled Rust plans."""
     feb29 = effective_feb29_mode(cal, prof.feb29_mode)
     total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
-    base_attrs = {"baseline": repr(base), "compat": prof.name, "calendar": cal.calendar, "freq": freq}
+    base_attrs = {
+        "baseline": repr(base),
+        "compat": prof.name,
+        "calendar": cal.calendar,
+        "freq": freq,
+        "threshold_method": threshold_method,
+    }
 
     if isinstance(base, MovingBaseline):
         plan = _core.MovingPlan(
@@ -1053,6 +1076,8 @@ def run_climatology_only(
             prof.quantile_method,
             feb29,
             prof.smooth_nan_policy,
+            var_ddof=prof.var_ddof,
+            threshold_method=threshold_method,
         )
         uy = plan.unique_years
         max_tile = estimate_max_tile_pixels(
@@ -1113,6 +1138,8 @@ def run_climatology_only(
         fit_mask=fit_mask,
         clim_slice_start=clim_slice.start,
         clim_slice_stop=clim_slice.stop,
+        var_ddof=prof.var_ddof,
+        threshold_method=threshold_method,
     )
 
     max_tile = estimate_max_tile_pixels(

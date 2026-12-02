@@ -12,6 +12,7 @@ import pyarrow as pa
 import xarray as xr
 
 from marine_extremes.calendar import CalendarInfo, dates_to_yyyymmdd, format_date_column, yyyymmdd_to_dates
+from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES
 
 # ---------------------------------------------------------------------------
 # Single authoritative event schema & column codecs
@@ -159,6 +160,91 @@ def build_arrow_table_from_core(
     for name, _ in EVENT_FIXED_COLS:
         cols[name] = raw_events[name]
     return pa.table(cols)
+
+
+def _fmt_lat(v: float) -> str:
+    if not np.isfinite(v):
+        return ""
+    v = 0.0 if abs(v) < 1e-12 else float(v)
+    return f"{abs(v):g}\u00b0{'N' if v >= 0.0 else 'S'}"
+
+
+def _fmt_lon(v: float) -> str:
+    if not np.isfinite(v):
+        return ""
+    w = ((float(v) + 180.0) % 360.0) - 180.0
+    if abs(w + 180.0) < 1e-12:
+        w = 180.0
+    w = 0.0 if abs(w) < 1e-12 else w
+    return f"{abs(w):g}\u00b0{'E' if w >= 0.0 else 'W'}"
+
+
+def format_event_entries(
+    table: pa.Table,
+    spatial_dims: tuple[str, ...],
+    *,
+    sort_by: str = "time",
+) -> pd.DataFrame:
+    """Format an Arrow event table as chronological human-readable entries (e.g. '20010101-20010106', '5°N, 170°W')."""
+    if sort_by not in ("time", "pixel"):
+        raise ValueError(f"sort_by must be 'time' or 'pixel', got {sort_by!r}")
+    df = table.to_pandas()
+    lat_dim = next(
+        (d for d in spatial_dims if d.lower() in LAT_DIM_NAMES and d in df.columns and pd.api.types.is_numeric_dtype(df[d].dtype)),
+        None,
+    )
+    lon_dim = next(
+        (d for d in spatial_dims if d.lower() in LON_DIM_NAMES and d in df.columns and pd.api.types.is_numeric_dtype(df[d].dtype)),
+        None,
+    )
+    has_loc = lat_dim is not None or lon_dim is not None
+
+    n = len(df)
+    has_peak = "date_peak" in df.columns
+    if n > 0:
+        d_start = dates_to_yyyymmdd(df["date_start"]).astype(np.int64)
+        d_end = dates_to_yyyymmdd(df["date_end"]).astype(np.int64)
+        d_peak = dates_to_yyyymmdd(df["date_peak"]).astype(np.int64) if has_peak else None
+        if sort_by == "time":
+            pix = df["pixel_idx"].to_numpy(dtype=np.int64) if "pixel_idx" in df.columns else np.arange(n, dtype=np.int64)
+            order = np.lexsort((pix, d_end, d_start))
+            df = df.iloc[order].reset_index(drop=True)
+            d_start, d_end = d_start[order], d_end[order]
+            if d_peak is not None:
+                d_peak = d_peak[order]
+        periods = [f"{s:08d}-{e:08d}" for s, e in zip(d_start.tolist(), d_end.tolist())]
+    else:
+        d_start = np.array([], dtype=np.int64)
+        d_end = np.array([], dtype=np.int64)
+        d_peak = np.array([], dtype=np.int64) if has_peak else None
+        periods = []
+
+    out: dict[str, Any] = {
+        "event_type": df["event_type"].astype(str).tolist() if n > 0 else pd.Series([], dtype="string"),
+        "period": periods,
+    }
+    if has_loc:
+        if lat_dim is not None and lon_dim is not None:
+            lats = df[lat_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
+            lons = df[lon_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
+            out["location"] = [f"{_fmt_lat(la)}, {_fmt_lon(lo)}" for la, lo in zip(lats, lons)]
+        elif lat_dim is not None:
+            out["location"] = [_fmt_lat(la) for la in (df[lat_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ())]
+        else:
+            assert lon_dim is not None
+            out["location"] = [_fmt_lon(lo) for lo in (df[lon_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ())]
+
+    out["date_start"] = d_start
+    out["date_end"] = d_end
+    if d_peak is not None:
+        out["date_peak"] = d_peak
+    for d in spatial_dims:
+        if d in df.columns:
+            out[d] = df[d].to_numpy()
+    for col in ("duration", "int_max", "int_mean", "int_cum", "category_max"):
+        if col in df.columns:
+            out[col] = df[col].to_numpy()
+    return pd.DataFrame(out)
 
 
 def empty_event_table(
@@ -528,6 +614,10 @@ class EventCatalog:
     def to_pandas(self) -> pd.DataFrame:
         """Return the full catalog as a Pandas DataFrame."""
         return self.to_arrow().to_pandas()
+
+    def to_entries(self, *, sort_by: str = "time") -> pd.DataFrame:
+        """Return a chronological human-readable entry table ('YYYYMMDD-YYYYMMDD', '5°N, 170°W')."""
+        return format_event_entries(self.to_arrow(), self.spatial_dims, sort_by=sort_by)
 
     def filter(
         self,

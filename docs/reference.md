@@ -2,7 +2,7 @@
 
 **English** | [简体中文](reference.zh-CN.md) | [Back to README](../README.md)
 
-Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.build_mask()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it shows these tables side-by-side while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
+Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.build_mask()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
 
 - [Supported inputs](#supported-inputs)
 - [Detection parameters](#detection-parameters)
@@ -28,7 +28,7 @@ Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`
 
 ## Detection parameters
 
-`mx.detect(data, **kwargs)` accepts the arguments below. `mx.compute_climatology(...)` accepts the subset covering input selection, `baseline`, percentiles, smoothing, `mask`, `compat`, `calendar`, `working_dtype`, and `memory_limit`, and returns an `xr.Dataset` without detecting events.
+`mx.detect(data, **kwargs)` accepts the arguments below. `mx.compute_climatology(...)` accepts the subset covering input selection, `baseline`, threshold rules (`threshold_method`, percentiles, or `std_high`/`std_low`), smoothing, `mask`, `compat`, `calendar`, `working_dtype`, and `memory_limit`, and returns an `xr.Dataset` without detecting events.
 
 ### Input, time, and dimension options
 
@@ -41,7 +41,7 @@ Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`
 | `squeeze_singleton` | `False` | Drop length-1 non-time dimensions before detection: `False` keeps all dims; `True` drops every length-1 non-time dim; a name (such as `"zlev"`) or list of names drops those specific dims and raises `ValueError` if their length is not `1`. |
 | `calendar` | `None` | Override time calendar (`"standard"`, `"gregorian"`, `"proleptic_gregorian"`, `"noleap"`, `"365_day"`, `"360_day"`, `"all_leap"`, `"366_day"`, `"julian"`). `None` reads the `cftime` calendar or assumes Gregorian for `datetime64`. |
 | `freq` | `"daily"` | Time step resolution. `"daily"` sets Hobday (2016) defaults (`window_half_width=5`, `smooth_width=31`, `min_duration=5`, `max_gap=2`); `"monthly"` sets Jacox (2020) defaults (`window_half_width=0`, `smooth_width=1`, `min_duration=1`, `max_gap=0`). |
-| `detect_period` | `None` | Tuple `(start, end)` (date strings, integer years, or `None` for open end) limiting the contiguous period over which events and daily grids are computed, independent of the climatology period. `None` detects over the full input span. |
+| `detect_period` | `None` | Tuple `(start, end)` (date strings, integer years, or `None` for open end) limiting the contiguous period over which events and gridded time series are computed, independent of the climatology period. `None` detects over the full input span. |
 
 ### Event, baseline, and algorithm options
 
@@ -49,8 +49,11 @@ Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`
 | --- | --- | --- |
 | `event` | `"high"` | Detection direction (`"high"`, `"low"`, or `"both"`). Uses variable-neutral names because the same interface covers temperature, salinity, ocean acidity (pH), dissolved oxygen, `pCO2`/`CO2`, and chlorophyll: `"high"` (alias `"mhw"`) finds upper-tail spikes such as MHWs, high salinity, or high `pCO2`; `"low"` (alias `"mcs"`) finds lower-tail drops such as MCSs, low salinity, low-pH acidification, or low-oxygen hypoxia; `"both"` computes the climatology once and catches both ends in one pass. |
 | `baseline` | `None` | Climatology specification: `None` uses the full input span as `FixedBaseline()`; a 2-tuple `(start, end)` is shorthand for `FixedBaseline(start, end)`; or pass `FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, or `ExternalClimatology`. |
-| `pctile_high` | `0.90` | Upper percentile threshold when `event` is `"high"` or `"both"`. Accepts `[0, 1]` (for example `0.90`) or `(1, 100]` (for example `90`). Ignored when `event="low"`. |
-| `pctile_low` | `0.10` | Lower percentile threshold when `event` is `"low"` or `"both"`. Accepts `[0, 1]` or `(1, 100]`. Must satisfy `pctile_low < pctile_high` when `event="both"`. |
+| `threshold_method` | `"percentile"` | Threshold rule for climatology baselines: `"percentile"` (Hobday 2016 / Jacox 2020 quantiles) or `"std"` (`mean + std_high * std` / `mean - std_low * std`, using `compat.var_ddof`, default `1`). |
+| `pctile_high` | `0.90` | Upper percentile threshold when `threshold_method="percentile"` and `event` is `"high"` or `"both"`. Accepts `[0, 1]` (for example `0.90`) or `(1, 100]` (for example `90`). Ignored when `event="low"`. |
+| `pctile_low` | `0.10` | Lower percentile threshold when `threshold_method="percentile"` and `event` is `"low"` or `"both"`. Accepts `[0, 1]` or `(1, 100]`. Must satisfy `pctile_low < pctile_high` when `event="both"`. |
+| `std_high` | `1.0` | Positive upper standard-deviation multiplier (`mean + std_high * std`) used when `threshold_method="std"` and `event` is `"high"` or `"both"`. |
+| `std_low` | `1.0` | Positive lower standard-deviation multiplier (`mean - std_low * std`) used when `threshold_method="std"` and `event` is `"low"` or `"both"`. |
 | `window_half_width` | `None` | Pooling half-width around each calendar step (`+/- w`) when sampling values for climatology and thresholds. `None` resolves to `5` (11-day window) for `"daily"` and `0` for `"monthly"`; must be `>= 0`. |
 | `smooth_width` | `None` | Circular moving-average window width across days of year for smoothing climatology and thresholds. `None` resolves to `31` for `"daily"` and `1` (no smoothing) for `"monthly"`; must be `>= 1`. |
 | `min_duration` | `None` | Minimum consecutive exceeding steps required to form an event. `None` resolves to `5` for `"daily"` and `1` for `"monthly"`; must be `>= 1`. |
@@ -68,7 +71,7 @@ For `"low"` (`"mcs"`, low pH, low oxygen, low salinity) events, intensity column
 | `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, `pCO2`, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
 | `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where `clim <= lb + 1e-9` or `thresh <= lb + 1e-9`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
 | `mask` | `None` | Optional boolean mask (`numpy.ndarray` or `xr.DataArray`, `True=keep`, `False=exclude`), also accepted by `compute_climatology(...)`. Default `None` applies no extra masking (only all-`NaN` land pixels are skipped automatically); static spatial masks drop `False` pixels in `0 ms`, and time-varying or Dask-backed masks evaluate lazily tile-by-tile within `memory_limit`. |
-| `region` | `None` | Optional spatial subset mapping dim -> `[min, max]` on 1D numeric coordinates (e.g. `{"lat": [-35, -25], "lon": [145, 160]}`); ascending or descending coords both work. Slices before tiling, so regional runs read and compute only the chosen domain. `DataArray` masks slice along with the region; numpy masks must already match the sliced grid. |
+| `region` | `None` | Optional spatial subset mapping dim -> `[min, max]` (`lon` uses `[west, east]`, e.g. `{"lat": [-35, -25], "lon": [145, 160]}`); auto-matches `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev`, converts `0-360°`/`-180-180°`, and wraps across `180°`/`0°` (e.g. `lon: [170, -170]`). Slices before tiling, and pre-slices matching `DataArray` masks (including alias dim names and lazy `config.yaml` `mask.aux` inputs) the same way. |
 
 ### Optional explicit masking (`mx.build_mask`)
 
@@ -101,7 +104,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `intensity_dtype` | `"float64"` | Storage dtype for `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts`: `"float64"` or `"float32"` (halves intensity array RAM and file size). |
 | `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, cgroup-aware), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. |
 | `out` | `None` | Destination path for single-target output (`.nc`, `.mat`, `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`). `None` keeps results in memory as a `DetectResult`. |
-| `out_format` | `None` | Overrides the `out` extension (if `out` ends in a conflicting known extension, the filename is rewritten to match): `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), or `"csv"`. |
+| `out_format` | `None` | Overrides the `out` extension (if `out` ends in a conflicting known extension, the filename is rewritten to match): `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), `"csv"`, or `"csv_entries"` (`"entries"`). |
 | `mat_layout` | `"v73"` | Layout for `.mat` files; both write v7.3 HDF5 with no 2 GB limit. `"v73"` streams grids alongside an `events` struct and CSR `grid_offsets` for O(1) lazy slicing; `"detectc"` buffers an `m_mhw1.0`-style `MHW` cell layout. |
 
 ## Baselines
@@ -141,6 +144,7 @@ Setting `out="path"` (or calling `res.save("path")`, `res.to_mat("path")`, or `r
 | `.parquet` / `.pq` (`"parquet"`) | Event catalog only (no gridded time series); embeds CSR `grid_offsets` and spatial coordinates in Parquet schema metadata. | Streaming write + O(1) lazy `sel()`/`isel()` | Pandas, Polars, DuckDB, PyArrow, R Arrow |
 | `.feather` / `.ipc` (`"feather"`) | Event catalog only in Apache Arrow IPC format with embedded spatial schema metadata; zero-copy load into Arrow/Polars. | Streaming write | PyArrow, Polars, R Arrow |
 | `.csv` (`"csv"`) | Plain RFC-4180 CSV event table without gridded arrays or CSR `grid_offsets`; useful for spreadsheets and quick tabular inspection. | Streaming write | Excel, R, Pandas, Polars |
+| `.csv` (`"csv_entries"` / `"entries"`) | Chronologically sorted human-readable event entries with `period` (`YYYYMMDD-YYYYMMDD`) and `location` (`5°N, 170°W`) columns; also available in Python via `res.events.to_entries()`. | Buffered in RAM | Excel, R, Pandas, Polars |
 
 ### Gridded variables and `DetectResult` fields
 
@@ -149,8 +153,8 @@ Grid-capable outputs (`.nc`, `.mat`, `.zarr`, `.npz`) write the enabled variable
 | Variable / field | Dimensions | Dtype | Meaning |
 | --- | --- | --- | --- |
 | `clim` | `(*spatial, doy)` or `(*spatial, year, doy)` | `float64` or `float32` | Seasonal climatology per DOY (`1..366`/`365`/`360` or `1..12`), with a `year` axis when `MovingBaseline` is used (precision controlled by `clim_dtype`). |
-| `thresh_high` | Same as `clim` | `float64` or `float32` | Upper percentile or physical threshold (written when `event` is `"high"` or `"both"`). |
-| `thresh_low` | Same as `clim` | `float64` or `float32` | Lower percentile or physical threshold (written when `event` is `"low"` or `"both"`). |
+| `thresh_high` | Same as `clim` | `float64` or `float32` | Upper threshold (percentile, std, or fixed physical cutoff; written when `event` is `"high"` or `"both"`). |
+| `thresh_low` | Same as `clim` | `float64` or `float32` | Lower threshold (percentile, std, or fixed physical cutoff; written when `event` is `"low"` or `"both"`). |
 | `intensity_ts` | `(*spatial, time)` | `float64` or `float32` | Combined Hobday intensity (`value - clim`) inside active high or low events, `0.0` on non-event active steps, and `NaN` on land or missing steps (active exceedance overrides opposite-tail gaps; high wins on gap ties; threshold-relative exceedance is stored in event columns `int_*_rel_thresh`). |
 | `intensity_high_ts` | `(*spatial, time)` | `float64` or `float32` | High-tail Hobday intensity (`value - clim`, positive; e.g., MHWs, high salinity, high `pCO2`) inside active high events, `0.0` on non-event steps, and `NaN` on land/missing (written when `event` is `"high"` or `"both"`). |
 | `intensity_low_ts` | `(*spatial, time)` | `float64` or `float32` | Low-tail Hobday intensity (`value - clim`, negative; e.g., MCSs, low pH, low oxygen) inside active low events, `0.0` on non-event steps, and `NaN` on land/missing/masked steps (written when `event` is `"low"` or `"both"`). |

@@ -2,6 +2,23 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.12] - 2026-12-03
+
+Standard-deviation thresholds (`mean ± k·σ`), wraparound `region` subsetting with alias matching and mask pre-slicing, chronological `csv_entries` export, and a streamlined monthly-scale config builder.
+
+### Added
+- Standard-deviation threshold mode (`threshold_method="std"`, `std_high=1.0`, `std_low=1.0`) implemented in the Rust core (`src/baseline.rs`, `src/compat.rs`, `src/lib.rs`) and exposed across `detect()`, `compute_climatology()`, `config.yaml`, `mcp_server.py`, and `docs/config-builder.html`. Computes per-step `mean + std_high * std` and `mean - std_low * std` using `compat.var_ddof` (default `1`).
+- Chronological human-readable event export via `EventCatalog.to_entries(sort_by="time")` and `out_format="csv_entries"` (alias `"entries"`), formatting dates as `YYYYMMDD-YYYYMMDD` and numeric coordinates as `5°N, 170°W`.
+- Top-of-page daily/monthly time-scale switcher (`freq`) in `docs/config-builder.html`: switching to `monthly` hides `baseline.kind` (showing climatology start/end dates only), defaults `threshold_method="std"` and `min_duration=1`, and hides daily-only controls (`max_gap`, `compat`, `calendar`, `window_half_width`, `smooth_width`, `max_pad_length`, `mat_detectc`/`detectc`).
+
+### Changed
+- Enhanced `region` spatial subsetting in `streaming.py`, `api.py`, and `config.py`: auto-matches dimension aliases (`lat`/`latitude`/`nav_lat`, `lon`/`longitude`/`nav_lon`, `depth`/`lev`), converts `0-360°` and `-180-180°` longitudes automatically, supports antimeridian (`180°`) and prime-meridian (`0°`) wraparound (`lon: [west, east]`), and slices matching `DataArray` masks (renaming alias dims as needed).
+- Updated and refined prose across `README.md`, `README.zh-CN.md`, `skills/marine-extremes/SKILL.md`, `python/marine_extremes/mcp_server.py`, `docs/marine_extremes_overview.html`, `docs/config-builder.html`, `docs/reference.md`, and `docs/reference.zh-CN.md`.
+
+### Fixed
+- `run_from_config()` now pre-slices lazy `mask.aux`, `mask.file`, and value-rule `DataArray` inputs by `region` before `build_mask()` evaluates them, avoiding full-global auxiliary reads on regional runs (reducing warm regional OISST `ice`-masked runs from ~3.9 GB RSS to ~673 MB) while skipping redundant re-slicing in `detect()` when wrapped coordinates are already aligned.
+- `EventCatalog.to_entries()` now uses `pd.api.types.is_numeric_dtype` (safe on pandas 3.0 `StringDtype` and projected `x`/`y` coordinates), and `parse_csv_date_series()` decodes pre-1000 CMIP integer `YYYYMMDD` dates reliably.
+
 ## [0.1.11] - 2026-12-01
 
 Documentation and web UX release: dedicated bilingual reference docs, side-by-side interactive Reference drawer in the config builder, cleaner bilingual benchmark figures, unified agent prompt, and naturalized EN/ZH copy. Also supersedes the PyPI build for v0.1.10 whose macOS arm64 runner was cancelled in CI.

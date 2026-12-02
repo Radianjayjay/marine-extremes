@@ -28,7 +28,7 @@
 
 ## 检测参数说明
 
-下面列出 `mx.detect(data, **kwargs)` 的全量参数。`mx.compute_climatology(...)` 接收输入筛选、`baseline`、百分位、平滑窗、`mask`、`compat`、`calendar`、`working_dtype` 和 `memory_limit` 这些前处理参数，只输出气候态数据集，不做事件检测。
+下面列出 `mx.detect(data, **kwargs)` 的全量参数。`mx.compute_climatology(...)` 接收输入筛选、`baseline`、阈值参数（`threshold_method`、分位数或 `std_high`/`std_low`）、平滑窗、`mask`、`compat`、`calendar`、`working_dtype` 和 `memory_limit`，只输出气候态数据集，不做事件检测。
 
 ### 输入、时间与维度参数
 
@@ -41,16 +41,19 @@
 | `squeeze_singleton` | `False` | 压缩长度为 1 的非时间维：`False` 保留全部维度；`True` 压缩所有长度为 1 的非时间维；传入维度名（如 `"zlev"`）或名称列表仅压缩指定维度（长度不为 1 时报错）。 |
 | `calendar` | `None` | 显式指定日历（`"standard"`、`"gregorian"`、`"proleptic_gregorian"`、`"noleap"`、`"365_day"`、`"360_day"`、`"all_leap"`、`"366_day"`、`"julian"`）。设为 `None` 时自动读 `cftime` 日历，`datetime64` 默认按公历处理。 |
 | `freq` | `"daily"` | 时间步长尺度。`"daily"` 对应 Hobday (2016) 逐日默认参数（`window_half_width=5`、`smooth_width=31`、`min_duration=5`、`max_gap=2`）；`"monthly"` 对应 Jacox (2020) 逐月默认参数（`window_half_width=0`、`smooth_width=1`、`min_duration=1`、`max_gap=0`）。 |
-| `detect_period` | `None` | 传入 `(start, end)`（日期字符串、整数年份或 `None` 表示不封顶）限定输出事件与逐日时间序列的连续时段，只控制输出窗口、和气候态基准期互不影响；`None` 对全时段检测。 |
+| `detect_period` | `None` | 传入 `(start, end)`（日期字符串、整数年份或 `None` 表示不设上限）限定输出事件与格点时间序列的连续时段，只控制输出窗口，与气候态基准期互不影响；`None` 对全时段检测。 |
 
 ### 事件、基线与算法参数
 
 | 参数名 | 默认值 | 可选值与含义 |
 | --- | --- | --- |
-| `event` | `"high"` | 检测方向（`"high"`、`"low"` 或 `"both"`）。参数特意用变量中性的 `"high"` 与 `"low"`，因为温度之外的盐度、酸度（pH）、溶解氧、`pCO2`/`CO2` 和叶绿素都走同一套接口：`"high"`（别名 `"mhw"`）识别偏高事件（如海洋热浪、高盐或高 `pCO2`），`"low"`（别名 `"mcs"`）识别偏低事件（如海洋冷事件、低盐、酸化低 pH 或低氧），`"both"` 只算一次气候态、同时检出两头极端事件。 |
+| `event` | `"high"` | 检测方向（`"high"`、`"low"` 或 `"both"`）。采用变量中性的 `"high"` 与 `"low"`，适用于海温、盐度、酸度（pH）、溶解氧、`pCO2`/`CO2` 和叶绿素：`"high"`（别名 `"mhw"`）识别偏高事件（如海洋热浪、高盐或高 `pCO2`），`"low"`（别名 `"mcs"`）识别偏低事件（如海洋冷事件、低盐、酸化低 pH 或低氧），`"both"` 只算一次气候态、同时检出高值和低值极端事件。 |
 | `baseline` | `None` | 气候态基线定义：`None` 以全时段构建 `FixedBaseline()`；传入 `(start, end)` 二元组等价于 `FixedBaseline(start, end)`；或传入 `FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology` 实例。 |
-| `pctile_high` | `0.90` | `"high"` 与 `"both"` 模式使用的上百分位阈值，支持 `[0, 1]`（如 `0.90`）或 `(1, 100]`（如 `90`）；仅设 `event="low"` 时忽略。 |
-| `pctile_low` | `0.10` | `"low"` 与 `"both"` 模式使用的下百分位阈值，支持 `[0, 1]` 或 `(1, 100]`；`event="both"` 时须满足 `pctile_low < pctile_high`。 |
+| `threshold_method` | `"percentile"` | 气候态基线的阈值规则：`"percentile"`（Hobday 2016 / Jacox 2020 分位数）或 `"std"`（均值 ± k 倍标准差：`mean + std_high * std` / `mean - std_low * std`，使用 `compat.var_ddof`，默认 `1`）。 |
+| `pctile_high` | `0.90` | `threshold_method="percentile"` 且 `"high"`/`"both"` 模式使用的上百分位阈值，支持 `[0, 1]`（如 `0.90`）或 `(1, 100]`（如 `90`）；仅设 `event="low"` 时忽略。 |
+| `pctile_low` | `0.10` | `threshold_method="percentile"` 且 `"low"`/`"both"` 模式使用的下百分位阈值，支持 `[0, 1]` 或 `(1, 100]`；`event="both"` 时须满足 `pctile_low < pctile_high`。 |
+| `std_high` | `1.0` | `threshold_method="std"` 且 `"high"`/`"both"` 模式使用的上阈值标准差倍数（须 `> 0`）。 |
+| `std_low` | `1.0` | `threshold_method="std"` 且 `"low"`/`"both"` 模式使用的下阈值标准差倍数（须 `> 0`）。 |
 | `window_half_width` | `None` | 计算逐日/逐月气候态与分位阈值时，每个年内日序前后取样的半窗宽（`+/- w`）。`None` 在 `"daily"` 下取 `5`（11 天窗），在 `"monthly"` 下取 `0`；须 `>= 0`。 |
 | `smooth_width` | `None` | 对季节气候态与阈值做跨年循环滑动平均的窗宽。`None` 在 `"daily"` 下取 `31`，在 `"monthly"` 下取 `1`（不平滑）；须 `>= 1`。 |
 | `min_duration` | `None` | 构成一次事件所需的最少连续超阈值步数。`None` 在 `"daily"` 下取 `5`，在 `"monthly"` 下取 `1`；须 `>= 1`。 |
@@ -68,7 +71,7 @@
 | `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、`pCO2`、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位像开尔文、下界填得像摄氏度，会自动发 `UserWarning` 提醒。 |
 | `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 将 `clim <= lb + 1e-9` 或 `thresh <= lb + 1e-9` 的步长按缺测跳过；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
 | `mask` | `None` | 可选布尔掩膜（`numpy.ndarray` 或 `xr.DataArray`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外剔除，只自动跳过全 `NaN` 陆地像元；静态空间掩膜会在 `0 ms` 内跳过 `False` 格点，时变或 Dask 分块掩膜严格按 `memory_limit` 逐瓦片惰性计算。 |
-| `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`，要求一维数值坐标（如 `{"lat": [-35, -25], "lon": [145, 160]}`）；升序或降序坐标均可。在分块前先裁剪，区域任务只读、只算选中的网格。`DataArray` 掩膜会随区域同步裁剪；numpy 掩膜须已匹配裁剪后的网格。 |
+| `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`（经度按 `[西界, 东界]`，如 `{"lat": [-35, -25], "lon": [145, 160]}`）；自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev`，支持 `0–360°`/`-180–180°` 自动换算及跨 `180°`/`0°` 经线（如 `lon: [170, -170]`）。分块前裁剪，配套的 `DataArray` 掩膜（含别名维度及 `config.yaml` 中的惰性 `mask.aux`）也会同步预裁剪。 |
 
 ### 可选显式掩膜与海冰预处理（`mx.build_mask`）
 
@@ -100,8 +103,8 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `clim_dtype` | `"float64"` | `clim`、`thresh_high` 与 `thresh_low` 的存储精度：`"float64"` 或 `"float32"`（设为 `"float32"` 可将气候态体积与写入耗时减半，搭配 4D `MovingBaseline` 尤为明显）。 |
 | `intensity_dtype` | `"float64"` | `intensity_ts`、`intensity_high_ts` 与 `intensity_low_ts` 的输出与存储精度：`"float64"` 或 `"float32"`（可将强度时间序列内存与文件体积减半）。 |
 | `memory_limit` | `"auto"` | 空间分块估算的内存上限：`"auto"`（自适应取可用内存的 80%，容器内感知 cgroup 限额）、整数字节数或字符串（如 `"512MB"`、`"4GB"`、`"8GiB"`）。 |
-| `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 返回纯内存 `DetectResult`；传入路径后按空间瓦片边算边写，不落地散落文件。 |
-| `out_format` | `None` | 强制指定输出格式，优先级高于 `out` 扩展名（若后缀对不上会自动改写成所选格式的后缀）：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`。 |
+| `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 返回纯内存 `DetectResult`；传入路径后按空间瓦片流式写出，不产生伴随副文件。 |
+| `out_format` | `None` | 强制指定输出格式，优先级高于 `out` 扩展名（若后缀对不上会自动改写成所选格式的后缀）：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`、`"csv_entries"`（`"entries"`）。 |
 | `mat_layout` | `"v73"` | `.mat` 写入布局，两档都是无 2 GB 上限的 v7.3 HDF5：`"v73"` 流式写入格点场、事件结构体与 CSR `grid_offsets`（支持 O(1) 懒查表）；`"detectc"` 缓冲组装并写入兼容 MATLAB `m_mhw1.0` 的 `MHW` 元胞结构。 |
 
 ## 基线类型
@@ -141,6 +144,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `.parquet` / `.pq`（`"parquet"`） | 仅存事件表（不保存格点场）；在 Parquet schema 元数据中嵌入 `grid_offsets` 与空间坐标。 | 流式写入 + O(1) 懒切片 | Pandas、Polars、DuckDB、PyArrow、R Arrow |
 | `.feather` / `.ipc`（`"feather"`） | 仅存事件表，使用 Apache Arrow IPC 列式格式并内嵌空间元数据，适合高速零拷贝分析。 | 流式写入 | PyArrow、Polars、R Arrow |
 | `.csv`（`"csv"`） | 标准 RFC-4180 纯文本事件表，不含格点场与 `grid_offsets`，适合电子表格或轻量交换。 | 流式写入 | Excel、R、Pandas、Polars |
+| `.csv`（`"csv_entries"` / `"entries"`） | 按起止时间排序的事件条目表，带 `period`（`YYYYMMDD-YYYYMMDD`）和 `location`（`5°N, 170°W`）列；Python 中也可调用 `res.events.to_entries()`。 | 内存缓冲写出 | Excel、R、Pandas、Polars |
 
 ### 格点变量与 `DetectResult` 字段
 
@@ -149,12 +153,12 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | 变量 / 字段 | 维度形状 | 数据类型 | 含义 |
 | --- | --- | --- | --- |
 | `clim` | `(*spatial, doy)` 或 `(*spatial, year, doy)` | `float64` 或 `float32` | 按年内日序（`1..366`/`365`/`360` 或 `1..12`）排列的季节气候态；使用 `MovingBaseline` 时多一维 `year`（精度由 `clim_dtype` 控制）。 |
-| `thresh_high` | 与 `clim` 相同 | `float64` 或 `float32` | 上阈值曲线（`event` 为 `"high"` 或 `"both"` 时生成）。 |
-| `thresh_low` | 与 `clim` 相同 | `float64` 或 `float32` | 下阈值曲线（`event` 为 `"low"` 或 `"both"` 时生成）。 |
+| `thresh_high` | 与 `clim` 相同 | `float64` 或 `float32` | 上阈值曲线（分位数、标准差或固定绝对阈值，`event` 为 `"high"` 或 `"both"` 时生成）。 |
+| `thresh_low` | 与 `clim` 相同 | `float64` 或 `float32` | 下阈值曲线（分位数、标准差或固定绝对阈值，`event` 为 `"low"` 或 `"both"` 时生成）。 |
 | `intensity_ts` | `(*spatial, time)` | `float64` 或 `float32` | 合并 Hobday 强度（事件内 `value - clim`，非事件有效步 `0.0`，陆地/缺失 `NaN`；有效超阈值步覆盖对向事件间隙，纯间隙重叠时高事件优先；相对阈值超额在事件表 `int_*_rel_thresh` 列）。 |
 | `intensity_high_ts` | `(*spatial, time)` | `float64` 或 `float32` | 高值方向 Hobday 强度（`value - clim`，正值；如热浪 MHW、高盐、高 `pCO2`；仅高值事件内非零，`event` 为 `"high"` 或 `"both"` 时输出）。 |
 | `intensity_low_ts` | `(*spatial, time)` | `float64` 或 `float32` | 低值方向 Hobday 强度（`value - clim`，负值；如冷事件 MCS、低 pH、低氧；仅低值事件内非零，被下界掩膜时记 `NaN`，`event` 为 `"low"` 或 `"both"` 时输出）。 |
-| `daily_category_ts` | `(*spatial, time)` | `int8` | 逐时间步 Hobday (2018) 等级：高值 `+1..+4`，低值 `-1..-4`，非事件 `0`，陆地或缺失记 `-128`（`mx.CATEGORY_MISSING`，用 `missing_value_code` 属性声明；刻意不设 NetCDF `_FillValue`，防止 `xarray` 打开时把 1 字节整数升格成浮点、占多倍内存）。 |
+| `daily_category_ts` | `(*spatial, time)` | `int8` | 逐时间步 Hobday (2018) 等级：高值 `+1..+4`，低值 `-1..-4`，非事件 `0`，陆地或缺失记 `-128`（`mx.CATEGORY_MISSING`，用 `missing_value_code` 属性声明；省略 NetCDF `_FillValue`，避免 `xarray` 打开时将 `int8` 升格为浮点）。 |
 | `event_category_ts` | `(*spatial, time)` | `int8` | 与 `daily_category_ts` 编码一致，但将每次事件的峰值等级填满该事件持续期间的所有时间步（由 `return_event_category_ts=True` 开启）。 |
 | `trend_intercept`、`trend_slope_per_step`、`trend_quadratic_per_step2` | `(*spatial)` | `float64` | `DetrendedBaseline` 输出的逐像元 OLS 趋势系数（内存中汇集在 `res.trend` 的 `intercept`、`slope_per_step`、`quadratic_per_step2`）。 |
 | `grid_offsets` | `(n_pixels + 1,)` | `int64` | `.nc`、`.mat` v7.3、`.zarr`、`.npz` 与 `.parquet` 内置的 CSR 行偏移数组，用于 O(1) `res.events.sel(...)` 切片及免扫表 `count_map()`。 |

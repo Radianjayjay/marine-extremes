@@ -574,6 +574,8 @@ def parse_csv_date_series(
         if use_str:
             return pd.Series([], dtype="string")
         return pd.Series([], dtype="datetime64[s]" if date_resolution == "s" else "datetime64[ns]")
+    if pd.api.types.is_integer_dtype(series):
+        return yyyymmdd_to_dates(series.to_numpy(dtype=np.int64), calendar=calendar, date_resolution=date_resolution)
     if use_str:
         return series.astype("string")
     if date_resolution == "s":

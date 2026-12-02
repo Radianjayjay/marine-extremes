@@ -41,6 +41,7 @@ from marine_extremes.streaming import (
     open_data_input,
     parse_memory_limit,
     resolve_config_input_paths,
+    resolve_region_dim,
     resolve_working_dtype,
     slice_region,
     validate_output_path,
@@ -67,6 +68,22 @@ def _normalize_percentile(p: float | None, name: str) -> float:
         val /= 100.0
     if not (0.0 <= val <= 1.0):
         raise ValueError(f"{name} must be in [0, 1] or [0, 100], got {p!r}")
+    return val
+
+
+def _normalize_threshold_method(method: str) -> Literal["percentile", "std"]:
+    m = str(method).strip().lower()
+    if m in ("percentile", "std"):
+        return m  # type: ignore[return-value]
+    raise ValueError(f"threshold_method must be 'percentile' or 'std', got {method!r}")
+
+
+def _normalize_std_multiplier(k: float | None, name: str) -> float:
+    if k is None:
+        return float("nan")
+    val = float(k)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {k!r}")
     return val
 
 
@@ -147,6 +164,9 @@ def compute_climatology(
     baseline: BaselineSpec | tuple[Any, Any] | None = None,
     pctile_high: float | None = 0.90,
     pctile_low: float | None = 0.10,
+    threshold_method: Literal["percentile", "std"] = "percentile",
+    std_high: float | None = 1.0,
+    std_low: float | None = 1.0,
     freq: Literal["daily", "monthly"] = "daily",
     window_half_width: int | None = None,
     smooth_width: int | None = None,
@@ -163,10 +183,15 @@ def compute_climatology(
         raise TypeError("compute_climatology requires FixedBaseline, DetrendedBaseline, or MovingBaseline.")
 
     prof = resolve_compat(compat)
+    tm = _normalize_threshold_method(threshold_method)
     w_half, sm_w, _, _ = _resolve_freq_defaults(freq, window_half_width, smooth_width, None, None)
     _validate_common_params(min_valid_fraction=min_valid_fraction, window_half_width=w_half, smooth_width=sm_w)
-    p_hi = _normalize_percentile(pctile_high, "pctile_high")
-    p_lo = _normalize_percentile(pctile_low, "pctile_low")
+    if tm == "std":
+        p_hi = _normalize_std_multiplier(std_high, "std_high")
+        p_lo = _normalize_std_multiplier(std_low, "std_low")
+    else:
+        p_hi = _normalize_percentile(pctile_high, "pctile_high")
+        p_lo = _normalize_percentile(pctile_low, "pctile_low")
     mem_bytes = parse_memory_limit(memory_limit)
 
     if isinstance(base, (FixedBaseline, MovingBaseline)) and base.clim_data is not None:
@@ -193,6 +218,7 @@ def compute_climatology(
             prof=prof,
             p_hi=p_hi,
             p_lo=p_lo,
+            threshold_method=tm,
             w_half=w_half,
             sm_w=sm_w,
             min_valid_fraction=min_valid_fraction,
@@ -215,6 +241,9 @@ def detect(
     detect_period: tuple[Any | None, Any | None] | None = None,
     pctile_high: float | None = 0.90,
     pctile_low: float | None = 0.10,
+    threshold_method: Literal["percentile", "std"] = "percentile",
+    std_high: float | None = 1.0,
+    std_low: float | None = 1.0,
     freq: Literal["daily", "monthly"] = "daily",
     window_half_width: int | None = None,
     smooth_width: int | None = None,
@@ -281,8 +310,13 @@ def detect(
         max_pad_length=int(max_pad_length),
         lower_bound=lower_bound,
     )
-    p_hi = _normalize_percentile(pctile_high, "pctile_high") if ev_mode in ("high", "both") else float("nan")
-    p_lo = _normalize_percentile(pctile_low, "pctile_low") if ev_mode in ("low", "both") else float("nan")
+    tm = _normalize_threshold_method(threshold_method)
+    if tm == "std":
+        p_hi = _normalize_std_multiplier(std_high, "std_high") if ev_mode in ("high", "both") else float("nan")
+        p_lo = _normalize_std_multiplier(std_low, "std_low") if ev_mode in ("low", "both") else float("nan")
+    else:
+        p_hi = _normalize_percentile(pctile_high, "pctile_high") if ev_mode in ("high", "both") else float("nan")
+        p_lo = _normalize_percentile(pctile_low, "pctile_low") if ev_mode in ("low", "both") else float("nan")
     mem_bytes = parse_memory_limit(memory_limit)
     clim_out_dtype = _resolve_float_dtype(clim_dtype, "clim_dtype")
     int_out_dtype = _resolve_float_dtype(intensity_dtype, "intensity_dtype")
@@ -294,9 +328,42 @@ def detect(
     sink = None
     try:
         if region is not None:
+            resolved_region: dict[str, list[float]] = {}
+            raw_to_target: dict[str, str] = {}
+            for raw_d, b in region.items():
+                if raw_d == opened.time_dim:
+                    resolved_region[raw_d] = b
+                else:
+                    target_d = str(resolve_region_dim(opened.da, raw_d, time_dim=opened.time_dim))
+                    resolved_region[target_d] = b
+                    raw_to_target[raw_d] = target_d
+            opened.da = slice_region(opened.da, resolved_region, time_dim=opened.time_dim)
             if mask is not None and isinstance(mask, xr.DataArray):
-                mask = slice_region(mask, {d: b for d, b in region.items() if d in mask.dims}, time_dim=opened.time_dim)
-            opened.da = slice_region(opened.da, region, time_dim=opened.time_dim)
+                mask_reg: dict[str, list[float]] = {}
+                mask_renames: dict[str, str] = {}
+                for raw_d, b in region.items():
+                    if raw_d == opened.time_dim:
+                        continue
+                    try:
+                        md = str(resolve_region_dim(mask, raw_d, time_dim=opened.time_dim))
+                    except ValueError:
+                        continue
+                    target_d = raw_to_target[raw_d]
+                    if md != target_d and target_d not in mask.dims:
+                        mask_renames[md] = target_d
+                    # Skip re-slicing when mask was already sliced to match opened.da (e.g. wrapped lon from run_from_config)
+                    already_aligned = (
+                        mask.sizes[md] == opened.da.sizes[target_d]
+                        and md in mask.coords
+                        and target_d in opened.da.coords
+                        and np.array_equal(np.asarray(mask.coords[md].values), np.asarray(opened.da.coords[target_d].values))
+                    )
+                    if not already_aligned:
+                        mask_reg[md] = b
+                if mask_reg:
+                    mask = slice_region(mask, mask_reg, time_dim=opened.time_dim)
+                if mask_renames:
+                    mask = mask.rename(mask_renames)
             opened.spatial_dims = tuple(d for d in opened.da.dims if d != opened.time_dim)
             opened.spatial_shape = tuple(int(opened.da.sizes[d]) for d in opened.spatial_dims)
             opened.spatial_coords = {
@@ -338,6 +405,7 @@ def detect(
             event_raw=event,
             p_hi=p_hi,
             p_lo=p_lo,
+            threshold_method=tm,
             w_half=w_half,
             sm_w=sm_w,
             min_dur=min_dur,
@@ -405,6 +473,7 @@ def detect(
             "calendar": cal_full.calendar,
             "date_resolution": datetime64_resolution(cal_det.raw_time, cal_det.is_cftime),
             "freq": freq,
+            "threshold_method": tm,
             "working_dtype": str(tile_dtype),
             "clim_dtype": str(clim_out_dtype),
             "intensity_dtype": str(int_out_dtype),
@@ -417,6 +486,9 @@ def detect(
             "lower_bound": lower_bound,
             "bound_policy": bound_policy,
         }
+        if tm == "std":
+            metadata["std_high"] = std_high if ev_mode in ("high", "both") else None
+            metadata["std_low"] = std_low if ev_mode in ("low", "both") else None
         if resolved_fmt is not None:
             metadata["out_format"] = resolved_fmt
 

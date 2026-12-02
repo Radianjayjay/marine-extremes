@@ -58,6 +58,15 @@ pub enum MovingBoundary {
     Shrink,
 }
 
+/// Threshold calculation method for climatology curves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThresholdMethod {
+    /// Sample percentile (Hobday 2016 daily / Jacox 2020 monthly).
+    Percentile,
+    /// Climatological mean +/- k * standard deviation (uses `compat.var_ddof`).
+    Std,
+}
+
 /// Detrending polynomial order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetrendOrder {

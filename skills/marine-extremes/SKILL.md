@@ -31,19 +31,19 @@ pip install "marine-extremes[io]"        # full NetCDF4, HDF5/MAT, Zarr, cftime,
 
 ## Parameter Wizard (Default Workflow)
 
-When asked to run detection without explicit parameters, ask the execution-mode question and hand over the static config-builder web page immediately (one form instead of a popup chain), get one `config.yaml`, and run it. Do not inspect the dataset first — the user fills path, variable, and dates on the page, and `mx.detect` validates them at run time. Full input, parameter, and output reference: https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md (Chinese: docs/reference.zh-CN.md)
+When asked to run detection without explicit parameters, ask the execution-mode question and hand over the static config-builder web page immediately (one form instead of a popup chain), get one `config.yaml`, and run it. Do not inspect the dataset first; the user fills path, variable, and dates on the page, and `mx.detect` validates them at run time. Full input, parameter, and output reference: https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md (Chinese: docs/reference.zh-CN.md)
 
 ### Step 0: Fast path
 - Skip interactive questioning when the user already specified key settings (`event`, `baseline`, `out`, who runs the job, execution node/scheduler) or explicitly asked to run with defaults.
-- Still clarify if the prompt names no `var` and the variable is not obvious from context, or an HPC scheduler/node choice is needed for a large gridded run. Kelvin/Celsius `lower_bound` mismatches are warned by `mx.detect` at run time — relay the warning, no pre-check.
+- Still clarify if the prompt names no `var` and the variable is not obvious from context, or an HPC scheduler/node choice is needed for a large gridded run. Kelvin/Celsius `lower_bound` mismatches are warned by `mx.detect` at run time; relay the warning with no pre-check.
 
-### Step 1: No dataset probe — ask and deliver the page immediately
+### Step 1: No dataset probe (ask and deliver the page immediately)
 - **Do not open, search for, or inspect the data file before asking.** No `find`/`rg --files`, no `ncdump`, no `xarray.open_dataset`, no `inspect_dataset`. The user types the path, variable, and dates on the config-builder page; `mx.detect` validates them at run time: an unresolvable variable raises with the available-variable list, a detection span or baseline period that selects zero time steps raises, and Kelvin/Celsius `lower_bound` mismatches warn. A baseline period that only partially overlaps the data is legal (it uses the overlapping years). Use the path exactly as the user wrote it.
 - **Read reference docs lazily**: the workflow in this skill is enough to start; consult `docs/reference.md` or the project README only for a specific question that comes up later.
 - **Optional 5-second host check, only when the agent itself will run the job**: `command -v sbatch qsub` (to offer the right scheduler option) and `ldd --version | head -n1` (`glibc < 2.28` -> `pyarrow<21` install pin). Skip it entirely for GUI-only users; their setup script detects the environment on the server.
 - **Hard rule**: **Do NOT run trial detections, single-cell smoke tests, or timing benchmarks before asking the user.** Do not ask the user for values already given in the prompt.
 
-### Step 2: Collect settings — one execution-mode question, then the config-builder page
+### Step 2: Collect settings (one execution-mode question, then the config-builder page)
 
 **First, one popup (or one short chat question): execution mode.** Never infer this from the data location; ask even when the user gave a one-line prompt:
 1. **Who runs the job?**
@@ -52,45 +52,47 @@ When asked to run detection without explicit parameters, ask the execution-mode 
 2. **Where does it run?** *(ask whenever `command -v sbatch qsub` finds a scheduler, the machine has multiple nodes, or the data sits on a remote/HPC machine; do not skip)*
    - Current / service node, background `nohup` `(Recommended on standalone machines)`
    - SSH to a compute node (ask hostname)
-   - PBS (`qsub`) — single-node Rayon job `(Recommended on PBS clusters)`
-   - Slurm (`sbatch`) — single-node Rayon job `(Recommended on Slurm clusters)`
+   - PBS (`qsub`): single-node Rayon job `(Recommended on PBS clusters)`
+   - Slurm (`sbatch`): single-node Rayon job `(Recommended on Slurm clusters)`
    - PBS/Slurm multi-node spatial-shard job array (large grids; per-shard outputs)
    If only one scheduler is present, offer that one (plus service node); if none, offer service node vs SSH compute node. Never silently default to the service node on a machine that has a scheduler.
 
 **Then hand over the config-builder page. Whenever the user can open a local HTML file, this is the only way to collect science settings: do not ask them (event, span, baseline, compat, output, ...) as popups or chat questions, and do not write config.yaml from chat answers. Popups are for the execution-mode question above and for the headless fallback below.**
 
 0. Confirm the user can open a local HTML file. A graphical chat client does not prove it: the agent itself may run on a headless or remote host. If the session is headless or the user says they cannot open local files, use the popup fallback below; otherwise proceed.
-1. Hand the user the hosted page https://radianjayjay.github.io/marine-extremes/docs/config-builder.html — it opens in any browser with nothing to install. If they prefer a local file (or are offline), copy `docs/config-builder.html` from the repo (or download https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/config-builder.html) into their working directory and tell them to double-click it. Either way it is fully static, with every setting as a dropdown, live YAML preview, and a download button. It opens in English; for Chinese-speaking users tell them the 中文 toggle is at the top right (or flip the initial `setLang("en")` call to `setLang("zh")` in a local copy).
-2. Pre-fill only what the user already said in the prompt. With a local copy, edit its `value=` defaults for `data` (their path string, verbatim), `var` and `out` if given; with the hosted page, tell the user in one chat line what to type into those fields. Leave everything else at defaults — the user picks variable, dates, and the rest on the page.
+1. Hand the user the hosted page https://radianjayjay.github.io/marine-extremes/docs/config-builder.html, which opens in any browser with nothing to install. If they prefer a local file (or are offline), copy `docs/config-builder.html` from the repo (or download https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/config-builder.html) into their working directory and tell them to double-click it. Either way it is fully static, with a top daily/monthly time-scale switch (selecting `monthly` hides daily-only controls and `baseline.kind`, keeping climatology start/end dates and defaulting to `threshold_method="std"`), live YAML preview, and a download button. It opens in English; for Chinese-speaking users tell them the 中文 toggle is at the top right (or flip the initial `setLang("en")` call to `setLang("zh")` in a local copy).
+2. Pre-fill only what the user already said in the prompt. With a local copy, edit its `value=` defaults for `data` (their path string, verbatim), `var` and `out` if given; with the hosted page, tell the user in one chat line what to type into those fields. Leave everything else at defaults so the user picks variable, dates, and the rest on the page.
 3. Ask the user to pick the remaining settings on the page, click **Download**, and give the resulting `config.yaml` back (upload to chat, or save it into the working directory).
-4. Sanity-check the returned config text before running (out does not overlap data, dates well-formed). The baseline period is independent of the event span and need not sit inside it. Variable names, units, and date coverage are validated by `mx.detect` at run time — if it errors, relay the message and fix the config with the user; do not pre-open the file to check.
+4. Sanity-check the returned config text before running (out does not overlap data, dates well-formed). The baseline period is independent of the event span and need not sit inside it. Variable names, units, and date coverage are validated by `mx.detect` at run time; if it errors, relay the message and fix the config with the user rather than pre-opening the file to check.
 
 Fallback, only when the user cannot open a web page (headless terminal, no GUI) or declines it: use the host's structured multiple-choice tool (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity / T3 Code, `request_user_input` in Codex), one popup per setting group below; if unavailable, send one compact numbered choice list in chat and wait. Put the recommended option first, skip items already known. Every answer maps to a key in `config.yaml` (bilingual template: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml). Do not generate a Python run script for config-expressible settings.
 
 **Fallback group A: data and detection** (skip items already known):
-1. `var`: ask for the variable name (e.g. `sst`/`thetao` for temperature, `so` for salinity, `spco2` for `pCO2`, `ph` for pH, `o2` for oxygen); if the user is unsure, run once and let the error's available-variable list guide the choice.
+1. `freq` and `var`: confirm whether the input is `daily` or `monthly`, and ask for the variable name (e.g. `sst`/`thetao` for temperature, `so` for salinity, `spco2` for `pCO2`, `ph` for pH, `o2` for oxygen); if the user is unsure, run once and let the error's available-variable list guide the choice.
 2. `detect_period` (event span): ask:
    - Full record `(Recommended)`: omit `detect_period`.
    - Sub-span: ask start/end dates. Independent of the climatology period (e.g. 1982-2011 climatology but only 2010-2011 events).
-   For large gridded files also ask `region`: full grid `(Recommended for global studies)` or a lat/lon (or depth) box, e.g. `region: {lat: [-35, -25], lon: [145, 160]}` — slicing happens before tiling, so a regional run is much faster.
+   For large gridded files also ask `region`: full grid `(Recommended for global studies)` or a lat/lon (or depth) box, e.g. `region: {lat: [-35, -25], lon: [145, 160]}`. Slicing runs before tiling (auto-matching `lat`/`latitude`, `lon`/`longitude`, `depth`/`lev`, converting `0-360°`/`-180-180°`, wrapping across `180°`/`0°`, and pre-slicing matching masks), so a regional run is much faster.
 3. `event`: Uses variable-neutral names `"high"` / `"low"` because `marine-extremes` supports temperature, salinity, pH/acidity, dissolved oxygen, CO2/pCO2, and chlorophyll:
    - `"both"` `(Recommended)`: high + low extremes in one pass (MHW + MCS for temperature).
    - `"high"` (`"mhw"` alias): upper-tail events (MHWs, high salinity, high pCO2).
    - `"low"` (`"mcs"` alias): lower-tail events (MCSs, low salinity, low-pH acidification, low-O2 hypoxia).
-4. `baseline` (climatology type; adapt the fixed-period dates to the coverage the user states):
-   - 30-year fixed climatology `(Recommended)`: `kind: fixed`, `start: "1982-01-01"`, `end: "2011-12-31"` (or the dataset's first 30 years if `1982-2011` is not covered; classic Hobday 2016)
-   - 11-year centered moving climatology: `kind: moving`, `window_years: 11`, `center: true`, `boundary: clamp` (symmetric `±5` yr)
-   - 30/31-year centered moving climatology: `kind: moving`, `window_years: 31` (symmetric `±15` yr; use `window_years: 30` if strict 30-year width is preferred)
-   - Detrended climatology: `kind: detrended`, `method: linear` (or `quadratic`)
-   - Fixed threshold or precomputed climatology: `kind: threshold` / `kind: external`
+4. `baseline` and `threshold_method`:
+   - For `monthly`: ask climatology `start`/`end` dates (`kind: fixed`) and `threshold_method`: `"std"` (`mean ± k * std`, default `std_high=1.0`, `std_low=1.0`) or `"percentile"` (Jacox 2020, `0.90`/`0.10`).
+   - For `daily` (adapt the fixed-period dates to the coverage the user states):
+     - 30-year fixed climatology `(Recommended)`: `kind: fixed`, `start: "1982-01-01"`, `end: "2011-12-31"` (or the dataset's first 30 years if `1982-2011` is not covered; classic Hobday 2016)
+     - 11-year centered moving climatology: `kind: moving`, `window_years: 11`, `center: true`, `boundary: clamp` (symmetric `±5` yr)
+     - 30/31-year centered moving climatology: `kind: moving`, `window_years: 31` (symmetric `±15` yr; use `window_years: 30` if strict 30-year width is preferred)
+     - Detrended climatology: `kind: detrended`, `method: linear` (or `quadratic`)
+     - Fixed threshold or precomputed climatology: `kind: threshold` / `kind: external`
    *(Ask a quick follow-up for `boundary` `"clamp"` vs `"shrink"`, custom `(start, end)`, or `"linear"` vs `"quadratic"` only when unresolved.)*
 
 **Fallback group B: conventions and output** (skip items already given):
-1. `compat`: `"standard"` (Hobday 2016/2018, Recommended), `"m_mhw"` (MATLAB `m_mhw1.0`), `"m_mhw_python"` (Python port of `m_mhw1.0`), `"oliver"` (`marineHeatWaves.py`), or `"heatwaveR"` (R `heatwaveR` / C++ `heatwave3`).
-2. `out` and `mat_layout`: `.nc` single file `(Recommended)`, `.mat` (`mat_layout: v73`), `.mat` (`mat_layout: detectc`, MATLAB v7.3 cell for m_mhw detectc scripts), `.zarr` (fastest for 4D `moving` + daily writes), `.npz`. `.parquet` / `.csv` are also available for event tables only.
+1. `compat` (daily only): `"standard"` (Hobday 2016/2018, Recommended), `"m_mhw"` (MATLAB `m_mhw1.0`), `"m_mhw_python"` (Python port of `m_mhw1.0`), `"oliver"` (`marineHeatWaves.py`), or `"heatwaveR"` (R `heatwaveR` / C++ `heatwave3`).
+2. `out`, `out_format`, and `mat_layout`: `.nc` single file `(Recommended)`, `.mat` (`mat_layout: v73`), `.mat` (`mat_layout: detectc`, daily MATLAB v7.3 cell for m_mhw detectc scripts), `.zarr` (fastest for 4D `moving` + daily writes), `.npz`. Event-table-only formats: `.parquet`, `.feather`, `.csv`, and `out_format: csv_entries` (chronological `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` rows).
    Scheduler resource details for the execution-mode choice: single-node Rayon means `#PBS -l nodes=1:ppn=<N>` or `#SBATCH --nodes=1 --cpus-per-task=<N>` with `RAYON_NUM_THREADS=<N>`; job arrays split space (latitude bands / depth slices) via `qsub -J`/`-t` or `sbatch --array`, writing `part_${TASK_ID}.nc`. Never claim `mx.detect(...)` uses MPI across nodes.
 
-**Advanced settings** are sections 3–5 on the config-builder page (mask, precision, memory, calendars), collapsed by default — no extra question needed in the web flow. In the popup fallback, ask one final popup "Do you need advanced settings?" (No, use defaults `(Recommended)` / Yes) and mention that every option is documented in the bilingual config.yaml. Defaults: `memory_limit: auto` (80% of available RAM), no mask (all-NaN land skipped), no `lower_bound`, float64 storage, daily clim/intensity/category grids on, event-category grid off. Only if Yes, ask the needed items as follow-up popups:
+**Advanced settings** are sections 3-5 on the config-builder page (mask, precision, memory, calendars), collapsed by default, so no extra question is needed in the web flow. In the popup fallback, ask one final popup "Do you need advanced settings?" (No, use defaults `(Recommended)` / Yes) and mention that every option is documented in the bilingual config.yaml. Defaults: `memory_limit: auto` (80% of available RAM), no mask (all-NaN land skipped), no `lower_bound`, float64 storage, daily/monthly clim/intensity/category grids on, event-category grid off. Only if Yes, ask the needed items as follow-up popups:
 1. `lower_bound` and `bound_policy` *(adapt for the units and variable type the user states)*:
    - Celsius SST: `lower_bound: -1.8, bound_policy: flag` `(Recommended)`, `mask` / `floor`, or omit.
    - Kelvin SST (OSTIA/ERA5): `lower_bound: 271.35, bound_policy: flag`, or omit.
@@ -182,8 +184,9 @@ res = mx.detect(
 - **Reopen saved output**: `res = mx.open("outputs/oisst_mhw.nc")` (use `with mx.open(...) as res:` or call `res.close()` when done)
 - **Date columns rule**: `date_start`/`date_peak`/`date_end` normalize to midnight `datetime64[ns]` (`1678..2261` Gregorian; extract years via `.dt.year`, never `.str[:4]`), `datetime64[s]` out of range, or ISO strings for non-Gregorian `cftime`.
 - **Filter small/medium tables**: `res.events.filter(event_type="high", min_duration=5, min_category=2)` (use `event_type="low"` for lower-tail extremes; `"mhw"`/`"mcs"` remain supported as temperature aliases)
+- **Chronological human-readable event entries**: `res.events.to_entries()` or `out_format="csv_entries"` exports events sorted by start date with `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` columns.
 - **Climatology only**: `clim_ds = mx.compute_climatology(data, var=..., baseline=..., mask=...)`
-- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`.
+- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`. When combined with `region`, matching masks are pre-sliced before evaluation.
 
 ## Baselines & Compatibility Presets
 
@@ -195,7 +198,8 @@ res = mx.detect(
 | 11-yr or 30/31-yr centered moving baseline | `baseline=mx.MovingBaseline(window_years=11, center=True, boundary="clamp")` (or `window_years=31` / `30`) |
 | Physical/ecological threshold | `baseline=mx.FixedThreshold(threshold_high=29.0, climatology=27.0)` (scalar or static spatial-only `DataArray`, e.g. coral bleaching temperature, salinity, pH, `pCO2`, or hypoxia thresholds; use `ExternalClimatology` for seasonal clim) |
 | Precomputed climatology | `baseline=mx.ExternalClimatology.from_dataset(clim_ds)` |
-| Monthly Jacox (2020) mode | `freq="monthly"` (defaults: `window_half_width=0, smooth_width=1, min_duration=1, max_gap=0`) |
+| Monthly mode (percentile or std) | `freq="monthly"` (defaults: `window_half_width=0, smooth_width=1, min_duration=1, max_gap=0`); pair with `threshold_method="percentile"` (Jacox 2020) or `threshold_method="std"` (`std_high=1.0, std_low=1.0`) |
+| Standard-deviation threshold (daily or monthly) | `threshold_method="std", std_high=1.0, std_low=1.0` (`mean ± k * std`, using `compat` `var_ddof`) |
 | Match reference tool conventions | `compat="standard"` \| `"m_mhw"` \| `"m_mhw_python"` \| `"oliver"` \| `"heatwaveR"` |
 
 ## Critical Ocean-Data Safeguards
