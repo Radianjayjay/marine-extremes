@@ -289,9 +289,13 @@ compat: standard
 #   # aux_min/aux_max 边界开闭：true（闭区间）、false（开区间，如 SIC < 0.15）、"left" 或 "right"
 #   aux_inclusive: true
 #
-#   # Aux sentinel value(s) to exclude (e.g. 255 or [-999, 255])
-#   # 需剔除的辅助变量特殊缺测值（如 255 或 [-999, 255]）
+#   # Aux bad-value code(s) to always exclude (forced False, e.g. QC flag 9 or -999)
+#   # 强制剔除的辅助变量坏值码（恒判无效，如质控坏值 9 或 -999）
 #   aux_exclude_value: null
+#
+#   # Aux no-data sentinel code(s) treated as NaN under aux_nan_as_valid (e.g. 255 in raw uint8 sea-ice files)
+#   # 视同 NaN 的辅助变量缺测码，按 aux_nan_as_valid 决定保留或剔除（如裸 uint8 海冰文件中的 255）
+#   aux_na_value: null
 #
 #   # aux = NaN meaning:
 #   #   true  open ocean, keep (OISST) | 视为开阔海洋，保留（OISST）
@@ -316,8 +320,8 @@ compat: standard
 #   # 剔除指定数值（可为列表）
 #   exclude_value: -1.8
 #
-#   # Tolerance for exclude_value
-#   # 数值匹配容差
+#   # Tolerance for exclude_value / aux_na_value / aux_exclude_value
+#   # 数值匹配容差（作用于 exclude_value、aux_na_value、aux_exclude_value）
 #   atol: 1.0e-6
 #
 #   # Exclude [low, high]; null = open end

@@ -85,7 +85,8 @@ import marine_extremes as mx
 with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
     sst = ds["sst"].isel(zlev=0)
     # 1. 按专门海冰变量筛选（OISST 无冰开阔海面 ice 为 NaN，必须显式传 aux_nan_as_valid=True；
-    #    aux_inclusive=False 可精确表达 SIC < 0.15，aux_exclude_value=255 可剔除缺测占位值）
+    #    aux_inclusive=False 可精确表达 SIC < 0.15；裸 uint8 海冰缺测码 255 用 aux_na_value=255 视同 NaN，
+    #    强制剔除质控坏值则用 aux_exclude_value）
     ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True)
     # 2. 或按自定义数值/区间屏蔽整像元或单日（例如屏蔽接近冰点 -1.8 degC 的步长）
     val_mask = mx.build_mask(sst, exclude_value=-1.8, scope="pixel", max_excluded_fraction=0.05)

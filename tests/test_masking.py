@@ -194,6 +194,10 @@ def test_build_mask_modes_inf_nan_and_coord_alignment() -> None:
     assert isinstance(m_lazy.data, da_dask.Array)
     m_lazy_px = mx.build_mask(d_sst, aux=d_ice, aux_max=0.15, aux_nan_as_valid=True, scope="pixel", max_excluded_fraction=0.1)
     assert isinstance(m_lazy_px.data, da_dask.Array)
+    d_ice_u8 = xr.DataArray(da_dask.full(sst_da.shape, 255, chunks=(5, 1, 1), dtype=np.uint8), dims=sst_da.dims, coords=sst_da.coords)
+    m_lazy_na = mx.build_mask(d_sst, aux=d_ice_u8, aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=True)
+    assert isinstance(m_lazy_na.data, da_dask.Array)
+    assert bool(m_lazy_na.compute().all())
 
 
 def test_mask_validation_and_alignment_errors() -> None:
@@ -206,8 +210,24 @@ def test_mask_validation_and_alignment_errors() -> None:
         mx.build_mask(arr, aux=arr.expand_dims(zlev=[0.0]), aux_max=0.15, aux_nan_as_valid=True)
     with pytest.raises(ValueError, match="aux_nan_as_valid"):
         mx.build_mask(aux=arr, aux_max=0.15)
-    with pytest.raises(ValueError, match="aux_max, aux_min, or aux_exclude_value"):
+    with pytest.raises(ValueError, match="aux_max, aux_min, aux_exclude_value, or aux_na_value"):
         mx.build_mask(aux=arr, aux_nan_as_valid=True)
+    with pytest.raises(ValueError, match="require aux"):
+        mx.build_mask(arr, aux_na_value=255)
+    with pytest.raises(ValueError, match="must not overlap"):
+        mx.build_mask(aux=arr, aux_max=15, aux_na_value=255, aux_exclude_value=255, aux_nan_as_valid=True)
+    with pytest.raises(ValueError, match="must not overlap"):
+        mx.build_mask(aux=arr, aux_na_value=0.0, aux_exclude_value=1.5e-6, aux_nan_as_valid=True)
+    with pytest.raises(ValueError, match="must not overlap"):
+        mx.build_mask(aux=arr, aux_na_value=255, aux_exclude_value=254, atol=0.5, aux_nan_as_valid=True)
+    with pytest.raises(ValueError, match="has no effect"):
+        mx.build_mask(aux=arr, aux_na_value=255, aux_nan_as_valid=True)
+    with pytest.raises(ValueError, match="must not be empty"):
+        mx.build_mask(aux=arr, aux_na_value=[], aux_nan_as_valid=True)
+    with pytest.raises(ValueError, match="0D or 1D"):
+        mx.build_mask(aux=arr, aux_na_value=np.array([[254, 255]]), aux_nan_as_valid=False)
+    with pytest.raises(TypeError, match="got bool"):
+        mx.build_mask(aux=arr, aux_na_value=np.array(True), aux_nan_as_valid=False)
     with pytest.raises(ValueError, match="data must be provided"):
         mx.build_mask(exclude_value=-1.8)
     with pytest.raises(ValueError, match="requires at least one criterion"):

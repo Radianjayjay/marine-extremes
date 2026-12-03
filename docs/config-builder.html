@@ -1610,17 +1610,18 @@
                     </select>
                   </div>
                 </div>
+                <div style="margin-top:8px">
+                  <span class="mini-label"><span class="en">Cutoff boundary</span><span class="zh">阈值边界开闭</span> <span class="f-key">aux_inclusive</span></span>
+                  <select id="m-aux-inc">
+                    <option value="true" data-en="true: closed (<= aux_max)" data-zh="true：闭区间（<= aux_max）">true: closed (&lt;= aux_max)</option>
+                    <option value="false" data-en="false: open (< aux_max)" data-zh="false：开区间（< aux_max）">false: open (&lt; aux_max)</option>
+                    <option value="left" data-en="left: [aux_min, aux_max)" data-zh="left：左闭右开 [aux_min, aux_max)">left: [aux_min, aux_max)</option>
+                    <option value="right" data-en="right: (aux_min, aux_max]" data-zh="right：左开右闭 (aux_min, aux_max]">right: (aux_min, aux_max]</option>
+                  </select>
+                </div>
                 <div class="row2" style="margin-top:8px">
-                  <div>
-                    <span class="mini-label"><span class="en">Cutoff boundary</span><span class="zh">阈值边界开闭</span> <span class="f-key">aux_inclusive</span></span>
-                    <select id="m-aux-inc">
-                      <option value="true" data-en="true: closed (<= aux_max)" data-zh="true：闭区间（<= aux_max）">true: closed (&lt;= aux_max)</option>
-                      <option value="false" data-en="false: open (< aux_max)" data-zh="false：开区间（< aux_max）">false: open (&lt; aux_max)</option>
-                      <option value="left" data-en="left: [aux_min, aux_max)" data-zh="left：左闭右开 [aux_min, aux_max)">left: [aux_min, aux_max)</option>
-                      <option value="right" data-en="right: (aux_min, aux_max]" data-zh="right：左开右闭 (aux_min, aux_max]">right: (aux_min, aux_max]</option>
-                    </select>
-                  </div>
-                  <div><span class="mini-label"><span class="en">Exclude aux sentinel</span><span class="zh">剔除辅助占位值</span> <span class="f-key">aux_exclude_value</span></span><input type="text" id="m-aux-exval" placeholder="255" /></div>
+                  <div><span class="mini-label"><span class="en">No-data code (as NaN)</span><span class="zh">缺测码（视同 NaN）</span> <span class="f-key">aux_na_value</span></span><input type="text" id="m-aux-naval" placeholder="255" /></div>
+                  <div><span class="mini-label"><span class="en">Force-exclude bad value</span><span class="zh">强制剔除坏值码</span> <span class="f-key">aux_exclude_value</span></span><input type="text" id="m-aux-exval" placeholder="-999" /></div>
                 </div>
                 <div class="row2" style="margin-top:8px">
                   <div>
@@ -2024,8 +2025,11 @@
                   <tbody data-ref-param="mask-aux-inc">
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_inclusive</span></div><div class="param-meta"><span class="param-name"><span class="en">Cutoff boundary</span><span class="zh">边界开闭</span></span></div></td><td class="col-val"><span class="opt-val">true</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">true keeps values at aux_min/aux_max; false uses strict &gt; and &lt; (for example SIC &lt; 0.15). Also accepts "left" or "right".</span><span class="zh">true 保留等于边界的步长，false 改为严格大于/小于（如 SIC &lt; 0.15）；也支持 "left" 或 "right"。</span></td></tr>
                   </tbody>
+                  <tbody data-ref-param="mask-aux-naval">
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_na_value</span></div><div class="param-meta"><span class="param-name"><span class="en">No-data code</span><span class="zh">缺测码（视同 NaN）</span></span></div></td><td class="col-val"><span class="opt-val">255</span></td><td><span class="en">Optional sentinel number or list treated like NaN under aux_nan_as_valid (for raw uint8 sea-ice files where 255 means no data, not ice).</span><span class="zh">可选；把特定缺测码视同 NaN 并按 aux_nan_as_valid 处理（如裸 uint8 海冰文件中 255 表示无记录而非有冰）。</span></td></tr>
+                  </tbody>
                   <tbody data-ref-param="mask-aux-exval">
-                    <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_exclude_value</span></div><div class="param-meta"><span class="param-name"><span class="en">Aux sentinel</span><span class="zh">辅助占位值</span></span></div></td><td class="col-val"><span class="opt-val">255</span></td><td><span class="en">Optional sentinel number or list in aux to drop (useful for fill flags like 255 in QC or sea-ice files).</span><span class="zh">可选；剔除辅助变量中的特定缺测或占位值（如质控/海冰文件里的 255）。</span></td></tr>
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_exclude_value</span></div><div class="param-meta"><span class="param-name"><span class="en">Force-exclude code</span><span class="zh">强制剔除坏值码</span></span></div></td><td class="col-val"><span class="opt-val">-999</span></td><td><span class="en">Optional bad-value number or list in aux to always exclude (forced False regardless of aux_nan_as_valid, e.g. bad QC flags).</span><span class="zh">可选；强制剔除辅助变量中的坏值码（无论 aux_nan_as_valid 为何值均屏蔽，如质控坏观测标记）。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="mask-aux-nan">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">aux_nan_as_valid</span><span class="ref-tag is-req"><span class="en">required</span><span class="zh">必填</span></span></div><div class="param-meta"><span class="param-name"><span class="en">NaN meaning</span><span class="zh">NaN 含义</span></span></div></td><td class="col-val"><span class="opt-val">true</span></td><td><span class="en">Treats aux=NaN as ice-free open ocean and keeps the cell. Required for NOAA OISST.</span><span class="zh">把 aux=NaN 当作无冰海面保留下来，NOAA OISST 必须选这一项。</span></td></tr>
@@ -2041,7 +2045,7 @@
                 </table>
               </div>
             <div class="ref-note is-warn">
-              <span class="en"><b>NOAA OISST note:</b> open-ocean cells store <code>ice = NaN</code> instead of <code>0</code>, so set <code>aux_nan_as_valid: true</code>.</span><span class="zh"><b>NOAA OISST 注意：</b>OISST 在无冰海面把 <code>ice</code> 记为 <code>NaN</code> 而不是 <code>0</code>，去海冰时必须设为 <code>aux_nan_as_valid: true</code>。</span>
+              <span class="en"><b>NOAA OISST &amp; raw uint8 sea-ice note:</b> OISST stores <code>ice = NaN</code> over open ocean, so set <code>aux_nan_as_valid: true</code>. For raw <code>uint8</code> files where <code>255</code> means no data (not ice), set <code>aux_na_value: 255</code> rather than <code>aux_exclude_value</code>.</span><span class="zh"><b>NOAA OISST 与裸 uint8 海冰注意：</b>OISST 在无冰海面把 <code>ice</code> 记为 <code>NaN</code>，去海冰时须设 <code>aux_nan_as_valid: true</code>；若裸 <code>uint8</code> 文件用 <code>255</code> 表示无记录而非有冰，请填 <code>aux_na_value: 255</code>（不要填 <code>aux_exclude_value</code>）。</span>
             </div>
 
             <div class="ref-sub-bar">
@@ -2535,6 +2539,18 @@ function buildConfig() {
   }
   if (!monthly) cfg.compat = val("compat");
 
+  const parseNumList = (raw, keyLabel) => {
+    if (!raw) return null;
+    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    const nums = parts.map(Number);
+    if (nums.length && nums.every(Number.isFinite)) return nums;
+    warns.push([
+      keyLabel + " 必须是有效数字（多个值请用英文逗号分隔）。",
+      keyLabel + " must be a valid number (or comma-separated numbers).",
+    ]);
+    return null;
+  };
+
   const mm = val("mask-mode");
   if (mm === "aux") {
     const auxVar = val("m-aux-var");
@@ -2548,12 +2564,25 @@ function buildConfig() {
       else if (auxMax !== null) warns.push(["mask.aux_max 需要填写有效数字。", "Enter a valid number for mask.aux_max."]);
       const auxInc = val("m-aux-inc");
       if (auxInc && auxInc !== "true") m.aux_inclusive = auxInc === "false" ? false : auxInc;
-      const auxExRaw = val("m-aux-exval");
-      if (auxExRaw) {
-        const parts = auxExRaw.split(",").map((s) => s.trim()).filter(Boolean);
-        const nums = parts.map(Number);
-        if (nums.length && nums.every(Number.isFinite)) m.aux_exclude_value = nums.length === 1 ? nums[0] : nums;
-        else warns.push(["mask.aux_exclude_value 需要填写数字（多个用逗号分隔）。", "Enter finite number(s) for mask.aux_exclude_value (comma-separated)."]);
+      const naNums = parseNumList(val("m-aux-naval"), "mask.aux_na_value");
+      if (naNums) m.aux_na_value = naNums.length === 1 ? naNums[0] : naNums;
+      const exNums = parseNumList(val("m-aux-exval"), "mask.aux_exclude_value");
+      if (exNums) m.aux_exclude_value = exNums.length === 1 ? exNums[0] : exNums;
+      if (naNums && exNums && naNums.some((a) => exNums.some((b) => Math.abs(a - b) <= 2e-6))) {
+        warns.push([
+          "mask.aux_na_value 与 mask.aux_exclude_value 不能重叠（2*atol 容差内冲突）。",
+          "mask.aux_na_value and mask.aux_exclude_value must not overlap (within 2*atol).",
+        ]);
+      }
+      const hasAuxRule =
+        m.aux_max !== undefined ||
+        m.aux_exclude_value !== undefined ||
+        (m.aux_na_value !== undefined && !m.aux_nan_as_valid);
+      if (!hasAuxRule) {
+        warns.push([
+          "辅助变量掩膜需至少填写 aux_max、aux_exclude_value，或在 aux_nan_as_valid=false 时填写 aux_na_value。",
+          "Auxiliary mask requires aux_max, aux_exclude_value, or aux_na_value with aux_nan_as_valid=false.",
+        ]);
       }
       if (val("m-scope") !== "step") m.scope = val("m-scope");
       const maxEx = num("m-maxex");
@@ -2571,16 +2600,8 @@ function buildConfig() {
       }
       return { ok: true, value: n };
     };
-    const exValRaw = val("m-exval");
-    if (exValRaw) {
-      const parts = exValRaw.split(",").map((s) => s.trim()).filter(Boolean);
-      const parsed = parts.map((s) => Number(s));
-      if (parsed.length && parsed.every((n) => Number.isFinite(n))) {
-        m.exclude_value = parsed.length === 1 ? parsed[0] : parsed;
-      } else {
-        warns.push(["mask.exclude_value 必须是有效数字（多个值请用英文逗号分隔）。", "mask.exclude_value must be a valid number (or comma-separated numbers)."]);
-      }
-    }
+    const exValNums = parseNumList(val("m-exval"), "mask.exclude_value");
+    if (exValNums) m.exclude_value = exValNums.length === 1 ? exValNums[0] : exValNums;
     const ex0 = val("m-exr0"), ex1 = val("m-exr1");
     if (ex0 || ex1) {
       const p0 = parseBound(ex0, "mask.exclude_range[0]");

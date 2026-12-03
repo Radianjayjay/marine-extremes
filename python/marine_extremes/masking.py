@@ -28,9 +28,28 @@ def _check_bool_array(obj: Any, name: str) -> xr.DataArray | np.ndarray:
     return arr
 
 
+def _unwrap_0d_ndarray(val: Any) -> Any:
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        return val.item()
+    return val
+
+
 def _check_finite_float(val: Any, name: str) -> float:
+    val = _unwrap_0d_ndarray(val)
     if isinstance(val, (bool, np.bool_)):
         raise TypeError(f"{name} must be a finite number, got bool {val!r}.")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {val!r}.")
+    return out
+
+
+def _check_finite_number(val: Any, name: str) -> int | float:
+    val = _unwrap_0d_ndarray(val)
+    if isinstance(val, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a finite number, got bool {val!r}.")
+    if isinstance(val, (int, np.integer)):
+        return int(val)
     out = float(val)
     if not math.isfinite(out):
         raise ValueError(f"{name} must be finite, got {val!r}.")
@@ -81,20 +100,98 @@ def _in_bounds(
     return lo_c if lo_c is not None else hi_c
 
 
-def _match_values(arr: Any, exclude_value: float | Sequence[float], tol: float, name: str) -> Any:
-    vals = (
-        list(exclude_value)
-        if isinstance(exclude_value, Sequence) and not isinstance(exclude_value, (str, bytes, bytearray))
-        else [exclude_value]
-    )
+def _normalize_values(values: float | Sequence[float] | np.ndarray, name: str) -> list[int | float]:
+    if isinstance(values, np.ndarray):
+        if values.ndim == 0:
+            vals: list[Any] = [values.item()]
+        elif values.ndim == 1:
+            vals = values.tolist()
+        else:
+            raise ValueError(f"{name} array must be 0D or 1D, got {values.ndim}D.")
+    elif isinstance(values, Sequence) and not isinstance(values, (str, bytes, bytearray)):
+        vals = list(values)
+    else:
+        vals = [values]
     if not vals:
         raise ValueError(f"{name} sequence must not be empty.")
+    return [_check_finite_number(raw_v, name) for raw_v in vals]
+
+
+def _values_overlap(a: int | float, b: int | float, tol: float) -> bool:
+    if isinstance(a, int) and isinstance(b, int):
+        diff_int = abs(a - b)
+        if tol == 0.0:
+            return diff_int == 0
+        two_tol = 2.0 * tol
+        if math.isfinite(two_tol):
+            return diff_int <= two_tol
+        return (diff_int * 0.5) <= tol
+    af, bf = float(a), float(b)
+    two_tol = 2.0 * tol
+    if math.isfinite(two_tol) and math.isfinite(af - bf):
+        return abs(af - bf) <= two_tol
+    return abs(af * 0.5 - bf * 0.5) <= tol
+
+
+def _all_false_like(arr: Any) -> Any:
+    if isinstance(arr, xr.DataArray):
+        return xr.zeros_like(arr, dtype=bool)
+    return np.zeros_like(arr, dtype=bool)
+
+
+def _match_normalized_values(arr: Any, vals: Sequence[int | float], tol: float) -> Any:
+    dtype = np.dtype(arr.dtype)
     matched: Any = None
-    for raw_v in vals:
-        v = _check_finite_float(raw_v, name)
-        hit = np.abs(arr - v) <= tol
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        for v in vals:
+            if isinstance(v, int):
+                step = 0 if tol == 0.0 else math.floor(tol)
+                lo_i = v - step
+                hi_i = v + step
+            else:
+                lo_f = v - tol
+                hi_f = v + tol
+                lo_i = info.min if (not math.isfinite(lo_f) and lo_f < 0.0) else math.ceil(lo_f)
+                hi_i = info.max if (not math.isfinite(hi_f) and hi_f > 0.0) else math.floor(hi_f)
+            if lo_i > hi_i or hi_i < info.min or lo_i > info.max:
+                hit = _all_false_like(arr)
+            else:
+                lo_c = max(lo_i, info.min)
+                hi_c = min(hi_i, info.max)
+                if lo_c == hi_c:
+                    hit = arr == dtype.type(lo_c)
+                else:
+                    hit = (arr >= dtype.type(lo_c)) & (arr <= dtype.type(hi_c))
+            matched = hit if matched is None else (matched | hit)
+        return matched
+
+    if np.issubdtype(dtype, np.floating):
+        fmax = float(np.finfo(dtype).max)
+        for v in vals:
+            vf = float(v)
+            lo = vf - tol
+            hi = vf + tol
+            if lo > fmax or hi < -fmax:
+                hit = _all_false_like(arr)
+            else:
+                lo_c = dtype.type(max(lo, -fmax))
+                hi_c = dtype.type(min(hi, fmax))
+                if lo_c == hi_c:
+                    hit = arr == lo_c
+                else:
+                    hit = (arr >= lo_c) & (arr <= hi_c)
+            matched = hit if matched is None else (matched | hit)
+        return matched
+
+    for v in vals:
+        hit = np.abs(arr - float(v)) <= tol
         matched = hit if matched is None else (matched | hit)
     return matched
+
+
+def _match_values(arr: Any, exclude_value: float | Sequence[float] | np.ndarray, tol: float, name: str) -> Any:
+    return _match_normalized_values(arr, _normalize_values(exclude_value, name), tol)
 
 
 def _align_da(ref: xr.DataArray, da: xr.DataArray, name: str) -> xr.DataArray:
@@ -206,9 +303,10 @@ def build_mask(
     aux_max: float | None = None,
     aux_min: float | None = None,
     aux_inclusive: bool | Literal["both", "neither", "left", "right"] = True,
-    aux_exclude_value: float | Sequence[float] | None = None,
+    aux_exclude_value: float | Sequence[float] | np.ndarray | None = None,
+    aux_na_value: float | Sequence[float] | np.ndarray | None = None,
     aux_nan_as_valid: bool | None = None,
-    exclude_value: float | Sequence[float] | None = None,
+    exclude_value: float | Sequence[float] | np.ndarray | None = None,
     atol: float = 1e-6,
     exclude_range: tuple[float | None, float | None] | None = None,
     valid_range: tuple[float | None, float | None] | None = None,
@@ -221,8 +319,10 @@ def build_mask(
     Supports any combination of:
     - Boolean ``mask`` (with ``invert_mask=True`` when the input marks excluded points as ``True``).
     - Auxiliary variable ``aux`` (such as sea-ice concentration or QC flags) with explicit
-      ``aux_max`` / ``aux_min``, ``aux_inclusive`` (closed/open/half-open), ``aux_exclude_value``,
-      and required ``aux_nan_as_valid`` semantics.
+      ``aux_max`` / ``aux_min``, ``aux_inclusive`` (closed/open/half-open), ``aux_exclude_value``
+      (bad-value codes always forced to ``False``), ``aux_na_value`` (no-data sentinel codes
+      treated identically to ``NaN`` under ``aux_nan_as_valid``, e.g. ``255`` in raw ``uint8``
+      sea-ice files), and required ``aux_nan_as_valid`` semantics.
     - Custom data value or range rules (``exclude_value``, ``exclude_range``, ``valid_range``),
       preserving existing ``NaN`` gaps in ``data`` as unexcluded so missingness is not
       conflated with masked phenomena under ``scope="pixel"``.
@@ -240,6 +340,17 @@ def build_mask(
         raise TypeError("time_dim must be a dimension name, axis integer, 'auto', or None, not bool.")
 
     need_data = exclude_value is not None or exclude_range is not None or valid_range is not None
+    if aux is None and (
+        aux_max is not None
+        or aux_min is not None
+        or aux_exclude_value is not None
+        or aux_na_value is not None
+        or aux_nan_as_valid is not None
+        or not (inc_lo and inc_hi)
+    ):
+        raise ValueError(
+            "aux_max, aux_min, aux_inclusive, aux_exclude_value, aux_na_value, and aux_nan_as_valid require aux to be provided."
+        )
     if not need_data and mask is None and aux is None:
         raise ValueError("build_mask requires at least one criterion (mask, aux, exclude_value, exclude_range, or valid_range).")
     if need_data and data is None:
@@ -266,8 +377,8 @@ def build_mask(
 
     if aux is not None:
         aux = _as_numpy_or_da(aux, "aux")
-        if aux_max is None and aux_min is None and aux_exclude_value is None:
-            raise ValueError("aux requires at least one of aux_max, aux_min, or aux_exclude_value.")
+        if aux_max is None and aux_min is None and aux_exclude_value is None and aux_na_value is None:
+            raise ValueError("aux requires at least one of aux_max, aux_min, aux_exclude_value, or aux_na_value.")
         if aux_nan_as_valid is None or not isinstance(aux_nan_as_valid, (bool, np.bool_)):
             raise ValueError(
                 "aux requires explicit boolean aux_nan_as_valid (True if aux=NaN means valid/ice-free, False if invalid)."
@@ -279,16 +390,32 @@ def build_mask(
                 raise ValueError(f"aux_min ({lo_a}) exceeds aux_max ({hi_a}).")
             if lo_a == hi_a and not (inc_lo and inc_hi):
                 raise ValueError(f"aux_min == aux_max ({lo_a}) produces an empty interval with aux_inclusive={aux_inclusive!r}.")
+        na_vals = None if aux_na_value is None else _normalize_values(aux_na_value, "aux_na_value")
+        ex_vals = None if aux_exclude_value is None else _normalize_values(aux_exclude_value, "aux_exclude_value")
+        if aux_max is None and aux_min is None and aux_exclude_value is None and bool(aux_nan_as_valid):
+            raise ValueError(
+                "aux_na_value with aux_nan_as_valid=True has no effect without aux_max, aux_min, or aux_exclude_value "
+                "(use aux_nan_as_valid=False or aux_exclude_value to exclude those codes)."
+            )
+        if na_vals is not None and ex_vals is not None:
+            for a in na_vals:
+                for b in ex_vals:
+                    if _values_overlap(a, b, tol):
+                        raise ValueError(
+                            f"aux_na_value ({a}) and aux_exclude_value ({b}) must not overlap within 2*atol={2.0 * tol}."
+                        )
         if ref_da is None and isinstance(aux, xr.DataArray):
             ref_da = aux
-        valid_aux = np.isfinite(aux)
+        is_aux_na = np.isnan(aux)
+        if na_vals is not None:
+            is_aux_na = is_aux_na | _match_normalized_values(aux, na_vals, tol)
+        valid_aux = np.isfinite(aux) & (~is_aux_na)
         if lo_a is not None or hi_a is not None:
             valid_aux = valid_aux & _in_bounds(aux, lo_a, hi_a, inc_lo=inc_lo, inc_hi=inc_hi)
-        if aux_exclude_value is not None:
-            valid_aux = valid_aux & (~_match_values(aux, aux_exclude_value, tol, "aux_exclude_value"))
-        conds.append((np.isnan(aux) | valid_aux) if bool(aux_nan_as_valid) else valid_aux)
-    elif aux_max is not None or aux_min is not None or aux_exclude_value is not None or aux_nan_as_valid is not None or not (inc_lo and inc_hi):
-        raise ValueError("aux_max, aux_min, aux_inclusive, aux_exclude_value, and aux_nan_as_valid require aux to be provided.")
+        keep_aux = (is_aux_na | valid_aux) if bool(aux_nan_as_valid) else valid_aux
+        if ex_vals is not None:
+            keep_aux = keep_aux & (~_match_normalized_values(aux, ex_vals, tol))
+        conds.append(keep_aux)
 
     if need_data:
         assert data is not None

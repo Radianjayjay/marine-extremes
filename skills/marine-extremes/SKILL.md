@@ -97,7 +97,7 @@ Fallback, only when the user cannot open a web page (headless terminal, no GUI) 
    - Celsius SST: `lower_bound: -1.8, bound_policy: flag` `(Recommended)`, `mask` / `floor`, or omit.
    - Kelvin SST (OSTIA/ERA5): `lower_bound: 271.35, bound_policy: flag`, or omit.
    - Non-temperature scalars: `lower_bound: 0` for non-negative fields (salinity, `pCO2`, dissolved oxygen, chlorophyll), or omit for pH unless a domain cutoff applies.
-2. `mask`: sea-ice/QC aux variable (`aux`, `aux_max`, `aux_nan_as_valid`, `scope`), value rules (`exclude_value`, `exclude_range`, `valid_range`), or an external mask file. See config.yaml section 4.
+2. `mask`: sea-ice/QC aux variable (`aux`, `aux_max`, `aux_inclusive`, `aux_na_value`, `aux_exclude_value`, `aux_nan_as_valid`, `scope`), value rules (`exclude_value`, `exclude_range`, `valid_range`), or an external mask file. See config.yaml section 4.
 3. `working_dtype`, `clim_dtype`, `intensity_dtype`, and return fields:
    - Fast & compact: `clim_dtype: float32, intensity_dtype: float32`. For `moving` + `return_clim: true`, float32 halves the 4D `(..., year, doy)` cube size and write time.
    - Events + intensity only: add `return_clim: false` (or omit daily grids too with `return_intensity_ts: false, return_daily_category_ts: false`).
@@ -186,7 +186,7 @@ res = mx.detect(
 - **Filter small/medium tables**: `res.events.filter(event_type="high", min_duration=5, min_category=2)` (use `event_type="low"` for lower-tail extremes; `"mhw"`/`"mcs"` remain supported as temperature aliases)
 - **Chronological human-readable event entries**: `res.events.to_entries()` or `out_format="csv_entries"` exports events sorted by start date with `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` columns.
 - **Climatology only**: `clim_ds = mx.compute_climatology(data, var=..., baseline=..., mask=...)`
-- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_inclusive=False, aux_exclude_value=255, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`. When combined with `region`, matching masks are pre-sliced before evaluation.
+- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True` for scaled `0..1` sea-ice concentration; `aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=True` for raw `uint8` `0..100` files where `255` means no data; `aux_exclude_value=...` to always exclude bad QC flags; also `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`. When combined with `region`, matching masks are pre-sliced before evaluation.
 
 ## Baselines & Compatibility Presets
 
@@ -194,7 +194,7 @@ res = mx.detect(
 | --- | --- |
 | Classic Hobday (2016) fixed period | `baseline=mx.FixedBaseline("1982-01-01", "2011-12-31")` |
 | Cross-scenario (e.g. historical -> SSP) | `baseline=mx.FixedBaseline("1982-01-01", "2014-12-31", clim_data=hist_nc)` |
-| Detrended baseline (linear / quadratic OLS) | `baseline=mx.DetrendedBaseline("linear")` (coefficients in `res.trend`) |
+| Detrended baseline (linear / quadratic OLS) | `baseline=mx.DetrendedBaseline("linear")` (jointly deseasonalized by default via `deseasonalize=True`; coefficients in `res.trend`) |
 | 11-yr or 30/31-yr centered moving baseline | `baseline=mx.MovingBaseline(window_years=11, center=True, boundary="clamp")` (or `window_years=31` / `30`) |
 | Physical/ecological threshold | `baseline=mx.FixedThreshold(threshold_high=29.0, climatology=27.0)` (scalar or static spatial-only `DataArray`, e.g. coral bleaching temperature, salinity, pH, `pCO2`, or hypoxia thresholds; use `ExternalClimatology` for seasonal clim) |
 | Precomputed climatology | `baseline=mx.ExternalClimatology.from_dataset(clim_ds)` |

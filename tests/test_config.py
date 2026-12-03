@@ -293,7 +293,7 @@ def test_config_builder_fields_are_detect_params():
         "b-window", "b-center", "b-boundary", "b-method", "b-deseas", "b-dstart", "b-dend", "b-thi", "b-tlo",
         "b-tclim", "b-seas", "b-xhi", "b-xlo", "b-fixed", "b-moving", "b-detrended", "b-threshold",
         "b-external", "mask-mode", "m-aux", "m-values", "m-file", "m-aux-var", "m-aux-file",
-        "m-aux-max", "m-aux-inc", "m-aux-exval", "m-aux-nan", "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1",
+        "m-aux-max", "m-aux-inc", "m-aux-naval", "m-aux-exval", "m-aux-nan", "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1",
         "m-vr0", "m-vr1", "m-file-path", "m-file-var", "m-invert",
     }
     unknown = ids - params - ui_only
@@ -477,6 +477,39 @@ const results = {
   monthlyStd: runMonthlyToggleScenario({ bkind: "moving", calendar: "noleap", out_format: "mat_detectc", std_low: "1.5" }),
   monthlyHighOnly: runMonthlyToggleScenario({ event: "high", std_low: "" }),
   csvEntries: runScenario({ out: "outputs/res.nc", out_format: "csv_entries" }),
+  auxMask: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "15",
+    "m-aux-inc": "left",
+    "m-aux-naval": "255",
+    "m-aux-exval": "253, 254",
+    "m-aux-nan": "true",
+  }),
+  auxMaskOverlap: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "15",
+    "m-aux-naval": "254, 255",
+    "m-aux-exval": "255",
+    "m-aux-nan": "true",
+  }),
+  auxMaskNoRule: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "",
+    "m-aux-naval": "255",
+    "m-aux-exval": "",
+    "m-aux-nan": "true",
+  }),
+  auxMaskBad: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "15",
+    "m-aux-naval": "notnum",
+    "m-aux-exval": "Infinity",
+    "m-aux-nan": "true",
+  }),
 };
 process.stdout.write(JSON.stringify(results));
 """
@@ -536,6 +569,21 @@ process.stdout.write(JSON.stringify(results));
     parsed_ce = yaml.safe_load(res["csvEntries"]["yamlText"])
     assert parsed_ce["out"] == "outputs/res.csv"
     assert parsed_ce["out_format"] == "csv_entries"
+
+    # 7. Auxiliary mask builder serializes aux_na_value / aux_exclude_value and catches overlap / no-op / bad numbers.
+    parsed_aux = yaml.safe_load(res["auxMask"]["yamlText"])["mask"]
+    assert not res["auxMask"]["warns"]
+    assert parsed_aux["aux"] == "sic"
+    assert parsed_aux["aux_max"] == 15
+    assert parsed_aux["aux_inclusive"] == "left"
+    assert parsed_aux["aux_na_value"] == 255
+    assert parsed_aux["aux_exclude_value"] == [253, 254]
+    assert parsed_aux["aux_nan_as_valid"] is True
+
+    assert any("overlap" in w[1].lower() for w in res["auxMaskOverlap"]["warns"])
+    assert any("aux_na_value" in w[1] for w in res["auxMaskNoRule"]["warns"])
+    assert len(res["auxMaskBad"]["warns"]) >= 2
+    assert "NaN" not in res["auxMaskBad"]["yamlText"] and "Infinity" not in res["auxMaskBad"]["yamlText"]
 
 
 def test_out_format_rewrites_conflicting_extension(sample_nc, tmp_path):

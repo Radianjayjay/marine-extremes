@@ -476,7 +476,7 @@ def _wrap_tool(fn: Any, err_cls: type[Exception]) -> Any:
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
         try:
             return fn(*args, **kwargs)
-        except (LookupError, ValueError, TypeError, OSError, ImportError, NotImplementedError) as exc:
+        except (LookupError, ValueError, TypeError, OSError, ImportError, NotImplementedError, MemoryError) as exc:
             raise err_cls(str(exc)) from exc
 
     return _wrapped

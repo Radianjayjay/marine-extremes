@@ -1080,7 +1080,7 @@
     <div class="wrap">
       <div class="hero__eyebrow">
         <span class="hero__dot" aria-hidden="true"></span>
-        <span>marine-extremes · v0.1.12</span>
+        <span>marine-extremes · v0.1.14</span>
       </div>
       <h1 id="hero-h" class="hero__h1">
         <span class="en">Find marine extremes fast.<br>High and low, one scan.</span>
@@ -1116,7 +1116,7 @@
           <div class="mac-win__bar">
             <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="mac-win__title">oisst/global · bash</span>
-            <span class="mac-win__pill">v0.1.12</span>
+            <span class="mac-win__pill">v0.1.14</span>
           </div>
           <div class="term-body" aria-hidden="true">
             <div class="term-cmd"><span class="prompt">$</span><span>marine-extremes-run config.yaml</span></div>
@@ -1363,7 +1363,7 @@
             <span class="base-card__name">DetrendedBaseline</span>
             <span class="base-card__tag"><span class="en">Detrended</span><span class="zh" aria-hidden="true">先去趋势</span></span>
           </div>
-          <p><span class="en">Fits and strips a linear or quadratic OLS trend while keeping the mean level intact, then computes the seasonal baseline.</span><span class="zh" aria-hidden="true">先逐格点拟合线性或二次趋势并保留多年均值，剥掉长期漂移之后再算气候态和阈值。</span></p>
+          <p><span class="en">Fits and strips a linear or quadratic OLS trend jointly with the seasonal cycle (<code>deseasonalize=True</code>) while keeping the mean level intact, then computes the baseline.</span><span class="zh" aria-hidden="true">默认联合季节循环（<code>deseasonalize=True</code>）逐格点拟合线性或二次趋势并保留多年均值，剥掉长期漂移后再算气候态和阈值。</span></p>
         </div>
         <div class="base-card">
           <div class="base-card__top">

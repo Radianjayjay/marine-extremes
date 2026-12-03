@@ -85,7 +85,8 @@ import marine_extremes as mx
 with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
     sst = ds["sst"].isel(zlev=0)
     # 1. Auxiliary sea-ice concentration (OISST stores ice=NaN over ice-free ocean, so aux_nan_as_valid=True;
-    #    set aux_inclusive=False for strict SIC < 0.15, and aux_exclude_value=255 to drop sentinel fill flags)
+    #    set aux_inclusive=False for strict SIC < 0.15; use aux_na_value=255 for raw uint8 no-data codes treated
+    #    like NaN, or aux_exclude_value=... for bad QC flags that must always be excluded)
     ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True)
     # 2. Or exclude custom SST values/ranges across whole grid cells (e.g., frozen -1.8 degC steps)
     val_mask = mx.build_mask(sst, exclude_value=-1.8, scope="pixel", max_excluded_fraction=0.05)

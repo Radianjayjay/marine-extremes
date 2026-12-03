@@ -1401,7 +1401,7 @@ def test_five_scientific_and_production_guardrails(tmp_path: Path):
     )
     assert "n_valid" in clim_mov and clim_mov["n_valid"].dims == ("year", "doy")
 
-    # 4b. build_mask aux_inclusive & aux_exclude_value
+    # 4b. build_mask aux_inclusive, aux_exclude_value, & aux_na_value
     sic = np.array([0.0, 0.14, 0.15, 0.20, np.nan])
     assert np.array_equal(
         mx.build_mask(aux=sic, aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True),
@@ -1416,15 +1416,100 @@ def test_five_scientific_and_production_guardrails(tmp_path: Path):
         mx.build_mask(aux=qc, aux_min=4.0, aux_exclude_value=255.0, aux_nan_as_valid=False),
         np.array([False, True, True, False, False]),
     )
+    # Raw uint8 sea-ice concentration (0..100, 255=no-data/unobserved treated like NaN)
+    sic_u8 = np.array([0, 14, 15, 80, 255], dtype=np.uint8)
+    assert np.array_equal(
+        mx.build_mask(aux=sic_u8, aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=True),
+        np.array([True, True, False, False, True]),
+    )
+    assert np.array_equal(
+        mx.build_mask(aux=sic_u8, aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=False),
+        np.array([True, True, False, False, False]),
+    )
+    # Contrast: aux_exclude_value always forces False even when aux_nan_as_valid=True
+    assert np.array_equal(
+        mx.build_mask(aux=sic_u8, aux_max=15, aux_inclusive="left", aux_exclude_value=255, aux_nan_as_valid=True),
+        np.array([True, True, False, False, False]),
+    )
+    # aux_na_value inside [aux_min, aux_max] still obeys aux_nan_as_valid rather than passing bounds
+    aux_in = np.array([-999.0, 0.0, 10.0, np.nan])
+    assert np.array_equal(
+        mx.build_mask(aux=aux_in, aux_min=-1000.0, aux_max=100.0, aux_na_value=-999.0, aux_nan_as_valid=False),
+        np.array([False, True, True, False]),
+    )
+    assert np.array_equal(
+        mx.build_mask(aux=aux_in, aux_min=-1000.0, aux_max=100.0, aux_na_value=[-999.0, 255.0], aux_nan_as_valid=True),
+        np.array([True, True, True, True]),
+    )
+    # aux_na_value alone with aux_nan_as_valid=False drops NaN + sentinel codes
+    assert np.array_equal(
+        mx.build_mask(aux=sic_u8, aux_na_value=255, aux_nan_as_valid=False),
+        np.array([True, True, True, True, False]),
+    )
+    # 1D ndarray sentinel input (CF flag_values / missing_value attrs)
+    assert np.array_equal(
+        mx.build_mask(aux=sic_u8, aux_max=15, aux_inclusive="left", aux_na_value=np.array([254, 255], dtype=np.uint8), aux_nan_as_valid=True),
+        np.array([True, True, False, False, True]),
+    )
+    # Exact int64 / uint64 matching without float64 precision loss or spurious overlap
+    u64 = np.array([18446744073709551614, 18446744073709551615, 18446744073709550600, 10], dtype=np.uint64)
+    assert np.array_equal(
+        mx.build_mask(aux=u64, aux_na_value=18446744073709551614, atol=0.0, aux_nan_as_valid=False),
+        np.array([False, True, True, True]),
+    )
+    i64 = np.array([2**63 - 1, 2**63 - 2, 10], dtype=np.int64)
+    assert np.array_equal(
+        mx.build_mask(aux=i64, aux_na_value=2**63 - 1, aux_exclude_value=2**63 - 2, atol=0.0, aux_nan_as_valid=True),
+        np.array([True, False, True]),
+    )
+    # float32 defense-in-depth at 2*tol boundary: aux_exclude_value always wins over is_aux_na
+    f32_b = np.array([1e-6], dtype=np.float32)
+    assert np.array_equal(
+        mx.build_mask(aux=f32_b, aux_na_value=0.0, aux_exclude_value=2e-6 + 1e-14, atol=1e-6, aux_nan_as_valid=True),
+        np.array([False]),
+    )
+    # float16 / float32 out-of-range and extreme sentinels emit zero RuntimeWarning; float32(1e20) still matches 1e20
+    import warnings as _warnings
+    with _warnings.catch_warnings(record=True) as w_rec:
+        _warnings.simplefilter("always")
+        assert np.array_equal(
+            mx.build_mask(aux=np.array([0.0, 1.0, np.nan], dtype=np.float16), aux_max=5.0, aux_na_value=99999.0, aux_nan_as_valid=True),
+            np.array([True, True, True]),
+        )
+        assert np.array_equal(
+            mx.build_mask(aux=np.array([-3e38, 0.0, 3e38], dtype=np.float32), aux_na_value=3e38, aux_nan_as_valid=False),
+            np.array([True, True, False]),
+        )
+        assert np.array_equal(
+            mx.build_mask(aux=np.array([1.0, 1e20], dtype=np.float32), aux_exclude_value=1e20, aux_nan_as_valid=True),
+            np.array([True, False]),
+        )
+    assert not [w for w in w_rec if issubclass(w.category, RuntimeWarning)]
+    # scope="pixel" + max_excluded_fraction with aux_na_value under True vs False
+    px_sic = xr.DataArray(
+        np.array([[0, 255], [0, 255], [10, 255], [10, 20]], dtype=np.uint8),
+        dims=("time", "loc"),
+    )
+    assert np.array_equal(
+        mx.build_mask(aux=px_sic, aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=True, scope="pixel", max_excluded_fraction=0.3),
+        np.array([True, True]),  # loc 1 has only 1/4=0.25 excluded (the 20), 255 kept as valid
+    )
+    assert np.array_equal(
+        mx.build_mask(aux=px_sic, aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=False, scope="pixel", max_excluded_fraction=0.3),
+        np.array([True, False]),  # loc 1 has 4/4=1.0 excluded
+    )
     with pytest.raises(ValueError, match="empty interval"):
         mx.build_mask(aux=sic, aux_min=0.15, aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True)
 
-    # Config round-trip for new keys (min_valid_count, deseasonalize, aux_inclusive, aux_exclude_value)
+    # Config round-trip for new keys (min_valid_count, deseasonalize, aux_inclusive, aux_na_value, aux_exclude_value)
     nc_in = tmp_path / "in.nc"
+    ice_u8 = np.full((t_part.size, 2, 2), 10, dtype=np.uint8)
+    ice_u8[:, 0, 1] = 255  # no-data code: must stay valid under aux_na_value=255 + aux_nan_as_valid=True
+    ice_u8[:, 1, 1] = 20   # ice-covered: must be masked out under aux_max=15
     da_in = xr.Dataset(
         {
             "sst": (("time", "lat", "lon"), np.broadcast_to(y_part[:, None, None], (t_part.size, 2, 2)).copy()),
-            "ice": (("time", "lat", "lon"), np.full((t_part.size, 2, 2), 0.10, dtype=np.float32)),
+            "ice": (("time", "lat", "lon"), ice_u8),
         },
         coords={"time": t_part, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
     )
@@ -1433,11 +1518,13 @@ def test_five_scientific_and_production_guardrails(tmp_path: Path):
     cfg_p.write_text(
         f"data: {nc_in}\nvar: sst\nout: {tmp_path / 'out.nc'}\nmin_valid_count: 10\n"
         "baseline:\n  kind: detrended\n  method: linear\n  deseasonalize: true\n"
-        "mask:\n  aux: ice\n  aux_max: 0.15\n  aux_inclusive: false\n  aux_exclude_value: 255\n  aux_nan_as_valid: true\n",
+        "mask:\n  aux: ice\n  aux_max: 15\n  aux_inclusive: left\n  aux_na_value: 255\n  aux_exclude_value: 254\n  aux_nan_as_valid: true\n",
         encoding="utf-8",
     )
     with run_from_config(cfg_p) as r_cfg:
         assert r_cfg.metadata["min_valid_count"] == 10
+        assert np.isfinite(r_cfg.clim.isel(lat=0, lon=1)).any()
+        assert np.isnan(r_cfg.clim.isel(lat=1, lon=1)).all()
 
     # 5. _BufferedGridWriter OOM guardrail on mat_detectc and npz
     big_da = xr.DataArray(

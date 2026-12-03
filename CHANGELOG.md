@@ -2,6 +2,20 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.14] - 2026-12-03
+
+Separate no-data sentinel handling (`aux_na_value`) from forced bad-value exclusion (`aux_exclude_value`) in `mx.build_mask`, exact integer-dtype sentinel matching, config-builder validation, and MCP `MemoryError` forwarding.
+
+### Added
+- `aux_na_value` parameter across `mx.build_mask(...)`, `config.py`, `config.yaml`, `docs/config-builder.html`, `docs/reference*.md`, and `skills/marine-extremes/SKILL.md`: treats auxiliary no-data sentinel codes (such as `255` in raw `uint8` `0..100` sea-ice concentration files without `_FillValue`) identically to `NaN` under `aux_nan_as_valid`, keeping them distinct from forced-exclusion bad values (`aux_exclude_value`).
+- Exact integer-dtype sentinel matching in `masking.py`: preserves Python `int` precision for `int64`/`uint64` fill codes (such as `NC_FILL_UINT64`), avoids `float64` temporary expansion on `uint8` arrays, accepts 0D/1D `numpy.ndarray` sentinel lists (e.g., CF `flag_values`/`missing_value` attributes), and clamps float bounds against `np.finfo` to avoid `float16`/`float32` overflow `RuntimeWarning`s.
+- Overlap (`<= 2 * atol`) and no-op (`aux_na_value` alone with `aux_nan_as_valid=True`) validation in both `mx.build_mask(...)` and `docs/config-builder.html`.
+
+### Fixed
+- `aux_exclude_value` is now enforced after `(is_aux_na | valid_aux)` as defense-in-depth so bad-value codes can never be overridden by `is_aux_na` even at `float32` rounding boundaries.
+- `mcp_server._wrap_tool()` now converts `MemoryError` from buffered-writer `memory_limit` guardrails into clean MCP `ToolError` responses.
+- Synced `README.md`, `README.zh-CN.md`, `skills/marine-extremes/SKILL.md`, `docs/marine_extremes_overview.html`, and `docs/config-builder.html` documentation for `aux_na_value`, `aux_exclude_value`, `deseasonalize=True`, and `min_valid_count`.
+
 ## [0.1.13] - 2026-12-03
 
 High-latitude scientific boundary guards, contiguous calendar validation, deseasonalized detrending, fine-grained sample/mask controls, and buffered-writer OOM protection.
