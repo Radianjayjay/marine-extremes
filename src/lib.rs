@@ -6,6 +6,8 @@ mod compat;
 mod detect;
 mod quantile;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
@@ -24,7 +26,9 @@ use compat::{
     BoundPolicy, CompatConfig, DetrendOrder, EventMode, Feb29Mode, MovingBoundary, SmoothNanPolicy,
     ThresholdMethod,
 };
-use detect::{detect_pixel_with_curves, DetectParams, EventRecord, CATEGORY_MISSING};
+use detect::{
+    detect_pixel_with_curves, DetectDiagnostics, DetectParams, EventRecord, CATEGORY_MISSING,
+};
 use quantile::QuantileMethod;
 
 // ============================================================================
@@ -394,6 +398,8 @@ struct TileOutBufs {
     intensity_low: Vec<f64>,
     daily_cat: Vec<i8>,
     event_cat: Vec<i8>,
+    crossed_threshold_steps: u64,
+    degenerate_threshold_steps: u64,
 }
 
 /// Single shared Rayon tile executor used by all 3 compiled plan classes.
@@ -409,7 +415,7 @@ fn run_tile_parallel<S, I, F>(
 ) -> TileOutBufs
 where
     I: Fn() -> S + Sync + Send,
-    F: Fn(&mut S, usize, PixelOuts<'_>) -> Vec<EventRecord> + Sync + Send,
+    F: Fn(&mut S, usize, PixelOuts<'_>, &mut DetectDiagnostics) -> Vec<EventRecord> + Sync + Send,
 {
     let mut clim = if flags.clim { vec![f64::NAN; n_active * flags.clim_stride] } else { Vec::new() };
     let mut hi = if flags.hi { vec![f64::NAN; n_active * flags.clim_stride] } else { Vec::new() };
@@ -420,6 +426,8 @@ where
     let mut intensity_low = if flags.intensity_low { vec![f64::NAN; n_active * n_det] } else { Vec::new() };
     let mut daily_cat = if flags.daily_cat { vec![CATEGORY_MISSING; n_active * n_det] } else { Vec::new() };
     let mut event_cat = if flags.event_cat { vec![CATEGORY_MISSING; n_active * n_det] } else { Vec::new() };
+    let crossed_total = AtomicU64::new(0);
+    let degenerate_total = AtomicU64::new(0);
 
     let per_pixel_events: Vec<Vec<EventRecord>> = if n_active > 0 && (n_det > 0 || run_when_empty_det) {
         let s_slots = opt_chunks_mut(&mut clim, flags.clim_stride, n_active);
@@ -444,7 +452,8 @@ where
             .zip(e_slots.into_par_iter())
             .enumerate()
             .map_init(init_scratch, |scratch, (p, ((((((((s, h), l), tr), i), ih), il), dc), ec))| {
-                per_pixel(
+                let mut diag = DetectDiagnostics::default();
+                let evs = per_pixel(
                     scratch,
                     p,
                     PixelOuts {
@@ -458,7 +467,15 @@ where
                         daily_cat: dc,
                         event_cat: ec,
                     },
-                )
+                    &mut diag,
+                );
+                if diag.crossed_threshold_steps > 0 {
+                    crossed_total.fetch_add(diag.crossed_threshold_steps, Ordering::Relaxed);
+                }
+                if diag.degenerate_threshold_steps > 0 {
+                    degenerate_total.fetch_add(diag.degenerate_threshold_steps, Ordering::Relaxed);
+                }
+                evs
             })
             .collect()
     } else {
@@ -477,6 +494,8 @@ where
         intensity_low,
         daily_cat,
         event_cat,
+        crossed_threshold_steps: crossed_total.into_inner(),
+        degenerate_threshold_steps: degenerate_total.into_inner(),
     }
 }
 
@@ -493,9 +512,9 @@ fn vec_to_opt_array2<'py, T: numpy::Element>(
     Ok(a.into_pyarray(py).into_any().unbind())
 }
 
-fn vec_to_opt_array3<'py>(
+fn vec_to_opt_array3<'py, T: numpy::Element>(
     py: Python<'py>,
-    flat: Vec<f64>,
+    flat: Vec<T>,
     shape: (usize, usize, usize),
     enabled: bool,
 ) -> PyResult<Py<PyAny>> {
@@ -553,6 +572,8 @@ impl TileOutBufs {
         if flags.trend {
             out.set_item("trend", vec_to_opt_array2(py, self.trend, (n_active, 3), true)?)?;
         }
+        out.set_item("crossed_threshold_steps", self.crossed_threshold_steps)?;
+        out.set_item("degenerate_threshold_steps", self.degenerate_threshold_steps)?;
         Ok(out)
     }
 }
@@ -593,22 +614,35 @@ struct FixedPlan {
     threshold_method: ThresholdMethod,
     smooth_width: usize,
     min_valid_fraction: f64,
+    min_valid_count: usize,
     compat: CompatConfig,
     detect_params: DetectParams,
     det_doys: Vec<u16>,
     detrend_order: DetrendOrder,
     fit_mask: Vec<u8>,
+    full_doys: Vec<u16>,
+    deseasonalize: bool,
     clim_slice: (usize, usize),
     det_slice: (usize, usize),
 }
 
 impl FixedPlan {
+    fn detrend_doys(&self) -> Option<&[u16]> {
+        if self.deseasonalize && !self.full_doys.is_empty() {
+            Some(&self.full_doys)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_clim_and_detect_pixel(
         &self,
         clim_row: &[f64],
         det_row: &[f64],
         pixel_id: i64,
         outs: PixelOuts<'_>,
+        diag: &mut DetectDiagnostics,
         scratch: &mut Vec<f64>,
         seas_t: &mut Vec<f64>,
         th_h_t: &mut Vec<f64>,
@@ -623,6 +657,7 @@ impl FixedPlan {
             self.threshold_method,
             self.smooth_width,
             self.min_valid_fraction,
+            self.min_valid_count,
             &self.compat,
             scratch,
         );
@@ -652,6 +687,7 @@ impl FixedPlan {
             outs.intensity_low,
             outs.daily_cat,
             outs.event_cat,
+            Some(diag),
         )
     }
 }
@@ -665,7 +701,8 @@ impl FixedPlan {
         smooth_nan_policy, *, det_doys=None, event_mode="high", min_duration=5, max_gap=2,
         max_pad_length=0, lower_bound=None, bound_policy="flag", strict_inequality=true,
         var_ddof=1, detrend_order="none", fit_mask=None, clim_slice_start=0,
-        clim_slice_stop=None, det_slice_start=0, det_slice_stop=None, threshold_method="percentile"
+        clim_slice_stop=None, det_slice_start=0, det_slice_stop=None, threshold_method="percentile",
+        min_valid_count=0, full_doys=None, deseasonalize=true
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -698,6 +735,9 @@ impl FixedPlan {
         det_slice_start: usize,
         det_slice_stop: Option<usize>,
         threshold_method: &str,
+        min_valid_count: usize,
+        full_doys: Option<PyReadonlyArray1<'_, u16>>,
+        deseasonalize: bool,
     ) -> PyResult<Self> {
         let c_years = clim_years.as_slice().map_err(|_| PyValueError::new_err("clim_years must be contiguous"))?;
         let c_doys = clim_doys.as_slice().map_err(|_| PyValueError::new_err("clim_doys must be contiguous"))?;
@@ -727,6 +767,17 @@ impl FixedPlan {
             Some(ref arr) => arr.as_slice().map_err(|_| PyValueError::new_err("fit_mask must be contiguous"))?.to_vec(),
             None => Vec::new(),
         };
+        let full_doys_vec = match full_doys {
+            Some(ref arr) => {
+                let s = arr.as_slice().map_err(|_| PyValueError::new_err("full_doys must be contiguous"))?;
+                validate_doys(s, year_len, "full_doys")?;
+                s.to_vec()
+            }
+            None => Vec::new(),
+        };
+        if !full_doys_vec.is_empty() && !fit_mask_vec.is_empty() && full_doys_vec.len() != fit_mask_vec.len() {
+            return Err(PyValueError::new_err("full_doys length must match fit_mask length"));
+        }
         let c_stop = match clim_slice_stop {
             Some(v) => v,
             None => clim_slice_start
@@ -759,65 +810,88 @@ impl FixedPlan {
             threshold_method: tm,
             smooth_width,
             min_valid_fraction,
+            min_valid_count,
             compat,
             detect_params,
             det_doys: d_doys_vec,
             detrend_order: det_ord,
             fit_mask: fit_mask_vec,
+            full_doys: full_doys_vec,
+            deseasonalize,
             clim_slice: (clim_slice_start, c_stop),
             det_slice: (det_slice_start, d_stop),
         })
     }
 
+    #[pyo3(signature = (clim_data, *, return_valid_count=false))]
     fn compute_climatology<'py>(
         &self,
         py: Python<'py>,
         clim_data: FloatArray2<'py>,
-    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+        return_valid_count: bool,
+    ) -> PyResult<(
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Py<PyAny>,
+    )> {
         let mat = clim_data.as_matrix("clim_data")?;
         if mat.ncols() != self.n_clim {
             return Err(PyValueError::new_err("clim_data ncols must match clim_years length"));
         }
         let n_pixels = mat.nrows();
         let yl = self.year_len;
-        let (s, h, l) = py.detach(|| {
-            let (mut s, mut h, mut l) = (vec![f64::NAN; n_pixels * yl], vec![f64::NAN; n_pixels * yl], vec![f64::NAN; n_pixels * yl]);
+        let (s, h, l, nv) = py.detach(|| {
+            let mut s = vec![f64::NAN; n_pixels * yl];
+            let mut h = vec![f64::NAN; n_pixels * yl];
+            let mut l = vec![f64::NAN; n_pixels * yl];
+            let mut nv = if return_valid_count { vec![0i32; n_pixels * yl] } else { Vec::new() };
             if n_pixels > 0 {
+                let nv_slots = opt_chunks_mut(&mut nv, yl, n_pixels);
                 s.par_chunks_mut(yl)
                     .zip(h.par_chunks_mut(yl))
                     .zip(l.par_chunks_mut(yl))
+                    .zip(nv_slots.into_par_iter())
                     .enumerate()
                     .for_each_init(
                         || (Vec::<f64>::with_capacity(512), Vec::<f64>::with_capacity(self.n_clim)),
-                        |(scratch, row_buf), (p, ((so, ho), lo))| {
+                        |(scratch, row_buf), (p, (((so, ho), lo), nvo))| {
                             let res = compute_pixel_climatology(
                                 mat.row_f64(p, row_buf), &self.plan, self.pctile_high, self.pctile_low,
-                                self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                self.threshold_method, self.smooth_width, self.min_valid_fraction,
+                                self.min_valid_count, &self.compat, scratch,
                             );
                             so.copy_from_slice(&res.seas);
                             ho.copy_from_slice(&res.thresh_high);
                             lo.copy_from_slice(&res.thresh_low);
+                            if let Some(dst) = nvo {
+                                dst.copy_from_slice(&res.n_valid);
+                            }
                         },
                     );
             }
-            (s, h, l)
+            (s, h, l, nv)
         });
         Ok((
             Array2::from_shape_vec((n_pixels, yl), s).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
             Array2::from_shape_vec((n_pixels, yl), h).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
             Array2::from_shape_vec((n_pixels, yl), l).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
+            vec_to_opt_array2(py, nv, (n_pixels, yl), return_valid_count)?,
         ))
     }
 
+    #[pyo3(signature = (full_data, *, return_valid_count=false))]
     fn compute_detrended_climatology<'py>(
         &self,
         py: Python<'py>,
         full_data: FloatArray2<'py>,
+        return_valid_count: bool,
     ) -> PyResult<(
         Bound<'py, PyArray2<f64>>,
         Bound<'py, PyArray2<f64>>,
         Bound<'py, PyArray2<f64>>,
         Bound<'py, PyArray2<f64>>,
+        Py<PyAny>,
     )> {
         let mat = full_data.as_matrix("full_data")?;
         if self.fit_mask.is_empty() || mat.ncols() != self.fit_mask.len() {
@@ -826,41 +900,50 @@ impl FixedPlan {
         let n_pixels = mat.nrows();
         let yl = self.year_len;
         let (c0, c1) = self.clim_slice;
-        let (s, h, l, tr) = py.detach(|| {
-            let (mut s, mut h, mut l, mut tr) = (
-                vec![f64::NAN; n_pixels * yl],
-                vec![f64::NAN; n_pixels * yl],
-                vec![f64::NAN; n_pixels * yl],
-                vec![f64::NAN; n_pixels * 3],
-            );
+        let det_doys_opt = self.detrend_doys();
+        let (s, h, l, tr, nv) = py.detach(|| {
+            let mut s = vec![f64::NAN; n_pixels * yl];
+            let mut h = vec![f64::NAN; n_pixels * yl];
+            let mut l = vec![f64::NAN; n_pixels * yl];
+            let mut tr = vec![f64::NAN; n_pixels * 3];
+            let mut nv = if return_valid_count { vec![0i32; n_pixels * yl] } else { Vec::new() };
             if n_pixels > 0 {
+                let nv_slots = opt_chunks_mut(&mut nv, yl, n_pixels);
                 s.par_chunks_mut(yl)
                     .zip(h.par_chunks_mut(yl))
                     .zip(l.par_chunks_mut(yl))
                     .zip(tr.par_chunks_mut(3))
+                    .zip(nv_slots.into_par_iter())
                     .enumerate()
                     .for_each_init(
                         || (Vec::<f64>::with_capacity(512), Vec::<f64>::with_capacity(mat.ncols())),
-                        |(scratch, row_buf), (p, (((so, ho), lo), to))| {
-                            let (det_full, coeffs) = detrend_pixel(mat.row_f64(p, row_buf), &self.fit_mask, self.detrend_order);
+                        |(scratch, row_buf), (p, ((((so, ho), lo), to), nvo))| {
+                            let (det_full, coeffs) = detrend_pixel(
+                                mat.row_f64(p, row_buf), &self.fit_mask, self.detrend_order, det_doys_opt, yl,
+                            );
                             to.copy_from_slice(&coeffs);
                             let res = compute_pixel_climatology(
                                 &det_full[c0..c1], &self.plan, self.pctile_high, self.pctile_low,
-                                self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                self.threshold_method, self.smooth_width, self.min_valid_fraction,
+                                self.min_valid_count, &self.compat, scratch,
                             );
                             so.copy_from_slice(&res.seas);
                             ho.copy_from_slice(&res.thresh_high);
                             lo.copy_from_slice(&res.thresh_low);
+                            if let Some(dst) = nvo {
+                                dst.copy_from_slice(&res.n_valid);
+                            }
                         },
                     );
             }
-            (s, h, l, tr)
+            (s, h, l, tr, nv)
         });
         Ok((
             Array2::from_shape_vec((n_pixels, yl), s).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
             Array2::from_shape_vec((n_pixels, yl), h).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
             Array2::from_shape_vec((n_pixels, yl), l).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
             Array2::from_shape_vec((n_pixels, 3), tr).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
+            vec_to_opt_array2(py, nv, (n_pixels, yl), return_valid_count)?,
         ))
     }
 
@@ -898,9 +981,9 @@ impl FixedPlan {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, true,
                 || (Vec::with_capacity(512), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(self.n_clim), Vec::with_capacity(n_det)),
-                |(scratch, st, ht, lt, pad, cbuf, dbuf), p, outs| {
+                |(scratch, st, ht, lt, pad, cbuf, dbuf), p, outs, diag| {
                     self.run_clim_and_detect_pixel(
-                        c_mat.row_f64(p, cbuf), d_mat.row_f64(p, dbuf), active_idx[p], outs,
+                        c_mat.row_f64(p, cbuf), d_mat.row_f64(p, dbuf), active_idx[p], outs, diag,
                         scratch, st, ht, lt, pad,
                     )
                 },
@@ -933,6 +1016,8 @@ impl FixedPlan {
 
         let (c0, c1) = self.clim_slice;
         let (d0, d1) = self.det_slice;
+        let det_doys_opt = self.detrend_doys();
+        let yl = self.year_len;
         let flags = TileFlags::with_clim(
             self.detect_params.event_mode, self.year_len, return_clim, true,
             return_intensity_ts, return_daily_category_ts, return_event_category_ts,
@@ -941,13 +1026,15 @@ impl FixedPlan {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, true,
                 || (Vec::with_capacity(512), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_full)),
-                |(scratch, st, ht, lt, pad, fbuf), p, mut outs| {
-                    let (det_full, coeffs) = detrend_pixel(f_mat.row_f64(p, fbuf), &self.fit_mask, self.detrend_order);
+                |(scratch, st, ht, lt, pad, fbuf), p, mut outs, diag| {
+                    let (det_full, coeffs) = detrend_pixel(
+                        f_mat.row_f64(p, fbuf), &self.fit_mask, self.detrend_order, det_doys_opt, yl,
+                    );
                     if let Some(tr) = outs.trend.take() {
                         tr.copy_from_slice(&coeffs);
                     }
                     self.run_clim_and_detect_pixel(
-                        &det_full[c0..c1], &det_full[d0..d1], active_idx[p], outs,
+                        &det_full[c0..c1], &det_full[d0..d1], active_idx[p], outs, diag,
                         scratch, st, ht, lt, pad,
                     )
                 },
@@ -972,6 +1059,7 @@ struct MovingPlan {
     threshold_method: ThresholdMethod,
     smooth_width: usize,
     min_valid_fraction: f64,
+    min_valid_count: usize,
     compat: CompatConfig,
     detect_params: DetectParams,
     det_doys: Vec<u16>,
@@ -986,7 +1074,7 @@ impl MovingPlan {
         quantile_method, feb29_mode, smooth_nan_policy, *, det_doys=None,
         event_mode="high", min_duration=5, max_gap=2, max_pad_length=0,
         lower_bound=None, bound_policy="flag", strict_inequality=true, var_ddof=1,
-        threshold_method="percentile"
+        threshold_method="percentile", min_valid_count=0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1016,6 +1104,7 @@ impl MovingPlan {
         strict_inequality: bool,
         var_ddof: usize,
         threshold_method: &str,
+        min_valid_count: usize,
     ) -> PyResult<Self> {
         let c_years = clim_years.as_slice().map_err(|_| PyValueError::new_err("clim_years must be contiguous"))?;
         let c_doys = clim_doys.as_slice().map_err(|_| PyValueError::new_err("clim_doys must be contiguous"))?;
@@ -1061,6 +1150,7 @@ impl MovingPlan {
             threshold_method: tm,
             smooth_width,
             min_valid_fraction,
+            min_valid_count,
             compat,
             detect_params,
             det_doys: d_doys_vec,
@@ -1072,15 +1162,18 @@ impl MovingPlan {
         Array1::from_vec(self.sched.det_unique_years.clone()).into_pyarray(py)
     }
 
+    #[pyo3(signature = (clim_data, *, return_valid_count=false))]
     fn compute_climatology<'py>(
         &self,
         py: Python<'py>,
         clim_data: FloatArray2<'py>,
+        return_valid_count: bool,
     ) -> PyResult<(
         Bound<'py, PyArray1<i32>>,
         Bound<'py, PyArray3<f64>>,
         Bound<'py, PyArray3<f64>>,
         Bound<'py, PyArray3<f64>>,
+        Py<PyAny>,
     )> {
         let mat = clim_data.as_matrix("clim_data")?;
         if mat.ncols() != self.n_clim {
@@ -1088,23 +1181,29 @@ impl MovingPlan {
         }
         let (n_pixels, n_uy, yl) = (mat.nrows(), self.sched.det_unique_years.len(), self.year_len);
         let stride = n_uy * yl;
-        let (s, h, l) = py.detach(|| {
-            let (mut s, mut h, mut l) = (vec![f64::NAN; n_pixels * stride], vec![f64::NAN; n_pixels * stride], vec![f64::NAN; n_pixels * stride]);
+        let (s, h, l, nv) = py.detach(|| {
+            let mut s = vec![f64::NAN; n_pixels * stride];
+            let mut h = vec![f64::NAN; n_pixels * stride];
+            let mut l = vec![f64::NAN; n_pixels * stride];
+            let mut nv = if return_valid_count { vec![0i32; n_pixels * stride] } else { Vec::new() };
             if n_pixels > 0 && stride > 0 {
                 let n_win = self.sched.plans.len();
+                let nv_slots = opt_chunks_mut(&mut nv, stride, n_pixels);
                 s.par_chunks_mut(stride)
                     .zip(h.par_chunks_mut(stride))
                     .zip(l.par_chunks_mut(stride))
+                    .zip(nv_slots.into_par_iter())
                     .enumerate()
                     .for_each_init(
                         || (Vec::<f64>::with_capacity(512), Vec::<f64>::with_capacity(self.n_clim)),
-                        |(scratch, row_buf), (p, ((so, ho), lo))| {
+                        |(scratch, row_buf), (p, (((so, ho), lo), nvo))| {
                             let row = mat.row_f64(p, row_buf);
                             let win_clims: Vec<_> = (0..n_win)
                                 .map(|w| {
                                     compute_pixel_climatology(
                                         row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
-                                        self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                        self.threshold_method, self.smooth_width, self.min_valid_fraction,
+                                        self.min_valid_count, &self.compat, scratch,
                                     )
                                 })
                                 .collect();
@@ -1114,16 +1213,22 @@ impl MovingPlan {
                                 ho[dst.clone()].copy_from_slice(&win_clims[wi].thresh_high);
                                 lo[dst].copy_from_slice(&win_clims[wi].thresh_low);
                             }
+                            if let Some(dst_nv) = nvo {
+                                for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
+                                    dst_nv[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].n_valid);
+                                }
+                            }
                         },
                     );
             }
-            (s, h, l)
+            (s, h, l, nv)
         });
         Ok((
             self.unique_years(py),
             Array3::from_shape_vec((n_pixels, n_uy, yl), s).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
             Array3::from_shape_vec((n_pixels, n_uy, yl), h).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
             Array3::from_shape_vec((n_pixels, n_uy, yl), l).map_err(|e| PyValueError::new_err(e.to_string()))?.into_pyarray(py),
+            vec_to_opt_array3(py, nv, (n_pixels, n_uy, yl), return_valid_count)?,
         ))
     }
 
@@ -1162,13 +1267,14 @@ impl MovingPlan {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, false,
                 || (Vec::with_capacity(512), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(self.n_clim), Vec::with_capacity(n_det)),
-                |(scratch, st, ht, lt, pad, cbuf, dbuf), p, outs| {
+                |(scratch, st, ht, lt, pad, cbuf, dbuf), p, outs, diag| {
                     let c_row = c_mat.row_f64(p, cbuf);
                     let win_clims: Vec<_> = (0..n_win)
                         .map(|w| {
                             compute_pixel_climatology(
                                 c_row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
-                                self.threshold_method, self.smooth_width, self.min_valid_fraction, &self.compat, scratch,
+                                self.threshold_method, self.smooth_width, self.min_valid_fraction,
+                                self.min_valid_count, &self.compat, scratch,
                             )
                         })
                         .collect();
@@ -1185,7 +1291,7 @@ impl MovingPlan {
                     let evs = detect_pixel_with_curves(
                         active_idx[p], d_mat.row_f64(p, dbuf), st, ht, lt,
                         &self.detect_params, pad, outs.intensity, outs.intensity_high, outs.intensity_low,
-                        outs.daily_cat, outs.event_cat,
+                        outs.daily_cat, outs.event_cat, Some(diag),
                     );
                     if let Some(ps) = outs.clim {
                         for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
@@ -1290,13 +1396,13 @@ impl CurvesPlan {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, false,
                 || (Vec::with_capacity(n_det), Vec::with_capacity(n_det)),
-                |(pad, rbuf), p, outs| {
+                |(pad, rbuf), p, outs, diag| {
                     let sl = p * n_det..(p + 1) * n_det;
                     detect_pixel_with_curves(
                         active_idx[p], d_mat.row_f64(p, rbuf),
                         &s_slice[sl.clone()], &h_slice[sl.clone()], &l_slice[sl],
                         &self.params, pad, outs.intensity, outs.intensity_high, outs.intensity_low,
-                        outs.daily_cat, outs.event_cat,
+                        outs.daily_cat, outs.event_cat, Some(diag),
                     )
                 },
             )
@@ -1342,13 +1448,13 @@ impl CurvesPlan {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, false,
                 || (Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det)),
-                |(st, ht, lt, pad, rbuf), p, outs| {
+                |(st, ht, lt, pad, rbuf), p, outs, diag| {
                     let sl = p * yl..(p + 1) * yl;
                     expand_doy_curves(doys, &s_slice[sl.clone()], &h_slice[sl.clone()], &l_slice[sl], st, ht, lt);
                     detect_pixel_with_curves(
                         active_idx[p], d_mat.row_f64(p, rbuf), st, ht, lt,
                         &self.params, pad, outs.intensity, outs.intensity_high, outs.intensity_low,
-                        outs.daily_cat, outs.event_cat,
+                        outs.daily_cat, outs.event_cat, Some(diag),
                     )
                 },
             )

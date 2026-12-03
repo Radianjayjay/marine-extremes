@@ -49,10 +49,52 @@ def _normalize_range(rng: Any, name: str) -> tuple[float | None, float | None]:
     return lo, hi
 
 
-def _in_bounds(arr: Any, lo: float | None, hi: float | None) -> Any:
-    if lo is not None and hi is not None:
-        return (arr >= lo) & (arr <= hi)
-    return (arr >= lo) if lo is not None else (arr <= hi)
+def _parse_inclusive(val: bool | str, name: str) -> tuple[bool, bool]:
+    if isinstance(val, (bool, np.bool_)):
+        b = bool(val)
+        return (b, b)
+    if isinstance(val, str):
+        v = val.strip().lower()
+        if v == "both":
+            return (True, True)
+        if v == "neither":
+            return (False, False)
+        if v == "left":
+            return (True, False)
+        if v == "right":
+            return (False, True)
+    raise ValueError(f"{name} must be bool or one of 'both', 'neither', 'left', 'right', got {val!r}.")
+
+
+def _in_bounds(
+    arr: Any,
+    lo: float | None,
+    hi: float | None,
+    *,
+    inc_lo: bool = True,
+    inc_hi: bool = True,
+) -> Any:
+    lo_c = ((arr >= lo) if inc_lo else (arr > lo)) if lo is not None else None
+    hi_c = ((arr <= hi) if inc_hi else (arr < hi)) if hi is not None else None
+    if lo_c is not None and hi_c is not None:
+        return lo_c & hi_c
+    return lo_c if lo_c is not None else hi_c
+
+
+def _match_values(arr: Any, exclude_value: float | Sequence[float], tol: float, name: str) -> Any:
+    vals = (
+        list(exclude_value)
+        if isinstance(exclude_value, Sequence) and not isinstance(exclude_value, (str, bytes, bytearray))
+        else [exclude_value]
+    )
+    if not vals:
+        raise ValueError(f"{name} sequence must not be empty.")
+    matched: Any = None
+    for raw_v in vals:
+        v = _check_finite_float(raw_v, name)
+        hit = np.abs(arr - v) <= tol
+        matched = hit if matched is None else (matched | hit)
+    return matched
 
 
 def _align_da(ref: xr.DataArray, da: xr.DataArray, name: str) -> xr.DataArray:
@@ -163,6 +205,8 @@ def build_mask(
     aux: xr.DataArray | np.ndarray | None = None,
     aux_max: float | None = None,
     aux_min: float | None = None,
+    aux_inclusive: bool | Literal["both", "neither", "left", "right"] = True,
+    aux_exclude_value: float | Sequence[float] | None = None,
     aux_nan_as_valid: bool | None = None,
     exclude_value: float | Sequence[float] | None = None,
     atol: float = 1e-6,
@@ -177,7 +221,8 @@ def build_mask(
     Supports any combination of:
     - Boolean ``mask`` (with ``invert_mask=True`` when the input marks excluded points as ``True``).
     - Auxiliary variable ``aux`` (such as sea-ice concentration or QC flags) with explicit
-      ``aux_max`` / ``aux_min`` and required ``aux_nan_as_valid`` semantics.
+      ``aux_max`` / ``aux_min``, ``aux_inclusive`` (closed/open/half-open), ``aux_exclude_value``,
+      and required ``aux_nan_as_valid`` semantics.
     - Custom data value or range rules (``exclude_value``, ``exclude_range``, ``valid_range``),
       preserving existing ``NaN`` gaps in ``data`` as unexcluded so missingness is not
       conflated with masked phenomena under ``scope="pixel"``.
@@ -190,6 +235,7 @@ def build_mask(
     tol = _check_finite_float(atol, "atol")
     if tol < 0.0:
         raise ValueError(f"atol must be >= 0, got {atol!r}.")
+    inc_lo, inc_hi = _parse_inclusive(aux_inclusive, "aux_inclusive")
     if isinstance(time_dim, (bool, np.bool_)):
         raise TypeError("time_dim must be a dimension name, axis integer, 'auto', or None, not bool.")
 
@@ -220,40 +266,35 @@ def build_mask(
 
     if aux is not None:
         aux = _as_numpy_or_da(aux, "aux")
-        if aux_max is None and aux_min is None:
-            raise ValueError("aux requires at least one of aux_max or aux_min.")
+        if aux_max is None and aux_min is None and aux_exclude_value is None:
+            raise ValueError("aux requires at least one of aux_max, aux_min, or aux_exclude_value.")
         if aux_nan_as_valid is None or not isinstance(aux_nan_as_valid, (bool, np.bool_)):
             raise ValueError(
                 "aux requires explicit boolean aux_nan_as_valid (True if aux=NaN means valid/ice-free, False if invalid)."
             )
         lo_a = None if aux_min is None else _check_finite_float(aux_min, "aux_min")
         hi_a = None if aux_max is None else _check_finite_float(aux_max, "aux_max")
-        if lo_a is not None and hi_a is not None and lo_a > hi_a:
-            raise ValueError(f"aux_min ({lo_a}) exceeds aux_max ({hi_a}).")
+        if lo_a is not None and hi_a is not None:
+            if lo_a > hi_a:
+                raise ValueError(f"aux_min ({lo_a}) exceeds aux_max ({hi_a}).")
+            if lo_a == hi_a and not (inc_lo and inc_hi):
+                raise ValueError(f"aux_min == aux_max ({lo_a}) produces an empty interval with aux_inclusive={aux_inclusive!r}.")
         if ref_da is None and isinstance(aux, xr.DataArray):
             ref_da = aux
-        valid_aux = np.isfinite(aux) & _in_bounds(aux, lo_a, hi_a)
+        valid_aux = np.isfinite(aux)
+        if lo_a is not None or hi_a is not None:
+            valid_aux = valid_aux & _in_bounds(aux, lo_a, hi_a, inc_lo=inc_lo, inc_hi=inc_hi)
+        if aux_exclude_value is not None:
+            valid_aux = valid_aux & (~_match_values(aux, aux_exclude_value, tol, "aux_exclude_value"))
         conds.append((np.isnan(aux) | valid_aux) if bool(aux_nan_as_valid) else valid_aux)
-    elif aux_max is not None or aux_min is not None or aux_nan_as_valid is not None:
-        raise ValueError("aux_max, aux_min, and aux_nan_as_valid require aux to be provided.")
+    elif aux_max is not None or aux_min is not None or aux_exclude_value is not None or aux_nan_as_valid is not None or not (inc_lo and inc_hi):
+        raise ValueError("aux_max, aux_min, aux_inclusive, aux_exclude_value, and aux_nan_as_valid require aux to be provided.")
 
     if need_data:
         assert data is not None
         is_nan_d = np.isnan(data)
         if exclude_value is not None:
-            vals = (
-                list(exclude_value)
-                if isinstance(exclude_value, Sequence) and not isinstance(exclude_value, (str, bytes, bytearray))
-                else [exclude_value]
-            )
-            if not vals:
-                raise ValueError("exclude_value sequence must not be empty.")
-            matched: Any = None
-            for raw_v in vals:
-                v = _check_finite_float(raw_v, "exclude_value")
-                hit = np.abs(data - v) <= tol
-                matched = hit if matched is None else (matched | hit)
-            conds.append(~((~is_nan_d) & matched))
+            conds.append(~((~is_nan_d) & _match_values(data, exclude_value, tol, "exclude_value")))
         if exclude_range is not None:
             lo_e, hi_e = _normalize_range(exclude_range, "exclude_range")
             conds.append(~((~is_nan_d) & _in_bounds(data, lo_e, hi_e)))

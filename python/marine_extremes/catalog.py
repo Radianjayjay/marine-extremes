@@ -662,6 +662,7 @@ class EventCatalog:
     ) -> Path:
         """Save this event catalog as ONE single self-contained file."""
         from marine_extremes.io_formats import OutputSpec, align_out_suffix, open_file_writer, resolve_out_format
+        from marine_extremes.streaming import parse_memory_limit
 
         out_path = Path(path)
         out_fmt = resolve_out_format(out_path, out_format=fmt, mat_layout=mat_layout)
@@ -677,7 +678,7 @@ class EventCatalog:
             self.spatial_coords,
             attrs=attrs,
         )
-        writer = open_file_writer(out_path, out_fmt, spec)
+        writer = open_file_writer(out_path, out_fmt, spec, mem_bytes=parse_memory_limit("auto"))
         ev_schema: pa.Schema | None = None
         try:
             for part in self.iter_chunks():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -129,6 +130,7 @@ def _resolve_freq_defaults(
 def _validate_common_params(
     *,
     min_valid_fraction: float,
+    min_valid_count: int = 0,
     window_half_width: int,
     smooth_width: int,
     min_duration: int | None = None,
@@ -140,6 +142,8 @@ def _validate_common_params(
     mvf = float(min_valid_fraction)
     if not math.isfinite(mvf) or not (0.0 <= mvf <= 1.0):
         raise ValueError(f"min_valid_fraction must be in [0.0, 1.0], got {min_valid_fraction!r}")
+    if isinstance(min_valid_count, (bool, np.bool_)) or not isinstance(min_valid_count, (int, np.integer)) or int(min_valid_count) < 0:
+        raise ValueError(f"min_valid_count must be an integer >= 0, got {min_valid_count!r}")
     if window_half_width < 0:
         raise ValueError(f"window_half_width must be >= 0, got {window_half_width!r}")
     if smooth_width < 1:
@@ -171,6 +175,8 @@ def compute_climatology(
     window_half_width: int | None = None,
     smooth_width: int | None = None,
     min_valid_fraction: float = 0.0,
+    min_valid_count: int = 0,
+    return_valid_count: bool = False,
     mask: xr.DataArray | np.ndarray | None = None,
     compat: str | CompatProfile = "standard",
     calendar: str | None = None,
@@ -185,7 +191,12 @@ def compute_climatology(
     prof = resolve_compat(compat)
     tm = _normalize_threshold_method(threshold_method)
     w_half, sm_w, _, _ = _resolve_freq_defaults(freq, window_half_width, smooth_width, None, None)
-    _validate_common_params(min_valid_fraction=min_valid_fraction, window_half_width=w_half, smooth_width=sm_w)
+    _validate_common_params(
+        min_valid_fraction=min_valid_fraction,
+        min_valid_count=min_valid_count,
+        window_half_width=w_half,
+        smooth_width=sm_w,
+    )
     if tm == "std":
         p_hi = _normalize_std_multiplier(std_high, "std_high")
         p_lo = _normalize_std_multiplier(std_low, "std_low")
@@ -222,6 +233,8 @@ def compute_climatology(
             w_half=w_half,
             sm_w=sm_w,
             min_valid_fraction=min_valid_fraction,
+            min_valid_count=int(min_valid_count),
+            return_valid_count=bool(return_valid_count),
             freq=freq,
             mem_bytes=mem_bytes,
         )
@@ -251,6 +264,7 @@ def detect(
     max_gap: int | None = None,
     max_pad_length: int = 0,
     min_valid_fraction: float = 0.0,
+    min_valid_count: int = 0,
     lower_bound: float | None = None,
     bound_policy: Literal["flag", "mask", "floor"] = "flag",
     mask: xr.DataArray | np.ndarray | None = None,
@@ -303,6 +317,7 @@ def detect(
     )
     _validate_common_params(
         min_valid_fraction=min_valid_fraction,
+        min_valid_count=min_valid_count,
         window_half_width=w_half,
         smooth_width=sm_w,
         min_duration=min_dur,
@@ -412,6 +427,7 @@ def detect(
             mgap=mgap,
             max_pad_length=int(max_pad_length),
             min_valid_fraction=float(min_valid_fraction),
+            min_valid_count=int(min_valid_count),
             lower_bound=lower_bound,
             bound_policy=bound_policy,
             eff_return_clim=eff_return_clim,
@@ -444,12 +460,14 @@ def detect(
         # Skip pre-read when a time-varying mask is active so mask evaluation stays tile-bounded under memory_limit.
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
         has_time_mask = opened.mask is not None and opened.time_dim in opened.mask.dims
+        pre_read_bytes = 0
         if opened.closers and opened.spatial_dims and total_pixels > max_tile and not has_time_mask:
             raw_itemsize = np.dtype(opened.da.dtype).itemsize
             per_step_bytes = tile_dtype.itemsize if raw_itemsize == tile_dtype.itemsize else raw_itemsize + tile_dtype.itemsize
             peak_in_bytes = total_pixels * int(opened.da.sizes[opened.time_dim]) * per_step_bytes
             if peak_in_bytes <= int(mem_bytes * 0.45):
                 arr_mem = np.asarray(opened.da.values, dtype=tile_dtype)
+                pre_read_bytes = int(arr_mem.nbytes)
                 opened.da = xr.DataArray(
                     arr_mem,
                     dims=opened.da.dims,
@@ -458,7 +476,7 @@ def detect(
                     attrs=opened.da.attrs,
                 )
                 max_tile = estimate_max_tile_pixels(
-                    max(mem_bytes - arr_mem.nbytes, mem_bytes // 4),
+                    max(mem_bytes - pre_read_bytes, mem_bytes // 4),
                     prepared.n_clim_eff,
                     int(cal_det.years.size),
                     **budget_kw,
@@ -483,6 +501,7 @@ def detect(
             "max_gap": mgap,
             "max_pad_length": int(max_pad_length),
             "min_valid_fraction": float(min_valid_fraction),
+            "min_valid_count": int(min_valid_count),
             "lower_bound": lower_bound,
             "bound_policy": bound_policy,
         }
@@ -514,14 +533,18 @@ def detect(
             write_events=True,
             attrs=metadata,
         )
-        sink = create_result_sink(out_path, resolved_fmt, spec)
+        sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
 
         # 3. Stream contiguous spatial tiles through Rust and assemble results.
+        crossed_steps = 0
+        degenerate_steps = 0
         for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
             active_local, res_core = prepared.run_tile(tile)
             if res_core is None:
                 sink.record_tile(tile, active_local, cal_det)
             else:
+                crossed_steps += int(res_core.pop("crossed_threshold_steps", 0))
+                degenerate_steps += int(res_core.pop("degenerate_threshold_steps", 0))
                 sink.record_tile(
                     tile,
                     active_local,
@@ -539,7 +562,21 @@ def detect(
                 )
             del res_core
 
+        if crossed_steps > 0:
+            metadata["crossed_threshold_steps"] = crossed_steps
+            warnings.warn(
+                f"Suppressed exceedance on {crossed_steps} pixel-step(s) where thresh_high < thresh_low.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if degenerate_steps > 0:
+            metadata["degenerate_threshold_steps"] = degenerate_steps
+
         result = sink.finalize(cal_det)
+        if crossed_steps > 0:
+            result.metadata["crossed_threshold_steps"] = crossed_steps
+        if degenerate_steps > 0:
+            result.metadata["degenerate_threshold_steps"] = degenerate_steps
         sink = None
         return result
     finally:

@@ -68,6 +68,7 @@
 | --- | --- | --- |
 | `max_pad_length` | `0` | 只在检测阶段线性填补序列中间不超过该步数的短 `NaN` 缺口（气候态估计不插值，首尾 `NaN` 和更长缺口也不补）；`0` 关闭插值。 |
 | `min_valid_fraction` | `0.0` | 某日序取样窗内要求的最少有效像元比例（`0.0` 至 `1.0`，海冰边缘常用如 `0.5`）。低于阈值时该日气候态与阈值记为 `NaN`，且循环平滑阶段不会向邻日扩散 `NaN`。 |
+| `min_valid_count` | `0` | 某日序取样窗内要求的最少有效样本个数（非负整数，`0` 表示不限），与 `min_valid_fraction` 同时生效。调用 `compute_climatology(..., return_valid_count=True)` 可返回过滤前每 DOY 的 `n_valid` 供质控。 |
 | `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、`pCO2`、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位像开尔文、下界填得像摄氏度，会自动发 `UserWarning` 提醒。 |
 | `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 将 `clim <= lb + 1e-9` 或 `thresh <= lb + 1e-9` 的步长按缺测跳过；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
 | `mask` | `None` | 可选布尔掩膜（`numpy.ndarray` 或 `xr.DataArray`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外剔除，只自动跳过全 `NaN` 陆地像元；静态空间掩膜会在 `0 ms` 内跳过 `False` 格点，时变或 Dask 分块掩膜严格按 `memory_limit` 逐瓦片惰性计算。 |
@@ -83,8 +84,9 @@ import marine_extremes as mx
 
 with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
     sst = ds["sst"].isel(zlev=0)
-    # 1. 按专门海冰变量筛选（OISST 无冰开阔海面 ice 为 NaN，必须显式传 aux_nan_as_valid=True）
-    ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_nan_as_valid=True)
+    # 1. 按专门海冰变量筛选（OISST 无冰开阔海面 ice 为 NaN，必须显式传 aux_nan_as_valid=True；
+    #    aux_inclusive=False 可精确表达 SIC < 0.15，aux_exclude_value=255 可剔除缺测占位值）
+    ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True)
     # 2. 或按自定义数值/区间屏蔽整像元或单日（例如屏蔽接近冰点 -1.8 degC 的步长）
     val_mask = mx.build_mask(sst, exclude_value=-1.8, scope="pixel", max_excluded_fraction=0.05)
     # 3. 也可直接传入已有布尔掩膜（若 True 表示剔除，加 invert_mask=True），再传入 detect(..., mask=...)
@@ -112,7 +114,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | 基线类 | 构造参数与作用 |
 | --- | --- |
 | `FixedBaseline(start=None, end=None, clim_data=None, clim_time=None, clim_var=None)` | 经典 Hobday et al. (2016) 固定参考期气候态，`start`/`end` 省略时默认取全时段；传入 `clim_data`（可选 `clim_time`、`clim_var`）可用外部数据集计算气候态，适合跨情景检测（如 CMIP6 历史期基准用于 SSP 未来情景）。 |
-| `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None)` | 在 `fit_period`（默认全时段，忽略 `NaN`）上逐像元拟合线性（`"linear"`）或二次（`"quadratic"`）OLS 趋势，保留均值并减去趋势项后再按 `(start, end)` 求气候态与事件，回归系数保存在 `res.trend`。 |
+| `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None, deseasonalize=True)` | 在 `fit_period`（默认全时段，忽略 `NaN`）上逐像元拟合线性或二次 OLS 趋势。默认 `deseasonalize=True` 时与各 DOY 季节均值联合拟合，避免非整年时段和海冰掩膜引起斜率偏差；保留均值并减去趋势项后再按 `(start, end)` 求气候态与事件，回归系数保存在 `res.trend`。 |
 | `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | 多年滑动窗口气候态（如 11 年或 31 年）。`center=True` 使用对称中心窗，`center=False` 使用向后滑动窗；`boundary="clamp"` 在序列首尾保持固定 `window_years` 年宽，`"shrink"` 会随可用年份收缩窗口；同样支持外接 `clim_data`、`clim_time`、`clim_var`。 |
 | `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | 直接指定标量或空间网格阈值（`float`、`numpy.ndarray` 或 `xr.DataArray`）及基准 `climatology`，适合珊瑚白化温度、盐度、pH、`pCO2` 或低氧固定阈值检测。 |
 | `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | 复用内存数组或 NetCDF/Zarr 文件中已算好的季节气候态 `seas` 与高低阈值（支持 `doy`、`(year, doy)` 或 `time` 维度布局），可直接用 `ExternalClimatology.from_dataset(clim_ds)` 从 `mx.compute_climatology(...)` 构造。 |
@@ -138,13 +140,13 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `out=None`（内存返回） | 返回 `DetectResult`，直接持有格点 `xr.DataArray` 与内存 `EventCatalog`，适合 1D 站点或小网格。 | 纯内存 | Python（`res.events.to_pandas()`、`res.to_dataset()`） |
 | `.nc` / `.nc4` / `.cdf`（`"netcdf"`） | 格点数据推荐默认格式：根组存格点场、坐标与全局属性，`/events` 子组存事件表与 CSR `grid_offsets`。 | 流式写入 + O(1) 懒切片 | `xarray.open_dataset`、MATLAB `ncread`、CDO、Panoply |
 | `.mat`（`"mat"`，`mat_layout="v73"`） | HDF5 格式 MATLAB v7.3 文件，含格点场、`events` 列向量结构体、`grid_offsets` 与坐标，无 2 GB 上限。 | 流式写入 + O(1) 懒切片 | MATLAB `load()` / `matfile()`、`h5py` |
-| `.mat`（`"mat_detectc"`，`mat_layout="detectc"`） | MATLAB v7.3 HDF5 文件，采用 `m_mhw1.0` 布局：`MHW{i,j}` 元胞数组及 `mclim`、`m90`、`m10`、`mhw_ts`、`category_ts`，无 2 GB 上限。 | 缓冲写入 | MATLAB `load()` 配合 `m_mhw1.0` 脚本、`h5py` |
+| `.mat`（`"mat_detectc"`，`mat_layout="detectc"`） | MATLAB v7.3 HDF5 文件，采用 `m_mhw1.0` 布局：`MHW{i,j}` 元胞数组及 `mclim`、`m90`、`m10`、`mhw_ts`、`category_ts`，无 2 GB 上限。 | 缓冲写入（受 `memory_limit` 校验） | MATLAB `load()` 配合 `m_mhw1.0` 脚本、`h5py` |
 | `.zarr`（`"zarr"`） | 单个 Zarr v3 存储目录：根组为 zstd 压缩分块格点场，`/events` 子组存事件表与 `grid_offsets`。 | 流式写入 + O(1) 懒切片 | `xarray.open_zarr(..., consolidated=False)`、`zarr` |
-| `.npz`（`"npz"`） | 压缩 NumPy 归档文件，包含格点数组、事件列、CSR `grid_offsets` 与 JSON 元数据。 | 缓冲写入 | `numpy.load()` |
+| `.npz`（`"npz"`） | 压缩 NumPy 归档文件，包含格点数组、事件列、CSR `grid_offsets` 与 JSON 元数据。 | 缓冲写入（受 `memory_limit` 校验） | `numpy.load()` |
 | `.parquet` / `.pq`（`"parquet"`） | 仅存事件表（不保存格点场）；在 Parquet schema 元数据中嵌入 `grid_offsets` 与空间坐标。 | 流式写入 + O(1) 懒切片 | Pandas、Polars、DuckDB、PyArrow、R Arrow |
 | `.feather` / `.ipc`（`"feather"`） | 仅存事件表，使用 Apache Arrow IPC 列式格式并内嵌空间元数据，适合高速零拷贝分析。 | 流式写入 | PyArrow、Polars、R Arrow |
 | `.csv`（`"csv"`） | 标准 RFC-4180 纯文本事件表，不含格点场与 `grid_offsets`，适合电子表格或轻量交换。 | 流式写入 | Excel、R、Pandas、Polars |
-| `.csv`（`"csv_entries"` / `"entries"`） | 按起止时间排序的事件条目表，带 `period`（`YYYYMMDD-YYYYMMDD`）和 `location`（`5°N, 170°W`）列；Python 中也可调用 `res.events.to_entries()`。 | 内存缓冲写出 | Excel、R、Pandas、Polars |
+| `.csv`（`"csv_entries"` / `"entries"`） | 按起止时间排序的事件条目表，带 `period`（`YYYYMMDD-YYYYMMDD`）和 `location`（`5°N, 170°W`）列；Python 中也可调用 `res.events.to_entries()`。 | 缓冲写入（受 `memory_limit` 校验） | Excel、R、Pandas、Polars |
 
 ### 格点变量与 `DetectResult` 字段
 

@@ -68,6 +68,7 @@ For `"low"` (`"mcs"`, low pH, low oxygen, low salinity) events, intensity column
 | --- | --- | --- |
 | `max_pad_length` | `0` | Maximum internal `NaN` gap (in steps) to linearly interpolate during event detection. Leaves climatology estimation, leading or trailing `NaN`s, and longer runs untouched; `0` turns interpolation off. |
 | `min_valid_fraction` | `0.0` | Minimum finite sample fraction (`0.0` to `1.0`) required in a DOY pool to compute climatology and thresholds (for example `0.5` near seasonal sea ice). Sparse DOYs become `NaN` without leaking into neighbors during circular smoothing. |
+| `min_valid_count` | `0` | Minimum finite sample count per DOY pool (integer `>= 0`; `0` disables), enforced alongside `min_valid_fraction`. Pass `return_valid_count=True` to `compute_climatology(...)` to inspect pre-filter `n_valid` counts for QC. |
 | `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, `pCO2`, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
 | `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where `clim <= lb + 1e-9` or `thresh <= lb + 1e-9`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
 | `mask` | `None` | Optional boolean mask (`numpy.ndarray` or `xr.DataArray`, `True=keep`, `False=exclude`), also accepted by `compute_climatology(...)`. Default `None` applies no extra masking (only all-`NaN` land pixels are skipped automatically); static spatial masks drop `False` pixels in `0 ms`, and time-varying or Dask-backed masks evaluate lazily tile-by-tile within `memory_limit`. |
@@ -83,8 +84,9 @@ import marine_extremes as mx
 
 with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
     sst = ds["sst"].isel(zlev=0)
-    # 1. Auxiliary sea-ice concentration (OISST stores ice=NaN over ice-free ocean, so aux_nan_as_valid=True)
-    ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_nan_as_valid=True)
+    # 1. Auxiliary sea-ice concentration (OISST stores ice=NaN over ice-free ocean, so aux_nan_as_valid=True;
+    #    set aux_inclusive=False for strict SIC < 0.15, and aux_exclude_value=255 to drop sentinel fill flags)
+    ice_mask = mx.build_mask(aux=ds["ice"].isel(zlev=0), aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True)
     # 2. Or exclude custom SST values/ranges across whole grid cells (e.g., frozen -1.8 degC steps)
     val_mask = mx.build_mask(sst, exclude_value=-1.8, scope="pixel", max_excluded_fraction=0.05)
     # 3. Or pass mask= directly (including any inverted boolean exclusion flag) and run detect(..., mask=...)
@@ -112,7 +114,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | Baseline class | Arguments and behavior |
 | --- | --- |
 | `FixedBaseline(start=None, end=None, clim_data=None, clim_time=None, clim_var=None)` | Fixed climatology period (classic Hobday et al., 2016). `start` and `end` default to the full series. Pass `clim_data` (with optional `clim_time` and `clim_var`) to derive climatology and thresholds from an external dataset (such as a CMIP6 historical run applied to SSP projections). |
-| `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None)` | Fits per-pixel OLS trends (`method="linear"` or `"quadratic"`, ignoring `NaN`s) over `fit_period` (defaults to the full series), removes the trend while preserving the mean level, runs fixed climatology on `(start, end)` and detection, and stores regression coefficients in `res.trend`. |
+| `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None, deseasonalize=True)` | Fits per-pixel linear or quadratic OLS trends over `fit_period` (defaults to the full series, ignoring `NaN`s). With `deseasonalize=True`, the trend is fitted jointly with per-DOY seasonal means so partial years and seasonal sea-ice masks do not bias the slope. Subtracts the centered trend while preserving the mean level, then computes fixed climatology on `(start, end)` and stores coefficients in `res.trend`. |
 | `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | Sliding multi-year climatology window (for example 11-year or 31-year). `center=True` centers the window symmetrically on each year (`center=False` uses trailing windows). `boundary="clamp"` keeps constant `window_years` width near series edges; `"shrink"` shortens edge windows to available years. Optionally accepts external `clim_data`, `clim_time`, and `clim_var`. |
 | `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | Explicit constant or spatial thresholds (`float`, `numpy.ndarray`, or `xr.DataArray`) paired with a reference `climatology` (scalar or spatial array), suited to coral bleaching temperature, salinity, pH, `pCO2`, or hypoxia thresholds. |
 | `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | Reuses precomputed `seas`, `thresh_high`, and `thresh_low` arrays or NetCDF/Zarr file paths laid out by `doy`, `(year, doy)`, or `time`. Call `ExternalClimatology.from_dataset(clim_ds)` to build directly from `mx.compute_climatology(...)`. |
@@ -138,13 +140,13 @@ Setting `out="path"` (or calling `res.save("path")`, `res.to_mat("path")`, or `r
 | `out=None` (in-memory) | `DetectResult` holding gridded `xr.DataArray` fields and an in-memory `EventCatalog`; suited to 1D series or small grids. | In-memory | Python (`res.events.to_pandas()`, `res.to_dataset()`) |
 | `.nc` / `.nc4` / `.cdf` (`"netcdf"`) | Recommended default for gridded runs: root group holds grids, coordinates, and run attributes; `/events` group holds the event catalog and CSR `grid_offsets`. | Streaming write + O(1) lazy `sel()`/`isel()` | `xarray.open_dataset`, MATLAB `ncread`, CDO, Panoply |
 | `.mat` (`"mat"`, `mat_layout="v73"`) | HDF5-backed MATLAB v7.3 file storing grids, `events` struct (`Nx1` column vectors), `grid_offsets`, and coordinates without the 2 GB file limit. | Streaming write + O(1) lazy `sel()`/`isel()` | MATLAB `load()` / `matfile()`, `h5py` |
-| `.mat` (`"mat_detectc"`, `mat_layout="detectc"`) | MATLAB v7.3 HDF5 file in the `m_mhw1.0` layout: `MHW{i,j}` cell arrays plus `mclim`, `m90`, `m10`, `mhw_ts`, and `category_ts`, no 2 GB cap. | Buffered write | MATLAB `load()` with `m_mhw1.0` scripts, `h5py` |
+| `.mat` (`"mat_detectc"`, `mat_layout="detectc"`) | MATLAB v7.3 HDF5 file in the `m_mhw1.0` layout: `MHW{i,j}` cell arrays plus `mclim`, `m90`, `m10`, `mhw_ts`, and `category_ts`, no 2 GB cap. | Buffered (checked against `memory_limit`) | MATLAB `load()` with `m_mhw1.0` scripts, `h5py` |
 | `.zarr` (`"zarr"`) | Single Zarr v3 directory store with zstd-compressed gridded arrays at root, `/events` subgroup, and CSR `grid_offsets`. | Streaming write + O(1) lazy `sel()`/`isel()` | `xarray.open_zarr(..., consolidated=False)`, `zarr` |
-| `.npz` (`"npz"`) | Compressed NumPy archive containing gridded arrays, event columns, `grid_offsets`, and JSON metadata. | Buffered | `numpy.load()` |
+| `.npz` (`"npz"`) | Compressed NumPy archive containing gridded arrays, event columns, `grid_offsets`, and JSON metadata. | Buffered (checked against `memory_limit`) | `numpy.load()` |
 | `.parquet` / `.pq` (`"parquet"`) | Event catalog only (no gridded time series); embeds CSR `grid_offsets` and spatial coordinates in Parquet schema metadata. | Streaming write + O(1) lazy `sel()`/`isel()` | Pandas, Polars, DuckDB, PyArrow, R Arrow |
 | `.feather` / `.ipc` (`"feather"`) | Event catalog only in Apache Arrow IPC format with embedded spatial schema metadata; zero-copy load into Arrow/Polars. | Streaming write | PyArrow, Polars, R Arrow |
 | `.csv` (`"csv"`) | Plain RFC-4180 CSV event table without gridded arrays or CSR `grid_offsets`; useful for spreadsheets and quick tabular inspection. | Streaming write | Excel, R, Pandas, Polars |
-| `.csv` (`"csv_entries"` / `"entries"`) | Chronologically sorted human-readable event entries with `period` (`YYYYMMDD-YYYYMMDD`) and `location` (`5°N, 170°W`) columns; also available in Python via `res.events.to_entries()`. | Buffered in RAM | Excel, R, Pandas, Polars |
+| `.csv` (`"csv_entries"` / `"entries"`) | Chronologically sorted human-readable event entries with `period` (`YYYYMMDD-YYYYMMDD`) and `location` (`5°N, 170°W`) columns; also available in Python via `res.events.to_entries()`. | Buffered (checked against `memory_limit`) | Excel, R, Pandas, Polars |
 
 ### Gridded variables and `DetectResult` fields
 

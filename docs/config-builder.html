@@ -1462,12 +1462,21 @@
                 </div>
               </div>
               <div class="sub hidden" id="b-detrended">
-                <div class="field">
-                  <label class="f-label" for="b-method"><span class="zh">趋势拟合方式</span><span class="en">Trend model</span> <span class="f-key">method</span></label>
-                  <select id="b-method">
-                    <option value="linear" data-en="linear" data-zh="linear：线性趋势">linear</option>
-                    <option value="quadratic" data-en="quadratic" data-zh="quadratic：二次曲线趋势">quadratic</option>
-                  </select>
+                <div class="row2">
+                  <div>
+                    <label class="f-label" for="b-method"><span class="zh">趋势拟合方式</span><span class="en">Trend model</span> <span class="f-key">method</span></label>
+                    <select id="b-method">
+                      <option value="linear" data-en="linear" data-zh="linear：线性趋势">linear</option>
+                      <option value="quadratic" data-en="quadratic" data-zh="quadratic：二次曲线趋势">quadratic</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="f-label" for="b-deseas"><span class="zh">联合去季节循环</span><span class="en">Deseasonalize</span> <span class="f-key">deseasonalize</span></label>
+                    <select id="b-deseas">
+                      <option value="true" data-en="true: joint DOY fit (recommended)" data-zh="true：按日序联合拟合（推荐）">true: joint DOY fit (recommended)</option>
+                      <option value="false" data-en="false: raw series OLS" data-zh="false：直接对原序列拟合">false: raw series OLS</option>
+                    </select>
+                  </div>
                 </div>
                 <div class="row2" style="margin-top:8px">
                   <div><span class="mini-label"><span class="en">Baseline start (optional)</span><span class="zh">起始日期（可选）</span> <span class="f-key">start</span></span><input type="text" id="b-dstart" placeholder="1982-01-01" /></div>
@@ -1600,6 +1609,18 @@
                       <option value="false" data-en="false: invalid, exclude" data-zh="false：视为无效数据并剔除">false: invalid, exclude</option>
                     </select>
                   </div>
+                </div>
+                <div class="row2" style="margin-top:8px">
+                  <div>
+                    <span class="mini-label"><span class="en">Cutoff boundary</span><span class="zh">阈值边界开闭</span> <span class="f-key">aux_inclusive</span></span>
+                    <select id="m-aux-inc">
+                      <option value="true" data-en="true: closed (<= aux_max)" data-zh="true：闭区间（<= aux_max）">true: closed (&lt;= aux_max)</option>
+                      <option value="false" data-en="false: open (< aux_max)" data-zh="false：开区间（< aux_max）">false: open (&lt; aux_max)</option>
+                      <option value="left" data-en="left: [aux_min, aux_max)" data-zh="left：左闭右开 [aux_min, aux_max)">left: [aux_min, aux_max)</option>
+                      <option value="right" data-en="right: (aux_min, aux_max]" data-zh="right：左开右闭 (aux_min, aux_max]">right: (aux_min, aux_max]</option>
+                    </select>
+                  </div>
+                  <div><span class="mini-label"><span class="en">Exclude aux sentinel</span><span class="zh">剔除辅助占位值</span> <span class="f-key">aux_exclude_value</span></span><input type="text" id="m-aux-exval" placeholder="255" /></div>
                 </div>
                 <div class="row2" style="margin-top:8px">
                   <div>
@@ -1742,12 +1763,20 @@
               </div>
             </div>
             <div class="field">
-              <label class="f-label" for="working_dtype"><span class="zh">计算缓冲精度</span><span class="en">Compute precision</span> <span class="f-key">working_dtype</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="working_dtype" aria-label="Help: working_dtype">?</button></label>
-              <select id="working_dtype">
-                <option value="" data-en="auto: match input encoding" data-zh="auto：跟随输入数据类型">auto: match input encoding</option>
-                <option value="float32" data-en="float32: halve tile RAM" data-zh="float32：读块内存减半">float32: halve tile RAM</option>
-                <option value="float64">float64</option>
-              </select>
+              <div class="row2">
+                <div>
+                  <label class="f-label" for="min_valid_count"><span class="zh">最低有效样本数</span><span class="en">Min valid count</span> <span class="f-key">min_valid_count</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="min_valid_count" aria-label="Help: min_valid_count">?</button></label>
+                  <input type="number" id="min_valid_count" placeholder="0" step="1" min="0" />
+                </div>
+                <div>
+                  <label class="f-label" for="working_dtype"><span class="zh">计算缓冲精度</span><span class="en">Compute precision</span> <span class="f-key">working_dtype</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="working_dtype" aria-label="Help: working_dtype">?</button></label>
+                  <select id="working_dtype">
+                    <option value="" data-en="auto: match input encoding" data-zh="auto：跟随输入数据类型">auto: match input encoding</option>
+                    <option value="float32" data-en="float32: halve tile RAM" data-zh="float32：读块内存减半">float32: halve tile RAM</option>
+                    <option value="float64">float64</option>
+                  </select>
+                </div>
+              </div>
             </div>
           </div>
         </details>
@@ -1992,6 +2021,12 @@
                   <tbody data-ref-param="mask-aux-max">
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_max</span></div><div class="param-meta"><span class="param-name"><span class="en">Upper cutoff</span><span class="zh">屏蔽阈值</span></span></div></td><td class="col-val"><span class="opt-val">0.15</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Excludes steps where aux exceeds this value (0.15 means 15% sea ice).</span><span class="zh">高于这个值就屏蔽掉（海冰密集度常用 0.15）。</span></td></tr>
                   </tbody>
+                  <tbody data-ref-param="mask-aux-inc">
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_inclusive</span></div><div class="param-meta"><span class="param-name"><span class="en">Cutoff boundary</span><span class="zh">边界开闭</span></span></div></td><td class="col-val"><span class="opt-val">true</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">true keeps values at aux_min/aux_max; false uses strict &gt; and &lt; (for example SIC &lt; 0.15). Also accepts "left" or "right".</span><span class="zh">true 保留等于边界的步长，false 改为严格大于/小于（如 SIC &lt; 0.15）；也支持 "left" 或 "right"。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="mask-aux-exval">
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_exclude_value</span></div><div class="param-meta"><span class="param-name"><span class="en">Aux sentinel</span><span class="zh">辅助占位值</span></span></div></td><td class="col-val"><span class="opt-val">255</span></td><td><span class="en">Optional sentinel number or list in aux to drop (useful for fill flags like 255 in QC or sea-ice files).</span><span class="zh">可选；剔除辅助变量中的特定缺测或占位值（如质控/海冰文件里的 255）。</span></td></tr>
+                  </tbody>
                   <tbody data-ref-param="mask-aux-nan">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">aux_nan_as_valid</span><span class="ref-tag is-req"><span class="en">required</span><span class="zh">必填</span></span></div><div class="param-meta"><span class="param-name"><span class="en">NaN meaning</span><span class="zh">NaN 含义</span></span></div></td><td class="col-val"><span class="opt-val">true</span></td><td><span class="en">Treats aux=NaN as ice-free open ocean and keeps the cell. Required for NOAA OISST.</span><span class="zh">把 aux=NaN 当作无冰海面保留下来，NOAA OISST 必须选这一项。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">false</span></td><td><span class="en">Treats aux=NaN as invalid data and drops it.</span><span class="zh">把 aux=NaN 当作无效数据剔除。</span></td></tr>
@@ -2158,6 +2193,9 @@
                   <tbody data-ref-param="min_valid_fraction">
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">min_valid_fraction</span></div><div class="param-meta"><span class="param-name"><span class="en">Min valid share</span><span class="zh">最低有效比例</span></span><button type="button" class="ref-jump" data-focus-field="min_valid_fraction"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">0.0</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Minimum finite share (0.0 to 1.0) in a day-of-year pool (try 0.5 near seasonal sea ice). Sparse days stay NaN and do not leak into neighbors during smoothing.</span><span class="zh">0.0 到 1.0（海冰边缘常用 0.5）：年积日样本池有效占比不够时置为 NaN，平滑时不会影响邻日。</span></td></tr>
                   </tbody>
+                  <tbody data-ref-param="min_valid_count">
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">min_valid_count</span></div><div class="param-meta"><span class="param-name"><span class="en">Min valid count</span><span class="zh">最低有效样本数</span></span><button type="button" class="ref-jump" data-focus-field="min_valid_count"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">0</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Minimum finite sample count per day-of-year pool (integer &gt;= 0; 0 disables). Enforced alongside min_valid_fraction; useful near sea ice or with short moving windows.</span><span class="zh">每个年积日样本池的最少有效样本个数（非负整数，0 为不限），与 min_valid_fraction 同时生效。</span></td></tr>
+                  </tbody>
                   <tbody data-ref-param="working_dtype">
                     <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">working_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Compute precision</span><span class="zh">计算缓冲精度</span></span><button type="button" class="ref-jump" data-focus-field="working_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Reads float32 or packed int16 files as float32 tiles to save RAM; internal sums still use f64.</span><span class="zh">遇到 float32 或打包 int16 文件时用 float32 读块省一半内存，计算内部仍按 f64 累加。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">float32</span></td><td><span class="en">Forces float32 tiles to halve tile RAM even on float64 files.</span><span class="zh">即使输入是 float64 也强制按 float32 读块，读块内存减半。</span></td></tr>
@@ -2191,7 +2229,8 @@
                     <tr><td class="col-val"><span class="opt-val">boundary</span></td><td><span class="en">clamp keeps full window width at record edges (default); shrink uses fewer available years.</span><span class="zh">clamp 在序列起止边缘保持完整窗宽（默认）；shrink 在边缘减少可用年数。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="bl-detrended">
-                    <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">detrended</span></div><div class="param-meta"><span class="param-name"><span class="en">Detrended</span><span class="zh">先去趋势</span></span><button type="button" class="ref-jump" data-select-baseline="detrended"><span class="en">Use</span><span class="zh">选用</span></button></div></td><td class="col-val"><span class="opt-val">method</span></td><td><span class="en">linear (default) or quadratic OLS trend; coefficients are written to trend_*.</span><span class="zh">linear 线性趋势（默认）或 quadratic 二次趋势，拟合系数存到 trend_*。</span></td></tr>
+                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">detrended</span></div><div class="param-meta"><span class="param-name"><span class="en">Detrended</span><span class="zh">先去趋势</span></span><button type="button" class="ref-jump" data-select-baseline="detrended"><span class="en">Use</span><span class="zh">选用</span></button></div></td><td class="col-val"><span class="opt-val">method</span></td><td><span class="en">linear (default) or quadratic OLS trend; coefficients are written to trend_*.</span><span class="zh">linear 线性趋势（默认）或 quadratic 二次趋势，拟合系数存到 trend_*。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">deseasonalize</span></td><td><span class="en">true (default) fits the trend jointly with per-DOY seasonal means so partial years or sea-ice masks do not bias the slope; false fits raw values directly.</span><span class="zh">true（默认）在拟合趋势时联合去掉季节循环，避免非整年或海冰掩膜引起斜率偏差；false 直接对原序列拟合。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">start / end</span></td><td><span class="en">Optional climatology span after detrending. Leave empty to use the full record.</span><span class="zh">可选；去趋势后再算气候态的起止日期，留空用全部年份。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="bl-threshold">
@@ -2426,6 +2465,7 @@ function buildConfig() {
     if (val("b-boundary") !== "clamp") b.boundary = val("b-boundary");
   } else if (kind === "detrended") {
     b.method = val("b-method");
+    if (val("b-deseas") === "false") b.deseasonalize = false;
     if (val("b-dstart")) b.start = val("b-dstart");
     if (val("b-dend")) b.end = val("b-dend");
   } else if (kind === "threshold") {
@@ -2506,6 +2546,15 @@ function buildConfig() {
       const auxMax = num("m-aux-max");
       if (auxMax !== null && Number.isFinite(auxMax)) m.aux_max = auxMax;
       else if (auxMax !== null) warns.push(["mask.aux_max 需要填写有效数字。", "Enter a valid number for mask.aux_max."]);
+      const auxInc = val("m-aux-inc");
+      if (auxInc && auxInc !== "true") m.aux_inclusive = auxInc === "false" ? false : auxInc;
+      const auxExRaw = val("m-aux-exval");
+      if (auxExRaw) {
+        const parts = auxExRaw.split(",").map((s) => s.trim()).filter(Boolean);
+        const nums = parts.map(Number);
+        if (nums.length && nums.every(Number.isFinite)) m.aux_exclude_value = nums.length === 1 ? nums[0] : nums;
+        else warns.push(["mask.aux_exclude_value 需要填写数字（多个用逗号分隔）。", "Enter finite number(s) for mask.aux_exclude_value (comma-separated)."]);
+      }
       if (val("m-scope") !== "step") m.scope = val("m-scope");
       const maxEx = num("m-maxex");
       if (val("m-scope") === "pixel" && maxEx !== null && Number.isFinite(maxEx) && maxEx !== 0) m.max_excluded_fraction = maxEx;
@@ -2576,6 +2625,14 @@ function buildConfig() {
   }
   const mvf = num("min_valid_fraction");
   if (mvf !== null && Number.isFinite(mvf) && mvf !== 0) cfg.min_valid_fraction = mvf;
+  const mvc = num("min_valid_count");
+  if (mvc !== null) {
+    if (Number.isInteger(mvc) && mvc >= 0) {
+      if (mvc > 0) cfg.min_valid_count = mvc;
+    } else {
+      warns.push(["min_valid_count 必须是非负整数。", "min_valid_count must be an integer >= 0."]);
+    }
+  }
   if (val("working_dtype")) cfg.working_dtype = val("working_dtype");
 
   if (!cfg.data) warns.push(["还没有填写 data 输入数据路径。", "Enter the data input path before downloading."]);
@@ -2593,7 +2650,7 @@ function emitYaml(cfg) {
     if (Array.isArray(v)) return "[" + v.map(scalar).join(", ") + "]";
     return yScalar(v);
   };
-  const order = ["data", "var", "out", "out_format", "mat_layout", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "working_dtype", "clim_dtype", "intensity_dtype", "return_clim", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "squeeze_singleton", "time_dim", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction"];
+  const order = ["data", "var", "out", "out_format", "mat_layout", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "working_dtype", "clim_dtype", "intensity_dtype", "return_clim", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "squeeze_singleton", "time_dim", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
   L.push("# Generated by marine-extremes config builder");
   L.push("# Run: marine-extremes-run config.yaml");
   for (const k of order) {

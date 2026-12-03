@@ -206,7 +206,7 @@ def test_mask_validation_and_alignment_errors() -> None:
         mx.build_mask(arr, aux=arr.expand_dims(zlev=[0.0]), aux_max=0.15, aux_nan_as_valid=True)
     with pytest.raises(ValueError, match="aux_nan_as_valid"):
         mx.build_mask(aux=arr, aux_max=0.15)
-    with pytest.raises(ValueError, match="aux_max or aux_min"):
+    with pytest.raises(ValueError, match="aux_max, aux_min, or aux_exclude_value"):
         mx.build_mask(aux=arr, aux_nan_as_valid=True)
     with pytest.raises(ValueError, match="data must be provided"):
         mx.build_mask(exclude_value=-1.8)

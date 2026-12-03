@@ -2,6 +2,22 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.13] - 2026-12-03
+
+High-latitude scientific boundary guards, contiguous calendar validation, deseasonalized detrending, fine-grained sample/mask controls, and buffered-writer OOM protection.
+
+### Added
+- `min_valid_count: int = 0` parameter across `detect()`, `compute_climatology()`, `config.yaml`, `mcp_server.py`, and `docs/config-builder.html` (enforced strictly alongside `min_valid_fraction`), plus `compute_climatology(..., return_valid_count=True)` returning pre-filter `n_valid` counts per DOY (and per `(year, doy)` for `MovingBaseline`).
+- `aux_inclusive` (`True` / `"both"`, `False` / `"neither"`, `"left"`, `"right"`) and `aux_exclude_value` in `mx.build_mask(...)`, `config.py`, `config.yaml`, and `docs/config-builder.html` to support strict cutoffs such as `SIC < 0.15` and exclude sentinel fill values (e.g., `255`).
+- `DetrendedBaseline(..., deseasonalize=True)` (plus `detrend_deseasonalize` in `mcp_server.detect_extremes` and `b-deseas` in `docs/config-builder.html`): uses Frisch-Waugh-Lovell within-DOY demeaning for exact joint OLS against per-DOY seasonal means, preventing seasonal-cycle leakage on partial years and seasonally sea-ice-masked records. Set `deseasonalize=False` to reproduce raw-series OLS.
+- Pre-flight and runtime `memory_limit` guardrails (`MemoryError`) for RAM-buffered writers (`mat_detectc`, `npz`, `csv_entries`) across `detect()`, `DetectResult.save()`, and `EventCatalog.save()`, guiding large grids to streaming `.nc`, `.zarr`, `.parquet`, or `mat_layout="v73"`.
+
+### Fixed
+- `event="both"` threshold overlap guard in `src/detect.rs`: suppresses exceedance when `thresh_high < thresh_low` (recording `crossed_threshold_steps` and issuing a `UserWarning`), falls back to strict `>` / `<` when thresholds tie under non-strict `compat` modes such as `m_mhw` (recording `degenerate_threshold_steps`, keeping flat `-1.8 °C` sea-ice steps silent while still detecting melt-year warm events), applies `BoundPolicy::Floor` symmetrically to both thresholds, and rejects crossed scalar `FixedThreshold` pairs eagerly.
+- Centered accumulation in `circular_smooth()` (`src/baseline.rs`) eliminates 1-ULP floating-point drift on constant-value windows (such as `-1.8 °C` across 31 days).
+- Calendar continuity checks in `encode_time_axis()` (`calendar.py`) now reject missing calendar days (`freq="daily"`) and missing calendar months (`freq="monthly"`) across Gregorian, `360_day`, `noleap`, `all_leap`, and `cftime` calendars (including the 1582 Julian-to-Gregorian transition), while `mcp_server.inspect_dataset()` handles monthly and gappy daily datasets cleanly.
+- Streaming writers (`_NetCDFWriter`, `_MatV73Writer`, `_ZarrWriter`, and Parquet `_TabularWriter`) now flush post-run diagnostic metadata (`crossed_threshold_steps`, `degenerate_threshold_steps`) on `finalize()` so `mx.open()` round-trips them faithfully.
+
 ## [0.1.12] - 2026-12-03
 
 Standard-deviation thresholds (`mean ± k·σ`), wraparound `region` subsetting with alias matching and mask pre-slicing, chronological `csv_entries` export, and a streamlined monthly-scale config builder.

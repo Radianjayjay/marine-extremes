@@ -113,13 +113,27 @@ def inspect_dataset(
                     try:
                         cal = encode_time_axis(target.coords[t_obj])
                     except ValueError as exc:
-                        if "same calendar day" not in str(exc):
+                        msg = str(exc)
+                        if "same calendar day" in msg:
+                            cal = encode_time_axis(target.coords[t_obj], check_freq_unique=False)
+                            tips.append(
+                                f"Time coordinate '{resolved_t}' has sub-daily steps (multiple timestamps per day); "
+                                "resample to daily before detect_extremes(freq='daily')."
+                            )
+                        elif "missing calendar day" in msg:
+                            try:
+                                cal = encode_time_axis(target.coords[t_obj], freq="monthly")
+                                tips.append(
+                                    f"Time coordinate '{resolved_t}' has monthly steps; pass freq='monthly' to detect_extremes()."
+                                )
+                            except ValueError:
+                                cal = encode_time_axis(target.coords[t_obj], check_freq_unique=False)
+                                tips.append(
+                                    f"Time coordinate '{resolved_t}' has missing calendar days ({msg}); "
+                                    "reindex to a regular daily/monthly grid with NaN fill before detection."
+                                )
+                        else:
                             raise
-                        cal = encode_time_axis(target.coords[t_obj], check_freq_unique=False)
-                        tips.append(
-                            f"Time coordinate '{resolved_t}' has sub-daily steps (multiple timestamps per day); "
-                            "resample to daily before detect_extremes(freq='daily')."
-                        )
                     time_range = {
                         "start": _to_jsonable(cal.raw_time[0]) if cal.raw_time.size > 0 else None,
                         "end": _to_jsonable(cal.raw_time[-1]) if cal.raw_time.size > 0 else None,
@@ -185,13 +199,19 @@ def _build_baseline(
     threshold_high: float | None,
     threshold_low: float | None,
     threshold_climatology: float,
+    detrend_deseasonalize: bool = True,
 ) -> Any:
     bt = baseline_type.strip().lower()
     if bt == "fixed":
         return mx.FixedBaseline(start=baseline_start, end=baseline_end)
     if bt in ("detrended_linear", "detrended_quadratic"):
         method = "linear" if bt == "detrended_linear" else "quadratic"
-        return mx.DetrendedBaseline(method=method, start=baseline_start, end=baseline_end)
+        return mx.DetrendedBaseline(
+            method=method,
+            start=baseline_start,
+            end=baseline_end,
+            deseasonalize=detrend_deseasonalize,
+        )
     if bt == "moving":
         return mx.MovingBaseline(window_years=moving_window_years, center=moving_center, boundary=moving_boundary)
     if bt == "fixed_threshold":
@@ -211,7 +231,8 @@ def detect_extremes(
     event: Annotated[Literal["high", "low", "both", "mhw", "mcs"], _Field(description="Detection direction across temperature, salinity, pH, oxygen, CO2/pCO2, and chlorophyll: 'high' ('mhw'), 'low' ('mcs', negative intensities), or 'both'.")] = "both",
     baseline_type: Annotated[Literal["fixed", "detrended_linear", "detrended_quadratic", "moving", "fixed_threshold"], _Field(description="Climatology baseline mode.")] = "fixed",
     baseline_start: Annotated[str | int | None, _Field(description="Inclusive baseline start year or ISO date (e.g., '1982-01-01').")] = None,
-    baseline_end: Annotated[str | int | None, _Field(description="Inclusive baseline end year or ISO date (e.g., '2011-12-31').")] = None,
+    baseline_end: Annotated[str | int | None, _Field(description="Inclusive baseline end year or ISO date (defaults to full series).")] = None,
+    detrend_deseasonalize: Annotated[bool, _Field(description="Remove seasonal cycle jointly during OLS trend fitting when using detrended baselines (default True).")] = True,
     moving_window_years: Annotated[int, _Field(description="Sliding window width in years when `baseline_type='moving'` (e.g., 11 or 31).")] = 31,
     moving_center: Annotated[bool, _Field(description="Center sliding `moving` window symmetrically on each year (False uses trailing window).")] = True,
     moving_boundary: Annotated[Literal["clamp", "shrink"], _Field(description="Edge policy for `moving` baseline windows ('clamp' keeps constant width).")] = "clamp",
@@ -230,6 +251,7 @@ def detect_extremes(
     max_gap: Annotated[int | None, _Field(description="Max non-exceeding gap merged between qualifying runs (None -> 2 daily, 0 monthly).")] = None,
     max_pad_length: Annotated[int, _Field(description="Max internal NaN gap linearly interpolated during event detection only (0 disables).")] = 0,
     min_valid_fraction: Annotated[float, _Field(description="Minimum finite sample fraction (0.0..1.0) per DOY pool (e.g., 0.5 near sea ice).")] = 0.0,
+    min_valid_count: Annotated[int, _Field(description="Minimum finite sample count per DOY pool (0 disables; combined strictly with min_valid_fraction).")] = 0,
     lower_bound: Annotated[float | None, _Field(description="Physical lower limit in data units (e.g., -1.8 degC / 271.35 K seawater freezing point, 0.0 for salinity, pCO2, or O2; omit for pH unless a domain cutoff applies).")] = None,
     bound_policy: Annotated[Literal["flag", "mask", "floor"], _Field(description="Handling when values reach `lower_bound`: 'flag', 'mask', or 'floor'.")] = "flag",
     compat: Annotated[Literal["standard", "m_mhw", "m_mhw_python", "oliver", "heatwaveR"], _Field(description="Cross-tool numerical convention preset.")] = "standard",
@@ -248,6 +270,7 @@ def detect_extremes(
     base = _build_baseline(
         baseline_type, baseline_start, baseline_end, moving_window_years,
         moving_center, moving_boundary, threshold_high, threshold_low, threshold_climatology,
+        detrend_deseasonalize=detrend_deseasonalize,
     )
     det_period = (detect_start, detect_end) if (detect_start is not None or detect_end is not None) else None
 
@@ -262,6 +285,7 @@ def detect_extremes(
                     pctile_low=pctile_low, threshold_method=threshold_method, std_high=std_high,
                     std_low=std_low, freq=freq, min_duration=min_duration, max_gap=max_gap,
                     max_pad_length=max_pad_length, min_valid_fraction=min_valid_fraction,
+                    min_valid_count=min_valid_count,
                     lower_bound=lower_bound, bound_policy=bound_policy, compat=compat,
                     working_dtype=working_dtype, clim_dtype=clim_dtype, intensity_dtype=intensity_dtype,
                     memory_limit=memory_limit, out=out, out_format=out_format, mat_layout=mat_layout,

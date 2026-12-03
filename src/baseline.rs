@@ -30,6 +30,7 @@ pub struct PixelClimatology {
     pub seas: Vec<f64>,
     pub thresh_high: Vec<f64>,
     pub thresh_low: Vec<f64>,
+    pub n_valid: Vec<i32>,
 }
 
 /// Schedule mapping each detection time step to one of several deduplicated moving climatology windows.
@@ -50,6 +51,11 @@ pub struct MovingSchedule {
 
 /// Detrend a single pixel's 1D time series using OLS (linear or quadratic), ignoring NaNs.
 ///
+/// When `doys` is `Some` and `year_len > 0`, applies Frisch-Waugh-Lovell (FWL) within-DOY
+/// demeaning so the secular trend is jointly orthogonalized against an arbitrary seasonal
+/// cycle (eliminating partial-year and seasonal sea-ice sampling bias), falling back to raw
+/// OLS when no DOY repeats in `fit_mask`.
+///
 /// The fitted trend is centered around its mean over valid `fit_mask` points so that
 /// the physical level (e.g., SST in deg C for freezing-point checks) is preserved while
 /// secular trend is completely removed.
@@ -60,17 +66,28 @@ pub fn detrend_pixel(
     values: &[f64],
     fit_mask: &[u8],
     order: DetrendOrder,
+    doys: Option<&[u16]>,
+    year_len: usize,
 ) -> (Vec<f64>, [f64; 3]) {
     let n = values.len();
+    let valid_doys = doys.filter(|d| {
+        year_len > 0 && d.len() == n && d.iter().all(|&v| v >= 1 && (v as usize) <= year_len)
+    });
     match order {
         DetrendOrder::None => (values.to_vec(), [0.0, 0.0, 0.0]),
-        DetrendOrder::Linear => detrend_linear(values, fit_mask, n),
-        DetrendOrder::Quadratic => detrend_quadratic(values, fit_mask, n),
+        DetrendOrder::Linear => detrend_linear(values, fit_mask, n, valid_doys, year_len),
+        DetrendOrder::Quadratic => detrend_quadratic(values, fit_mask, n, valid_doys, year_len),
     }
 }
 
-/// Fit linear OLS trend on valid `fit_mask` points and subtract centered slope.
-fn detrend_linear(values: &[f64], fit_mask: &[u8], n: usize) -> (Vec<f64>, [f64; 3]) {
+/// Fit linear OLS trend on valid `fit_mask` points (optionally FWL-deseasonalized) and subtract centered slope.
+fn detrend_linear(
+    values: &[f64],
+    fit_mask: &[u8],
+    n: usize,
+    doys: Option<&[u16]>,
+    year_len: usize,
+) -> (Vec<f64>, [f64; 3]) {
     let mut count = 0usize;
     let mut sum_t = 0.0f64;
     let mut sum_y = 0.0f64;
@@ -90,17 +107,51 @@ fn detrend_linear(values: &[f64], fit_mask: &[u8], n: usize) -> (Vec<f64>, [f64;
 
     let mut s_tt = 0.0f64;
     let mut s_ty = 0.0f64;
-    for t in 0..n {
-        if fit_mask[t] != 0 && values[t].is_finite() {
-            let dt = t as f64 - mean_t;
-            let dy = values[t] - mean_y;
-            s_tt += dt * dt;
-            s_ty += dt * dy;
+    if let Some(d_arr) = doys.filter(|_| year_len > 0) {
+        let mut d_cnt = vec![0usize; year_len];
+        let mut d_mt = vec![0.0f64; year_len];
+        let mut d_my = vec![0.0f64; year_len];
+        for t in 0..n {
+            if fit_mask[t] != 0 && values[t].is_finite() {
+                let d = (d_arr[t] as usize) - 1;
+                d_cnt[d] += 1;
+                d_mt[d] += t as f64 - mean_t;
+                d_my[d] += values[t] - mean_y;
+            }
+        }
+        for d in 0..year_len {
+            if d_cnt[d] > 0 {
+                let inv = 1.0 / (d_cnt[d] as f64);
+                d_mt[d] *= inv;
+                d_my[d] *= inv;
+            }
+        }
+        for t in 0..n {
+            if fit_mask[t] != 0 && values[t].is_finite() {
+                let d = (d_arr[t] as usize) - 1;
+                let rt = (t as f64 - mean_t) - d_mt[d];
+                let ry = (values[t] - mean_y) - d_my[d];
+                s_tt += rt * rt;
+                s_ty += rt * ry;
+            }
+        }
+        if s_tt <= 1e-18 {
+            return detrend_linear(values, fit_mask, n, None, 0);
+        }
+    } else {
+        for t in 0..n {
+            if fit_mask[t] != 0 && values[t].is_finite() {
+                let dt = t as f64 - mean_t;
+                let dy = values[t] - mean_y;
+                s_tt += dt * dt;
+                s_ty += dt * dy;
+            }
+        }
+        if s_tt <= 1e-18 {
+            return (values.to_vec(), [mean_y, 0.0, 0.0]);
         }
     }
-    if s_tt <= 1e-18 {
-        return (values.to_vec(), [mean_y, 0.0, 0.0]);
-    }
+
     let slope = s_ty / s_tt;
     let mut out = vec![f64::NAN; n];
     for t in 0..n {
@@ -113,10 +164,17 @@ fn detrend_linear(values: &[f64], fit_mask: &[u8], n: usize) -> (Vec<f64>, [f64;
     (out, [mean_y, slope, 0.0])
 }
 
-/// Fit quadratic OLS trend in normalized coordinates (falling back to linear if rank-deficient).
-fn detrend_quadratic(values: &[f64], fit_mask: &[u8], n: usize) -> (Vec<f64>, [f64; 3]) {
+/// Fit quadratic OLS trend in normalized coordinates (optionally FWL-deseasonalized, falling back to linear if rank-deficient).
+fn detrend_quadratic(
+    values: &[f64],
+    fit_mask: &[u8],
+    n: usize,
+    doys: Option<&[u16]>,
+    year_len: usize,
+) -> (Vec<f64>, [f64; 3]) {
     let mut count = 0usize;
     let mut sum_t = 0.0f64;
+    let mut sum_y = 0.0f64;
     let mut t_min = f64::INFINITY;
     let mut t_max = f64::NEG_INFINITY;
     for t in 0..n {
@@ -124,6 +182,7 @@ fn detrend_quadratic(values: &[f64], fit_mask: &[u8], n: usize) -> (Vec<f64>, [f
             let tf = t as f64;
             count += 1;
             sum_t += tf;
+            sum_y += values[t];
             if tf < t_min {
                 t_min = tf;
             }
@@ -133,10 +192,79 @@ fn detrend_quadratic(values: &[f64], fit_mask: &[u8], n: usize) -> (Vec<f64>, [f
         }
     }
     if count < 3 {
-        return detrend_linear(values, fit_mask, n);
+        return detrend_linear(values, fit_mask, n, doys, year_len);
     }
-    let mean_t = sum_t / (count as f64);
+    let nf = count as f64;
+    let mean_t = sum_t / nf;
+    let mean_y = sum_y / nf;
     let scale = ((t_max - t_min) * 0.5).max(1.0);
+
+    if let Some(d_arr) = doys.filter(|_| year_len > 0) {
+        let mut d_cnt = vec![0usize; year_len];
+        let mut d_mu = vec![0.0f64; year_len];
+        let mut d_mw = vec![0.0f64; year_len];
+        let mut d_my = vec![0.0f64; year_len];
+        let mut sum_u2 = 0.0f64;
+        for t in 0..n {
+            if fit_mask[t] != 0 && values[t].is_finite() {
+                let d = (d_arr[t] as usize) - 1;
+                let u = (t as f64 - mean_t) / scale;
+                let w = u * u;
+                d_cnt[d] += 1;
+                d_mu[d] += u;
+                d_mw[d] += w;
+                d_my[d] += values[t] - mean_y;
+                sum_u2 += w;
+            }
+        }
+        for d in 0..year_len {
+            if d_cnt[d] > 0 {
+                let inv = 1.0 / (d_cnt[d] as f64);
+                d_mu[d] *= inv;
+                d_mw[d] *= inv;
+                d_my[d] *= inv;
+            }
+        }
+        let (mut suu, mut suw, mut sww, mut suy, mut swy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for t in 0..n {
+            if fit_mask[t] != 0 && values[t].is_finite() {
+                let d = (d_arr[t] as usize) - 1;
+                let u = (t as f64 - mean_t) / scale;
+                let ru = u - d_mu[d];
+                let rw = u * u - d_mw[d];
+                let ry = (values[t] - mean_y) - d_my[d];
+                suu += ru * ru;
+                suw += ru * rw;
+                sww += rw * rw;
+                suy += ru * ry;
+                swy += rw * ry;
+            }
+        }
+        if suu <= 1e-18 {
+            return detrend_quadratic(values, fit_mask, n, None, 0);
+        }
+        let denom = suu * sww;
+        let det = denom - suw * suw;
+        if !det.is_finite() || denom <= 1e-18 || det <= 1e-12 * denom {
+            return detrend_linear(values, fit_mask, n, doys, year_len);
+        }
+        let a1 = (sww * suy - suw * swy) / det;
+        let a2 = (suu * swy - suw * suy) / det;
+        if !(a1.is_finite() && a2.is_finite()) {
+            return detrend_linear(values, fit_mask, n, doys, year_len);
+        }
+        let mean_u2 = sum_u2 / nf;
+        let a0 = mean_y - a2 * mean_u2;
+        let mut out = vec![f64::NAN; n];
+        for t in 0..n {
+            let v = values[t];
+            if v.is_finite() {
+                let u = (t as f64 - mean_t) / scale;
+                out[t] = v - (a1 * u + a2 * (u * u - mean_u2));
+            }
+        }
+        return (out, [a0, a1 / scale, a2 / (scale * scale)]);
+    }
 
     // Build normalized 3x3 normal equations for u = (t - mean_t) / scale:
     // y ~ a0 + a1*u + a2*u^2
@@ -169,7 +297,7 @@ fn detrend_quadratic(values: &[f64], fit_mask: &[u8], n: usize) -> (Vec<f64>, [f
         [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]],
         [sy0, sy1, sy2],
     ) else {
-        return detrend_linear(values, fit_mask, n);
+        return detrend_linear(values, fit_mask, n, None, 0);
     };
 
     // Mean of fitted polynomial over valid fit_mask equals sy0 / s0 by OLS normal equations.
@@ -509,7 +637,8 @@ pub fn build_moving_schedule(
     }
 }
 
-/// Compute climatology (`seas`, `thresh_high`, `thresh_low`) for one pixel using a precomputed `WindowPlan`.
+/// Compute climatology (`seas`, `thresh_high`, `thresh_low`, `n_valid`) for one pixel using a precomputed `WindowPlan`.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_pixel_climatology(
     clim_values: &[f64],
     plan: &WindowPlan,
@@ -518,6 +647,7 @@ pub fn compute_pixel_climatology(
     threshold_method: ThresholdMethod,
     smooth_width: usize,
     min_valid_fraction: f64,
+    min_valid_count: usize,
     compat: &CompatConfig,
     scratch: &mut Vec<f64>,
 ) -> PixelClimatology {
@@ -525,6 +655,7 @@ pub fn compute_pixel_climatology(
     let mut raw_seas = vec![f64::NAN; l];
     let mut raw_high = vec![f64::NAN; l];
     let mut raw_low = vec![f64::NAN; l];
+    let mut n_valid = vec![0i32; l];
 
     let need_high = param_high.is_finite();
     let need_low = param_low.is_finite();
@@ -563,7 +694,8 @@ pub fn compute_pixel_climatology(
             }
         }
         let valid = scratch.len();
-        if valid == 0 {
+        n_valid[d] = valid as i32;
+        if valid == 0 || valid < min_valid_count {
             continue;
         }
         let frac = (valid as f64) / (expected as f64);
@@ -608,6 +740,17 @@ pub fn compute_pixel_climatology(
         if need_low {
             raw_low[59] = mean_pair_omitnan(raw_low[58], raw_low[60]);
         }
+        n_valid[59] = match (raw_seas[58].is_finite(), raw_seas[60].is_finite()) {
+            (true, true) => n_valid[58].min(n_valid[60]),
+            (true, false) => n_valid[58],
+            (false, true) => n_valid[60],
+            (false, false) => match (n_valid[58] > 0, n_valid[60] > 0) {
+                (true, true) => n_valid[58].min(n_valid[60]),
+                (true, false) => n_valid[58],
+                (false, true) => n_valid[60],
+                (false, false) => 0,
+            },
+        };
     }
 
     let mut seas = circular_smooth(&raw_seas, smooth_width, compat.smooth_nan_policy);
@@ -623,7 +766,7 @@ pub fn compute_pixel_climatology(
     };
 
     // Do not let neighboring finite days bleed across circular smoothing into DOYs that
-    // were intentionally masked out (e.g., sea-ice DOYs failing min_valid_fraction).
+    // were intentionally masked out (e.g., sea-ice DOYs failing min_valid_fraction/min_valid_count).
     for d in 0..l {
         if !raw_seas[d].is_finite() {
             seas[d] = f64::NAN;
@@ -640,6 +783,7 @@ pub fn compute_pixel_climatology(
         seas,
         thresh_high,
         thresh_low,
+        n_valid,
     }
 }
 
@@ -666,6 +810,7 @@ pub fn circular_smooth(arr: &[f64], width: usize, policy: SmoothNanPolicy) -> Ve
     let mut out = vec![f64::NAN; l];
 
     for i in 0..l {
+        let mut base = 0.0f64;
         let mut sum = 0.0f64;
         let mut count = 0usize;
         let mut has_nan = false;
@@ -674,7 +819,10 @@ pub fn circular_smooth(arr: &[f64], width: usize, policy: SmoothNanPolicy) -> Ve
             let idx = (ii + off).rem_euclid(li) as usize;
             let v = arr[idx];
             if v.is_finite() {
-                sum += v;
+                if count == 0 {
+                    base = v;
+                }
+                sum += v - base;
                 count += 1;
             } else {
                 has_nan = true;
@@ -683,14 +831,14 @@ pub fn circular_smooth(arr: &[f64], width: usize, policy: SmoothNanPolicy) -> Ve
         out[i] = match policy {
             SmoothNanPolicy::OmitNan => {
                 if count > 0 {
-                    sum / (count as f64)
+                    base + sum / (count as f64)
                 } else {
                     f64::NAN
                 }
             }
             SmoothNanPolicy::PropagateNan => {
                 if !has_nan && count > 0 {
-                    sum / (count as f64)
+                    base + sum / (count as f64)
                 } else {
                     f64::NAN
                 }
@@ -709,7 +857,7 @@ mod tests {
         let n = 1000;
         let vals: Vec<f64> = (0..n).map(|t| 15.0 + 0.01 * t as f64).collect();
         let mask = vec![1u8; n];
-        let (det, coeffs) = detrend_pixel(&vals, &mask, DetrendOrder::Linear);
+        let (det, coeffs) = detrend_pixel(&vals, &mask, DetrendOrder::Linear, None, 0);
         let orig_mean = vals.iter().sum::<f64>() / n as f64;
         assert!((coeffs[1] - 0.01).abs() < 1e-12);
         for &v in &det {
@@ -727,11 +875,35 @@ mod tests {
             })
             .collect();
         let mask = vec![1u8; n];
-        let (det, _coeffs) = detrend_pixel(&vals, &mask, DetrendOrder::Quadratic);
+        let (det, _coeffs) = detrend_pixel(&vals, &mask, DetrendOrder::Quadratic, None, 0);
         let orig_mean = vals.iter().sum::<f64>() / n as f64;
         for &v in &det {
             assert!((v - orig_mean).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn test_fwl_deseasonalized_detrend_unbiased_on_partial_years_and_seasonal_mask() {
+        // 5.5 years of 12-month cycle with strong 10 C seasonality + true slope 0.05/step;
+        // also mask out winter months in early years to mimic Arctic sea-ice retreat.
+        let n = 66;
+        let doys: Vec<u16> = (0..n).map(|t| ((t % 12) + 1) as u16).collect();
+        let mut vals: Vec<f64> = (0..n)
+            .map(|t| {
+                let phase = 2.0 * std::f64::consts::PI * ((t % 12) as f64) / 12.0;
+                10.0 + 10.0 * phase.sin() + 0.05 * (t as f64)
+            })
+            .collect();
+        for t in 0..36 {
+            if doys[t] >= 9 {
+                vals[t] = f64::NAN;
+            }
+        }
+        let mask = vec![1u8; n];
+        let (_det_fwl, c_fwl) = detrend_pixel(&vals, &mask, DetrendOrder::Linear, Some(&doys), 12);
+        let (_det_raw, c_raw) = detrend_pixel(&vals, &mask, DetrendOrder::Linear, None, 0);
+        assert!((c_fwl[1] - 0.05).abs() < 1e-12);
+        assert!((c_raw[1] - 0.05).abs() > 0.05);
     }
 
     #[test]

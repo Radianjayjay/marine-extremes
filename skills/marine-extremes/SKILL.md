@@ -186,7 +186,7 @@ res = mx.detect(
 - **Filter small/medium tables**: `res.events.filter(event_type="high", min_duration=5, min_category=2)` (use `event_type="low"` for lower-tail extremes; `"mhw"`/`"mcs"` remain supported as temperature aliases)
 - **Chronological human-readable event entries**: `res.events.to_entries()` or `out_format="csv_entries"` exports events sorted by start date with `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` columns.
 - **Climatology only**: `clim_ds = mx.compute_climatology(data, var=..., baseline=..., mask=...)`
-- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`. When combined with `region`, matching masks are pre-sliced before evaluation.
+- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_inclusive=False, aux_exclude_value=255, aux_nan_as_valid=True`, `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`. When combined with `region`, matching masks are pre-sliced before evaluation.
 
 ## Baselines & Compatibility Presets
 
@@ -210,11 +210,11 @@ res = mx.detect(
    - Single-science-variable files with CF bounds/ancillary vars (CMIP6 `tos`, OSTIA, ERA5 SST) work cleanly with `var=None` and `time_dim="auto"`.
 2. **Kelvin vs. Celsius (`lower_bound` safety)**:
    - **OSTIA** (`units="kelvin"`) and **ERA5** (`units="K"`) store Kelvin! Passing `lower_bound=-1.8` on Kelvin triggers a `UserWarning`. Either convert `da = da - 273.15` (and update `da.attrs["units"] = "degC"`) or pass `lower_bound=271.35`.
-   - All-NaN land pixels are skipped automatically; with `mask=None`, valid ocean data remain unaltered (see `mx.build_mask(...)` above when sea-ice, QC, or value filtering is needed). Generic controls `min_valid_fraction`, `max_pad_length`, and `lower_bound` (`bound_policy="flag" | "mask" | "floor"`) also apply.
+   - All-NaN land pixels are skipped automatically; with `mask=None`, valid ocean data remain unaltered (see `mx.build_mask(...)` above when sea-ice, QC, or value filtering is needed). Generic controls `min_valid_fraction`, `min_valid_count`, `max_pad_length`, and `lower_bound` (`bound_policy="flag" | "mask" | "floor"`) also apply.
 3. **Large grids & multi-agency timestamps**:
-   - Pass `out=...`; `memory_limit="auto"` (default) budgets 80% of available RAM. Use `"4GB"`/`"8GB"` when the run must leave RAM for other jobs, or `"10GB"` (`>= 2.3x` raw uncompressed array size) on ~4 GB inputs for single-pass pre-read.
+   - Pass `out=...`; `memory_limit="auto"` (default) budgets 80% of available RAM. Use `"4GB"`/`"8GB"` when the run must leave RAM for other jobs, or `"10GB"` (`>= 2.3x` raw uncompressed array size) on ~4 GB inputs for single-pass pre-read. Buffered formats (`mat_detectc`, `npz`, `csv_entries`) raise `MemoryError` when grids or events exceed `memory_limit`.
    - Never call `res.events.to_pandas()` on huge global catalogs just to compute totals or check one point; use `res.summary()`, `res.events.sel(...)`, `res.events.count_map()`, or `res.events.iter_chunks()`.
-   - `freq="daily"` rejects duplicate calendar days (resample sub-daily inputs to daily first); tz-aware UTC, undecoded CF numeric coords, `YYYYMMDD` integers, and ISO strings all normalize cleanly.
+   - `freq="daily"` and `freq="monthly"` reject duplicate or skipped calendar steps (resample sub-daily inputs or reindex gappy series with NaN fill first); tz-aware UTC, undecoded CF numeric coords, `YYYYMMDD` integers, and ISO strings all normalize cleanly.
 4. **Low-event sign convention (`"low"` / `"mcs"`, low pH, low O2, low salinity)**:
    - `int_max`, `int_mean`, `int_cum`, `int_*_rel_thresh`, gridded `intensity_ts` / `intensity_low_ts`, and gridded `daily_category_ts` / `event_category_ts` (`-1` to `-4`, with `CATEGORY_MISSING = -128` via `missing_value_code`) are **negative** for `"low"` events (`intensity_high_ts` holds `>= 0` high events).
    - `int_std`, `int_var`, `rate_onset`, `rate_decline`, and event-table `category_max` (`1` to `4`) remain **non-negative magnitudes**; sort ascending when ranking the strongest low events.

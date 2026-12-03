@@ -166,6 +166,10 @@ compat: standard
 # 每个年积日样本池最低有效比例
 # min_valid_fraction: 0.0
 
+# Min finite sample count per day-of-year pool (0 disables)
+# 每个年积日样本池最低有效样本数（0 表示不限制）
+# min_valid_count: 0
+
 
 # ===== 3. Baseline alternatives =====
 # ===== 3. 其他基线 =====
@@ -191,6 +195,10 @@ compat: standard
 #   # Trend fit span, optional
 #   # 趋势拟合时段，可选
 #   fit_period: ["1982-01-01", "2025-12-31"]
+#
+#   # Remove seasonal cycle jointly during trend OLS (true recommended for partial years / sea ice)
+#   # 趋势拟合时联合去除季节循环（非整年或海冰掩膜建议保持 true）
+#   deseasonalize: true
 
 # Moving: each year uses its own surrounding window
 # 滑动窗口基线：每年用各自邻近年份的窗口
@@ -276,6 +284,14 @@ compat: standard
 #   # Minimum valid aux, optional
 #   # 最小有效辅助值，可选
 #   aux_min: 0.0
+#
+#   # Bound inclusivity for aux_min/aux_max: true ("both"), false ("neither"), "left", or "right"
+#   # aux_min/aux_max 边界开闭：true（闭区间）、false（开区间，如 SIC < 0.15）、"left" 或 "right"
+#   aux_inclusive: true
+#
+#   # Aux sentinel value(s) to exclude (e.g. 255 or [-999, 255])
+#   # 需剔除的辅助变量特殊缺测值（如 255 或 [-999, 255]）
+#   aux_exclude_value: null
 #
 #   # aux = NaN meaning:
 #   #   true  open ocean, keep (OISST) | 视为开阔海洋，保留（OISST）

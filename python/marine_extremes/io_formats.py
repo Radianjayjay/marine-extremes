@@ -731,20 +731,40 @@ class _FileWriter(Protocol):
     def close(self) -> None: ...
 
 
+def _fmt_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{n} B"
+        val /= 1024.0
+    return f"{n} B"
+
+
 class _BufferedGridWriter:
     """Shared in-memory grid/event buffer for archive-style formats (MAT v7.3 detectc cell & NPZ)."""
 
     writes_grids: bool = True
 
-    def __init__(self, path: Path, spec: OutputSpec) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> None:
         self.path = path
         self.spec = spec
+        self._mem_bytes = mem_bytes
         self._schema: pa.Schema | None = None
         self._event_tables: list[pa.Table] = []
+        self._event_bytes: int = 0
+        self._grids: dict[str, np.ndarray] = {}
 
         var_specs = spec.grid_var_specs()
-        self._grids: dict[str, np.ndarray] = {
+        self._grid_bytes = sum(int(math.prod(shape)) * np.dtype(dt).itemsize for _, _, shape, dt, _ in var_specs)
+        if mem_bytes is not None and self._grid_bytes > mem_bytes:
+            raise MemoryError(
+                f"Buffered output format ({path.suffix or 'archive'}) requires ~{_fmt_bytes(self._grid_bytes)} "
+                f"in RAM for gridded outputs, exceeding memory_limit ({_fmt_bytes(mem_bytes)}). "
+                "Use streaming '.nc', '.zarr', '.parquet', or mat_layout='v73' (or disable return_intensity_ts / raise memory_limit)."
+            )
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._grids = {
             name: np.full(shape, fill, dtype=dt) for name, _, shape, dt, fill in var_specs
         }
 
@@ -765,16 +785,29 @@ class _BufferedGridWriter:
         if self._schema is None:
             self._schema = tbl.schema
         if self.spec.write_events and tbl.num_rows > 0:
+            self._event_bytes += int(tbl.nbytes)
+            if self._mem_bytes is not None and (self._grid_bytes + self._event_bytes) > self._mem_bytes:
+                self.close()
+                raise MemoryError(
+                    f"Buffered output format ({self.path.suffix or 'archive'}) exceeded memory_limit "
+                    f"({_fmt_bytes(self._mem_bytes)}) while buffering grids + events "
+                    f"(~{_fmt_bytes(self._grid_bytes + self._event_bytes)}). "
+                    "Use streaming '.nc', '.zarr', '.parquet', or mat_layout='v73'."
+                )
             self._event_tables.append(tbl)
 
     def _concat_events(self, empty_schema: pa.Schema | None) -> pa.Table:
         schema = self._schema or empty_schema
         assert schema is not None
-        return pa.concat_tables(self._event_tables) if self._event_tables else schema.empty_table()
+        out = pa.concat_tables(self._event_tables) if self._event_tables else schema.empty_table()
+        self._event_tables.clear()
+        self._event_bytes = 0
+        return out
 
     def close(self) -> None:
         self._grids.clear()
         self._event_tables.clear()
+        self._event_bytes = 0
 
 
 # ============================================================================
@@ -935,6 +968,10 @@ class _NetCDFWriter:
             if self._ev_grp is not None:
                 self._ev_grp.createDimension("grid_offsets", int(grid_offsets.shape[0]))
                 self._ev_grp.createVariable("grid_offsets", "i8", ("grid_offsets",), zlib=True, complevel=1)[:] = grid_offsets
+        self._ds.setncattr("marine_extremes_metadata_json", json.dumps(self.spec.attrs, default=str))
+        for k, v in self.spec.attrs.items():
+            if v is not None and k not in self._ds.ncattrs():
+                self._ds.setncattr(k, int(v) if isinstance(v, bool) else (v if isinstance(v, (str, int, float)) else str(v)))
         self._ds.close()
         self._ds = None
         self._ev_grp = None
@@ -1348,6 +1385,7 @@ class _MatV73Writer:
                         self._ev_grp, fname, np.empty((0,), dtype=fdt), logical_dtype=fdt, compress=False
                     )
             _write_mat_v73_dataset(self._f, "grid_offsets", grid_offsets.reshape(-1), compress=False)
+        self._f.attrs["marine_extremes_metadata_json"] = json.dumps(self.spec.attrs, default=str)
         self._f.close()
         self._f = None
         self._ev_grp = None
@@ -1628,6 +1666,8 @@ class _ZarrWriter:
                 self._init_events_group(schema)
             if self._ev_grp is not None:
                 self._ev_grp.create_array("grid_offsets", data=np.asarray(grid_offsets, dtype=np.int64))
+        if self._group is not None:
+            self._group.attrs["marine_extremes_metadata_json"] = json.dumps(self.spec.attrs, default=str)
         self._ev_grp = None
         self._group = None
         _replace_directory(self._tmp_path, self.path)
@@ -1806,8 +1846,8 @@ def _table_from_detectc_mat(
 
 
 class _MatDetectcWriter(_BufferedGridWriter):
-    def __init__(self, path: Path, spec: OutputSpec) -> None:
-        super().__init__(path, spec)
+    def __init__(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> None:
+        super().__init__(path, spec, mem_bytes=mem_bytes)
 
     def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
         import h5py
@@ -1854,6 +1894,7 @@ class _MatDetectcWriter(_BufferedGridWriter):
         if spec.write_events and grid_offsets is not None:
             full_tbl = self._concat_events(empty_schema)
             full_mat, col_names = _build_detectc_matrix(full_tbl, spec.spatial_dims)
+            del full_tbl
             payload["MHW"] = (full_mat, col_names, grid_offsets)
             payload["grid_offsets"] = grid_offsets
 
@@ -1947,8 +1988,8 @@ def _read_mat_v73_cell(fh: Any, name: str) -> np.ndarray:
 
 
 class _MatDetectcAdapter:
-    def create_writer(self, path: Path, spec: OutputSpec) -> _MatDetectcWriter:
-        return _MatDetectcWriter(path, spec)
+    def create_writer(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> _MatDetectcWriter:
+        return _MatDetectcWriter(path, spec, mem_bytes=mem_bytes)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         import h5py
@@ -2076,6 +2117,7 @@ class _NpzWriter(_BufferedGridWriter):
             for fld in full_tbl.schema:
                 event_cols_order.append(fld.name)
                 payload[f"event__{fld.name}"] = _encode_event_col_numpy(fld, full_tbl.column(fld.name), bool_dtype=np.bool_)
+            del full_tbl
 
         meta_blob = {
             "format": "npz",
@@ -2104,8 +2146,8 @@ class _NpzWriter(_BufferedGridWriter):
 
 
 class _NpzAdapter:
-    def create_writer(self, path: Path, spec: OutputSpec) -> _NpzWriter:
-        return _NpzWriter(path, spec)
+    def create_writer(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> _NpzWriter:
+        return _NpzWriter(path, spec, mem_bytes=mem_bytes)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         with np.load(path, allow_pickle=False) as npz:
@@ -2231,8 +2273,12 @@ class _TabularWriter:
             if self._writer is None:
                 t_empty = self._attach_schema_meta(schema.empty_table())
                 self._writer = pq.ParquetWriter(self._tmp_path, t_empty.schema, compression="zstd")
+            kv_meta: dict[bytes, bytes] = {
+                b"marine_extremes_meta": json.dumps(self._base_meta, default=str).encode("utf-8"),
+            }
             if grid_offsets is not None:
-                self._writer.add_key_value_metadata({b"marine_extremes_csr": _encode_csr_counts(grid_offsets).encode("ascii")})
+                kv_meta[b"marine_extremes_csr"] = _encode_csr_counts(grid_offsets).encode("ascii")
+            self._writer.add_key_value_metadata(kv_meta)
             self._writer.close()
             self._writer = None
         else:
@@ -2294,7 +2340,8 @@ class _ParquetAdapter:
         pf = pq.ParquetFile(path)
         schema_meta = pf.schema_arrow.metadata or {}
         file_meta = pf.metadata.metadata or {}
-        blob = json.loads(schema_meta[b"marine_extremes_meta"].decode("utf-8")) if b"marine_extremes_meta" in schema_meta else {}
+        raw_meta = file_meta.get(b"marine_extremes_meta") or schema_meta.get(b"marine_extremes_meta")
+        blob = json.loads(raw_meta.decode("utf-8")) if raw_meta else {}
         metadata = blob.get("metadata", {})
         cal, dres = metadata.get("calendar"), metadata.get("date_resolution")
         spatial_dims = tuple(blob.get("spatial_dims", []))
@@ -2439,10 +2486,12 @@ class _CsvEntriesWriter:
 
     writes_grids: bool = False
 
-    def __init__(self, path: Path, spec: OutputSpec) -> None:
+    def __init__(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.spec = spec
+        self._mem_bytes = mem_bytes
+        self._event_bytes: int = 0
         self._tmp_path = _staging_path(path, self)
         self._finalized = False
         # shortcut: buffers events in RAM for chronological sort, switch to external merge sort if entries exceed RAM
@@ -2460,12 +2509,21 @@ class _CsvEntriesWriter:
         if self._schema is None:
             self._schema = tbl.schema
         if tbl.num_rows > 0:
+            self._event_bytes += int(tbl.nbytes)
+            if self._mem_bytes is not None and self._event_bytes > self._mem_bytes:
+                self.close()
+                raise MemoryError(
+                    f"Buffered csv_entries export exceeded memory_limit ({_fmt_bytes(self._mem_bytes)}) "
+                    f"while buffering events (~{_fmt_bytes(self._event_bytes)}). Use streaming '.parquet' or '.csv'."
+                )
             self._chunks.append(tbl)
 
     def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
         schema = self._schema or empty_schema
         assert schema is not None
         full = pa.concat_tables(self._chunks) if self._chunks else schema.empty_table()
+        self._chunks.clear()
+        self._event_bytes = 0
         self.canonical_table = full
         df_entries = format_event_entries(full, self.spec.spatial_dims, sort_by="time")
         df_entries.to_csv(self._tmp_path, index=False, encoding="utf-8")
@@ -2474,13 +2532,14 @@ class _CsvEntriesWriter:
 
     def close(self) -> None:
         self._chunks.clear()
+        self._event_bytes = 0
         if not self._finalized:
             _cleanup_path(self._tmp_path)
 
 
 class _CsvEntriesAdapter:
-    def create_writer(self, path: Path, spec: OutputSpec) -> _CsvEntriesWriter:
-        return _CsvEntriesWriter(path, spec)
+    def create_writer(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> _CsvEntriesWriter:
+        return _CsvEntriesWriter(path, spec, mem_bytes=mem_bytes)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         return _CsvAdapter().open(path, events_in_memory=events_in_memory)
@@ -2499,10 +2558,12 @@ _FORMAT_ADAPTERS: dict[OutFormat, Any] = {
 }
 
 
-def open_file_writer(path: Path, fmt: OutFormat, spec: OutputSpec) -> _FileWriter:
+def open_file_writer(path: Path, fmt: OutFormat, spec: OutputSpec, *, mem_bytes: int | None = None) -> _FileWriter:
     """Create a format-specific single-file writer from a compact OutputSpec."""
     if fmt not in _FORMAT_ADAPTERS:
         raise ValueError(f"Unsupported single-file format: {fmt}")
+    if fmt in ("mat_detectc", "npz", "csv_entries"):
+        return _FORMAT_ADAPTERS[fmt].create_writer(path, spec, mem_bytes=mem_bytes)
     return _FORMAT_ADAPTERS[fmt].create_writer(path, spec)
 
 
@@ -2703,11 +2764,11 @@ class InMemoryResultSink(_BaseResultSink):
 class FileResultSink(_BaseResultSink):
     """Single-file ResultSink adapter delegating to a format writer with atomic staging."""
 
-    def __init__(self, path: Path, fmt: OutFormat, spec: OutputSpec) -> None:
+    def __init__(self, path: Path, fmt: OutFormat, spec: OutputSpec, *, mem_bytes: int | None = None) -> None:
         super().__init__(spec)
         self.path = path
         self.fmt = fmt
-        self._writer: _FileWriter | None = open_file_writer(path, fmt, spec)
+        self._writer: _FileWriter | None = open_file_writer(path, fmt, spec, mem_bytes=mem_bytes)
         self.writes_grids = self._writer.writes_grids
 
     def _on_empty_tile(self, tile: SpatialTile) -> None:
@@ -2803,9 +2864,11 @@ def create_result_sink(
     out_path: Path | None,
     resolved_fmt: OutFormat | None,
     spec: OutputSpec,
+    *,
+    mem_bytes: int | None = None,
 ) -> InMemoryResultSink | FileResultSink:
     """Create either the in-memory or single-file ResultSink adapter."""
     if out_path is not None:
         assert resolved_fmt is not None
-        return FileResultSink(out_path, resolved_fmt, spec)
+        return FileResultSink(out_path, resolved_fmt, spec, mem_bytes=mem_bytes)
     return InMemoryResultSink(spec)

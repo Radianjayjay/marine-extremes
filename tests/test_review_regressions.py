@@ -1313,3 +1313,233 @@ def test_zero_probe_runtime_validation_contract(tmp_path: Path) -> None:
         r.close()
     r_partial = mx.detect(p, var="sst", baseline=("1982-01-01", "2011-12-31"))
     r_partial.close()
+
+
+def test_five_scientific_and_production_guardrails(tmp_path: Path):
+    import cftime
+    import warnings
+    from marine_extremes.config import run_from_config
+
+    # 1. event="both" + compat="m_mhw": flat -1.8 triggers neither, melt-year warm event still detected,
+    #    crossed external thresholds suppress exceedance + warn, crossed scalar FixedThreshold raises.
+    t = pd.date_range("2000-01-01", "2004-12-31", freq="D")
+    vals = np.full(t.size, -1.8, dtype=np.float64)
+    vals[-15:-5] = -1.0  # warm melt-year excursion
+    res_eq = mx.detect(vals, time=t, event="both", baseline=("2000-01-01", "2003-12-31"), compat="m_mhw")
+    df_eq = res_eq.events.to_pandas()
+    assert len(df_eq) == 1 and df_eq["event_type"].iloc[0] == "high"
+    assert res_eq.metadata.get("degenerate_threshold_steps", 0) > 0
+    assert np.all(np.isfinite(res_eq.thresh_high.values))
+
+    ext_cross = mx.ExternalClimatology(
+        seas=np.zeros(366, dtype=np.float64),
+        thresh_high=np.full(366, -1.0, dtype=np.float64),
+        thresh_low=np.full(366, 1.0, dtype=np.float64),
+    )
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always", UserWarning)
+        res_cross = mx.detect(np.zeros(t.size), time=t, event="both", baseline=ext_cross)
+    assert len(res_cross.events) == 0
+    assert res_cross.metadata.get("crossed_threshold_steps") == t.size
+    assert any("thresh_high < thresh_low" in str(w.message) for w in rec)
+
+    with pytest.raises(ValueError, match="threshold_high >= threshold_low"):
+        mx.detect(vals, time=t, event="both", baseline=mx.FixedThreshold(threshold_high=10.0, threshold_low=20.0))
+
+    # 2. Missing calendar day / month rejected across Gregorian, 360_day, noleap; 1582 standard transition allowed.
+    t_gap = np.delete(t.to_numpy(), 100)
+    with pytest.raises(ValueError, match="missing calendar day"):
+        mx.detect(np.zeros(t_gap.size), time=t_gap)
+
+    t_mon_gap = pd.date_range("2000-01-01", periods=24, freq="MS").delete(5)
+    with pytest.raises(ValueError, match="missing calendar month"):
+        mx.detect(np.zeros(t_mon_gap.size), time=t_mon_gap, freq="monthly")
+
+    t360_gap = xr.date_range("2000-01-01", periods=30, freq="D", calendar="360_day", use_cftime=True).delete(10)
+    with pytest.raises(ValueError, match="missing calendar day"):
+        mx.detect(np.zeros(len(t360_gap)), time=t360_gap, calendar="360_day")
+
+    # Standard/Gregorian calendar skips 1582-10-05..14 by definition (1582-10-04 -> 1582-10-15 is 1 day).
+    t1582 = np.array([
+        cftime.DatetimeGregorian(1582, 10, 3),
+        cftime.DatetimeGregorian(1582, 10, 4),
+        cftime.DatetimeGregorian(1582, 10, 15),
+        cftime.DatetimeGregorian(1582, 10, 16),
+    ], dtype=object)
+    res_1582 = mx.detect(np.zeros(4), time=t1582, baseline=mx.FixedThreshold(threshold_high=1.0), min_duration=1)
+    assert len(res_1582.events) == 0
+
+    # 3. DetrendedBaseline FWL deseasonalize removes seasonal/sea-ice sampling bias on partial years.
+    t_part = pd.date_range("2000-01-01", "2005-06-30", freq="D")
+    idx_f = np.arange(t_part.size, dtype=np.float64)
+    true_slope = 0.002
+    y_part = 10.0 + 8.0 * np.sin(2.0 * np.pi * idx_f / 365.25) + true_slope * idx_f
+    y_ice = y_part.copy()
+    y_ice[(t_part.year <= 2002) & (t_part.month.isin([1, 2, 3]))] = np.nan
+    r_fwl = mx.detect(y_ice, time=t_part, baseline=mx.DetrendedBaseline("linear"))
+    r_raw = mx.detect(y_ice, time=t_part, baseline=mx.DetrendedBaseline("linear", deseasonalize=False))
+    slope_fwl = float(r_fwl.trend["slope_per_step"].values)
+    slope_raw = float(r_raw.trend["slope_per_step"].values)
+    assert abs(slope_fwl - true_slope) < 5e-5
+    assert abs(slope_raw - true_slope) > 5e-4
+
+    # 4a. min_valid_count + compute_climatology(return_valid_count=True)
+    y_sparse = y_part.copy()
+    y_sparse[t_part.month == 1] = np.nan
+    y_sparse[(t_part.year == 2000) & (t_part.month == 1) & (t_part.day == 15)] = 10.0  # only 1 valid sample in Jan 15 pool
+    clim_ds = mx.compute_climatology(
+        y_sparse, time=t_part, min_valid_count=30, return_valid_count=True
+    )
+    assert "n_valid" in clim_ds
+    assert int(clim_ds["n_valid"].sel(doy=15).values) == 1
+    assert np.isnan(clim_ds["seas"].sel(doy=15).values)
+    assert int(clim_ds["n_valid"].sel(doy=200).values) >= 50
+    assert np.isfinite(clim_ds["seas"].sel(doy=200).values)
+
+    clim_mov = mx.compute_climatology(
+        y_sparse, time=t_part, baseline=mx.MovingBaseline(window_years=3), min_valid_count=20, return_valid_count=True
+    )
+    assert "n_valid" in clim_mov and clim_mov["n_valid"].dims == ("year", "doy")
+
+    # 4b. build_mask aux_inclusive & aux_exclude_value
+    sic = np.array([0.0, 0.14, 0.15, 0.20, np.nan])
+    assert np.array_equal(
+        mx.build_mask(aux=sic, aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True),
+        np.array([True, True, False, False, True]),
+    )
+    assert np.array_equal(
+        mx.build_mask(aux=sic, aux_min=0.0, aux_max=0.15, aux_inclusive="left", aux_nan_as_valid=False),
+        np.array([True, True, False, False, False]),
+    )
+    qc = np.array([3.0, 4.0, 5.0, 255.0, np.nan])
+    assert np.array_equal(
+        mx.build_mask(aux=qc, aux_min=4.0, aux_exclude_value=255.0, aux_nan_as_valid=False),
+        np.array([False, True, True, False, False]),
+    )
+    with pytest.raises(ValueError, match="empty interval"):
+        mx.build_mask(aux=sic, aux_min=0.15, aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True)
+
+    # Config round-trip for new keys (min_valid_count, deseasonalize, aux_inclusive, aux_exclude_value)
+    nc_in = tmp_path / "in.nc"
+    da_in = xr.Dataset(
+        {
+            "sst": (("time", "lat", "lon"), np.broadcast_to(y_part[:, None, None], (t_part.size, 2, 2)).copy()),
+            "ice": (("time", "lat", "lon"), np.full((t_part.size, 2, 2), 0.10, dtype=np.float32)),
+        },
+        coords={"time": t_part, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
+    )
+    da_in.to_netcdf(nc_in)
+    cfg_p = tmp_path / "cfg.yaml"
+    cfg_p.write_text(
+        f"data: {nc_in}\nvar: sst\nout: {tmp_path / 'out.nc'}\nmin_valid_count: 10\n"
+        "baseline:\n  kind: detrended\n  method: linear\n  deseasonalize: true\n"
+        "mask:\n  aux: ice\n  aux_max: 0.15\n  aux_inclusive: false\n  aux_exclude_value: 255\n  aux_nan_as_valid: true\n",
+        encoding="utf-8",
+    )
+    with run_from_config(cfg_p) as r_cfg:
+        assert r_cfg.metadata["min_valid_count"] == 10
+
+    # 5. _BufferedGridWriter OOM guardrail on mat_detectc and npz
+    big_da = xr.DataArray(
+        np.zeros((t.size, 4, 4), dtype=np.float32),
+        dims=("time", "lat", "lon"),
+        coords={"time": t, "lat": np.arange(4.0), "lon": np.arange(4.0)},
+    )
+    for out_name, kw in (("oom.mat", {"mat_layout": "detectc"}), ("oom.npz", {})):
+        with pytest.raises(MemoryError, match="Buffered output format"):
+            mx.detect(big_da, out=tmp_path / out_name, memory_limit="100KB", **kw)
+
+
+def test_review_fixes_streaming_meta_mcp_monthly_fwl_quad_floor_feb29_cftime(tmp_path: Path):
+    import cftime
+    import warnings
+    from marine_extremes.mcp_server import inspect_dataset
+
+    # R1: crossed_threshold_steps / degenerate_threshold_steps persist on disk across streaming formats (.nc, .mat v7.3, .zarr, .parquet)
+    t = pd.date_range("2000-01-01", "2000-12-31", freq="D")
+    ext_cross = mx.ExternalClimatology(
+        seas=np.zeros(366, dtype=np.float64),
+        thresh_high=np.full(366, -1.0, dtype=np.float64),
+        thresh_low=np.full(366, 1.0, dtype=np.float64),
+    )
+    for fname, kw in (
+        ("diag.nc", {}),
+        ("diag_v73.mat", {"mat_layout": "v73"}),
+        ("diag.zarr", {}),
+        ("diag.parquet", {}),
+    ):
+        p = tmp_path / fname
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with mx.detect(np.zeros(t.size), time=t, event="both", baseline=ext_cross, out=p, **kw) as r_w:
+                assert r_w.metadata.get("crossed_threshold_steps") == t.size
+        with mx.open(p) as r_re:
+            assert r_re.metadata.get("crossed_threshold_steps") == t.size
+
+    # R2: mcp_server.inspect_dataset preserves start/end/calendar on monthly and gappy daily datasets
+    t_mon = pd.date_range("2000-01-01", periods=24, freq="MS")
+    nc_mon = tmp_path / "monthly.nc"
+    xr.Dataset({"sst": (("time",), np.zeros(t_mon.size))}, coords={"time": t_mon}).to_netcdf(nc_mon)
+    info_mon = inspect_dataset(str(nc_mon))
+    assert info_mon["time_range"]["start"] is not None
+    assert info_mon["time_range"]["n_steps"] == 24
+    assert any("freq='monthly'" in note for note in info_mon["notes"])
+
+    t_gap = pd.date_range("2000-01-01", periods=20, freq="D").delete(7)
+    nc_gap = tmp_path / "gappy.nc"
+    xr.Dataset({"sst": (("time",), np.zeros(t_gap.size))}, coords={"time": t_gap}).to_netcdf(nc_gap)
+    info_gap = inspect_dataset(str(nc_gap))
+    assert info_gap["time_range"]["start"] is not None
+    assert info_gap["time_range"]["n_steps"] == 19
+    assert any("missing calendar days" in note for note in info_gap["notes"])
+
+    # R3: FWL quadratic rank-deficiency falls back cleanly to linear when only 1 DOY repeats
+    t366 = pd.date_range("2001-01-01", "2002-01-01", freq="D")
+    y366 = np.full(t366.size, np.nan, dtype=np.float64)
+    y366[0] = 10.0
+    y366[365] = 10.5
+    y366[1:129] = 10.0 + 0.001 * np.arange(1, 129, dtype=np.float64)
+    r_q = mx.detect(y366, time=t366, baseline=mx.DetrendedBaseline("quadratic", deseasonalize=True))
+    assert abs(float(r_q.trend["quadratic_per_step2"].values)) < 1e-12
+    assert abs(float(r_q.trend["slope_per_step"].values) - (0.5 / 365.0)) < 1e-12
+
+    # R4: Symmetric BoundPolicy::Floor in event="both" never creates spurious crossed thresholds
+    t_fl = pd.date_range("2000-01-01", periods=30, freq="D")
+    v_fl = np.full(30, -1.8, dtype=np.float64)
+    v_fl[10:18] = -1.7
+    ext_fl = mx.ExternalClimatology(
+        seas=np.full(366, -1.82),
+        thresh_high=np.full(366, -1.85),
+        thresh_low=np.full(366, -1.90),
+    )
+    r_fl = mx.detect(
+        v_fl, time=t_fl, event="both", baseline=ext_fl, lower_bound=-1.8, bound_policy="floor", min_duration=5
+    )
+    assert "crossed_threshold_steps" not in r_fl.metadata
+    df_fl = r_fl.events.to_pandas()
+    assert len(df_fl) == 1 and df_fl["event_type"].iloc[0] == "high"
+    assert not bool(df_fl["near_lower_bound"].iloc[0])
+
+    # R5: min_valid_count rejects float values cleanly
+    with pytest.raises(ValueError, match="min_valid_count"):
+        mx.detect(v_fl, time=t_fl, min_valid_count=0.5)  # type: ignore[arg-type]
+
+    # R6: Feb 29 n_valid matches contributing neighbor when only Mar 1 passes min_valid_count
+    t_3y = pd.date_range("2000-01-01", "2002-12-31", freq="D")
+    y_f29 = np.full(t_3y.size, 10.0, dtype=np.float64)
+    # Mask Feb 28 in 2001 & 2002 so Feb 28 has 1 sample (< 2) while Mar 1 has 3 samples (>= 2)
+    y_f29[(t_3y.month == 2) & (t_3y.day == 28) & (t_3y.year >= 2001)] = np.nan
+    c_f29 = mx.compute_climatology(
+        y_f29, time=t_3y, window_half_width=0, smooth_width=1, min_valid_count=2, return_valid_count=True
+    )
+    assert np.isnan(c_f29["seas"].sel(doy=59).values)
+    assert np.isfinite(c_f29["seas"].sel(doy=60).values)
+    assert int(c_f29["n_valid"].sel(doy=60).values) == 3
+
+    # R7: cftime timestamp 50 us before midnight does not trigger false missing-day error
+    t_us = np.array([
+        cftime.DatetimeGregorian(2000, 1, 1, 23, 59, 59, 999950),
+        cftime.DatetimeGregorian(2000, 1, 2, 0, 0, 0, 0),
+    ], dtype=object)
+    r_us = mx.detect(np.zeros(2), time=t_us, baseline=mx.FixedThreshold(threshold_high=1.0), min_duration=1)
+    assert len(r_us.events) == 0

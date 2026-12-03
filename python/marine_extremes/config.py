@@ -25,7 +25,7 @@ from marine_extremes.streaming import open_path_dataset, resolve_region_dim, sli
 
 _BASELINE_KEYS: dict[str, frozenset[str]] = {
     "fixed": frozenset({"kind", "start", "end", "clim_data", "clim_time", "clim_var"}),
-    "detrended": frozenset({"kind", "method", "start", "end", "fit_period"}),
+    "detrended": frozenset({"kind", "method", "start", "end", "fit_period", "deseasonalize"}),
     "moving": frozenset({"kind", "window_years", "center", "boundary", "clim_data", "clim_time", "clim_var"}),
     "threshold": frozenset({"kind", "threshold_high", "threshold_low", "climatology"}),
     "external": frozenset({"kind", "seas", "thresh_high", "thresh_low"}),
@@ -41,6 +41,8 @@ _MASK_KEYS = frozenset(
         "aux_file",
         "aux_max",
         "aux_min",
+        "aux_inclusive",
+        "aux_exclude_value",
         "aux_nan_as_valid",
         "exclude_value",
         "atol",
@@ -107,6 +109,7 @@ def _parse_baseline(raw: dict[str, Any] | Sequence[Any] | None) -> Any:
             start=raw.get("start"),
             end=raw.get("end"),
             fit_period=_as_optional_pair(raw.get("fit_period"), "baseline.fit_period"),
+            deseasonalize=raw.get("deseasonalize", True),
         )
     if kind == "moving":
         return MovingBaseline(
@@ -213,6 +216,8 @@ def _parse_mask(
         aux=aux,
         aux_max=raw.get("aux_max"),
         aux_min=raw.get("aux_min"),
+        aux_inclusive=raw.get("aux_inclusive", True),
+        aux_exclude_value=raw.get("aux_exclude_value"),
         aux_nan_as_valid=raw.get("aux_nan_as_valid"),
         exclude_value=raw.get("exclude_value"),
         atol=raw.get("atol", 1e-6),

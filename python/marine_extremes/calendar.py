@@ -120,6 +120,66 @@ class CalendarInfo:
         return slice(lo, hi), np.ascontiguousarray(in_period[lo:hi], dtype=np.uint8)
 
 
+def _check_contiguous_steps(
+    years: np.ndarray,
+    months: np.ndarray,
+    days: np.ndarray,
+    doys: np.ndarray,
+    raw: np.ndarray,
+    cal_norm: str,
+    freq: Literal["daily", "monthly"],
+    is_cftime: bool,
+) -> None:
+    """Reject missing calendar days or months that would skew index-based durations/windows."""
+    if years.size <= 1:
+        return
+    if freq == "monthly":
+        ords = years.astype(np.int64) * 12 + months.astype(np.int64)
+        diffs = np.diff(ords)
+        bad = np.flatnonzero(diffs != 1)
+        if bad.size:
+            i = int(bad[0])
+            missing = int(np.sum(diffs[bad] - 1))
+            raise ValueError(
+                f"freq='monthly' time axis has {missing} missing calendar month(s) "
+                f"(first gap: {years[i]:04d}-{months[i]:02d} to {years[i + 1]:04d}-{months[i + 1]:02d}). "
+                "Reindex to a complete monthly grid filled with NaN first (e.g., ds.resample(time='1MS').asfreq())."
+            )
+        return
+
+    if cal_norm == "360_day":
+        ords = years.astype(np.int64) * 360 + (months.astype(np.int64) - 1) * 30 + (days.astype(np.int64) - 1)
+    elif cal_norm in ("noleap", "365_day"):
+        ords = years.astype(np.int64) * 365 + (doys.astype(np.int64) - 1)
+    elif cal_norm in ("all_leap", "366_day"):
+        ords = years.astype(np.int64) * 366 + (doys.astype(np.int64) - 1)
+    elif not is_cftime and np.issubdtype(raw.dtype, np.datetime64):
+        ords = raw.astype("datetime64[D]").astype(np.int64)
+    elif is_cftime:
+        import cftime
+
+        midnights = [
+            cftime.datetime(int(y), int(m), int(d), calendar=cal_norm)
+            for y, m, d in zip(years, months, days)
+        ]
+        nums = np.asarray(cftime.date2num(midnights, units=CF_TIME_UNITS, calendar=cal_norm), dtype=np.float64)
+        ords = np.rint(nums).astype(np.int64)
+    else:
+        ords = np.fromiter((t.toordinal() for t in raw), dtype=np.int64, count=raw.size)
+
+    diffs = np.diff(ords)
+    bad = np.flatnonzero(diffs != 1)
+    if bad.size:
+        i = int(bad[0])
+        missing = int(np.sum(diffs[bad] - 1))
+        raise ValueError(
+            f"freq='daily' time axis has {missing} missing calendar day(s) "
+            f"(first gap: {years[i]:04d}-{months[i]:02d}-{days[i]:02d} to "
+            f"{years[i + 1]:04d}-{months[i + 1]:02d}-{days[i + 1]:02d}). "
+            "Reindex to a complete daily grid filled with NaN first (e.g., ds.resample(time='1D').asfreq())."
+        )
+
+
 def _check_strictly_increasing(raw: np.ndarray, vectorized: bool) -> None:
     """Reject unsorted or duplicate timestamps before indexing."""
     if raw.size <= 1:
@@ -387,6 +447,9 @@ def encode_time_axis(
         raise ValueError(
             f"Encoded DOY out of bounds [1, {year_len}] for calendar '{cal_norm}' and freq '{freq}'"
         )
+
+    if check_freq_unique:
+        _check_contiguous_steps(years, months, days, doys, raw, cal_norm, freq, is_cftime)
 
     return CalendarInfo(
         years=np.ascontiguousarray(years, dtype=np.int32),

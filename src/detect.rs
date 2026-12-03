@@ -48,6 +48,13 @@ pub struct DetectParams {
     pub compat: CompatConfig,
 }
 
+/// Diagnostic counters emitted during detection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DetectDiagnostics {
+    pub crossed_threshold_steps: u64,
+    pub degenerate_threshold_steps: u64,
+}
+
 /// Linearly interpolate internal NaN gaps whose run length is `<= max_pad_length`.
 /// Leading/trailing NaNs and gaps longer than `max_pad_length` remain NaN.
 pub fn pad_short_gaps(values: &[f64], max_pad_length: usize, out: &mut Vec<f64>) {
@@ -133,6 +140,27 @@ fn floor_val(v: f64, lb_opt: Option<f64>, bound_policy: BoundPolicy) -> f64 {
     v
 }
 
+/// Check day-level exceedance while preventing high/low overlap under crossed or equal thresholds.
+#[inline]
+fn day_exceeds(v: f64, th: f64, is_high: bool, strict: bool, other_th: f64) -> bool {
+    if other_th.is_finite() {
+        let (hi, lo) = if is_high { (th, other_th) } else { (other_th, th) };
+        if hi < lo - 1e-12 {
+            return false;
+        }
+        if hi <= lo + 1e-12 {
+            return if is_high { v > hi + 1e-12 } else { v < lo - 1e-12 };
+        }
+    }
+    if is_high {
+        if strict { v > th } else { v >= th }
+    } else if strict {
+        v < th
+    } else {
+        v <= th
+    }
+}
+
 /// Run detection on a single pixel, writing requested gridded outputs directly into caller slices.
 #[allow(clippy::too_many_arguments)]
 pub fn detect_pixel_with_curves(
@@ -148,6 +176,7 @@ pub fn detect_pixel_with_curves(
     mut intensity_low_out: Option<&mut [f64]>,
     mut daily_cat_out: Option<&mut [i8]>,
     mut event_cat_out: Option<&mut [i8]>,
+    diag: Option<&mut DetectDiagnostics>,
 ) -> Vec<EventRecord> {
     let n = raw_values.len();
     pad_short_gaps(raw_values, params.max_pad_length, pad_buf);
@@ -165,6 +194,24 @@ pub fn detect_pixel_with_curves(
             && seas_t[t].is_finite()
             && !(params.event_mode == EventMode::Low && low_is_masked(t))
     };
+
+    if params.event_mode == EventMode::Both {
+        if let Some(d) = diag {
+            for t in 0..n {
+                if pad_buf[t].is_finite() && seas_t[t].is_finite() && !low_is_masked(t) {
+                    let hi = floor_val(thresh_high_t[t], params.lower_bound, params.bound_policy);
+                    let lo = floor_val(thresh_low_t[t], params.lower_bound, params.bound_policy);
+                    if hi.is_finite() && lo.is_finite() {
+                        if hi < lo - 1e-12 {
+                            d.crossed_threshold_steps += 1;
+                        } else if !params.compat.strict_inequality && hi <= lo + 1e-12 {
+                            d.degenerate_threshold_steps += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(ref mut v) = intensity_out {
         for t in 0..n {
@@ -197,6 +244,7 @@ pub fn detect_pixel_with_curves(
     }
 
     let mut events = Vec::new();
+    let check_other = params.event_mode == EventMode::Both;
 
     if matches!(params.event_mode, EventMode::High | EventMode::Both) {
         detect_direction(
@@ -204,6 +252,7 @@ pub fn detect_pixel_with_curves(
             pad_buf,
             seas_t,
             thresh_high_t,
+            if check_other { Some(thresh_low_t) } else { None },
             true,
             params,
             &mut events,
@@ -220,6 +269,7 @@ pub fn detect_pixel_with_curves(
             pad_buf,
             seas_t,
             thresh_low_t,
+            if check_other { Some(thresh_high_t) } else { None },
             false,
             params,
             &mut events,
@@ -244,6 +294,7 @@ fn detect_direction(
     values: &[f64],
     seas_t: &[f64],
     thresh_t: &[f64],
+    other_thresh_t: Option<&[f64]>,
     is_high: bool,
     params: &DetectParams,
     out_events: &mut Vec<EventRecord>,
@@ -258,8 +309,25 @@ fn detect_direction(
     }
 
     let strict = params.compat.strict_inequality;
-    let lb_opt = if !is_high { params.lower_bound } else { None };
     let bound_policy = params.bound_policy;
+    let lb_opt = if !is_high || bound_policy == BoundPolicy::Floor {
+        params.lower_bound
+    } else {
+        None
+    };
+    let other_at = |t: usize| -> f64 {
+        let Some(ot) = other_thresh_t else {
+            return f64::NAN;
+        };
+        if is_high {
+            if let Some(lb) = params.lower_bound {
+                if bound_policy == BoundPolicy::Mask && (seas_t[t] <= lb + 1e-9 || ot[t] <= lb + 1e-9) {
+                    return f64::NAN;
+                }
+            }
+        }
+        floor_val(ot[t], params.lower_bound, bound_policy)
+    };
 
     // 1. Scan exceedance runs and filter by min_duration.
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -270,13 +338,7 @@ fn detect_direction(
         let exceed = if let Some((v, _, th)) =
             resolve_day_sample(values[t], seas_t[t], thresh_t[t], lb_opt, bound_policy)
         {
-            if is_high {
-                if strict { v > th } else { v >= th }
-            } else if strict {
-                v < th
-            } else {
-                v <= th
-            }
+            day_exceeds(v, th, is_high, strict, other_at(t))
         } else {
             false
         };
@@ -347,11 +409,13 @@ fn detect_direction(
         for t in ev_start..=ev_end {
             let raw_v = values[t];
             let raw_th = thresh_t[t];
-            if let Some(lb) = lb_opt {
-                if (raw_v.is_finite() && raw_v <= lb + 0.05)
-                    || (raw_th.is_finite() && raw_th <= lb + 0.05)
-                {
-                    near_lb = true;
+            if !is_high {
+                if let Some(lb) = params.lower_bound {
+                    if (raw_v.is_finite() && raw_v <= lb + 0.05)
+                        || (raw_th.is_finite() && raw_th <= lb + 0.05)
+                    {
+                        near_lb = true;
+                    }
                 }
             }
             let Some((v, s, th)) =
@@ -364,7 +428,7 @@ fn detect_direction(
             let rel = v - th;
             let delta = th - s;
 
-            if delta.abs() <= 1e-6 && lb_opt.is_some() {
+            if !is_high && delta.abs() <= 1e-6 && params.lower_bound.is_some() {
                 near_lb = true;
             }
 
@@ -385,13 +449,7 @@ fn detect_direction(
             sum_rel += rel;
             valid_n += 1;
 
-            let exceed_here = if is_high {
-                if strict { v > th } else { v >= th }
-            } else if strict {
-                v < th
-            } else {
-                v <= th
-            };
+            let exceed_here = day_exceeds(v, th, is_high, strict, other_at(t));
 
             // Hobday (2018) category = floor((v - seas) / (thresh - seas)); guard zero/sign-flipped delta.
             let ratio = if sign * delta > 1e-12 {
@@ -434,13 +492,7 @@ fn detect_direction(
                 if let Some((v, _, th)) =
                     resolve_day_sample(values[t], seas_t[t], thresh_t[t], lb_opt, bound_policy)
                 {
-                    let exceed_here = if is_high {
-                        if strict { v > th } else { v >= th }
-                    } else if strict {
-                        v < th
-                    } else {
-                        v <= th
-                    };
+                    let exceed_here = day_exceeds(v, th, is_high, strict, other_at(t));
                     if is_high || exceed_here || ets[t] == 0 {
                         ets[t] = signed_peak_cat;
                     }
@@ -646,6 +698,7 @@ mod tests {
             None,
             Some(&mut dcat),
             Some(&mut ecat),
+            None,
         );
         assert_eq!(evs.len(), 1);
         let e = &evs[0];
@@ -688,10 +741,49 @@ mod tests {
             compat: CompatConfig::default(),
         };
         let mut buf = Vec::new();
-        let evs = detect_pixel_with_curves(0, &vals, &seas, &th_h, &th_l, &params, &mut buf, None, None, None, None, None);
+        let evs = detect_pixel_with_curves(0, &vals, &seas, &th_h, &th_l, &params, &mut buf, None, None, None, None, None, None);
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].category_max, 1); // safely guarded, never Inf/NaN
         assert!(evs[0].near_lower_bound);
+    }
+
+    #[test]
+    fn test_both_mode_nonstrict_degenerate_and_crossed_threshold_guard() {
+        // Equal thresholds at -1.8 under strict_inequality=false: flat -1.8 triggers neither,
+        // warm intrusion (-1.0) still triggers high only; crossed thresholds trigger neither.
+        let mut vals = vec![-1.8; 30];
+        for t in 10..16 {
+            vals[t] = -1.0;
+        }
+        let seas = vec![-1.8; 30];
+        let mut th_h = vec![-1.8; 30];
+        let mut th_l = vec![-1.8; 30];
+        for t in 20..28 {
+            th_h[t] = -2.0;
+            th_l[t] = -1.5;
+            vals[t] = -1.7;
+        }
+        let mut compat = CompatConfig::default();
+        compat.strict_inequality = false;
+        let params = DetectParams {
+            event_mode: EventMode::Both,
+            min_duration: 5,
+            max_gap: 2,
+            max_pad_length: 0,
+            lower_bound: None,
+            bound_policy: BoundPolicy::Flag,
+            compat,
+        };
+        let mut buf = Vec::new();
+        let mut diag = DetectDiagnostics::default();
+        let evs = detect_pixel_with_curves(
+            0, &vals, &seas, &th_h, &th_l, &params, &mut buf, None, None, None, None, None, Some(&mut diag),
+        );
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].event_type, 1);
+        assert_eq!((evs[0].index_start, evs[0].index_end), (10, 15));
+        assert_eq!(diag.degenerate_threshold_steps, 22);
+        assert_eq!(diag.crossed_threshold_steps, 8);
     }
 
     #[test]
@@ -724,7 +816,7 @@ mod tests {
         let mut its_lo = vec![f64::NAN; 25];
         let evs = detect_pixel_with_curves(
             0, &vals, &seas, &th_h, &th_l, &params, &mut buf,
-            Some(&mut its), Some(&mut its_hi), Some(&mut its_lo), None, None,
+            Some(&mut its), Some(&mut its_hi), Some(&mut its_lo), None, None, None,
         );
         assert_eq!(evs.len(), 2);
         assert!((its_hi[4] - 3.0).abs() < 1e-12);

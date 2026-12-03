@@ -51,12 +51,15 @@ class DetrendedBaseline:
     start: DateLike | None = None
     end: DateLike | None = None
     fit_period: tuple[DateLike | None, DateLike | None] | None = None
+    deseasonalize: bool = True
 
     def __post_init__(self) -> None:
         if self.method not in ("linear", "quadratic"):
             raise ValueError(
                 f"DetrendedBaseline method must be 'linear' or 'quadratic', got '{self.method}'"
             )
+        if not isinstance(self.deseasonalize, (bool, np.bool_)):
+            raise TypeError(f"DetrendedBaseline.deseasonalize must be bool, got {type(self.deseasonalize).__name__}")
 
 
 @dataclass(frozen=True)
@@ -161,6 +164,7 @@ class RunContext:
     mgap: int
     max_pad_length: int
     min_valid_fraction: float
+    min_valid_count: int
     lower_bound: float | None
     bound_policy: str
     eff_return_clim: bool
@@ -477,6 +481,7 @@ class _PreparedFixed(PreparedBaseline):
                 strict_inequality=ctx.prof.strict_inequality,
                 var_ddof=ctx.prof.var_ddof,
                 threshold_method=ctx.threshold_method,
+                min_valid_count=ctx.min_valid_count,
             )
         except BaseException:
             self.close()
@@ -574,6 +579,9 @@ class _PreparedDetrended(PreparedBaseline):
             det_slice_start=ctx.det_slice.start,
             det_slice_stop=ctx.det_slice.stop,
             threshold_method=ctx.threshold_method,
+            min_valid_count=ctx.min_valid_count,
+            full_doys=ctx.cal_full.doys,
+            deseasonalize=bool(base.deseasonalize),
         )
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
@@ -644,6 +652,7 @@ class _PreparedMoving(PreparedBaseline):
                 strict_inequality=ctx.prof.strict_inequality,
                 var_ddof=ctx.prof.var_ddof,
                 threshold_method=ctx.threshold_method,
+                min_valid_count=ctx.min_valid_count,
             )
             self.moving_years = self._plan.unique_years
         except BaseException:
@@ -816,6 +825,16 @@ class _PreparedFixedThreshold(PreparedBaseline):
             raise ValueError(f"FixedThreshold requires threshold_high when event='{ctx.event_raw}'.")
         if ctx.ev_mode in ("low", "both") and base.threshold_low is None:
             raise ValueError(f"FixedThreshold requires threshold_low when event='{ctx.event_raw}'.")
+        if (
+            ctx.ev_mode == "both"
+            and np.ndim(base.threshold_high) == 0
+            and np.ndim(base.threshold_low) == 0
+            and float(base.threshold_high) < float(base.threshold_low)
+        ):
+            raise ValueError(
+                f"FixedThreshold with event='both' requires threshold_high >= threshold_low "
+                f"(got {base.threshold_high} < {base.threshold_low})."
+            )
         for spec_val in (base.climatology, base.threshold_high, base.threshold_low):
             _validate_fixed_threshold_spec(spec_val, ctx.opened.spatial_dims, ctx.opened.spatial_shape)
         self._base = base
@@ -1045,6 +1064,8 @@ def run_climatology_only(
     w_half: int,
     sm_w: int,
     min_valid_fraction: float,
+    min_valid_count: int = 0,
+    return_valid_count: bool = False,
     freq: Literal["daily", "monthly"],
     mem_bytes: int,
 ) -> xr.Dataset:
@@ -1057,6 +1078,8 @@ def run_climatology_only(
         "calendar": cal.calendar,
         "freq": freq,
         "threshold_method": threshold_method,
+        "min_valid_fraction": float(min_valid_fraction),
+        "min_valid_count": int(min_valid_count),
     }
 
     if isinstance(base, MovingBaseline):
@@ -1078,6 +1101,7 @@ def run_climatology_only(
             prof.smooth_nan_policy,
             var_ddof=prof.var_ddof,
             threshold_method=threshold_method,
+            min_valid_count=int(min_valid_count),
         )
         uy = plan.unique_years
         max_tile = estimate_max_tile_pixels(
@@ -1088,25 +1112,34 @@ def run_climatology_only(
         seas_out = np.full((total_pixels, uy.size, cal.year_len), np.nan, dtype=np.float64)
         hi_out = np.full_like(seas_out, np.nan)
         lo_out = np.full_like(seas_out, np.nan)
+        nv_out = np.zeros((total_pixels, uy.size, cal.year_len), dtype=np.int32) if return_valid_count else None
         for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
             tile_vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, dtype=tile_dtype, mask=opened.mask)
             active_mask = np.any(np.isfinite(tile_vals), axis=1)
             if not np.any(active_mask):
                 continue
-            _, s_act, h_act, l_act = plan.compute_climatology(np.ascontiguousarray(tile_vals[active_mask], dtype=tile_dtype))
+            _, s_act, h_act, l_act, nv_act = plan.compute_climatology(
+                np.ascontiguousarray(tile_vals[active_mask], dtype=tile_dtype),
+                return_valid_count=return_valid_count,
+            )
             act_idx = np.flatnonzero(active_mask) + tile.flat_start
             seas_out[act_idx], hi_out[act_idx], lo_out[act_idx] = s_act, h_act, l_act
+            if nv_out is not None and nv_act is not None:
+                nv_out[act_idx] = nv_act
 
         dims = (*opened.spatial_dims, "year", "doy")
         shape = (*opened.spatial_shape, int(uy.size), cal.year_len)
         coords: dict[str, Any] = {d: opened.spatial_coords[d] for d in opened.spatial_dims}
         coords["year"] = uy
         coords["doy"] = np.arange(1, cal.year_len + 1, dtype=np.int32)
-        return xr.Dataset(
-            {"seas": (dims, seas_out.reshape(shape)), "thresh_high": (dims, hi_out.reshape(shape)), "thresh_low": (dims, lo_out.reshape(shape))},
-            coords=coords,
-            attrs=base_attrs,
-        )
+        dvars_m: dict[str, Any] = {
+            "seas": (dims, seas_out.reshape(shape)),
+            "thresh_high": (dims, hi_out.reshape(shape)),
+            "thresh_low": (dims, lo_out.reshape(shape)),
+        }
+        if nv_out is not None:
+            dvars_m["n_valid"] = (dims, nv_out.reshape(shape))
+        return xr.Dataset(dvars_m, coords=coords, attrs=base_attrs)
 
     assert isinstance(base, (FixedBaseline, DetrendedBaseline))
     clim_slice, in_period_sub = cal.slice_with_window_buffer(base.start, base.end, w_half)
@@ -1140,6 +1173,9 @@ def run_climatology_only(
         clim_slice_stop=clim_slice.stop,
         var_ddof=prof.var_ddof,
         threshold_method=threshold_method,
+        min_valid_count=int(min_valid_count),
+        full_doys=cal.doys if is_detrended else None,
+        deseasonalize=bool(base.deseasonalize) if is_detrended else True,
     )
 
     max_tile = estimate_max_tile_pixels(
@@ -1150,6 +1186,7 @@ def run_climatology_only(
     seas_out = np.full((total_pixels, cal.year_len), np.nan, dtype=np.float64)
     hi_out = np.full_like(seas_out, np.nan)
     lo_out = np.full_like(seas_out, np.nan)
+    nv_out = np.zeros((total_pixels, cal.year_len), dtype=np.int32) if return_valid_count else None
     trend_out = np.full((total_pixels, 3), np.nan, dtype=np.float64) if is_detrended else None
 
     for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
@@ -1161,12 +1198,18 @@ def run_climatology_only(
         act_vals = np.ascontiguousarray(vals[active_mask], dtype=tile_dtype)
         act_idx = np.flatnonzero(active_mask) + tile.flat_start
         if is_detrended:
-            s_act, h_act, l_act, coeffs = plan.compute_detrended_climatology(act_vals)
+            s_act, h_act, l_act, coeffs, nv_act = plan.compute_detrended_climatology(
+                act_vals, return_valid_count=return_valid_count
+            )
             assert trend_out is not None
             trend_out[act_idx] = coeffs
         else:
-            s_act, h_act, l_act = plan.compute_climatology(act_vals)
+            s_act, h_act, l_act, nv_act = plan.compute_climatology(
+                act_vals, return_valid_count=return_valid_count
+            )
         seas_out[act_idx], hi_out[act_idx], lo_out[act_idx] = s_act, h_act, l_act
+        if nv_out is not None and nv_act is not None:
+            nv_out[act_idx] = nv_act
 
     dims = (*opened.spatial_dims, "doy")
     shape = (*opened.spatial_shape, cal.year_len)
@@ -1177,6 +1220,8 @@ def run_climatology_only(
         "thresh_high": (dims, hi_out.reshape(shape)),
         "thresh_low": (dims, lo_out.reshape(shape)),
     }
+    if nv_out is not None:
+        dvars["n_valid"] = (dims, nv_out.reshape(shape))
     if trend_out is not None:
         tr_dims = opened.spatial_dims if opened.spatial_dims else ()
         tr_shape = opened.spatial_shape if opened.spatial_shape else ()

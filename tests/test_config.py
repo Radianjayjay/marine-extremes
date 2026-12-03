@@ -290,10 +290,10 @@ def test_config_builder_fields_are_detect_params():
         "fld-clim-windows", "fld-max-pad",
         "copy-btn", "dl-btn", "lang-zh", "lang-en", "dp-on", "dp-start", "dp-end", "rg-on",
         "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on", "lb-val", "bkind", "b-start", "b-end",
-        "b-window", "b-center", "b-boundary", "b-method", "b-dstart", "b-dend", "b-thi", "b-tlo",
+        "b-window", "b-center", "b-boundary", "b-method", "b-deseas", "b-dstart", "b-dend", "b-thi", "b-tlo",
         "b-tclim", "b-seas", "b-xhi", "b-xlo", "b-fixed", "b-moving", "b-detrended", "b-threshold",
         "b-external", "mask-mode", "m-aux", "m-values", "m-file", "m-aux-var", "m-aux-file",
-        "m-aux-max", "m-aux-nan", "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1",
+        "m-aux-max", "m-aux-inc", "m-aux-exval", "m-aux-nan", "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1",
         "m-vr0", "m-vr1", "m-file-path", "m-file-var", "m-invert",
     }
     unknown = ids - params - ui_only

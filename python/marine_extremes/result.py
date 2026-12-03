@@ -125,7 +125,7 @@ class DetectResult:
         same_target = self.out_path is not None and out_file.resolve() == self.out_path.resolve()
         grid_offsets = self.events.grid_offsets.copy() if self.events is not None else None
 
-        writer = open_file_writer(out_file, fmt, spec)
+        writer = open_file_writer(out_file, fmt, spec, mem_bytes=parse_memory_limit("auto"))
         n_int_arrays = sum(1 for v in (self.intensity_ts, self.intensity_high_ts, self.intensity_low_ts) if v is not None)
         max_tile = (
             estimate_max_tile_pixels(
