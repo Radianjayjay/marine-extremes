@@ -22,14 +22,14 @@
 
 - **Rust 并行核心：** 基于 Rayon 释放 Python GIL（`py.detach()`），自动跳过全 NaN 陆地格点；`working_dtype="auto"` 默认用 `float32` 瓦片读入、内核按 `f64` 累加，在保持精度的同时把内存占用降到约一半。
 - **高值低值单遍检出：** 设 `event="both"` 时气候态只算一遍，单次扫描即可同时输出海温（MHW / MCS）、盐度、`pCO2`、pH 或溶解氧的上尾和下尾事件。
-- **有界流式计算与区域裁剪：** 直接读取按年拆分的 NetCDF 或 Zarr（如 `sst.day.mean.*.nc`）。原数组小于 `memory_limit` 的 45% 时自动单遍顺序预读，否则按空间或深度分块流式处理。指定 `region` 时会在读块前先裁剪 1D 空间框，自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev` 别名，处理 `0-360°` 与 `-180-180°` 经度换算及跨 `180°`/`0°` 经线，并同步预裁剪配套掩膜。
-- **多格式单文件输出：** 按 `out=...` 后缀输出单个 `.nc`、`.mat`（无 2 GB 上限的 v7.3 HDF5，可选结构体或兼容 `m_mhw1.0` 的 `detectc` 元胞布局）、`.zarr`、`.npz`、`.parquet`、`.feather` 或 `.csv` 文件，不生成伴随副文件；另支持 `out_format="csv_entries"` 与 `res.events.to_entries()`，按时间排序导出 `YYYYMMDD-YYYYMMDD` 和 `5°N, 170°W` 条目表。
+- **有界流式计算、自动转置暂存与区域裁剪：** 直接读取按年拆分的 NetCDF 或 Zarr（如 `sst.day.mean.*.nc`）。原数组小于 `memory_limit` 的 50% 时自动按时间分批单遍预读（支持时变掩膜）；内存装不下且检测到压缩全帧 NetCDF 时，在磁盘空间充足的前提下自动启用 `io_strategy="transpose_spool"`（可通过 `spool_dir` 指定目录）临时落盘转置，避免反复串行解压。同一数据源要跑多套基线（如 `FixedBaseline` 加 `MovingBaseline`）时，用 `with mx.open_spool(...) as sp:` 只需转置一次，供多次 `mx.detect()` 与 `mx.compute_climatology()` 复用。指定 `region` 时在读块前先裁剪 1D 空间框，自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev` 别名，处理 `0-360°` 与 `-180-180°` 经度换算及跨 `180°`/`0°` 经线，并同步预裁剪配套掩膜。
+- **多格式单文件输出、`clim_out` 与紧凑 Parquet：** 按 `out=...` 后缀输出单个 `.nc`、`.mat`（无 2 GB 上限的 v7.3 HDF5，可选结构体或兼容 `m_mhw1.0` 的 `detectc` 元胞布局）、`.zarr`、`.npz`、`.parquet`（浮点指标列采用 `zstd` + `BYTE_STREAM_SPLIT` 编码、按 `262,144` 行合并行组，可选 `events_dtype="float32"`）、`.feather` 或 `.csv` 文件；另支持 `out_format="csv_entries"` 与 `res.events.to_entries()`，按时间排序导出 `YYYYMMDD-YYYYMMDD` 和 `5°N, 170°W` 条目表。传入 `clim_out="clim.nc"`（或 `.zarr`）及可选 `return_valid_count=True`，可在写表格文件的同一遍顺带流式落盘气候态与 `n_valid`；传入 `progress=True` 向 `stderr` 输出分块进度与 ETA，结构化耗时拆解始终保存在 `result.metadata["timing_breakdown"]`。
 - **O(1) 单格点检索与汇总：** 事件表按展平格点有序存储，`.nc`、`.mat`、`.zarr`、`.npz` 和 `.parquet` 内嵌 `int64` CSR 偏移（`grid_offsets`）；`res.events.sel(...)` 可直接从磁盘读取单个格点，`count_map()` 无需扫表即可生成空间计数图。
 - **五类气候态基线：** 提供 `FixedBaseline`（支持外部 `clim_data` 跨情景对照）、`DetrendedBaseline`（线性或二次 OLS 去趋势，默认 `deseasonalize=True` 联合去季节循环）、`MovingBaseline`（多年滑窗，边缘可选 `clamp`/`shrink`）、`FixedThreshold` 和 `ExternalClimatology`。
 - **多日历、月尺度与标准差阈值：** 支持公历与 CMIP6 `cftime` 日历（`standard`、`proleptic_gregorian`、`noleap`/`365_day`、`360_day`、`all_leap`/`366_day`），支持 `freq="monthly"` 月尺度检测（Jacox et al., 2020），并在 `threshold_method="percentile"` 之外提供 `threshold_method="std"`（气候态均值 ± k 倍标准差，参数 `std_high` / `std_low`）。
 - **五套跨工具兼容预设：** 通过 `compat="standard"`、`"m_mhw"`、`"m_mhw_python"`、`"oliver"` 或 `"heatwaveR"` 对齐分位数插值、阈值不等号、2 月 29 日处理与方差 `ddof`。
 - **缺测插补与物理下界处理：** 支持仅作用于检测阶段的 `max_pad_length` 短缺测插值、`min_valid_fraction` / `min_valid_count` 稀疏采样过滤（循环平滑不向外渗透 `NaN`）、`event="both"` 阈值交叉守卫、`truncated_start`/`truncated_end` 边界标记和 `lower_bound`（`flag`/`mask`/`floor`）。全 NaN 陆地像元默认 `0 ms` 跳过，去海冰和质控通过 `mx.build_mask(...)` 按需显式开启。
-- **惰性掩膜构造：** `mx.build_mask(...)` 可将布尔数组、海冰/质控辅助变量（支持 `aux_min`/`aux_max`、`aux_inclusive`、视同 `NaN` 的缺测码 `aux_na_value` 与强制剔除坏值码 `aux_exclude_value`）或数值区间规则转为 `step` / `pixel` 粒度惰性掩膜，传入 `mx.detect(..., mask=...)` 或 `mx.compute_climatology(..., mask=...)`。
+- **惰性掩膜构造与日期对齐：** `mx.build_mask(...)` 可将布尔数组、海冰/质控辅助变量（支持 `aux_min`/`aux_max`、`aux_inclusive`、视同 `NaN` 的缺测码 `aux_na_value` 与强制剔除坏值码 `aux_exclude_value`）或数值区间规则转为 `step` / `pixel` 粒度掩膜；普通单文件 NetCDF/Zarr 无需 Dask 即返回零拷贝 `LazyMask`，且 `valid_range`/`exclude_value` 直接复用已读入内存的主数据瓦片，不重复读盘。当海温与辅助掩膜存在时间维名差异（如 `valid_time` 与 `time`）、时刻偏移（`12:00` 与 `00:00`）或 `float32`/`float64` 坐标尾差时，传入 `align_time="date"` 按日历日自动对齐。
 - **CF 元数据解析：** 内置轻量 CF 解析器（可选接入 `cf-xarray`），自动识别 `valid_time`、`time_counter`、`ocean_time` 等时间维，跳过 `*_bnds`/`grid_mapping` 等辅助变量，匹配 `standard_name` 与海洋变量别名，并在开尔文数据搭配摄氏度 `lower_bound` 时发出提醒。
 - **Agent Skill 与 MCP 服务：** 附带编程助手技能文档 [skills/marine-extremes/SKILL.md](skills/marine-extremes/SKILL.md) 及可选本地 stdio MCP 服务（`marine-extremes-mcp`），提供 `inspect_dataset`、`run_config`、`detect_extremes`、`query_events` 和 `summarize_result` 五个工具。
 
@@ -96,8 +96,10 @@ res = mx.detect(
     working_dtype="auto",            # 对 float32/int16 NetCDF 自动采用紧凑 float32 瓦片
     clim_dtype="float32",            # 将 4D MovingBaseline 的气候态/阈值内存、磁盘体积与写盘耗时减半
     intensity_dtype="float32",       # 将 intensity_ts / intensity_high_ts / intensity_low_ts 体积减半
-    memory_limit="8GB",              # ~4 GB 全球 1° 输入设 "10GB" 可触发单遍顺序预读加速
-    out="outputs/oisst_mhw.nc",      # .nc | .mat | .zarr | .npz | .parquet | .feather | .csv
+    events_dtype="float32",          # 将 Parquet 事件指标列体积降低约 40–50%（默认 "float64"）
+    memory_limit="8GB",              # 预算达到原数组约 2 倍时触发单遍内存预读，否则自动分块或暂存转置
+    progress=True,                   # 向 stderr 打印分块进度与 ETA（同时写入 res.metadata["timing_breakdown"]）
+    out="outputs/oisst_mhw.nc",      # .nc | .mat | .zarr | .npz | .parquet | .feather | .csv（可配 clim_out="clim.nc"）
 )
 
 # 分方向强度时间序列位于 res.intensity_high_ts 与 res.intensity_low_ts
@@ -188,7 +190,7 @@ pip install "marine-extremes[io,mcp]"
 | --- | --- |
 | `inspect_dataset` | 检测前查看变量名、维度、1D 坐标范围（提示多维曲线坐标）、CF 日历、单长度维与开尔文/摄氏度提醒。 |
 | `run_config` | 从一个 `config.yaml` 运行检测（所有 `detect()` 参数集中在这一个文件，与 `marine-extremes-run` 命令行一致），返回元数据、警告与样本行。 |
-| `detect_extremes` | 按固定、去趋势、滑动或固定阈值基线流式检测（支持 `percentile` / `std` 阈值、带经度绕回的 1D `region` 裁剪、`clim_dtype`、分方向 `intensity_high_ts` / `intensity_low_ts` 与 `out_format="csv_entries"`），将结果写入单个 `out` 文件，返回元数据、警告与最多 50 条样本行，并拒绝覆盖输入文件或非 Zarr 目录。 |
+| `detect_extremes` | 按固定、去趋势、滑动或固定阈值基线流式检测（支持 `percentile` / `std` 阈值、带经度绕回的 1D `region` 裁剪、`clim_dtype`、`events_dtype`、`clim_out`、`return_valid_count`、`io_strategy`、`spool_dir`、分方向 `intensity_high_ts` / `intensity_low_ts` 与 `out_format="csv_entries"`），将结果写入单个 `out` 文件，返回元数据、警告与最多 50 条样本行，并拒绝覆盖输入文件或非 Zarr 目录。 |
 | `query_events` | 用 CSR 索引按 `coords` 或 `indices` 做 O(1) 单点查询，或按事件类型、持续天数、等级与 `YYYY` / `YYYY-MM` / `YYYY-MM-DD` 日期分块筛选，支持 Top-K 排序（最多 500 条）和 `limit=0` 计数。 |
 | `summarize_result` | 按有界分块统计像元覆盖、事件类型/等级/起始年份分布、持续时间与最大绝对强度，不把整张事件表载入内存。 |
 
@@ -218,7 +220,7 @@ pip install "marine-extremes[io,mcp]"
 
 ## 输入、参数与输出参考
 
-`mx.detect()` 和 `mx.compute_climatology()` 支持单个 NetCDF、多文件通配符、Zarr、`xarray`、`pandas.Series` 和 `numpy.ndarray` 输入以及公历/CMIP6 `cftime` 多日历；支持五类基线（`FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology`）、分位数或标准差阈值（`threshold_method="percentile" | "std"`）、带别名匹配与跨经线绕回的 1D `region` 裁剪、五套跨工具 `compat` 预设、`mx.build_mask(...)` 惰性掩膜，以及 `.nc`、`.mat`（v7.3 / `detectc`）、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv` 和 `csv_entries` 单目标输出。
+`mx.detect()`、`mx.compute_climatology()` 和 `mx.open_spool()` 支持单个 NetCDF、多文件通配符、Zarr、`xarray`、`pandas.Series` 和 `numpy.ndarray` 输入以及公历/CMIP6 `cftime` 多日历；支持五类基线（`FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology`）、分位数或标准差阈值（`threshold_method="percentile" | "std"`）、带别名匹配与跨经线绕回的 1D `region` 裁剪、五套跨工具 `compat` 预设、`mx.build_mask(...)` 惰性掩膜（可选 `align_time="date"`）、单遍副输出 `clim_out` 与 `return_valid_count`、`events_dtype`，以及 `.nc`、`.mat`（v7.3 / `detectc`）、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv` 和 `csv_entries` 输出。
 
 完整的输入形式、参数可选项与输出字段说明都在 [docs/reference.zh-CN.md](docs/reference.zh-CN.md) 里：
 
@@ -247,19 +249,19 @@ marine-extremes/
 │   ├── baseline.rs                   # OLS 去趋势、WindowPlan、MovingSchedule 与循环平滑
 │   └── detect.rs                     # 短缺测插值、阈值扫描、传递合并间隙、事件指标与分级
 ├── python/marine_extremes/           # Python 编排与单文件持久化层
-│   ├── __init__.py                   # 公共导出接口（detect、compute_climatology、build_mask、open、各类基线）
-│   ├── api.py                        # 高层入口（detect、compute_climatology）
+│   ├── __init__.py                   # 公共导出接口（detect、compute_climatology、open_spool、build_mask、LazyMask、open、各类基线）
+│   ├── api.py                        # 高层入口（detect、compute_climatology、open_spool）
 │   ├── baselines.py                  # 基线规格定义与 PreparedBaseline 执行适配器
 │   ├── calendar.py                   # 公历/cftime 统一编码、时段切片与日期/CF 时间编解码
 │   ├── catalog.py                    # 规范 EventSchema、EventStore 抽象与 CSR 索引 EventCatalog
 │   ├── cf.py                         # 内置轻量 CF 解析与可选 cf-xarray 支持
 │   ├── compat.py                     # 跨工具数值兼容预设
 │   ├── config.py                     # YAML/JSON 配置加载器与 marine-extremes-run 命令行
-│   ├── io_formats.py                 # OutputSpec、ResultSink 抽象与单文件格式适配器（含 csv_entries）
-│   ├── masking.py                    # 显式惰性布尔掩膜构造器（build_mask）与输入掩膜校验适配
+│   ├── io_formats.py                 # OutputSpec、ResultSink、ClimSideWriter 与单文件格式适配器（含 csv_entries）
+│   ├── masking.py                    # 显式惰性布尔掩膜构造器（build_mask、align_time="date"）与输入掩膜校验适配
 │   ├── mcp_server.py                 # 可选本地 stdio MCP 服务（5 个 AI 工具接口）
 │   ├── result.py                     # DetectResult 结果容器（save、to_mat、open、to_dataset）
-│   └── streaming.py                  # 多文件通配符懒加载、单维压缩与内存分块
+│   └── streaming.py                  # 多文件通配符懒加载、单维压缩、内存分块与 TileSpoolStore/SpoolHandle
 ├── skills/marine-extremes/SKILL.md   # Agent Skill（Claude Code / Codex / Cursor 等）
 ├── tests/                            # 单元测试、CF、MCP、精度对标、边界压测、流式 I/O 与 MATLAB R2025b 验证
 ├── examples/
@@ -323,13 +325,13 @@ python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.14) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.15) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.14},
+  version   = {0.1.15},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

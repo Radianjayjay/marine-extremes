@@ -323,6 +323,7 @@ struct TileFlags {
     clim: bool,
     hi: bool,
     lo: bool,
+    n_valid: bool,
     trend: bool,
     intensity: bool,
     intensity_high: bool,
@@ -340,6 +341,7 @@ impl TileFlags {
             clim: false,
             hi: false,
             lo: false,
+            n_valid: false,
             trend: false,
             intensity,
             intensity_high: is_both,
@@ -349,10 +351,12 @@ impl TileFlags {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_clim(
         event_mode: EventMode,
         clim_stride: usize,
         return_clim: bool,
+        return_valid_count: bool,
         trend: bool,
         intensity: bool,
         daily_cat: bool,
@@ -365,6 +369,7 @@ impl TileFlags {
             clim: return_clim,
             hi: return_clim && matches!(event_mode, EventMode::High | EventMode::Both),
             lo: return_clim && matches!(event_mode, EventMode::Low | EventMode::Both),
+            n_valid: return_valid_count,
             trend,
             intensity,
             intensity_high: is_both,
@@ -379,6 +384,7 @@ struct PixelOuts<'a> {
     clim: Option<&'a mut [f64]>,
     hi: Option<&'a mut [f64]>,
     lo: Option<&'a mut [f64]>,
+    n_valid: Option<&'a mut [i32]>,
     trend: Option<&'a mut [f64]>,
     intensity: Option<&'a mut [f64]>,
     intensity_high: Option<&'a mut [f64]>,
@@ -392,6 +398,7 @@ struct TileOutBufs {
     clim: Vec<f64>,
     hi: Vec<f64>,
     lo: Vec<f64>,
+    n_valid: Vec<i32>,
     trend: Vec<f64>,
     intensity: Vec<f64>,
     intensity_high: Vec<f64>,
@@ -420,6 +427,7 @@ where
     let mut clim = if flags.clim { vec![f64::NAN; n_active * flags.clim_stride] } else { Vec::new() };
     let mut hi = if flags.hi { vec![f64::NAN; n_active * flags.clim_stride] } else { Vec::new() };
     let mut lo = if flags.lo { vec![f64::NAN; n_active * flags.clim_stride] } else { Vec::new() };
+    let mut n_valid = if flags.n_valid { vec![0i32; n_active * flags.clim_stride] } else { Vec::new() };
     let mut trend = if flags.trend { vec![f64::NAN; n_active * 3] } else { Vec::new() };
     let mut intensity = if flags.intensity { vec![f64::NAN; n_active * n_det] } else { Vec::new() };
     let mut intensity_high = if flags.intensity_high { vec![f64::NAN; n_active * n_det] } else { Vec::new() };
@@ -433,6 +441,7 @@ where
         let s_slots = opt_chunks_mut(&mut clim, flags.clim_stride, n_active);
         let h_slots = opt_chunks_mut(&mut hi, flags.clim_stride, n_active);
         let l_slots = opt_chunks_mut(&mut lo, flags.clim_stride, n_active);
+        let nv_slots = opt_chunks_mut(&mut n_valid, flags.clim_stride, n_active);
         let t_slots = opt_chunks_mut(&mut trend, 3, n_active);
         let i_slots = opt_chunks_mut(&mut intensity, n_det, n_active);
         let ih_slots = opt_chunks_mut(&mut intensity_high, n_det, n_active);
@@ -444,6 +453,7 @@ where
             .into_par_iter()
             .zip(h_slots.into_par_iter())
             .zip(l_slots.into_par_iter())
+            .zip(nv_slots.into_par_iter())
             .zip(t_slots.into_par_iter())
             .zip(i_slots.into_par_iter())
             .zip(ih_slots.into_par_iter())
@@ -451,7 +461,7 @@ where
             .zip(d_slots.into_par_iter())
             .zip(e_slots.into_par_iter())
             .enumerate()
-            .map_init(init_scratch, |scratch, (p, ((((((((s, h), l), tr), i), ih), il), dc), ec))| {
+            .map_init(init_scratch, |scratch, (p, (((((((((s, h), l), nv), tr), i), ih), il), dc), ec))| {
                 let mut diag = DetectDiagnostics::default();
                 let evs = per_pixel(
                     scratch,
@@ -460,6 +470,7 @@ where
                         clim: s,
                         hi: h,
                         lo: l,
+                        n_valid: nv,
                         trend: tr,
                         intensity: i,
                         intensity_high: ih,
@@ -488,6 +499,7 @@ where
         clim,
         hi,
         lo,
+        n_valid,
         trend,
         intensity,
         intensity_high,
@@ -563,10 +575,12 @@ impl TileOutBufs {
                 out.set_item("clim", vec_to_opt_array3(py, self.clim, (n_active, n_uy, year_len), flags.clim)?)?;
                 out.set_item("thresh_high", vec_to_opt_array3(py, self.hi, (n_active, n_uy, year_len), flags.hi)?)?;
                 out.set_item("thresh_low", vec_to_opt_array3(py, self.lo, (n_active, n_uy, year_len), flags.lo)?)?;
+                out.set_item("n_valid", vec_to_opt_array3(py, self.n_valid, (n_active, n_uy, year_len), flags.n_valid)?)?;
             } else {
                 out.set_item("clim", vec_to_opt_array2(py, self.clim, (n_active, year_len), flags.clim)?)?;
                 out.set_item("thresh_high", vec_to_opt_array2(py, self.hi, (n_active, year_len), flags.hi)?)?;
                 out.set_item("thresh_low", vec_to_opt_array2(py, self.lo, (n_active, year_len), flags.lo)?)?;
+                out.set_item("n_valid", vec_to_opt_array2(py, self.n_valid, (n_active, year_len), flags.n_valid)?)?;
             }
         }
         if flags.trend {
@@ -669,6 +683,9 @@ impl FixedPlan {
         }
         if let Some(pl) = outs.lo {
             pl.copy_from_slice(&clim.thresh_low);
+        }
+        if let Some(pnv) = outs.n_valid {
+            pnv.copy_from_slice(&clim.n_valid);
         }
         if det_row.is_empty() {
             return Vec::new();
@@ -947,7 +964,7 @@ impl FixedPlan {
         ))
     }
 
-    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
+    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_tile<'py>(
         &self,
@@ -957,6 +974,7 @@ impl FixedPlan {
         active_pixel_indices: PyReadonlyArray1<'py, i64>,
         total_grid_pixels: usize,
         return_clim: bool,
+        return_valid_count: bool,
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
@@ -974,7 +992,7 @@ impl FixedPlan {
         validate_active_indices(active_idx, n_active, total_grid_pixels)?;
 
         let flags = TileFlags::with_clim(
-            self.detect_params.event_mode, self.year_len, return_clim, false,
+            self.detect_params.event_mode, self.year_len, return_clim, return_valid_count, false,
             return_intensity_ts, return_daily_category_ts, return_event_category_ts,
         );
         let bufs = py.detach(|| {
@@ -992,7 +1010,7 @@ impl FixedPlan {
         bufs.into_pydict(py, n_active, n_det, flags, None, self.year_len)
     }
 
-    #[pyo3(signature = (full_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
+    #[pyo3(signature = (full_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_detrended_tile<'py>(
         &self,
@@ -1001,6 +1019,7 @@ impl FixedPlan {
         active_pixel_indices: PyReadonlyArray1<'py, i64>,
         total_grid_pixels: usize,
         return_clim: bool,
+        return_valid_count: bool,
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
@@ -1019,7 +1038,7 @@ impl FixedPlan {
         let det_doys_opt = self.detrend_doys();
         let yl = self.year_len;
         let flags = TileFlags::with_clim(
-            self.detect_params.event_mode, self.year_len, return_clim, true,
+            self.detect_params.event_mode, self.year_len, return_clim, return_valid_count, true,
             return_intensity_ts, return_daily_category_ts, return_event_category_ts,
         );
         let bufs = py.detach(|| {
@@ -1232,7 +1251,7 @@ impl MovingPlan {
         ))
     }
 
-    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
+    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_tile<'py>(
         &self,
@@ -1242,6 +1261,7 @@ impl MovingPlan {
         active_pixel_indices: PyReadonlyArray1<'py, i64>,
         total_grid_pixels: usize,
         return_clim: bool,
+        return_valid_count: bool,
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
@@ -1260,7 +1280,7 @@ impl MovingPlan {
 
         let (n_uy, yl, n_win) = (self.sched.det_unique_years.len(), self.year_len, self.sched.plans.len());
         let flags = TileFlags::with_clim(
-            self.detect_params.event_mode, n_uy * yl, return_clim, false,
+            self.detect_params.event_mode, n_uy * yl, return_clim, return_valid_count, false,
             return_intensity_ts, return_daily_category_ts, return_event_category_ts,
         );
         let bufs = py.detach(|| {
@@ -1306,6 +1326,11 @@ impl MovingPlan {
                     if let Some(pl) = outs.lo {
                         for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
                             pl[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].thresh_low);
+                        }
+                    }
+                    if let Some(pnv) = outs.n_valid {
+                        for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
+                            pnv[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].n_valid);
                         }
                     }
                     evs

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ class DetectResult:
     clim: xr.DataArray | None = None
     thresh_high: xr.DataArray | None = None
     thresh_low: xr.DataArray | None = None
+    n_valid: xr.DataArray | None = None
     intensity_ts: xr.DataArray | None = None
     intensity_high_ts: xr.DataArray | None = None
     intensity_low_ts: xr.DataArray | None = None
@@ -52,6 +54,7 @@ class DetectResult:
                 "clim",
                 "thresh_high",
                 "thresh_low",
+                "n_valid",
                 "intensity_ts",
                 "intensity_high_ts",
                 "intensity_low_ts",
@@ -71,6 +74,7 @@ class DetectResult:
             "clim",
             "thresh_high",
             "thresh_low",
+            "n_valid",
             "intensity_ts",
             "intensity_high_ts",
             "intensity_low_ts",
@@ -84,7 +88,7 @@ class DetectResult:
             for k, v in self.trend.data_vars.items():
                 data_vars[f"trend_{k}"] = v
         clean_attrs = {
-            k: (int(v) if isinstance(v, bool) else v)
+            k: (int(v) if isinstance(v, bool) else (json.dumps(v, default=str) if isinstance(v, dict) else v))
             for k, v in self.metadata.items()
             if v is not None
         }
@@ -203,6 +207,7 @@ class DetectResult:
             clim=_get("clim"),
             thresh_high=_get("thresh_high"),
             thresh_low=_get("thresh_low"),
+            n_valid=_get("n_valid"),
             intensity_ts=_get("intensity_ts"),
             intensity_high_ts=_get("intensity_high_ts"),
             intensity_low_ts=_get("intensity_low_ts"),

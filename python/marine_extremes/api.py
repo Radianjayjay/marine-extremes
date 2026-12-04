@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import sys
+import tempfile
+import time as time_mod
 import warnings
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -27,6 +31,7 @@ from marine_extremes.cf import warn_if_units_mismatch
 from marine_extremes.compat import CompatProfile, resolve_compat
 from marine_extremes.io_formats import (
     GRID_CAPABLE_FORMATS,
+    ClimSideWriter,
     MatLayout,
     OutFormat,
     OutputSpec,
@@ -34,13 +39,18 @@ from marine_extremes.io_formats import (
     create_result_sink,
     resolve_out_format,
 )
-from marine_extremes.masking import normalize_mask
+from marine_extremes.masking import LazyMask, get_lazy_mask_spec, normalize_mask, slice_mask_for_region
 from marine_extremes.result import DetectResult
 from marine_extremes.streaming import (
+    SpoolHandle,
+    TileSpoolStore,
+    check_spool_disk_space,
+    detect_compressed_fullframe_netcdf,
     estimate_max_tile_pixels,
     iter_spatial_tiles,
     open_data_input,
     parse_memory_limit,
+    preread_time_batched,
     resolve_config_input_paths,
     resolve_region_dim,
     resolve_working_dtype,
@@ -49,6 +59,8 @@ from marine_extremes.streaming import (
 )
 
 CATEGORY_MISSING: int = int(_core.CATEGORY_MISSING)
+_logger = logging.getLogger("marine_extremes")
+_IO_STRATEGIES: frozenset[str] = frozenset({"auto", "tile", "preread", "transpose_spool"})
 
 
 def _resolve_float_dtype(value: str, name: str) -> np.dtype:
@@ -158,6 +170,177 @@ def _validate_common_params(
         raise ValueError(f"lower_bound must be finite or None, got {lower_bound!r}")
 
 
+_OPEN_SPOOL_STRIP_MAX_BYTES = 256 * 1024**2
+
+
+def _collect_source_paths(obj: Any) -> list[Path]:
+    if obj is None:
+        return []
+    if isinstance(obj, SpoolHandle):
+        return list(obj.source_paths)
+    if isinstance(obj, (str, Path)) or (
+        isinstance(obj, Sequence)
+        and not isinstance(obj, (bytes, bytearray))
+        and len(obj) > 0
+        and isinstance(obj[0], (str, Path))
+    ):
+        try:
+            return resolve_config_input_paths(obj)
+        except FileNotFoundError:
+            return [Path(obj)] if isinstance(obj, (str, Path)) else [Path(x) for x in obj]
+    if isinstance(obj, LazyMask):
+        out_paths: list[Path] = []
+        for comp in (obj._mask_arr, obj._aux_arr, obj._data_arr):
+            out_paths.extend(_collect_source_paths(comp))
+        return out_paths
+    if isinstance(obj, xr.Dataset):
+        sources = [obj.encoding.get("source")] + [v.encoding.get("source") for v in obj.data_vars.values()]
+        return [Path(s) for s in sources if s]
+    if isinstance(obj, xr.DataArray):
+        found = [Path(obj.encoding["source"])] if obj.encoding.get("source") else []
+        spec = get_lazy_mask_spec(obj)
+        if spec is not None:
+            found.extend(_collect_source_paths(spec))
+        return found
+    return []
+
+
+def _apply_region(opened: Any, region: dict[str, list[float]], mask: Any) -> Any:
+    """Slice ``opened`` (and optional ``mask``) in place to the requested spatial/time region."""
+    resolved_region: dict[str, list[float]] = {}
+    raw_to_target: dict[str, str] = {}
+    for raw_d, b in region.items():
+        if raw_d == opened.time_dim:
+            resolved_region[raw_d] = b
+        else:
+            target_d = str(resolve_region_dim(opened.da, raw_d, time_dim=opened.time_dim))
+            resolved_region[target_d] = b
+            raw_to_target[raw_d] = target_d
+    opened.da = slice_region(opened.da, resolved_region, time_dim=opened.time_dim)
+    if mask is not None:
+        mask = slice_mask_for_region(mask, region, opened.da, opened.time_dim, raw_to_target)
+    opened.spatial_dims = tuple(d for d in opened.da.dims if d != opened.time_dim)
+    opened.spatial_shape = tuple(int(opened.da.sizes[d]) for d in opened.spatial_dims)
+    opened.spatial_coords = {
+        d: np.asarray(opened.da.coords[d].values)
+        if d in opened.da.coords and opened.da.coords[d].dims == (d,)
+        else np.arange(opened.da.sizes[d], dtype=np.int64)
+        for d in opened.spatial_dims
+    }
+    return mask
+
+
+def open_spool(
+    data: Any,
+    *,
+    var: str | None = None,
+    time: Any | None = None,
+    time_dim: str | None = "auto",
+    squeeze_singleton: bool | str | Sequence[str] = False,
+    mask: xr.DataArray | np.ndarray | LazyMask | None = None,
+    align_time: Literal["exact", "date"] = "exact",
+    region: dict[str, list[float]] | None = None,
+    working_dtype: Literal["auto", "float32", "float64"] = "auto",
+    memory_limit: str | int = "auto",
+    spool_dir: str | Path | None = None,
+) -> SpoolHandle:
+    """Read and mask ``data`` once into a reusable on-disk transpose spool for multi-baseline runs.
+
+    Use as a context manager and pass the returned ``SpoolHandle`` as ``data`` to multiple
+    ``detect()`` / ``compute_climatology()`` calls (e.g. ``FixedBaseline`` + ``MovingBaseline``)
+    so compressed NetCDF inputs are decompressed only once.
+    """
+    if isinstance(data, SpoolHandle):
+        raise TypeError("data is already a SpoolHandle.")
+    source_paths = _collect_source_paths(data)
+    if mask is not None:
+        source_paths.extend(_collect_source_paths(mask))
+    mem_bytes = parse_memory_limit(memory_limit)
+    opened = open_data_input(
+        data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton
+    )
+    spool: TileSpoolStore | None = None
+    try:
+        if region is not None:
+            mask = _apply_region(opened, region, mask)
+        opened.mask = normalize_mask(
+            mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
+        )
+        tile_dtype = resolve_working_dtype(opened.da, working_dtype)
+        n_time_full = int(opened.da.sizes[opened.time_dim])
+        total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
+        arr_mem_bytes = total_pixels * n_time_full * tile_dtype.itemsize
+
+        spool_root = Path(spool_dir) if spool_dir is not None else Path(tempfile.gettempdir())
+        ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
+        if not ok:
+            raise OSError(
+                f"Insufficient free disk space in '{spool_root}' for open_spool: "
+                f"need ~{req_b / (1024**2):.1f} MiB, available {free_b / (1024**2):.1f} MiB."
+            )
+
+        max_tile = estimate_max_tile_pixels(
+            mem_bytes,
+            n_time_full,
+            n_time_full,
+            return_clim=False,
+            return_intensity_ts=False,
+            return_daily_category_ts=False,
+            return_event_category_ts=False,
+            input_itemsize=tile_dtype.itemsize,
+            n_input_time=n_time_full,
+        )
+        # Bound per-strip size to ~256 MiB so cross-strip reads by callers with different tile sizes stay lean.
+        strip_cap = max(1, _OPEN_SPOOL_STRIP_MAX_BYTES // max(1, n_time_full * tile_dtype.itemsize))
+        tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, min(max_tile, strip_cap)))
+
+        t0 = time_mod.perf_counter()
+        spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root)
+        preread_sec = time_mod.perf_counter() - t0
+
+        # Materialize lightweight 1D coords and zero-byte broadcast shell so input files close immediately.
+        meta_dims = (*opened.spatial_dims, opened.time_dim)
+        meta_shape = (*opened.spatial_shape, n_time_full)
+        meta_coords: dict[str, Any] = {}
+        for d in opened.spatial_dims:
+            if d in opened.da.coords and opened.da.coords[d].dims == (d,):
+                c_da = opened.da.coords[d]
+                meta_coords[d] = xr.DataArray(np.asarray(c_da.values), dims=(d,), attrs=dict(c_da.attrs))
+        if opened.time_dim in opened.da.coords:
+            t_da = opened.da.coords[opened.time_dim]
+            t_copy = xr.DataArray(np.asarray(t_da.values), dims=t_da.dims, attrs=dict(t_da.attrs))
+            if t_da.encoding:
+                t_copy.encoding.update(t_da.encoding)
+            meta_coords[opened.time_dim] = t_copy
+        da_meta = xr.DataArray(
+            np.broadcast_to(np.zeros((), dtype=tile_dtype), meta_shape),
+            dims=meta_dims,
+            coords=meta_coords,
+            name=opened.da.name,
+            attrs=dict(opened.da.attrs),
+        )
+        handle = SpoolHandle(
+            da_meta=da_meta,
+            time_dim=opened.time_dim,
+            spatial_dims=opened.spatial_dims,
+            spatial_shape=opened.spatial_shape,
+            spatial_coords={k: np.asarray(v) for k, v in opened.spatial_coords.items()},
+            tile_dtype=tile_dtype,
+            spool=spool,
+            n_bytes=arr_mem_bytes,
+            preread_sec=preread_sec,
+            source_paths=source_paths,
+        )
+        spool = None
+        return handle
+    except BaseException:
+        if spool is not None:
+            spool.close()
+        raise
+    finally:
+        opened.close()
+
+
 def compute_climatology(
     data: Any,
     *,
@@ -177,7 +360,8 @@ def compute_climatology(
     min_valid_fraction: float = 0.0,
     min_valid_count: int = 0,
     return_valid_count: bool = False,
-    mask: xr.DataArray | np.ndarray | None = None,
+    mask: xr.DataArray | np.ndarray | LazyMask | None = None,
+    align_time: Literal["exact", "date"] = "exact",
     compat: str | CompatProfile = "standard",
     calendar: str | None = None,
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
@@ -218,7 +402,13 @@ def compute_climatology(
             data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton
         )
     try:
-        opened.mask = normalize_mask(mask, opened, squeeze_singleton=squeeze_singleton)
+        if opened.spool is not None and mask is not None:
+            raise ValueError(
+                "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
+            )
+        opened.mask = normalize_mask(
+            mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
+        )
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
         return run_climatology_only(
@@ -267,42 +457,63 @@ def detect(
     min_valid_count: int = 0,
     lower_bound: float | None = None,
     bound_policy: Literal["flag", "mask", "floor"] = "flag",
-    mask: xr.DataArray | np.ndarray | None = None,
+    mask: xr.DataArray | np.ndarray | LazyMask | None = None,
+    align_time: Literal["exact", "date"] = "exact",
     region: dict[str, list[float]] | None = None,
     compat: str | CompatProfile = "standard",
     calendar: str | None = None,
     return_clim: bool = True,
+    return_valid_count: bool = False,
     return_intensity_ts: bool = True,
     return_daily_category_ts: bool = True,
     return_event_category_ts: bool = False,
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
     clim_dtype: Literal["float64", "float32"] = "float64",
     intensity_dtype: Literal["float64", "float32"] = "float64",
+    events_dtype: Literal["float64", "float32"] = "float64",
     memory_limit: str | int = "auto",
     out: str | Path | None = None,
     out_format: OutFormat | str | None = None,
     mat_layout: MatLayout | str = "v73",
+    clim_out: str | Path | None = None,
+    progress: bool = False,
+    io_strategy: Literal["auto", "tile", "preread", "transpose_spool"] = "auto",
+    spool_dir: str | Path | None = None,
 ) -> DetectResult:
     """Detect marine heatwaves, marine cold spells, or general marine extremes across 1D-4D data."""
+    t_total_start = time_mod.perf_counter()
     ev_mode = _normalize_event_mode(event)
     base = normalize_baseline(baseline)
     prof = resolve_compat(compat)
+    if io_strategy not in _IO_STRATEGIES:
+        raise ValueError(
+            f"io_strategy must be one of {sorted(_IO_STRATEGIES)}, got {io_strategy!r}."
+        )
+    if isinstance(base, (FixedThreshold, ExternalClimatology)):
+        if clim_out is not None:
+            raise ValueError(
+                "clim_out requires a climatology-producing baseline "
+                "(FixedBaseline, DetrendedBaseline, or MovingBaseline)."
+            )
+        if return_valid_count:
+            raise ValueError(
+                "return_valid_count=True requires a climatology-producing baseline "
+                "(FixedBaseline, DetrendedBaseline, or MovingBaseline)."
+            )
     out_path = Path(out) if out is not None else None
-    data_is_path = isinstance(data, (str, Path)) or (
-        isinstance(data, Sequence)
-        and not isinstance(data, (bytes, bytearray))
-        and len(data) > 0
-        and isinstance(data[0], (str, Path))
-    )
-    if out_path is not None:
-        input_paths = resolve_config_input_paths(data) if data_is_path else []
-        if isinstance(data, xr.Dataset):
-            sources = [data.encoding.get("source")] + [v.encoding.get("source") for v in data.data_vars.values()]
-            input_paths += [Path(s) for s in sources if s]
-        elif isinstance(data, xr.DataArray):
-            if data.encoding.get("source"):
-                input_paths.append(Path(data.encoding["source"]))
-        if out_format is None:
+    clim_out_path = Path(clim_out) if clim_out is not None else None
+
+    input_paths: list[Path] = []
+    if out_path is not None or clim_out_path is not None:
+        input_paths = _collect_source_paths(data)
+        if mask is not None:
+            input_paths.extend(_collect_source_paths(mask))
+        if isinstance(base, (FixedBaseline, MovingBaseline)) and base.clim_data is not None:
+            input_paths.extend(_collect_source_paths(base.clim_data))
+        elif isinstance(base, ExternalClimatology):
+            for ext_src in (base.seas, base.thresh_high, base.thresh_low):
+                input_paths.extend(_collect_source_paths(ext_src))
+        if out_path is not None and out_format is None:
             validate_output_path(out_path, input_paths)
     resolved_fmt = resolve_out_format(out_path, out_format=out_format, mat_layout=mat_layout) if out_path is not None else None
     if out_path is not None:
@@ -310,6 +521,18 @@ def detect(
         out_path = align_out_suffix(out_path, resolved_fmt, out_format)
         if out_format is not None:
             validate_output_path(out_path, input_paths)
+    if clim_out_path is not None:
+        if clim_out_path.suffix.lower() not in (".nc", ".nc4", ".cdf", ".zarr"):
+            raise ValueError(
+                f"clim_out must end with .nc, .nc4, .cdf, or .zarr, got '{clim_out_path}'."
+            )
+        validate_output_path(clim_out_path, input_paths)
+        if out_path is not None:
+            c_res, o_res = clim_out_path.resolve(), out_path.resolve()
+            if c_res == o_res or c_res in o_res.parents or o_res in c_res.parents:
+                raise ValueError(
+                    f"clim_out '{clim_out_path}' must not overlap primary output path '{out_path}'."
+                )
     writes_grids = (resolved_fmt in GRID_CAPABLE_FORMATS) if resolved_fmt is not None else True
 
     w_half, sm_w, min_dur, mgap = _resolve_freq_defaults(
@@ -335,59 +558,29 @@ def detect(
     mem_bytes = parse_memory_limit(memory_limit)
     clim_out_dtype = _resolve_float_dtype(clim_dtype, "clim_dtype")
     int_out_dtype = _resolve_float_dtype(intensity_dtype, "intensity_dtype")
+    ev_out_dtype = _resolve_float_dtype(events_dtype, "events_dtype")
 
     opened = open_data_input(
         data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton
     )
     prepared = None
     sink = None
+    clim_writer: ClimSideWriter | None = None
     try:
+        if opened.spool is not None:
+            if region is not None:
+                raise ValueError(
+                    "Cannot pass region=... when data is already a SpoolHandle; pass region to mx.open_spool(...) instead."
+                )
+            if mask is not None:
+                raise ValueError(
+                    "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
+                )
         if region is not None:
-            resolved_region: dict[str, list[float]] = {}
-            raw_to_target: dict[str, str] = {}
-            for raw_d, b in region.items():
-                if raw_d == opened.time_dim:
-                    resolved_region[raw_d] = b
-                else:
-                    target_d = str(resolve_region_dim(opened.da, raw_d, time_dim=opened.time_dim))
-                    resolved_region[target_d] = b
-                    raw_to_target[raw_d] = target_d
-            opened.da = slice_region(opened.da, resolved_region, time_dim=opened.time_dim)
-            if mask is not None and isinstance(mask, xr.DataArray):
-                mask_reg: dict[str, list[float]] = {}
-                mask_renames: dict[str, str] = {}
-                for raw_d, b in region.items():
-                    if raw_d == opened.time_dim:
-                        continue
-                    try:
-                        md = str(resolve_region_dim(mask, raw_d, time_dim=opened.time_dim))
-                    except ValueError:
-                        continue
-                    target_d = raw_to_target[raw_d]
-                    if md != target_d and target_d not in mask.dims:
-                        mask_renames[md] = target_d
-                    # Skip re-slicing when mask was already sliced to match opened.da (e.g. wrapped lon from run_from_config)
-                    already_aligned = (
-                        mask.sizes[md] == opened.da.sizes[target_d]
-                        and md in mask.coords
-                        and target_d in opened.da.coords
-                        and np.array_equal(np.asarray(mask.coords[md].values), np.asarray(opened.da.coords[target_d].values))
-                    )
-                    if not already_aligned:
-                        mask_reg[md] = b
-                if mask_reg:
-                    mask = slice_region(mask, mask_reg, time_dim=opened.time_dim)
-                if mask_renames:
-                    mask = mask.rename(mask_renames)
-            opened.spatial_dims = tuple(d for d in opened.da.dims if d != opened.time_dim)
-            opened.spatial_shape = tuple(int(opened.da.sizes[d]) for d in opened.spatial_dims)
-            opened.spatial_coords = {
-                d: np.asarray(opened.da.coords[d].values)
-                if d in opened.da.coords and opened.da.coords[d].dims == (d,)
-                else np.arange(opened.da.sizes[d], dtype=np.int64)
-                for d in opened.spatial_dims
-            }
-        opened.mask = normalize_mask(mask, opened, squeeze_singleton=squeeze_singleton)
+            mask = _apply_region(opened, region, mask)
+        opened.mask = normalize_mask(
+            mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
+        )
         warn_if_units_mismatch(opened.da, lower_bound, stacklevel=3)
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         cal_full = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
@@ -396,6 +589,7 @@ def detect(
         cal_det = cal_full.slice(det_slice)
 
         eff_return_clim = return_clim and writes_grids
+        eff_return_n_valid = bool(return_valid_count) and (writes_grids or clim_out_path is not None)
         eff_return_int = return_intensity_ts and writes_grids
         eff_return_int_hi = eff_return_int and ev_mode in ("high", "both")
         eff_return_int_lo = eff_return_int and ev_mode in ("low", "both")
@@ -435,14 +629,21 @@ def detect(
             eff_return_dcat=eff_return_dcat,
             eff_return_ecat=eff_return_ecat,
             writes_grids=writes_grids,
+            eff_return_n_valid=eff_return_n_valid,
+            has_clim_out=clim_out_path is not None,
         )
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
 
-        # 2. Size tiles to stay within memory_limit and open output sink (in-memory or file).
-        moving_n_yrs = int(prepared.moving_years.size) if (prepared.moving_years is not None and eff_return_clim) else 0
+        # 2. Size tiles to stay within memory_limit and choose I/O strategy (tile / preread / transpose_spool).
+        moving_n_yrs = (
+            int(prepared.moving_years.size)
+            if (prepared.moving_years is not None and (prepared.want_clim_out or prepared.want_n_valid_out))
+            else 0
+        )
         budget_kw: dict[str, Any] = {
             "return_clim": prepared.want_clim_out,
+            "return_valid_count": prepared.want_n_valid_out,
             "return_intensity_ts": eff_return_int,
             "return_daily_category_ts": eff_return_dcat,
             "return_event_category_ts": eff_return_ecat,
@@ -453,34 +654,106 @@ def detect(
             "intensity_itemsize": int_out_dtype.itemsize,
             "n_intensity_arrays": n_int_arrays,
             "extra_curves_count": prepared.extra_curves_count,
+            "n_input_time": prepared.n_input_eff,
         }
         max_tile = estimate_max_tile_pixels(mem_bytes, prepared.n_clim_eff, int(cal_det.years.size), **budget_kw)
+        tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
 
-        # Single-pass sequential pre-read avoids rescanning file-backed inputs (e.g. time=UNLIMITED NetCDF) per tile.
-        # Skip pre-read when a time-varying mask is active so mask evaluation stays tile-bounded under memory_limit.
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
-        has_time_mask = opened.mask is not None and opened.time_dim in opened.mask.dims
+        n_time_full = int(opened.da.sizes[opened.time_dim])
+        arr_mem_bytes = total_pixels * n_time_full * tile_dtype.itemsize
         pre_read_bytes = 0
-        if opened.closers and opened.spatial_dims and total_pixels > max_tile and not has_time_mask:
-            raw_itemsize = np.dtype(opened.da.dtype).itemsize
-            per_step_bytes = tile_dtype.itemsize if raw_itemsize == tile_dtype.itemsize else raw_itemsize + tile_dtype.itemsize
-            peak_in_bytes = total_pixels * int(opened.da.sizes[opened.time_dim]) * per_step_bytes
-            if peak_in_bytes <= int(mem_bytes * 0.45):
-                arr_mem = np.asarray(opened.da.values, dtype=tile_dtype)
-                pre_read_bytes = int(arr_mem.nbytes)
-                opened.da = xr.DataArray(
-                    arr_mem,
-                    dims=opened.da.dims,
-                    coords=opened.da.coords,
-                    name=opened.da.name,
-                    attrs=opened.da.attrs,
-                )
+        preread_sec = 0.0
+        active_io_strategy: Literal["tile", "preread", "transpose_spool"] = (
+            "transpose_spool" if opened.spool is not None else "tile"
+        )
+
+        def _resolve_spool_root() -> Path:
+            if spool_dir is not None:
+                return Path(spool_dir)
+            if out_path is not None:
+                return out_path.parent
+            return Path(tempfile.gettempdir())
+
+        if opened.spool is not None:
+            pass
+        elif io_strategy == "preread":
+            if opened.spatial_dims:
+                if arr_mem_bytes > int(mem_bytes * 0.85):
+                    raise MemoryError(
+                        f"io_strategy='preread' requires ~{arr_mem_bytes / (1024**2):.1f} MiB in RAM, "
+                        f"exceeding 85% of memory_limit ({mem_bytes / (1024**2):.1f} MiB). "
+                        "Use io_strategy='transpose_spool', io_strategy='tile', or raise memory_limit."
+                    )
+                t_pre = time_mod.perf_counter()
+                pre_read_bytes = preread_time_batched(opened, tile_dtype, mem_bytes)
+                preread_sec = time_mod.perf_counter() - t_pre
+                active_io_strategy = "preread"
                 max_tile = estimate_max_tile_pixels(
                     max(mem_bytes - pre_read_bytes, mem_bytes // 4),
                     prepared.n_clim_eff,
                     int(cal_det.years.size),
                     **budget_kw,
                 )
+                tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
+        elif io_strategy == "transpose_spool":
+            spool_root = _resolve_spool_root()
+            ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
+            if not ok:
+                raise OSError(
+                    f"Insufficient free disk space in '{spool_root}' for io_strategy='transpose_spool': "
+                    f"need ~{req_b / (1024**2):.1f} MiB, available {free_b / (1024**2):.1f} MiB. "
+                    "Pass spool_dir=... on a larger filesystem or use io_strategy='tile'."
+                )
+            t_pre = time_mod.perf_counter()
+            opened.spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root)
+            opened.mask = None
+            preread_sec = time_mod.perf_counter() - t_pre
+            active_io_strategy = "transpose_spool"
+        elif io_strategy == "auto" and (not opened.da._in_memory) and opened.spatial_dims and total_pixels > max_tile:
+            # Skip auto preread for archive formats that buffer all output grids in RAM.
+            can_auto_preread = resolved_fmt not in ("npz", "mat_detectc")
+            if can_auto_preread and arr_mem_bytes <= int(mem_bytes * 0.50):
+                t_pre = time_mod.perf_counter()
+                pre_read_bytes = preread_time_batched(opened, tile_dtype, mem_bytes)
+                preread_sec = time_mod.perf_counter() - t_pre
+                active_io_strategy = "preread"
+                max_tile = estimate_max_tile_pixels(
+                    max(mem_bytes - pre_read_bytes, mem_bytes // 4),
+                    prepared.n_clim_eff,
+                    int(cal_det.years.size),
+                    **budget_kw,
+                )
+                tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
+            elif len(tiles) >= 4 and detect_compressed_fullframe_netcdf(opened.da, opened.time_dim):
+                spool_root = _resolve_spool_root()
+                ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
+                if ok:
+                    t_pre = time_mod.perf_counter()
+                    opened.spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root)
+                    opened.mask = None
+                    preread_sec = time_mod.perf_counter() - t_pre
+                    active_io_strategy = "transpose_spool"
+                else:
+                    warnings.warn(
+                        f"Compressed full-frame NetCDF detected ({len(tiles)} tiles) but free disk space in "
+                        f"'{spool_root}' ({free_b / (1024**2):.1f} MiB) is below ~{req_b / (1024**2):.1f} MiB "
+                        "required for transpose_spool; falling back to io_strategy='tile'. "
+                        "Pass spool_dir=... on a larger disk to avoid repeated decompression.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+
+        n_tiles = len(tiles)
+
+        def _emit_progress(msg: str) -> None:
+            _logger.info(msg)
+            if progress:
+                print(msg, file=sys.stderr, flush=True)
+
+        _emit_progress(
+            f"[marine_extremes] io_strategy={active_io_strategy} n_tiles={n_tiles} preread={preread_sec:.2f}s"
+        )
 
         metadata: dict[str, Any] = {
             "variable": opened.da.name or var or "value",
@@ -495,6 +768,7 @@ def detect(
             "working_dtype": str(tile_dtype),
             "clim_dtype": str(clim_out_dtype),
             "intensity_dtype": str(int_out_dtype),
+            "events_dtype": str(ev_out_dtype),
             "window_half_width": w_half,
             "smooth_width": sm_w,
             "min_duration": min_dur,
@@ -510,7 +784,11 @@ def detect(
             metadata["std_low"] = std_low if ev_mode in ("low", "both") else None
         if resolved_fmt is not None:
             metadata["out_format"] = resolved_fmt
+        if clim_out_path is not None:
+            metadata["clim_out"] = str(clim_out_path)
 
+        primary_write_clim = return_clim and writes_grids and prepared.produces_clim
+        primary_write_nv = bool(return_valid_count) and writes_grids and prepared.produces_clim
         spec = OutputSpec(
             spatial_dims=opened.spatial_dims,
             spatial_shape=opened.spatial_shape,
@@ -519,9 +797,10 @@ def detect(
             time_dim=opened.time_dim,
             year_len=cal_full.year_len,
             moving_years=prepared.moving_years,
-            write_clim=prepared.want_clim_out,
-            write_thresh_high=prepared.want_hi_out,
-            write_thresh_low=prepared.want_lo_out,
+            write_clim=primary_write_clim,
+            write_thresh_high=primary_write_clim and ev_mode in ("high", "both"),
+            write_thresh_low=primary_write_clim and ev_mode in ("low", "both"),
+            write_n_valid=primary_write_nv,
             clim_dtype=clim_out_dtype,
             write_intensity_ts=eff_return_int,
             write_intensity_high_ts=eff_return_int_hi,
@@ -529,38 +808,107 @@ def detect(
             intensity_dtype=int_out_dtype,
             write_daily_category_ts=eff_return_dcat,
             write_event_category_ts=eff_return_ecat,
-            write_trend=prepared.want_trend_out,
+            write_trend=writes_grids and prepared.produces_trend,
             write_events=True,
+            events_dtype=ev_out_dtype,
             attrs=metadata,
         )
         sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
+        if clim_out_path is not None:
+            clim_attrs = {
+                "variable": metadata["variable"],
+                "units": metadata["units"],
+                "baseline": metadata["baseline"],
+                "compat": metadata["compat"],
+                "calendar": metadata["calendar"],
+                "freq": metadata["freq"],
+                "threshold_method": metadata["threshold_method"],
+                "min_valid_fraction": metadata["min_valid_fraction"],
+                "min_valid_count": metadata["min_valid_count"],
+            }
+            clim_writer = ClimSideWriter(
+                clim_out_path,
+                spatial_dims=opened.spatial_dims,
+                spatial_shape=opened.spatial_shape,
+                spatial_coords=opened.spatial_coords,
+                year_len=cal_full.year_len,
+                moving_years=prepared.moving_years,
+                write_thresh_high=ev_mode in ("high", "both"),
+                write_thresh_low=ev_mode in ("low", "both"),
+                write_n_valid=bool(return_valid_count),
+                write_trend=prepared.produces_trend,
+                clim_dtype=clim_out_dtype,
+                attrs=clim_attrs,
+            )
 
         # 3. Stream contiguous spatial tiles through Rust and assemble results.
         crossed_steps = 0
         degenerate_steps = 0
-        for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
+        io_sec = 0.0
+        compute_sec = 0.0
+        write_sec = 0.0
+        t_loop_start = time_mod.perf_counter()
+        last_log_t = t_loop_start
+        for tile_i, tile in enumerate(tiles, 1):
             active_local, res_core = prepared.run_tile(tile)
+            io_sec += prepared.last_tile_io_sec
+            compute_sec += prepared.last_tile_compute_sec
+            if opened.spool is not None and opened.owns_spool:
+                opened.spool.release_tile(tile.flat_start)
+
+            tw0 = time_mod.perf_counter()
             if res_core is None:
                 sink.record_tile(tile, active_local, cal_det)
+                if clim_writer is not None:
+                    clim_writer.record_tile(tile, active_local)
             else:
                 crossed_steps += int(res_core.pop("crossed_threshold_steps", 0))
                 degenerate_steps += int(res_core.pop("degenerate_threshold_steps", 0))
+                clim_arr = res_core.pop("clim", None)
+                hi_arr = res_core.pop("thresh_high", None)
+                lo_arr = res_core.pop("thresh_low", None)
+                nv_arr = res_core.pop("n_valid", None)
+                trend_arr = res_core.pop("trend", None)
                 sink.record_tile(
                     tile,
                     active_local,
                     cal_det,
                     raw_events=res_core.pop("events"),
-                    clim=res_core.pop("clim", None),
-                    thresh_high=res_core.pop("thresh_high", None),
-                    thresh_low=res_core.pop("thresh_low", None),
+                    clim=clim_arr,
+                    thresh_high=hi_arr,
+                    thresh_low=lo_arr,
+                    n_valid=nv_arr,
                     intensity_ts=res_core.pop("intensity_ts", None),
                     intensity_high_ts=res_core.pop("intensity_high_ts", None),
                     intensity_low_ts=res_core.pop("intensity_low_ts", None),
                     daily_category_ts=res_core.pop("daily_category_ts", None),
                     event_category_ts=res_core.pop("event_category_ts", None),
-                    trend=res_core.pop("trend", None),
+                    trend=trend_arr,
                 )
+                if clim_writer is not None:
+                    clim_writer.record_tile(
+                        tile,
+                        active_local,
+                        clim=clim_arr,
+                        thresh_high=hi_arr,
+                        thresh_low=lo_arr,
+                        n_valid=nv_arr,
+                        trend=trend_arr,
+                    )
+                del clim_arr, hi_arr, lo_arr, nv_arr, trend_arr
             del res_core
+            write_sec += time_mod.perf_counter() - tw0
+
+            now = time_mod.perf_counter()
+            if tile_i == 1 or tile_i == n_tiles or (now - last_log_t) >= 1.0:
+                elapsed_loop = now - t_loop_start
+                eta = (elapsed_loop / tile_i) * (n_tiles - tile_i) if tile_i < n_tiles else 0.0
+                _emit_progress(
+                    f"[marine_extremes] tile {tile_i}/{n_tiles} ({100.0 * tile_i / n_tiles:.1f}%) "
+                    f"elapsed={now - t_total_start:.2f}s eta={eta:.2f}s "
+                    f"io={io_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s"
+                )
+                last_log_t = now
 
         if crossed_steps > 0:
             metadata["crossed_threshold_steps"] = crossed_steps
@@ -572,14 +920,43 @@ def detect(
         if degenerate_steps > 0:
             metadata["degenerate_threshold_steps"] = degenerate_steps
 
+        tw_fin = time_mod.perf_counter()
+        if clim_writer is not None:
+            clim_writer.finalize()
+            clim_writer = None
+        write_sec += time_mod.perf_counter() - tw_fin
+
+        timing_breakdown: dict[str, Any] = {
+            "io_strategy": active_io_strategy,
+            "n_tiles": n_tiles,
+            "preread_sec": round(preread_sec, 4),
+            "io_sec": round(io_sec, 4),
+            "compute_sec": round(compute_sec, 4),
+            "write_sec": round(write_sec, 4),
+            "total_sec": round(time_mod.perf_counter() - t_total_start, 4),
+        }
+        metadata["timing_breakdown"] = timing_breakdown
+
+        tw_sink = time_mod.perf_counter()
         result = sink.finalize(cal_det)
+        write_sec += time_mod.perf_counter() - tw_sink
+        total_sec = time_mod.perf_counter() - t_total_start
+        timing_breakdown["write_sec"] = round(write_sec, 4)
+        timing_breakdown["total_sec"] = round(total_sec, 4)
+        result.metadata["timing_breakdown"] = dict(timing_breakdown)
         if crossed_steps > 0:
             result.metadata["crossed_threshold_steps"] = crossed_steps
         if degenerate_steps > 0:
             result.metadata["degenerate_threshold_steps"] = degenerate_steps
         sink = None
+        _emit_progress(
+            f"[marine_extremes] done total={total_sec:.2f}s "
+            f"(preread={preread_sec:.2f}s io={io_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s)"
+        )
         return result
     finally:
+        if clim_writer is not None:
+            clim_writer.close()
         if sink is not None:
             sink.close()
         if prepared is not None:

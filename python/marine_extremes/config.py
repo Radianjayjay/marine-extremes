@@ -17,11 +17,19 @@ from marine_extremes.baselines import (
     FixedThreshold,
     MovingBaseline,
 )
-from marine_extremes.cf import select_dataset_var
+from marine_extremes.cf import resolve_time_dim, select_dataset_var
 from marine_extremes.compat import CompatProfile
-from marine_extremes.masking import build_mask
+from marine_extremes.io_formats import align_out_suffix, resolve_out_format
+from marine_extremes.masking import LazyMask, _normalize_values, _values_overlap, build_mask, get_lazy_mask_spec
 from marine_extremes.result import DetectResult
-from marine_extremes.streaming import open_path_dataset, resolve_region_dim, slice_region
+from marine_extremes.streaming import (
+    _squeeze_singleton_dims,
+    open_path_dataset,
+    resolve_config_input_paths,
+    resolve_region_dim,
+    slice_region,
+    validate_output_path,
+)
 
 _BASELINE_KEYS: dict[str, frozenset[str]] = {
     "fixed": frozenset({"kind", "start", "end", "clim_data", "clim_time", "clim_var"}),
@@ -53,6 +61,7 @@ _MASK_KEYS = frozenset(
         "scope",
         "max_excluded_fraction",
         "time_dim",
+        "align_time",
     }
 )
 
@@ -147,6 +156,133 @@ def _open_and_select(
     return select_dataset_var(ds, var)
 
 
+def _scalar_finite_float(val: Any) -> float | None:
+    import math
+    import numpy as np
+
+    arr = np.asarray(val)
+    if arr.size != 1:
+        return None
+    item = arr.item()
+    if isinstance(item, (bool, np.bool_)):
+        return None
+    f = float(item)
+    return f if math.isfinite(f) else None
+
+
+def _extract_unscaled_int_fill_values(da: xr.DataArray) -> list[int] | None:
+    """Return integer fill codes if ``da`` is an unscaled disk integer widened by mask_and_scale."""
+    import numpy as np
+
+    enc = da.encoding
+    enc_dtype = enc.get("dtype")
+    if enc_dtype is None or not np.issubdtype(np.dtype(enc_dtype), np.integer):
+        return None
+    if not np.issubdtype(np.dtype(da.dtype), np.floating):
+        return None  # already compact integer or non-float; only optimize mask_and_scale float widening
+    if enc.get("_Unsigned") is not None or da.attrs.get("_Unsigned") is not None:
+        return None
+    scale = enc.get("scale_factor")
+    if scale is not None:
+        sf = _scalar_finite_float(scale)
+        if sf is None or sf != 1.0:
+            return None
+    offset = enc.get("add_offset")
+    if offset is not None:
+        of = _scalar_finite_float(offset)
+        if of is None or of != 0.0:
+            return None
+    fills: list[int] = []
+    for key in ("_FillValue", "missing_value"):
+        raw_v = enc.get(key)
+        if raw_v is None:
+            continue
+        arr_v = np.asarray(raw_v)
+        items = [arr_v.item()] if arr_v.ndim == 0 else arr_v.ravel().tolist()
+        for item in items:
+            if isinstance(item, (bool, np.bool_)):
+                return None
+            if isinstance(item, (int, np.integer)):
+                iv = int(item)
+                if iv not in fills:
+                    fills.append(iv)
+            else:
+                return None
+    return fills
+
+
+def _open_aux_and_select(
+    path: Any,
+    var: str | None,
+    closers: list[Any] | None,
+    aux_na_value: Any,
+    aux_exclude_value: Any,
+    atol: float,
+    *,
+    has_explicit_aux_rule: bool,
+) -> tuple[Any, Any]:
+    """Open an auxiliary file, preserving compact disk integer dtype when single-file and unscaled."""
+    import numpy as np
+
+    ds, paths = open_path_dataset(path)
+    try:
+        da = select_dataset_var(ds, var)
+    except Exception:
+        ds.close()
+        raise
+
+    # Only optimize single-file/store inputs so multi-file globs with heterogeneous _FillValue/scale_factor stay safe.
+    auto_fills = _extract_unscaled_int_fill_values(da) if (has_explicit_aux_rule and len(paths) == 1) else None
+    if auto_fills is not None:
+        can_raw = True
+        merged_na = aux_na_value
+        try:
+            tol = float(atol)
+            # NetCDF _FillValue is exact equality; only auto-inject into aux_na_value when floor(tol) == 0.
+            if auto_fills and (isinstance(atol, (bool, np.bool_)) or not (0.0 <= tol < 1.0)):
+                can_raw = False
+            if can_raw and aux_exclude_value is not None and auto_fills:
+                ex_vals = _normalize_values(aux_exclude_value, "aux_exclude_value")
+                if any(_values_overlap(fv, ev, tol) for fv in auto_fills for ev in ex_vals):
+                    can_raw = False
+            if can_raw and auto_fills:
+                if aux_na_value is None:
+                    merged_na = auto_fills[0] if len(auto_fills) == 1 else list(auto_fills)
+                else:
+                    cur = _normalize_values(aux_na_value, "aux_na_value")
+                    for fv in auto_fills:
+                        if not any((not isinstance(c, bool)) and c == fv for c in cur):
+                            cur.append(fv)
+                    merged_na = cur[0] if len(cur) == 1 else cur
+        except Exception:
+            can_raw = False
+
+        if can_raw:
+            ds_raw = None
+            try:
+                ds_raw, _ = open_path_dataset(path, mask_and_scale=False)
+                da_raw = select_dataset_var(ds_raw, var)
+                if np.issubdtype(np.dtype(da_raw.dtype), np.integer) and da_raw.shape == da.shape and da_raw.dims == da.dims:
+                    # Preserve decoded coordinates from ds so CF-packed lat/lon/time coords never lose scaling.
+                    decoded_coords = {d: da.coords[d] for d in da.dims if d in da.coords}
+                    if decoded_coords:
+                        da_raw = da_raw.assign_coords(decoded_coords)
+                    ds.close()
+                    if closers is not None:
+                        closers.append(ds_raw)
+                    return da_raw, merged_na
+                ds_raw.close()
+            except Exception:
+                if ds_raw is not None:
+                    try:
+                        ds_raw.close()
+                    except Exception:
+                        pass
+    if closers is not None:
+        closers.append(ds)
+    return da, aux_na_value
+
+
 def _slice_da_for_region(arr: Any, region: dict[str, list[float]] | None, time_dim: str | None) -> Any:
     """Pre-slice a lazy DataArray by `region` before eager mask evaluation."""
     if region is None or not isinstance(arr, xr.DataArray):
@@ -164,6 +300,21 @@ def _slice_da_for_region(arr: Any, region: dict[str, list[float]] | None, time_d
     return slice_region(arr, sub_reg, time_dim=t_dim) if sub_reg else arr
 
 
+def _squeeze_da_for_config(
+    arr: Any,
+    squeeze_singleton: bool | str | Sequence[str],
+    time_dim: str | None,
+) -> Any:
+    if not squeeze_singleton or not isinstance(arr, xr.DataArray):
+        return arr
+    t_req = "auto" if time_dim is None else str(time_dim)
+    try:
+        resolved_t: Any = resolve_time_dim(arr, t_req)
+    except ValueError:
+        resolved_t = None
+    return _squeeze_singleton_dims(arr, resolved_t, squeeze_singleton)
+
+
 def _parse_mask(
     raw: dict[str, Any] | None,
     ds: Any = None,
@@ -171,6 +322,9 @@ def _parse_mask(
     *,
     default_var: str | None = None,
     region: dict[str, list[float]] | None = None,
+    time_dim: str | None = "auto",
+    squeeze_singleton: bool | str | Sequence[str] = False,
+    align_time: str = "exact",
     closers: list[Any] | None = None,
 ) -> Any:
     if raw is None:
@@ -186,31 +340,59 @@ def _parse_mask(
     elif isinstance(raw.get("mask"), str):
         if ds is None:
             raise ValueError("mask variable name requires a dataset to resolve variables.")
-        mask_arr = select_dataset_var(ds, raw["mask"])
+        mask_arr = select_dataset_var(ds, raw["mask"], time_dim=time_dim)
     else:
         mask_arr = raw.get("mask")
 
+    aux_na_value = raw.get("aux_na_value")
+    aux_exclude_value = raw.get("aux_exclude_value")
+    mask_atol = raw.get("atol", 1e-6)
+    has_explicit_aux_rule = any(
+        raw.get(k) is not None for k in ("aux_max", "aux_min", "aux_exclude_value", "aux_na_value")
+    )
     if raw.get("aux_file") is not None:
-        aux = _open_and_select(raw["aux_file"], raw.get("aux"), closers)
+        aux, aux_na_value = _open_aux_and_select(
+            raw["aux_file"],
+            raw.get("aux"),
+            closers,
+            aux_na_value,
+            aux_exclude_value,
+            mask_atol,
+            has_explicit_aux_rule=has_explicit_aux_rule,
+        )
     elif isinstance(raw.get("aux"), str):
         if ds is None:
             raise ValueError("mask.aux requires a dataset to resolve variable names.")
-        aux = select_dataset_var(ds, raw["aux"])
+        aux = select_dataset_var(ds, raw["aux"], time_dim=time_dim)
     else:
         aux = raw.get("aux")
 
     need_data = any(raw.get(k) is not None for k in ("exclude_value", "exclude_range", "valid_range"))
+    data_is_primary = False
     if need_data and data is None:
         if ds is None:
             raise ValueError("mask with exclude_value/exclude_range/valid_range requires data or dataset.")
-        data = select_dataset_var(ds, raw.get("data_var", default_var))
+        raw_data_var = raw.get("data_var")
+        req_data_var = default_var if raw_data_var is None else raw_data_var
+        data = select_dataset_var(ds, req_data_var, time_dim=time_dim)
+        if raw_data_var is None or req_data_var == default_var:
+            data_is_primary = True
+        else:
+            try:
+                primary_da = select_dataset_var(ds, default_var, time_dim=time_dim)
+                data_is_primary = data.name == primary_da.name
+            except Exception:
+                data_is_primary = False
 
-    mask_tdim = raw.get("time_dim", "auto")
+    mask_tdim = raw.get("time_dim", time_dim if time_dim is not None else "auto")
+    mask_arr = _squeeze_da_for_config(mask_arr, squeeze_singleton, mask_tdim)
+    aux = _squeeze_da_for_config(aux, squeeze_singleton, mask_tdim)
+    data = _squeeze_da_for_config(data, squeeze_singleton, mask_tdim)
     mask_arr = _slice_da_for_region(mask_arr, region, mask_tdim)
     aux = _slice_da_for_region(aux, region, mask_tdim)
     data = _slice_da_for_region(data, region, mask_tdim)
 
-    return build_mask(
+    built = build_mask(
         data=data,
         mask=mask_arr,
         invert_mask=raw.get("invert_mask", False),
@@ -218,17 +400,26 @@ def _parse_mask(
         aux_max=raw.get("aux_max"),
         aux_min=raw.get("aux_min"),
         aux_inclusive=raw.get("aux_inclusive", True),
-        aux_exclude_value=raw.get("aux_exclude_value"),
-        aux_na_value=raw.get("aux_na_value"),
+        aux_exclude_value=aux_exclude_value,
+        aux_na_value=aux_na_value,
         aux_nan_as_valid=raw.get("aux_nan_as_valid"),
         exclude_value=raw.get("exclude_value"),
-        atol=raw.get("atol", 1e-6),
+        atol=mask_atol,
         exclude_range=raw.get("exclude_range"),
         valid_range=raw.get("valid_range"),
         scope=raw.get("scope", "step"),
         max_excluded_fraction=raw.get("max_excluded_fraction", 0.0),
         time_dim=mask_tdim,
+        align_time=raw.get("align_time", align_time),
     )
+    if data_is_primary:
+        if isinstance(built, LazyMask):
+            built._data_is_primary_input = True
+        elif isinstance(built, xr.DataArray):
+            spec = get_lazy_mask_spec(built)
+            if spec is not None:
+                spec._data_is_primary_input = True
+    return built
 
 
 def run_from_config(path: str | Path) -> DetectResult:
@@ -261,6 +452,25 @@ def run_from_config(path: str | Path) -> DetectResult:
     try:
         ds = None
         if isinstance(mask_cfg, dict):
+            # Guard against out/clim_out overwriting mask.file or mask.aux_file (even if region concat strips encoding.source).
+            mask_in_paths: list[Path] = []
+            for mk in ("file", "aux_file"):
+                if mask_cfg.get(mk) is not None:
+                    mask_in_paths.extend(resolve_config_input_paths(mask_cfg[mk]))
+            if mask_in_paths:
+                if out is not None:
+                    out_fmt = detect_kwargs.get("out_format")
+                    if out_fmt is not None:
+                        eff_out = align_out_suffix(
+                            Path(out),
+                            resolve_out_format(Path(out), out_format=out_fmt, mat_layout=detect_kwargs.get("mat_layout", "v73")),
+                            out_fmt,
+                        )
+                        validate_output_path(eff_out, mask_in_paths)
+                    else:
+                        validate_output_path(out, mask_in_paths)
+                if detect_kwargs.get("clim_out") is not None:
+                    validate_output_path(detect_kwargs["clim_out"], mask_in_paths)
             needs_input_ds = (
                 (isinstance(mask_cfg.get("aux"), str) and mask_cfg.get("aux_file") is None)
                 or (isinstance(mask_cfg.get("mask"), str) and mask_cfg.get("file") is None)
@@ -276,6 +486,9 @@ def run_from_config(path: str | Path) -> DetectResult:
                 data=None,
                 default_var=var,
                 region=detect_kwargs.get("region"),
+                time_dim=detect_kwargs.get("time_dim", "auto"),
+                squeeze_singleton=detect_kwargs.get("squeeze_singleton", False),
+                align_time=detect_kwargs.get("align_time", "exact"),
                 closers=closers,
             )
             if mask_cfg is not None

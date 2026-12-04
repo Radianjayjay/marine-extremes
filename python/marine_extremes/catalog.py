@@ -146,8 +146,10 @@ def build_arrow_table_from_core(
     spatial_shape: tuple[int, ...],
     spatial_coords: dict[str, np.ndarray],
     pixel_offset_base: int = 0,
+    float_dtype: np.dtype | type = np.float64,
 ) -> pa.Table:
     """Convert Rust SoA output dict into a richly typed PyArrow Table with coordinates and dates."""
+    f_dt = np.dtype(float_dtype)
     pixel_idx = raw_events["pixel_idx"].astype(np.int64, copy=False) + int(pixel_offset_base)
     cols: dict[str, Any] = {
         "pixel_idx": pixel_idx,
@@ -157,8 +159,11 @@ def build_arrow_table_from_core(
     cols["date_start"] = format_date_column(cal.raw_time, raw_events["index_start"], cal.is_cftime)
     cols["date_peak"] = format_date_column(cal.raw_time, raw_events["index_peak"], cal.is_cftime)
     cols["date_end"] = format_date_column(cal.raw_time, raw_events["index_end"], cal.is_cftime)
-    for name, _ in EVENT_FIXED_COLS:
-        cols[name] = raw_events[name]
+    for name, col_dt in EVENT_FIXED_COLS:
+        arr = raw_events[name]
+        if col_dt is np.float64 and f_dt != np.float64:
+            arr = arr.astype(f_dt, copy=False)
+        cols[name] = arr
     return pa.table(cols)
 
 
@@ -252,6 +257,7 @@ def empty_event_table(
     spatial_dims: tuple[str, ...],
     spatial_shape: tuple[int, ...],
     spatial_coords: dict[str, np.ndarray],
+    float_dtype: np.dtype | type = np.float64,
 ) -> pa.Table:
     """Synthesize a zero-row event table with the exact canonical schema."""
     empty_idx = np.array([], dtype=np.int32)
@@ -260,7 +266,9 @@ def empty_event_table(
         "event_type": np.array([], dtype=np.int8),
         **{name: (empty_idx if dt is np.int32 else np.array([], dtype=dt)) for name, dt in EVENT_FIXED_COLS},
     }
-    return build_arrow_table_from_core(raw, cal, spatial_dims, spatial_shape, spatial_coords)
+    return build_arrow_table_from_core(
+        raw, cal, spatial_dims, spatial_shape, spatial_coords, float_dtype=float_dtype
+    )
 
 
 # ---------------------------------------------------------------------------

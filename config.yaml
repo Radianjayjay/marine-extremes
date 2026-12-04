@@ -24,6 +24,10 @@ var: sst
 # 输出文件；扩展名决定格式
 out: outputs/oisst_mhw_mcs.nc
 
+# Optional lightweight climatology side output (.nc or .zarr) written in the same pass (even when out is .parquet/.csv)
+# 可选：同遍同步写出独立轻量化气候态文件（.nc 或 .zarr），即使主输出 out 为 .parquet/.csv 也可导出
+# clim_out: outputs/oisst_clim.nc
+
 # Format override, wins over the out extension; a conflicting extension is rewritten to match
 # 格式覆盖，优先于 out 扩展名；扩展名不一致时会自动改成所选格式的后缀
 # Default: derived from the out extension | 默认由 out 扩展名决定
@@ -273,8 +277,8 @@ compat: standard
 #   # 辅助变量名（在 data 或 aux_file 中）
 #   aux: ice
 #
-#   # Separate aux dataset, optional
-#   # 独立辅助变量文件，可选
+#   # Separate aux dataset, optional (single-file unscaled integer files stay compact int and auto-treat CF _FillValue as aux_na_value)
+#   # 独立辅助变量文件，可选（单文件未缩放整型自动保留紧凑整型并将 CF _FillValue 视同 aux_na_value）
 #   aux_file: sea_ice.nc
 #
 #   # Exclude where aux > aux_max
@@ -381,9 +385,20 @@ memory_limit: auto
 #   float32 half the size | 体积减半
 # intensity_dtype: float64
 
+# Event metric columns storage precision (int_max, int_mean, int_cum, rates, p_*)
+# 事件表浮点指标列存储精度（int_max、int_mean、int_cum、变化率、等级占比）
+# Options 可选值:
+#   float64 double precision | 双精度
+#   float32 ~40-50% smaller Parquet / faster scan | Parquet 体积减少约 40-50% 且扫描更快
+# events_dtype: float64
+
 # Include clim, thresh_high, thresh_low in output
 # 输出气候态与阈值场
 # return_clim: true
+
+# Include per-DOY finite sample count n_valid (int32) in gridded output and clim_out
+# 输出每个年积日的有效样本数 n_valid（int32），同步写入格点输出与 clim_out
+# return_valid_count: false
 
 # Include daily intensity time series
 # 输出逐日强度序列
@@ -397,6 +412,18 @@ memory_limit: auto
 # 输出事件峰值等级场
 # return_event_category_ts: false
 
+# Print per-tile progress and ETA to stderr (timing breakdown is always recorded in result.metadata["timing_breakdown"])
+# 向 stderr 打印分块进度与 ETA（耗时拆解始终记录在 result.metadata["timing_breakdown"]）
+# progress: false
+
+# File-backed I/O strategy: auto | tile | preread | transpose_spool
+# 文件型输入的 I/O 策略：auto（自动）| tile（逐块直读）| preread（内存单遍预读）| transpose_spool（临时落盘转置避免重复解压）
+# io_strategy: auto
+
+# Optional directory for temporary transpose_spool files (defaults to out parent directory or system temp dir)
+# 可选：transpose_spool 临时转置目录（默认使用 out 所在目录或系统临时目录）
+# spool_dir: null
+
 
 # ===== 6. Advanced =====
 # ===== 6. 高级参数 =====
@@ -408,6 +435,13 @@ memory_limit: auto
 # Time dimension name override
 # 时间维度名覆盖
 # time_dim: auto
+
+# Mask / auxiliary coordinate alignment mode
+# 掩膜/辅助变量时间与坐标对齐方式
+# Options 可选值:
+#   exact require identical dim names, timestamps, and coordinates | 严格要求维度名、时间戳与坐标完全一致
+#   date  align time-like dims (e.g. valid_time vs time), 12:00 vs 00:00 by calendar date, and float32/float64 coords | 按日历日期对齐时间（含 valid_time/time 与 12:00/00:00）及 float32/float64 坐标尾差
+# align_time: exact
 
 # Drop length-1 dimensions
 # 压缩长度为 1 的维度

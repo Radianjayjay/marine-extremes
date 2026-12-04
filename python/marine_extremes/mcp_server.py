@@ -259,12 +259,17 @@ def detect_extremes(
     working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Working tile precision passed to Rust ('auto' uses compact float32 tiles when applicable).")] = "auto",
     clim_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for clim/thresh grids ('float32' halves 4D MovingBaseline size; prefer .zarr for fastest 4D writes).")] = "float64",
     intensity_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for Hobday intensity anomaly grids (intensity_ts, intensity_high_ts, intensity_low_ts).")] = "float64",
+    events_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for floating-point event metric columns (int_max, int_mean, int_cum, rates, p_*).")] = "float64",
     mat_layout: Annotated[Literal["v73", "detectc"], _Field(description="MATLAB v7.3 .mat layout when `out` ends with .mat ('v73' streams with CSR lookup; 'detectc' buffers an m_mhw-compatible MHW cell).")] = "v73",
     out_format: Annotated[Literal["netcdf", "mat", "mat_detectc", "zarr", "npz", "parquet", "feather", "csv", "csv_entries"] | None, _Field(description="Optional explicit output format override (for example 'csv_entries' for chronological 'YYYYMMDD-YYYYMMDD' and '5°N, 170°W' rows).")] = None,
+    clim_out: Annotated[str | None, _Field(description="Optional lightweight .nc/.zarr climatology side output (seas, thresh_high, thresh_low, optional n_valid/trend) written in the same pass.")] = None,
+    return_valid_count: Annotated[bool, _Field(description="Include per-DOY finite sample count n_valid (int32) in gridded outputs and clim_out.")] = False,
+    io_strategy: Annotated[Literal["auto", "tile", "preread", "transpose_spool"], _Field(description="I/O strategy for file-backed inputs: 'auto', 'tile', 'preread', or 'transpose_spool'.")] = "auto",
+    spool_dir: Annotated[str | None, _Field(description="Optional directory for temporary uncompressed spool files under io_strategy='transpose_spool' (or 'auto' fallback).")] = None,
     region: Annotated[dict[str, list[float]] | None, _Field(description="Optional 1D spatial subset mapping dim -> [min, max] (lon as [west, east]), e.g. {'lat': [-35, -25], 'lon': [145, 160]}. Matches lat/latitude, lon/longitude, and depth/lev aliases, converts 0-360/-180-180 longitudes, and wraps across 180 or 0 degrees.")] = None,
     sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
 ) -> dict[str, Any]:
-    """Detect high and low marine extremes (temperature MHW/MCS, salinity, pH, O2, pCO2/CO2, and other ocean scalars), write one self-contained file to ``out``, and return a compact summary. Use ``run_config`` for mask or ExternalClimatology."""
+    """Detect high and low marine extremes (temperature MHW/MCS, salinity, pH, O2, pCO2/CO2, and other ocean scalars), write one self-contained file to ``out``, and return a compact summary. Use ``run_config`` for masks (including ``align_time='date'``) or ExternalClimatology."""
     if int(sample_limit) < 0:
         raise ValueError(f"sample_limit must be >= 0, got {sample_limit}")
     base = _build_baseline(
@@ -287,8 +292,11 @@ def detect_extremes(
                     max_pad_length=max_pad_length, min_valid_fraction=min_valid_fraction,
                     min_valid_count=min_valid_count,
                     lower_bound=lower_bound, bound_policy=bound_policy, compat=compat,
+                    return_valid_count=return_valid_count,
                     working_dtype=working_dtype, clim_dtype=clim_dtype, intensity_dtype=intensity_dtype,
+                    events_dtype=events_dtype,
                     memory_limit=memory_limit, out=out, out_format=out_format, mat_layout=mat_layout,
+                    clim_out=clim_out, io_strategy=io_strategy, spool_dir=spool_dir,
                     region=region,
                 )
 

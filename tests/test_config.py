@@ -284,7 +284,7 @@ def test_config_builder_fields_are_detect_params():
     ids = set(re.findall(r'id="([a-z_0-9-]+)"', html))
     params = set(inspect.signature(detect).parameters)
     ui_only = {
-        "data", "yaml", "warns", "monthly-note", "dp-sub", "rg-sub", "lb-sub", "fld-mat_layout",
+        "main-content", "data", "yaml", "warns", "monthly-note", "dp-sub", "rg-sub", "lb-sub", "fld-mat_layout",
         "fld-freq", "fld-threshold-method", "fld-pctiles", "fld-pctile-high", "fld-pctile-low",
         "fld-stds", "fld-std-high", "fld-std-low", "fld-max-gap", "fld-compat", "fld-calendar",
         "fld-clim-windows", "fld-max-pad",

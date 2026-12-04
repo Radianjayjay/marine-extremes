@@ -22,7 +22,7 @@
 
     --ink: #1d1d1f;
     --ink-muted: #6e6e73;
-    --ink-subtle: #86868b;
+    --ink-subtle: #636366;
     --ink-dark: #f5f5f7;
     --ink-dark-muted: #a1a1a6;
 
@@ -68,11 +68,13 @@
     color: var(--ink);
     font-size: 17px;
     line-height: 1.5;
-    letter-spacing: -0.022em;
+    letter-spacing: -0.011em;
+    font-optical-sizing: auto;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow-x: hidden;
   }
+  a, button, summary { touch-action: manipulation; }
   body.lang-zh { letter-spacing: 0; }
   body.lang-en .zh { display: none !important; }
   body.lang-zh .en { display: none !important; }
@@ -114,6 +116,7 @@
     backdrop-filter: saturate(180%) blur(20px);
     -webkit-backdrop-filter: saturate(180%) blur(20px);
     border-bottom: 1px solid var(--line-light);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
   }
   .nav__bar {
     height: 52px;
@@ -151,8 +154,8 @@
     color: var(--ink);
     font-size: 12.5px;
     font-weight: 400;
-    letter-spacing: -0.01em;
-    opacity: 0.82;
+    letter-spacing: 0.004em;
+    opacity: 0.85;
     white-space: nowrap;
   }
   .nav__link:hover { opacity: 1; text-decoration: none; }
@@ -170,16 +173,18 @@
   .lang-toggle button {
     border: 0;
     background: transparent;
-    color: var(--ink-muted);
+    color: #515154;
     font-family: var(--font-sans);
     font-size: 12px;
     font-weight: 500;
+    letter-spacing: 0.005em;
     height: 26px;
     padding: 0 12px;
     border-radius: 980px;
     cursor: pointer;
-    transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple);
+    transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple), transform 100ms ease-out;
   }
+  .lang-toggle button:active { transform: scale(0.96); }
   .lang-toggle button.on {
     background: #ffffff;
     color: var(--ink);
@@ -202,12 +207,12 @@
     border: 1px solid transparent;
     text-decoration: none !important;
     white-space: nowrap;
-    transition: background-color 180ms var(--ease-apple), border-color 180ms var(--ease-apple), transform 180ms var(--ease-apple), color 180ms var(--ease-apple);
+    transition: background-color 180ms var(--ease-apple), border-color 180ms var(--ease-apple), transform 100ms ease-out, color 180ms var(--ease-apple);
   }
   .btn--sm { font-size: 12.5px; padding: 8px 15px; }
   .btn--primary { background: var(--apple-blue); color: #ffffff; }
   .btn--primary:hover { background: var(--apple-blue-hover); }
-  .btn--primary:active { background: var(--apple-blue-active); transform: scale(0.985); }
+  .btn--primary:active { background: var(--apple-blue-active); transform: scale(0.975); }
   .btn--ghost {
     background: transparent;
     color: var(--link-blue);
@@ -215,19 +220,21 @@
     padding-inline: 14px;
   }
   .btn--ghost:hover { color: var(--apple-blue); }
+  .btn--ghost:active { transform: scale(0.975); }
   .btn--outline {
     background: transparent;
-    color: var(--apple-blue);
-    border-color: var(--apple-blue);
+    color: var(--link-blue);
+    border-color: var(--link-blue);
   }
   .btn--outline:hover { background: rgba(0, 113, 227, 0.08); }
+  .btn--outline:active { transform: scale(0.975); }
   .btn__chev { width: 14px; height: 14px; transition: transform 180ms var(--ease-apple); }
   .btn:hover .btn__chev { transform: translateX(2px); }
 
   .nav__toggle {
     display: none;
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
     border: 0;
     background: transparent;
     color: var(--ink);
@@ -236,7 +243,10 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    transition: background-color 150ms var(--ease-apple), transform 100ms ease-out;
   }
+  .nav__toggle:hover { background: rgba(0, 0, 0, 0.05); }
+  .nav__toggle:active { transform: scale(0.94); }
   .nav__drawer {
     display: none;
     border-top: 1px solid var(--line-light);
@@ -355,6 +365,7 @@
   .hero__tag {
     font-size: 12.5px;
     font-weight: 500;
+    letter-spacing: 0.004em;
     color: var(--ink-muted);
     background: var(--bg-gray);
     border: 1px solid var(--line-soft);
@@ -536,7 +547,7 @@
     color: var(--ink);
     font-variant-numeric: tabular-nums;
   }
-  .stat-card__num--blue { color: var(--apple-blue); }
+  .stat-card__num--blue { color: var(--link-blue); }
   .stat-card__lbl {
     margin-top: 6px;
     font-size: 13px;
@@ -614,7 +625,9 @@
     font-family: var(--font-mono);
     font-size: 12px;
     font-weight: 600;
-    color: var(--apple-blue);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    color: var(--link-blue);
     background: rgba(0, 113, 227, 0.10);
     padding: 3px 10px;
     border-radius: 980px;
@@ -691,8 +704,9 @@
   .base-card__tag {
     font-size: 11.5px;
     font-weight: 500;
-    color: var(--apple-blue);
-    background: rgba(0, 113, 227, 0.10);
+    letter-spacing: 0.008em;
+    color: var(--link-blue);
+    background: rgba(0, 113, 227, 0.08);
     padding: 3px 9px;
     border-radius: 980px;
   }
@@ -840,7 +854,8 @@
     font-family: var(--font-mono);
     font-size: 12px;
     font-weight: 500;
-    color: var(--apple-blue);
+    letter-spacing: 0.005em;
+    color: var(--link-blue);
     background: rgba(0, 113, 227, 0.09);
     padding: 4px 10px;
     border-radius: 980px;
@@ -928,6 +943,7 @@
   .compat-row__spec {
     font-family: var(--font-mono);
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
     color: var(--ink);
     background: var(--bg-white);
     border: 1px solid var(--line-soft);
@@ -1014,6 +1030,33 @@
     flex-wrap: wrap;
   }
   .footer__legal a { color: var(--ink-muted); }
+
+  @media (pointer: coarse) {
+    .nav__toggle { width: 44px; height: 44px; }
+    .lang-toggle button { height: 34px; padding: 0 14px; }
+    .nav__drawer-links a { padding: 10px 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .stat-card:hover, .bento-card:hover, .base-card:hover,
+    .btn:hover .btn__chev, .btn:active, .nav__toggle:active, .lang-toggle button:active { transform: none !important; }
+    *, *::before, *::after { transition-duration: 120ms !important; }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .nav { background: #ffffff; backdrop-filter: none; -webkit-backdrop-filter: none; }
+    .nav__drawer { background: #ffffff; }
+  }
+  @media (prefers-contrast: more) {
+    :root {
+      --ink-muted: #1d1d1f;
+      --ink-subtle: #1d1d1f;
+      --ink-dark-muted: #f5f5f7;
+      --line-light: rgba(0, 0, 0, 0.28);
+      --line-soft: rgba(0, 0, 0, 0.22);
+      --line-dark: rgba(255, 255, 255, 0.36);
+    }
+    a:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--apple-blue); outline-offset: 2px; }
+  }
 </style>
 </head>
 <body class="lang-en">
@@ -1042,8 +1085,8 @@
     </nav>
 
     <div class="lang-toggle" role="group" aria-label="Language" data-en="Language" data-zh="语言">
-      <button id="lang-en" class="on" type="button">English</button>
-      <button id="lang-zh" type="button">中文</button>
+      <button id="lang-en" class="on" type="button" aria-pressed="true">English</button>
+      <button id="lang-zh" type="button" aria-pressed="false">中文</button>
     </div>
 
     <a class="btn btn--primary btn--sm nav__cta-top" href="config-builder.html">
@@ -1065,9 +1108,9 @@
       <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
     </div>
     <div class="nav__drawer-foot">
-      <div class="lang-toggle">
-        <button id="lang-en-m" class="on" type="button">English</button>
-        <button id="lang-zh-m" type="button">中文</button>
+      <div class="lang-toggle" role="group" aria-label="Language" data-en="Language" data-zh="语言">
+        <button id="lang-en-m" class="on" type="button" aria-pressed="true">English</button>
+        <button id="lang-zh-m" type="button" aria-pressed="false">中文</button>
       </div>
       <a class="btn btn--primary btn--sm" href="config-builder.html"><span class="en">Open config builder</span><span class="zh" aria-hidden="true">打开配置生成器</span></a>
     </div>
@@ -1080,7 +1123,7 @@
     <div class="wrap">
       <div class="hero__eyebrow">
         <span class="hero__dot" aria-hidden="true"></span>
-        <span>marine-extremes · v0.1.14</span>
+        <span>marine-extremes · v0.1.15</span>
       </div>
       <h1 id="hero-h" class="hero__h1">
         <span class="en">Find marine extremes fast.<br>High and low, one scan.</span>
@@ -1116,7 +1159,7 @@
           <div class="mac-win__bar">
             <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="mac-win__title">oisst/global · bash</span>
-            <span class="mac-win__pill">v0.1.14</span>
+            <span class="mac-win__pill">v0.1.15</span>
           </div>
           <div class="term-body" aria-hidden="true">
             <div class="term-cmd"><span class="prompt">$</span><span>marine-extremes-run config.yaml</span></div>
@@ -1205,7 +1248,7 @@
         <article class="bento-card">
           <span class="bento-num">02</span>
           <h3><span class="en">Stream straight through</span><span class="zh" aria-hidden="true">一行命令流式计算</span></h3>
-          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. It skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code>, crops 1D <code>region</code> boxes (including across 180° or 0° longitude) and matching masks upfront, and streams large grids under <code>memory_limit=auto</code>.</span><span class="zh" aria-hidden="true">运行 <code>marine-extremes-run config.yaml</code>。<code>22,558</code> 个纯 NaN 陆地格点在 <code>0 ms</code> 内跳过，1D <code>region</code>（支持跨 180°/0° 经线）与配套掩膜在读块前先裁剪，大网格按 <code>memory_limit=auto</code> 分块控制内存。</span></p>
+          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. It skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code>, crops 1D <code>region</code> boxes and zero-copy <code>LazyMask</code> masks upfront, auto-spools compressed full-frame NetCDF files (or shares one <code>mx.open_spool()</code> across baselines), and streams <code>clim_out</code> + <code>n_valid</code> in the same pass.</span><span class="zh" aria-hidden="true">运行 <code>marine-extremes-run config.yaml</code>。<code>22,558</code> 个纯 NaN 陆地格点在 <code>0 ms</code> 内跳过，提前裁剪 1D <code>region</code> 与零拷贝 <code>LazyMask</code>，压缩全帧 NetCDF 自动转置暂存（多基线可用 <code>mx.open_spool()</code> 共享单次解压），并可同遍写出 <code>clim_out</code> 与 <code>n_valid</code>。</span></p>
         </article>
         <article class="bento-card">
           <span class="bento-num">03</span>
@@ -1482,7 +1525,7 @@
           <div class="spec-row">
             <span class="spec-row__name">Parquet / Feather</span>
             <span class="spec-row__badge">.parquet .feather</span>
-            <p class="spec-row__desc"><span class="en">Columnar event tables with embedded CSR grid offsets for Pandas, Polars, DuckDB, and R.</span><span class="zh" aria-hidden="true">纯事件表格式，并在元数据里嵌了 CSR 索引，Pandas、Polars、DuckDB 和 R 都能直接查。</span></p>
+            <p class="spec-row__desc"><span class="en">Columnar event tables with zstd + BYTE_STREAM_SPLIT float compression, 262k-row groups, optional <code>events_dtype="float32"</code>, and embedded CSR offsets for Pandas, Polars, DuckDB, and R; pair with <code>clim_out</code> to save climatology in the same scan.</span><span class="zh" aria-hidden="true">列式事件表，浮点指标列采用 zstd 与 BYTE_STREAM_SPLIT 编码、按 262,144 行合并行组，可选 <code>events_dtype="float32"</code>，并内嵌 CSR 索引供 Pandas、Polars、DuckDB 和 R 直查；可搭配 <code>clim_out</code> 同遍写出气候态。</span></p>
           </div>
           <div class="spec-row">
             <span class="spec-row__name">CSV / CSV entries</span>
@@ -1558,8 +1601,8 @@
       </div>
 
       <p class="sec-note">
-        <span class="en">Setting out_format rewrites any conflicting out suffix automatically so the filename always matches its contents.<br>Files in .nc, .mat, .zarr, .npz, and .parquet include a CSR index: res.events.sel() pulls one grid cell off disk in O(1), and mx.open() reopens any saved output.</span>
-        <span class="zh" aria-hidden="true">显式指定 out_format 时，程序会自动修正冲突的 out 后缀，保证后缀与文件内容一致。<br>.nc、.mat、.zarr、.npz 和 .parquet 均带 CSR 索引，res.events.sel() 无需扫描整表即可直接从磁盘读取单个格点，mx.open() 可重新打开任意已保存结果。</span>
+        <span class="en">Setting out_format rewrites any conflicting out suffix automatically so the filename always matches its contents; pass <code>align_time="date"</code> when data and auxiliary masks differ in time dim name (<code>valid_time</code> vs <code>time</code>), time of day (12:00 vs 00:00), or float32/float64 coords.<br>Files in .nc, .mat, .zarr, .npz, and .parquet include a CSR index: res.events.sel() pulls one grid cell off disk in O(1), and mx.open() reopens any saved output.</span>
+        <span class="zh" aria-hidden="true">显式指定 out_format 时会自动修正冲突的 out 后缀；若主数据与辅助掩膜存在时间维名（<code>valid_time</code> 与 <code>time</code>）、12:00/00:00 时刻偏移或 float32 坐标尾差，可传 <code>align_time="date"</code> 按日历日对齐。<br>.nc、.mat、.zarr、.npz 和 .parquet 均带 CSR 索引，res.events.sel() 无需扫描整表即可直接从磁盘读取单个格点，mx.open() 可重新打开任意已保存结果。</span>
       </p>
     </div>
   </section>
@@ -1701,8 +1744,8 @@ function setLang(lang) {
   const isZh = lang === "zh";
   document.body.classList.toggle("lang-en", !isZh);
   document.body.classList.toggle("lang-zh", isZh);
-  ["lang-en", "lang-en-m"].forEach((id) => { const b = document.getElementById(id); if (b) b.classList.toggle("on", !isZh); });
-  ["lang-zh", "lang-zh-m"].forEach((id) => { const b = document.getElementById(id); if (b) b.classList.toggle("on", isZh); });
+  ["lang-en", "lang-en-m"].forEach((id) => { const b = document.getElementById(id); if (b) { b.classList.toggle("on", !isZh); b.setAttribute("aria-pressed", String(!isZh)); } });
+  ["lang-zh", "lang-zh-m"].forEach((id) => { const b = document.getElementById(id); if (b) { b.classList.toggle("on", isZh); b.setAttribute("aria-pressed", String(isZh)); } });
   document.documentElement.lang = meta[lang].lang;
   document.title = meta[lang].title;
   document.querySelectorAll("[data-en][data-zh]").forEach((el) => {

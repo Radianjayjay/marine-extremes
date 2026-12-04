@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import math
+import threading
+import weakref
 from typing import Any, Literal, Sequence
 
 import numpy as np
 import xarray as xr
 
 from marine_extremes.cf import resolve_time_dim
-from marine_extremes.streaming import OpenedInput, _squeeze_singleton_dims
+from marine_extremes.streaming import (
+    OpenedInput,
+    SpatialTile,
+    _squeeze_singleton_dims,
+    broadcast_tile_bool,
+    detect_compressed_fullframe_netcdf,
+    iter_spatial_tiles,
+    parse_memory_limit,
+    resolve_region_dim,
+    slice_da_to_tile,
+    slice_region,
+)
 
 
 def _as_numpy_or_da(obj: Any, name: str) -> xr.DataArray | np.ndarray:
@@ -93,6 +107,31 @@ def _in_bounds(
     inc_lo: bool = True,
     inc_hi: bool = True,
 ) -> Any:
+    dtype = np.dtype(arr.dtype)
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        if lo is None:
+            lo_i = info.min
+        else:
+            lo_i = math.ceil(lo) if inc_lo else (math.floor(lo) + 1)
+        if hi is None:
+            hi_i = info.max
+        else:
+            hi_i = math.floor(hi) if inc_hi else (math.ceil(hi) - 1)
+        if lo_i > hi_i or hi_i < info.min or lo_i > info.max:
+            return _all_false_like(arr)
+        lo_c = max(lo_i, info.min)
+        hi_c = min(hi_i, info.max)
+        lo_c_arr = (arr >= dtype.type(lo_c)) if lo_c > info.min else None
+        hi_c_arr = (arr <= dtype.type(hi_c)) if hi_c < info.max else None
+        if lo_c_arr is not None and hi_c_arr is not None:
+            return lo_c_arr & hi_c_arr
+        if lo_c_arr is not None:
+            return lo_c_arr
+        if hi_c_arr is not None:
+            return hi_c_arr
+        return ~_all_false_like(arr)
+
     lo_c = ((arr >= lo) if inc_lo else (arr > lo)) if lo is not None else None
     hi_c = ((arr <= hi) if inc_hi else (arr < hi)) if hi is not None else None
     if lo_c is not None and hi_c is not None:
@@ -194,24 +233,1013 @@ def _match_values(arr: Any, exclude_value: float | Sequence[float] | np.ndarray,
     return _match_normalized_values(arr, _normalize_values(exclude_value, name), tol)
 
 
-def _align_da(ref: xr.DataArray, da: xr.DataArray, name: str) -> xr.DataArray:
+_TIME_LIKE_DIMS = frozenset({"time", "valid_time", "time_counter", "ocean_time", "t"})
+
+
+def _is_file_backed_non_dask(obj: Any) -> bool:
+    return isinstance(obj, xr.DataArray) and (not obj._in_memory) and (obj.chunks is None)
+
+
+def _is_dask_da(obj: Any) -> bool:
+    return isinstance(obj, xr.DataArray) and (obj.chunks is not None)
+
+
+def _coord_preview(val: Any) -> str:
+    if isinstance(val, np.datetime64):
+        return str(np.datetime_as_string(val, unit="s"))
+    if isinstance(val, (dt.date, dt.datetime)):
+        return val.isoformat()
+    if hasattr(val, "year") and hasattr(val, "month") and hasattr(val, "day"):
+        hr = getattr(val, "hour", 0)
+        mn = getattr(val, "minute", 0)
+        sc = getattr(val, "second", 0)
+        return f"{val.year:04d}-{val.month:02d}-{val.day:02d}T{hr:02d}:{mn:02d}:{sc:02d}"
+    return repr(val)
+
+
+def _ymd_and_tod(val: Any) -> tuple[tuple[int, int, int], tuple[int, int, int]] | None:
+    try:
+        if isinstance(val, np.datetime64):
+            if np.isnat(val):
+                return None
+            s = str(np.datetime_as_string(val, unit="s"))
+            # Format: YYYY-MM-DDTHH:MM:SS
+            if len(s) >= 19 and s[4] == "-" and s[7] == "-" and s[10] == "T":
+                return (int(s[0:4]), int(s[5:7]), int(s[8:10])), (int(s[11:13]), int(s[14:16]), int(s[17:19]))
+            return None
+        if hasattr(val, "year") and hasattr(val, "month") and hasattr(val, "day"):
+            y, m, d = val.year, val.month, val.day
+            if not (isinstance(y, (int, np.integer)) and isinstance(m, (int, np.integer)) and isinstance(d, (int, np.integer))):
+                return None
+            hr = getattr(val, "hour", 0)
+            mn = getattr(val, "minute", 0)
+            sc = getattr(val, "second", 0)
+            if not (isinstance(hr, (int, np.integer)) and isinstance(mn, (int, np.integer)) and isinstance(sc, (int, np.integer))):
+                return None
+            return (int(y), int(m), int(d)), (int(hr), int(mn), int(sc))
+    except Exception:
+        return None
+    return None
+
+
+def _dim_mismatch_hint(unknown: Sequence[str], allowed: Sequence[str]) -> str:
+    unk_time = [d for d in unknown if d.lower() in _TIME_LIKE_DIMS]
+    all_time = [d for d in allowed if d.lower() in _TIME_LIKE_DIMS]
+    if unk_time and all_time:
+        return (
+            f" Time dimension names differ ({unk_time[0]!r} vs {all_time[0]!r}); "
+            f"rename the mask/aux dimension first (e.g. .rename({{{unk_time[0]!r}: {all_time[0]!r}}}))."
+        )
+    return ""
+
+
+def _coord_mismatch_hint(ref: xr.DataArray, da: xr.DataArray, dim: str, aligned_len: int) -> str:
+    if dim not in ref.coords or dim not in da.coords:
+        return ""
+    if ref.sizes[dim] == 0 or da.sizes[dim] == 0:
+        return ""
+    try:
+        r0 = ref.coords[dim].values[0]
+        d0 = da.coords[dim].values[0]
+    except Exception:
+        return ""
+    r_info = _ymd_and_tod(r0)
+    d_info = _ymd_and_tod(d0)
+    if r_info is not None and d_info is not None:
+        detail = f" (ref starts at {_coord_preview(r0)}, other starts at {_coord_preview(d0)}"
+        if r_info[0] == d_info[0] and r_info[1] != d_info[1]:
+            detail += (
+                " — detected time-of-day offset such as 12:00 vs 00:00; "
+                "normalize timestamps with .dt.floor('D') or assign_coords before build_mask/detect"
+            )
+        elif aligned_len == 0:
+            detail += " — check calendar type, date span, or time-of-day offset (e.g. 12:00 vs 00:00)"
+        return detail + ")"
+    return ""
+
+
+_ALIGN_TIME_MODES = frozenset({"exact", "date"})
+
+
+def _validate_align_time(align_time: str) -> Literal["exact", "date"]:
+    if align_time not in _ALIGN_TIME_MODES:
+        raise ValueError(f"align_time must be one of {sorted(_ALIGN_TIME_MODES)}, got {align_time!r}.")
+    return align_time  # type: ignore[return-value]
+
+
+def _maybe_rename_time_dim(da: xr.DataArray, allowed: Sequence[str], align_time: Literal["exact", "date"]) -> xr.DataArray:
+    if align_time != "date":
+        return da
+    allowed_set = set(allowed)
+    unknown_time = [str(d) for d in da.dims if d not in allowed_set and str(d).lower() in _TIME_LIKE_DIMS]
+    target_time = [str(d) for d in allowed if str(d).lower() in _TIME_LIKE_DIMS and d not in da.dims]
+    if len(unknown_time) == 1 and len(target_time) == 1:
+        return da.rename({unknown_time[0]: target_time[0]})
+    return da
+
+
+def _extract_ymd_codes(vals: np.ndarray, *, force_yyyymmdd: bool = False) -> np.ndarray | None:
+    arr = np.asarray(vals)
+    if arr.ndim != 1:
+        return None
+    if not force_yyyymmdd and np.issubdtype(arr.dtype, np.datetime64):
+        if np.any(np.isnat(arr)):
+            return None
+        return arr.astype("datetime64[D]").astype(np.int64)
+    out = np.empty(arr.shape[0], dtype=np.int64)
+    for i, item in enumerate(arr):
+        info = _ymd_and_tod(item)
+        if info is None:
+            return None
+        y, m, d = info[0]
+        out[i] = y * 10000 + m * 100 + d
+    return out
+
+
+def _align_da(
+    ref: xr.DataArray,
+    da: xr.DataArray,
+    name: str,
+    *,
+    align_time: Literal["exact", "date"] = "exact",
+) -> xr.DataArray:
     """Validate dim sizes and lazily align ``da`` coordinates to ``ref`` without evaluating data."""
+    da = _maybe_rename_time_dim(da, [str(d) for d in ref.dims], align_time)
     for d in da.dims:
         if d in ref.dims and da.sizes[d] != ref.sizes[d]:
             raise ValueError(f"{name} dim '{d}' has length {da.sizes[d]}, expected {ref.sizes[d]}.")
+    if align_time == "date":
+        reassigned: dict[Any, Any] = {}
+        for d in da.dims:
+            if d not in ref.dims or d not in ref.coords or d not in da.coords or ref.sizes[d] == 0:
+                continue
+            rv = np.asarray(ref.coords[d].values)
+            dv = np.asarray(da.coords[d].values)
+            if rv.dtype == dv.dtype and np.array_equal(rv, dv):
+                continue
+            both_dt64 = np.issubdtype(rv.dtype, np.datetime64) and np.issubdtype(dv.dtype, np.datetime64)
+            is_time_cand = (
+                both_dt64
+                or str(d).lower() in _TIME_LIKE_DIMS
+                or (rv.dtype == object and _ymd_and_tod(rv[0]) is not None)
+                or (dv.dtype == object and _ymd_and_tod(dv[0]) is not None)
+            )
+            if is_time_cand:
+                r_ymd = _extract_ymd_codes(rv, force_yyyymmdd=not both_dt64)
+                d_ymd = _extract_ymd_codes(dv, force_yyyymmdd=not both_dt64)
+                if r_ymd is not None and d_ymd is not None:
+                    if np.array_equal(r_ymd, d_ymd):
+                        reassigned[d] = ref.coords[d].values
+                        continue
+                    diff_i = int(np.flatnonzero(r_ymd != d_ymd)[0])
+                    raise ValueError(
+                        f"{name} calendar date mismatch along dim '{d}' at index {diff_i}: "
+                        f"ref={_coord_preview(rv[diff_i])} vs other={_coord_preview(dv[diff_i])}."
+                    )
+            if (
+                np.issubdtype(rv.dtype, np.floating)
+                and np.issubdtype(dv.dtype, np.floating)
+                and np.allclose(rv, dv, rtol=1e-6, atol=1e-5)
+            ):
+                reassigned[d] = ref.coords[d].values
+        if reassigned:
+            da = da.assign_coords(reassigned)
     try:
         _, aligned = xr.align(ref, da, join="inner", copy=False)
     except Exception as exc:
         raise ValueError(f"{name} coordinate alignment failed: {exc}") from exc
     for d in aligned.dims:
         if d in ref.dims and aligned.sizes[d] != ref.sizes[d]:
+            hint = _coord_mismatch_hint(ref, da, str(d), int(aligned.sizes[d]))
             raise ValueError(
-                f"{name} coordinate mismatch along dim '{d}' (aligned length {aligned.sizes[d]} != {ref.sizes[d]})."
+                f"{name} coordinate mismatch along dim '{d}' "
+                f"(aligned length {aligned.sizes[d]} != {ref.sizes[d]}){hint}."
             )
     return aligned
 
 
-def _combine_conditions(conds: list[xr.DataArray | np.ndarray], ref_da: xr.DataArray | None) -> xr.DataArray | np.ndarray:
+def _eval_aux_keep(
+    aux: Any,
+    *,
+    lo_a: float | None,
+    hi_a: float | None,
+    inc_lo: bool,
+    inc_hi: bool,
+    na_vals: Sequence[int | float] | None,
+    ex_vals: Sequence[int | float] | None,
+    aux_nan_as_valid: bool,
+    tol: float,
+) -> Any:
+    is_aux_na = np.isnan(aux)
+    if na_vals is not None:
+        is_aux_na = is_aux_na | _match_normalized_values(aux, na_vals, tol)
+    valid_aux = np.isfinite(aux) & (~is_aux_na)
+    if lo_a is not None or hi_a is not None:
+        valid_aux = valid_aux & _in_bounds(aux, lo_a, hi_a, inc_lo=inc_lo, inc_hi=inc_hi)
+    keep_aux = (is_aux_na | valid_aux) if aux_nan_as_valid else valid_aux
+    if ex_vals is not None:
+        keep_aux = keep_aux & (~_match_normalized_values(aux, ex_vals, tol))
+    return keep_aux
+
+
+def _eval_data_keep(
+    data: Any,
+    *,
+    ex_vals: Sequence[int | float] | None,
+    ex_range: tuple[float | None, float | None] | None,
+    val_range: tuple[float | None, float | None] | None,
+    tol: float,
+) -> Any:
+    is_nan_d = np.isnan(data)
+    acc: Any = None
+    if ex_vals is not None:
+        c = ~((~is_nan_d) & _match_normalized_values(data, ex_vals, tol))
+        acc = c if acc is None else (acc & c)
+    if ex_range is not None:
+        lo_e, hi_e = ex_range
+        c = ~((~is_nan_d) & _in_bounds(data, lo_e, hi_e))
+        acc = c if acc is None else (acc & c)
+    if val_range is not None:
+        lo_v, hi_v = val_range
+        c = is_nan_d | (np.isfinite(data) & _in_bounds(data, lo_v, hi_v))
+        acc = c if acc is None else (acc & c)
+    assert acc is not None
+    return acc
+
+
+def _all_coords_equal(a: xr.DataArray, b: xr.DataArray) -> bool:
+    if set(a.coords) != set(b.coords):
+        return False
+    for k in a.coords:
+        ca, cb = a.coords[k], b.coords[k]
+        if ca.variable is cb.variable:
+            continue
+        if ca.dims != cb.dims or ca.shape != cb.shape:
+            return False
+        va, vb = np.asarray(ca.values), np.asarray(cb.values)
+        if np.issubdtype(va.dtype, np.floating) and np.issubdtype(vb.dtype, np.floating):
+            if not np.array_equal(va, vb, equal_nan=True):
+                return False
+        elif not np.array_equal(va, vb):
+            return False
+    return True
+
+
+def _indexer_key_equal(k1: Any, k2: Any) -> bool:
+    if type(k1) is not type(k2):
+        return False
+    t1 = getattr(k1, "tuple", None)
+    t2 = getattr(k2, "tuple", None)
+    if t1 is None or t2 is None or len(t1) != len(t2):
+        return False
+    for a, b in zip(t1, t2):
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, np.ndarray):
+            if a.shape != b.shape or a.dtype != b.dtype or not np.array_equal(a, b):
+                return False
+        elif a != b:
+            return False
+    return True
+
+
+def _unwrap_lazy_backend(arr: Any) -> tuple[Any, list[Any]] | None:
+    """Walk xarray's ExplicitlyIndexed wrapper chain to (leaf_array, [indexer_keys])."""
+    keys: list[Any] = []
+    cur = arr
+    for _ in range(16):
+        cls_name = type(cur).__name__
+        if cls_name in ("MemoryCachedArray", "CopyOnWriteArray"):
+            cur = getattr(cur, "array", None)
+            if cur is None:
+                return None
+            continue
+        if cls_name == "LazilyIndexedArray":
+            key = getattr(cur, "key", None)
+            inner = getattr(cur, "array", None)
+            if key is None or inner is None:
+                return None
+            keys.append(key)
+            cur = inner
+            continue
+        break
+    return cur, keys
+
+
+def _shares_data_source(mask_da: xr.DataArray | None, target_da: xr.DataArray, is_primary_hint: bool) -> bool:
+    """Return True iff ``mask_da`` is guaranteed to represent the exact same values as ``target_da``."""
+    if mask_da is None:
+        return False
+    if mask_da is target_da:
+        return True
+    if mask_da.dtype != target_da.dtype or mask_da.dims != target_da.dims or mask_da.shape != target_da.shape:
+        return False
+    if not _all_coords_equal(mask_da, target_da):
+        return False
+    if is_primary_hint:
+        return True
+    # Dask arrays: content-addressed graph key captures exact files, slices, decoding, and arithmetic.
+    if _is_dask_da(mask_da) and _is_dask_da(target_da):
+        return getattr(mask_da.data, "name", None) is not None and mask_da.data.name == getattr(target_da.data, "name", None)
+    # File-backed non-Dask arrays: require identical underlying leaf backend array and identical indexers.
+    if _is_file_backed_non_dask(mask_da) and _is_file_backed_non_dask(target_da):
+        um = _unwrap_lazy_backend(mask_da.variable._data)
+        ut = _unwrap_lazy_backend(target_da.variable._data)
+        if um is None or ut is None:
+            return False
+        leaf_m, keys_m = um
+        leaf_t, keys_t = ut
+        if leaf_m is not leaf_t or len(keys_m) != len(keys_t):
+            return False
+        return all(_indexer_key_equal(km, kt) for km, kt in zip(keys_m, keys_t))
+    return False
+
+
+def _slice_single_da_for_region(
+    da: xr.DataArray,
+    region: dict[str, list[float]],
+    target_da: xr.DataArray,
+    time_dim: str,
+    raw_to_target: dict[str, str],
+) -> xr.DataArray:
+    mask_reg: dict[str, list[float]] = {}
+    mask_renames: dict[str, str] = {}
+    for raw_d, b in region.items():
+        if raw_d == time_dim:
+            continue
+        try:
+            md = str(resolve_region_dim(da, raw_d, time_dim=time_dim))
+        except ValueError:
+            continue
+        target_d = raw_to_target[raw_d]
+        if md != target_d and target_d not in da.dims:
+            mask_renames[md] = target_d
+        already_aligned = (
+            da.sizes[md] == target_da.sizes[target_d]
+            and md in da.coords
+            and target_d in target_da.coords
+            and np.array_equal(np.asarray(da.coords[md].values), np.asarray(target_da.coords[target_d].values))
+        )
+        if not already_aligned:
+            mask_reg[md] = b
+    out = slice_region(da, mask_reg, time_dim=time_dim) if mask_reg else da
+    if mask_renames:
+        out = out.rename(mask_renames)
+    return out
+
+
+class LazyMask:
+    """Zero-copy lazy boolean mask evaluated tile-by-tile during streaming detection.
+
+    Returned by ``mx.build_mask(...)`` when any input is a file-backed (non-Dask) ``xarray.DataArray``
+    so single-file NetCDF/Zarr datasets never trigger eager full-array materialization (OOM), and
+    also used internally to apply ``valid_range`` / ``exclude_value`` / ``exclude_range`` directly
+    on already-loaded tiles without reading the primary data array from disk twice.
+    """
+
+    def __init__(
+        self,
+        *,
+        full_dims: tuple[str, ...],
+        full_sizes: dict[str, int],
+        full_coords: dict[str, xr.DataArray],
+        scope: Literal["step", "pixel"],
+        max_excluded_fraction: float,
+        time_dim_name: str | None,
+        mask_arr: xr.DataArray | None,
+        invert_mask: bool,
+        aux_arr: xr.DataArray | None,
+        aux_min: float | None,
+        aux_max: float | None,
+        inc_lo: bool,
+        inc_hi: bool,
+        aux_na_vals: list[int | float] | None,
+        aux_ex_vals: list[int | float] | None,
+        aux_nan_as_valid: bool | None,
+        data_arr: xr.DataArray | None,
+        data_ex_vals: list[int | float] | None,
+        data_ex_range: tuple[float | None, float | None] | None,
+        data_valid_range: tuple[float | None, float | None] | None,
+        tol: float,
+        data_is_primary_input: bool = False,
+        reuse_primary_data: bool = False,
+        align_time: Literal["exact", "date"] = "exact",
+    ) -> None:
+        self._full_dims = tuple(str(d) for d in full_dims)
+        self._full_sizes = {str(d): int(full_sizes[d]) for d in self._full_dims}
+        self._full_coords = {str(d): full_coords[d] for d in self._full_dims if d in full_coords}
+        self.scope: Literal["step", "pixel"] = scope
+        self.max_excluded_fraction = float(max_excluded_fraction)
+        self._time_dim_name = time_dim_name
+        self._mask_arr = mask_arr
+        self._invert_mask = bool(invert_mask)
+        self._aux_arr = aux_arr
+        self._aux_min = aux_min
+        self._aux_max = aux_max
+        self._inc_lo = bool(inc_lo)
+        self._inc_hi = bool(inc_hi)
+        self._aux_na_vals = aux_na_vals
+        self._aux_ex_vals = aux_ex_vals
+        self._aux_nan_as_valid = aux_nan_as_valid
+        self._data_arr = data_arr
+        self._data_ex_vals = data_ex_vals
+        self._data_ex_range = data_ex_range
+        self._data_valid_range = data_valid_range
+        self._tol = float(tol)
+        self._data_is_primary_input = bool(data_is_primary_input)
+        self._reuse_primary_data = bool(reuse_primary_data)
+        self._align_time: Literal["exact", "date"] = _validate_align_time(align_time)
+
+    @property
+    def dtype(self) -> np.dtype:
+        return np.dtype(bool)
+
+    @property
+    def dims(self) -> tuple[str, ...]:
+        if self.scope == "pixel" and self._time_dim_name is not None:
+            return tuple(d for d in self._full_dims if d != self._time_dim_name)
+        return self._full_dims
+
+    @property
+    def sizes(self) -> dict[str, int]:
+        return {d: self._full_sizes[d] for d in self.dims}
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self._full_sizes[d] for d in self.dims)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.dims)
+
+    @property
+    def coords(self) -> dict[str, xr.DataArray]:
+        return {d: self._full_coords[d] for d in self.dims if d in self._full_coords}
+
+    @property
+    def has_data_rules(self) -> bool:
+        return (
+            self._data_ex_vals is not None
+            or self._data_ex_range is not None
+            or self._data_valid_range is not None
+        )
+
+    @property
+    def reuse_primary_data(self) -> bool:
+        return self._reuse_primary_data and self.has_data_rules
+
+    def _clone_with_arrays(
+        self,
+        *,
+        mask_arr: xr.DataArray | None,
+        aux_arr: xr.DataArray | None,
+        data_arr: xr.DataArray | None,
+        full_dims: tuple[str, ...] | None = None,
+        time_dim_name: str | None = None,
+        reuse_primary_data: bool = False,
+    ) -> LazyMask:
+        operands = [a for a in (mask_arr, aux_arr, data_arr) if a is not None]
+        if full_dims is None:
+            seen: list[str] = []
+            for d in self._full_dims:
+                if any(d in a.dims for a in operands) and d not in seen:
+                    seen.append(d)
+            for a in operands:
+                for d in a.dims:
+                    if str(d) not in seen:
+                        seen.append(str(d))
+            full_dims = tuple(seen)
+        sizes: dict[str, int] = {}
+        coords: dict[str, xr.DataArray] = {}
+        for d in full_dims:
+            for a in operands:
+                if d in a.dims:
+                    sizes[d] = int(a.sizes[d])
+                    if d in a.coords and d not in coords:
+                        coords[d] = a.coords[d]
+                    break
+        return LazyMask(
+            full_dims=full_dims,
+            full_sizes=sizes,
+            full_coords=coords,
+            scope=self.scope,
+            max_excluded_fraction=self.max_excluded_fraction,
+            time_dim_name=self._time_dim_name if time_dim_name is None else time_dim_name,
+            mask_arr=mask_arr,
+            invert_mask=self._invert_mask,
+            aux_arr=aux_arr,
+            aux_min=self._aux_min,
+            aux_max=self._aux_max,
+            inc_lo=self._inc_lo,
+            inc_hi=self._inc_hi,
+            aux_na_vals=self._aux_na_vals,
+            aux_ex_vals=self._aux_ex_vals,
+            aux_nan_as_valid=self._aux_nan_as_valid,
+            data_arr=data_arr,
+            data_ex_vals=self._data_ex_vals,
+            data_ex_range=self._data_ex_range,
+            data_valid_range=self._data_valid_range,
+            tol=self._tol,
+            data_is_primary_input=self._data_is_primary_input,
+            reuse_primary_data=reuse_primary_data,
+            align_time=self._align_time,
+        )
+
+    def _apply_op(self, fn: Any) -> LazyMask:
+        m = fn(self._mask_arr) if self._mask_arr is not None else None
+        a = fn(self._aux_arr) if self._aux_arr is not None else None
+        d = fn(self._data_arr) if self._data_arr is not None else None
+        return self._clone_with_arrays(mask_arr=m, aux_arr=a, data_arr=d)
+
+    def isel(self, indexers: dict[str, Any] | None = None, **indexers_kwargs: Any) -> LazyMask:
+        idx = dict(indexers or {})
+        idx.update(indexers_kwargs)
+        if self.scope == "pixel" and self._time_dim_name in idx:
+            raise ValueError(f"Cannot index collapsed time dim {self._time_dim_name!r} on scope='pixel' LazyMask.")
+
+        def _slice(arr: xr.DataArray) -> xr.DataArray:
+            sub = {k: v for k, v in idx.items() if k in arr.dims}
+            return arr.isel(sub) if sub else arr
+
+        return self._apply_op(_slice)
+
+    def sel(self, indexers: dict[str, Any] | None = None, **indexers_kwargs: Any) -> LazyMask:
+        idx = dict(indexers or {})
+        idx.update(indexers_kwargs)
+        if self.scope == "pixel" and self._time_dim_name in idx:
+            raise ValueError(f"Cannot select collapsed time dim {self._time_dim_name!r} on scope='pixel' LazyMask.")
+
+        def _slice(arr: xr.DataArray) -> xr.DataArray:
+            sub = {k: v for k, v in idx.items() if k in arr.dims}
+            return arr.sel(sub) if sub else arr
+
+        return self._apply_op(_slice)
+
+    def rename(self, new_name_or_name_dict: dict[str, str]) -> LazyMask:
+        mapping = dict(new_name_or_name_dict)
+
+        def _ren(arr: xr.DataArray) -> xr.DataArray:
+            sub = {k: v for k, v in mapping.items() if k in arr.dims}
+            return arr.rename(sub) if sub else arr
+
+        new_full = tuple(mapping.get(d, d) for d in self._full_dims)
+        new_tdim = mapping.get(self._time_dim_name, self._time_dim_name) if self._time_dim_name is not None else None
+        return self._clone_with_arrays(
+            mask_arr=_ren(self._mask_arr) if self._mask_arr is not None else None,
+            aux_arr=_ren(self._aux_arr) if self._aux_arr is not None else None,
+            data_arr=_ren(self._data_arr) if self._data_arr is not None else None,
+            full_dims=new_full,
+            time_dim_name=new_tdim,
+        )
+
+    def slice_for_region(
+        self,
+        region: dict[str, list[float]],
+        target_da: xr.DataArray,
+        time_dim: str,
+        raw_to_target: dict[str, str],
+    ) -> LazyMask:
+        def _slice(arr: xr.DataArray) -> xr.DataArray:
+            return _slice_single_da_for_region(arr, region, target_da, time_dim, raw_to_target)
+
+        return self._apply_op(_slice)
+
+    def _slice_component_to_tile(
+        self,
+        arr: xr.DataArray,
+        tile: SpatialTile,
+        spatial_dims: tuple[str, ...],
+        time_dim: str,
+        time_slice: slice | np.ndarray | None,
+    ) -> tuple[np.ndarray, list[str], bool]:
+        return slice_da_to_tile(arr, tile, spatial_dims, time_dim, time_slice)
+
+    @staticmethod
+    def _combine_flat_masks(a: np.ndarray | None, b: np.ndarray) -> np.ndarray:
+        if a is None:
+            return b
+        if a.ndim == b.ndim:
+            return a & b
+        if a.ndim == 1 and b.ndim == 2:
+            return a[:, None] & b
+        return a & b[:, None]
+
+    def eval_tile_non_data(
+        self,
+        tile: SpatialTile,
+        spatial_dims: tuple[str, ...],
+        time_dim: str,
+        time_slice: slice | np.ndarray | None,
+        n_time: int,
+    ) -> np.ndarray | None:
+        """Evaluate static/aux mask criteria for one tile without reading primary data.
+
+        Returns a flat bool array of shape ``(n_pixels,)`` or ``(n_pixels, n_time)``,
+        or ``None`` when only data-value rules are configured. Short-circuits before reading
+        ``aux`` if a static boolean ``mask`` already excludes every pixel in the tile.
+        """
+        acc: np.ndarray | None = None
+        if self._mask_arr is not None:
+            vals, sp_present, has_time = self._slice_component_to_tile(
+                self._mask_arr, tile, spatial_dims, time_dim, time_slice
+            )
+            m_bool = np.asarray(vals, dtype=bool)
+            if self._invert_mask:
+                m_bool = ~m_bool
+            flat_m = broadcast_tile_bool(m_bool, sp_present, has_time, spatial_dims, tile, n_time)
+            acc = self._combine_flat_masks(acc, flat_m)
+            if not np.any(acc):
+                return acc
+
+        if self._aux_arr is not None:
+            vals, sp_present, has_time = self._slice_component_to_tile(
+                self._aux_arr, tile, spatial_dims, time_dim, time_slice
+            )
+            assert self._aux_nan_as_valid is not None
+            keep_aux = _eval_aux_keep(
+                vals,
+                lo_a=self._aux_min,
+                hi_a=self._aux_max,
+                inc_lo=self._inc_lo,
+                inc_hi=self._inc_hi,
+                na_vals=self._aux_na_vals,
+                ex_vals=self._aux_ex_vals,
+                aux_nan_as_valid=self._aux_nan_as_valid,
+                tol=self._tol,
+            )
+            flat_a = broadcast_tile_bool(
+                np.asarray(keep_aux, dtype=bool), sp_present, has_time, spatial_dims, tile, n_time
+            )
+            acc = self._combine_flat_masks(acc, flat_a)
+        return acc
+
+    def eval_data_rules_on_pixels_x_time(self, raw_pixels_x_time: np.ndarray) -> np.ndarray:
+        """Apply data-value rules directly in memory onto an already-loaded ``(n_pixels, n_time)`` tile."""
+        keep = _eval_data_keep(
+            raw_pixels_x_time,
+            ex_vals=self._data_ex_vals,
+            ex_range=self._data_ex_range,
+            val_range=self._data_valid_range,
+            tol=self._tol,
+        )
+        return np.asarray(keep, dtype=bool)
+
+    def eval_tile_separate_data(
+        self,
+        tile: SpatialTile,
+        spatial_dims: tuple[str, ...],
+        time_dim: str,
+        time_slice: slice | np.ndarray | None,
+        n_time: int,
+        data_arr: xr.DataArray | None = None,
+    ) -> np.ndarray:
+        """Evaluate data-value rules from ``data_arr`` (defaulting to ``self._data_arr``)."""
+        src = self._data_arr if data_arr is None else data_arr
+        assert src is not None
+        vals, sp_present, has_time = self._slice_component_to_tile(
+            src, tile, spatial_dims, time_dim, time_slice
+        )
+        keep_d = _eval_data_keep(
+            vals,
+            ex_vals=self._data_ex_vals,
+            ex_range=self._data_ex_range,
+            val_range=self._data_valid_range,
+            tol=self._tol,
+        )
+        return broadcast_tile_bool(
+            np.asarray(keep_d, dtype=bool), sp_present, has_time, spatial_dims, tile, n_time
+        )
+
+    def materialize_pixel_mask(
+        self,
+        mem_bytes: int | None = None,
+        primary_da: xr.DataArray | None = None,
+    ) -> xr.DataArray:
+        """Tile-bounded evaluation of a ``scope='pixel'`` mask into a compact spatial boolean DataArray."""
+        if self._time_dim_name is None:
+            raise ValueError("scope='pixel' requires a resolvable time dimension.")
+        t_dim = self._time_dim_name
+        budget = parse_memory_limit("auto") if mem_bytes is None else int(mem_bytes)
+        n_time = self._full_sizes[t_dim]
+        sp_dims = tuple(d for d in self._full_dims if d != t_dim)
+        sp_shape = tuple(self._full_sizes[d] for d in sp_dims)
+        sp_coords = {d: self._full_coords[d] for d in sp_dims if d in self._full_coords}
+
+        # Estimate per-pixel working bytes across active time-varying operands
+        bytes_per_step = 4  # bool temporaries
+        if self._aux_arr is not None:
+            bytes_per_step += max(1, np.dtype(self._aux_arr.dtype).itemsize)
+        if self.has_data_rules:
+            src_da = primary_da if (self.reuse_primary_data and primary_da is not None) else self._data_arr
+            if src_da is not None:
+                bytes_per_step += max(4, np.dtype(src_da.dtype).itemsize)
+        bytes_per_pixel = max(n_time * bytes_per_step * 2, 1024)
+        max_tile = max(1, int(budget // bytes_per_pixel))
+        tiles = list(iter_spatial_tiles(sp_dims, sp_shape, max_tile))
+
+        src_data = primary_da if (self.reuse_primary_data and primary_da is not None) else None
+        data_op = src_data if src_data is not None else self._data_arr
+        time_ops = [
+            op for op in (self._mask_arr, self._aux_arr, data_op if self.has_data_rules else None)
+            if op is not None and t_dim in op.dims
+        ]
+        if (
+            sp_dims
+            and n_time > 0
+            and len(tiles) >= 4
+            and any(detect_compressed_fullframe_netcdf(op, t_dim) for op in time_ops)
+        ):
+            # Single sequential time-batched pass avoids N-tile re-decompression of compressed full-frame NetCDF/Zarr.
+            total_pixels = int(math.prod(sp_shape))
+            full_tile = SpatialTile(
+                isel_dict={d: slice(0, n) for d, n in zip(sp_dims, sp_shape)},
+                flat_start=0,
+                flat_end=total_pixels,
+                tile_shape=sp_shape,
+            )
+            batch_budget = min(512 * 1024**2, max(8 * 1024**2, int(budget * 0.15)))
+            batch_steps = max(1, min(512, n_time, batch_budget // max(1, total_pixels * bytes_per_step * 2)))
+            excl_counts = np.zeros(total_pixels, dtype=np.int32)
+            for t0 in range(0, n_time, batch_steps):
+                t1 = min(n_time, t0 + batch_steps)
+                dt_len = t1 - t0
+                m_flat = self.eval_tile_non_data(full_tile, sp_dims, t_dim, slice(t0, t1), dt_len)
+                if m_flat is not None and not np.any(m_flat):
+                    excl_counts += dt_len
+                    continue
+                if self.has_data_rules:
+                    flat_d = self.eval_tile_separate_data(full_tile, sp_dims, t_dim, slice(t0, t1), dt_len, data_arr=src_data)
+                    m_flat = self._combine_flat_masks(m_flat, flat_d)
+                assert m_flat is not None
+                if m_flat.ndim == 1:
+                    excl_counts += (~m_flat).astype(np.int32) * dt_len
+                else:
+                    excl_counts += (~m_flat).sum(axis=-1, dtype=np.int32)
+            keep_all = (excl_counts.astype(np.float64) / float(n_time)) <= self.max_excluded_fraction
+            return xr.DataArray(keep_all.reshape(sp_shape), dims=sp_dims, coords=sp_coords)
+
+        out_arr = np.empty(sp_shape, dtype=bool)
+        for tile in tiles:
+            m_flat = self.eval_tile_non_data(tile, sp_dims, t_dim, None, n_time)
+            if m_flat is not None and not np.any(m_flat):
+                keep_px = np.full(tile.n_pixels, n_time > 0 and self.max_excluded_fraction >= 1.0, dtype=bool)
+            else:
+                if self.has_data_rules:
+                    flat_d = self.eval_tile_separate_data(tile, sp_dims, t_dim, None, n_time, data_arr=src_data)
+                    m_flat = self._combine_flat_masks(m_flat, flat_d)
+                assert m_flat is not None
+                if m_flat.ndim == 1:
+                    excl_frac = (~m_flat).astype(np.float64)
+                else:
+                    excl_frac = (~m_flat).mean(axis=-1, dtype=np.float64)
+                keep_px = excl_frac <= self.max_excluded_fraction
+            if sp_dims:
+                out_arr[tuple(tile.isel_dict[d] for d in sp_dims)] = keep_px.reshape(tile.tile_shape)
+            else:
+                out_arr[()] = bool(keep_px[0])
+
+        return xr.DataArray(out_arr, dims=sp_dims, coords=sp_coords)
+
+    def align_to_opened(
+        self,
+        opened: OpenedInput,
+        *,
+        squeeze_singleton: bool | str | Sequence[str] = False,
+        mem_bytes: int | None = None,
+        align_time: Literal["exact", "date"] = "exact",
+    ) -> xr.DataArray | LazyMask:
+        """Align all lazy operands to ``opened.da`` (and materialize compact spatial mask if scope='pixel')."""
+        eff_align: Literal["exact", "date"] = (
+            "date" if (_validate_align_time(align_time) == "date" or self._align_time == "date") else "exact"
+        )
+        if self.scope == "pixel":
+            # A scope='pixel' mask collapses its own time dim into a purely spatial mask, so its time dim
+            # may differ in name, length, or date span from opened.da. Align spatial dims only.
+            t_self = self._time_dim_name
+            if t_self is None:
+                raise ValueError("scope='pixel' requires a resolvable time dimension.")
+            allowed_sp = set(opened.spatial_dims)
+            ref_sp = opened.da.isel({opened.time_dim: 0}, drop=True)
+
+            def _prep_pixel(arr: xr.DataArray | None, name: str) -> xr.DataArray | None:
+                if arr is None:
+                    return None
+                sq = _squeeze_singleton_dims(arr, t_self, squeeze_singleton)
+                unknown = [str(d) for d in sq.dims if d != t_self and d not in allowed_sp]
+                if unknown:
+                    hint = _dim_mismatch_hint(unknown, opened.spatial_dims)
+                    raise ValueError(
+                        f"{name} has unexpected dims {unknown}; expected subset of ({t_self!r}, *{opened.spatial_dims}).{hint}"
+                    )
+                return _align_da(ref_sp, sq, name, align_time=eff_align)
+
+            m_al = _prep_pixel(self._mask_arr, "mask")
+            a_al = _prep_pixel(self._aux_arr, "mask aux")
+            d_al = _prep_pixel(self._data_arr, "mask data")
+            ops = [a for a in (m_al, a_al, d_al) if a is not None]
+            if not any(t_self in a.dims for a in ops):
+                raise ValueError("scope='pixel' requires the time dimension to be present in the mask.")
+            ordered_dims = (t_self, *(d for d in opened.spatial_dims if any(d in a.dims for a in ops)))
+            reuse_primary = (t_self == opened.time_dim) and _shares_data_source(
+                d_al, opened.da, self._data_is_primary_input
+            )
+            aligned = self._clone_with_arrays(
+                mask_arr=m_al,
+                aux_arr=a_al,
+                data_arr=d_al,
+                full_dims=ordered_dims,
+                time_dim_name=t_self,
+                reuse_primary_data=reuse_primary,
+            )
+            return aligned.materialize_pixel_mask(
+                mem_bytes=mem_bytes,
+                primary_da=opened.da if reuse_primary else None,
+            )
+
+        allowed = (opened.time_dim, *opened.spatial_dims)
+        allowed_set = set(allowed)
+
+        def _prep(arr: xr.DataArray | None, name: str) -> xr.DataArray | None:
+            if arr is None:
+                return None
+            sq = _squeeze_singleton_dims(arr, opened.time_dim, squeeze_singleton)
+            sq = _maybe_rename_time_dim(sq, allowed, eff_align)
+            unknown = [str(d) for d in sq.dims if d not in allowed_set]
+            if unknown:
+                hint = _dim_mismatch_hint(unknown, allowed)
+                raise ValueError(
+                    f"{name} has unexpected dims {unknown}; expected subset of ({opened.time_dim!r}, *{opened.spatial_dims}).{hint}"
+                )
+            return _align_da(opened.da, sq, name, align_time=eff_align)
+
+        m_al = _prep(self._mask_arr, "mask")
+        a_al = _prep(self._aux_arr, "mask aux")
+        d_al = _prep(self._data_arr, "mask data")
+        reuse_primary = _shares_data_source(d_al, opened.da, self._data_is_primary_input)
+
+        ordered_dims = tuple(
+            d for d in opened.da.dims if any(a is not None and d in a.dims for a in (m_al, a_al, d_al))
+        )
+        return self._clone_with_arrays(
+            mask_arr=m_al,
+            aux_arr=a_al,
+            data_arr=d_al,
+            full_dims=ordered_dims,
+            time_dim_name=self._time_dim_name,
+            reuse_primary_data=reuse_primary,
+        )
+
+    def to_dataarray(self, memory_limit: str | int = "auto") -> xr.DataArray:
+        """Materialize this lazy mask as an explicit boolean ``xarray.DataArray``."""
+        if self.scope == "pixel":
+            return self.materialize_pixel_mask(mem_bytes=parse_memory_limit(memory_limit))
+        conds: list[xr.DataArray] = []
+        if self._mask_arr is not None:
+            conds.append(~self._mask_arr if self._invert_mask else self._mask_arr)
+        if self._aux_arr is not None:
+            assert self._aux_nan_as_valid is not None
+            conds.append(
+                _eval_aux_keep(
+                    self._aux_arr,
+                    lo_a=self._aux_min,
+                    hi_a=self._aux_max,
+                    inc_lo=self._inc_lo,
+                    inc_hi=self._inc_hi,
+                    na_vals=self._aux_na_vals,
+                    ex_vals=self._aux_ex_vals,
+                    aux_nan_as_valid=self._aux_nan_as_valid,
+                    tol=self._tol,
+                )
+            )
+        if self.has_data_rules:
+            assert self._data_arr is not None
+            conds.append(
+                _eval_data_keep(
+                    self._data_arr,
+                    ex_vals=self._data_ex_vals,
+                    ex_range=self._data_ex_range,
+                    val_range=self._data_valid_range,
+                    tol=self._tol,
+                )
+            )
+        acc = conds[0]
+        for c in conds[1:]:
+            acc = acc & c
+        return acc.transpose(*[d for d in self._full_dims if d in acc.dims]).astype(bool)
+
+    def compute(self, memory_limit: str | int = "auto") -> xr.DataArray:
+        return self.to_dataarray(memory_limit=memory_limit).compute()
+
+    @property
+    def values(self) -> np.ndarray:
+        return np.asarray(self.to_dataarray().values, dtype=bool)
+
+    def __array__(self, dtype: Any = None) -> np.ndarray:
+        arr = self.values
+        return arr if dtype is None else arr.astype(dtype, copy=False)
+
+    def __repr__(self) -> str:
+        parts = [f"scope={self.scope!r}", f"dims={self.dims!r}", f"shape={self.shape!r}"]
+        if self._mask_arr is not None:
+            parts.append("mask=yes")
+        if self._aux_arr is not None:
+            parts.append(f"aux={self._aux_arr.name or 'array'}")
+        if self.has_data_rules:
+            parts.append("data_rules=yes")
+        return f"LazyMask({', '.join(parts)})"
+
+
+_LAZY_SPEC_LOCK = threading.RLock()
+_LAZY_SPEC_REGISTRY: dict[
+    int,
+    tuple[weakref.ReferenceType[xr.DataArray], weakref.ReferenceType[Any] | None, Any, LazyMask],
+] = {}
+
+
+def _evict_lazy_spec(key: int, expected_ref: weakref.ReferenceType[xr.DataArray]) -> None:
+    with _LAZY_SPEC_LOCK:
+        entry = _LAZY_SPEC_REGISTRY.get(key)
+        if entry is not None and entry[0] is expected_ref:
+            _LAZY_SPEC_REGISTRY.pop(key, None)
+
+
+def attach_lazy_mask_spec(da: xr.DataArray, spec: LazyMask) -> None:
+    """Associate a ``LazyMask`` spec with a Dask ``DataArray`` without mutating ``__slots__``."""
+    key = id(da)
+    da_ref = weakref.ref(da)
+    raw_data = da.variable._data
+    try:
+        data_ref: weakref.ReferenceType[Any] | None = weakref.ref(raw_data)
+    except TypeError:
+        data_ref = None
+    data_name = getattr(raw_data, "name", None)
+    with _LAZY_SPEC_LOCK:
+        _LAZY_SPEC_REGISTRY[key] = (da_ref, data_ref, data_name, spec)
+    weakref.finalize(da, _evict_lazy_spec, key, da_ref)
+
+
+def get_lazy_mask_spec(da: xr.DataArray) -> LazyMask | None:
+    with _LAZY_SPEC_LOCK:
+        entry = _LAZY_SPEC_REGISTRY.get(id(da))
+    if entry is None:
+        return None
+    da_ref, data_ref, data_name, spec = entry
+    if da_ref() is not da:
+        return None
+    cur_data = da.variable._data
+    if data_ref is not None and data_ref() is not cur_data:
+        return None
+    if data_name is not None and getattr(cur_data, "name", None) != data_name:
+        return None
+    return spec
+
+
+def unwrap_lazy_mask_spec(mask: Any) -> Any:
+    """If ``mask`` is a Dask DataArray carrying an untouched ``LazyMask`` spec, return that spec."""
+    if isinstance(mask, LazyMask):
+        return mask
+    if isinstance(mask, xr.DataArray):
+        spec = get_lazy_mask_spec(mask)
+        if (
+            isinstance(spec, LazyMask)
+            and mask.dims == spec.dims
+            and mask.shape == spec.shape
+            and all(
+                (d not in mask.coords and d not in spec.coords)
+                or (
+                    d in mask.coords
+                    and d in spec.coords
+                    and np.array_equal(np.asarray(mask.coords[d].values), np.asarray(spec.coords[d].values))
+                )
+                for d in mask.dims
+            )
+        ):
+            return spec
+    return mask
+
+
+def slice_mask_for_region(
+    mask: Any,
+    region: dict[str, list[float]],
+    target_da: xr.DataArray,
+    time_dim: str,
+    raw_to_target: dict[str, str],
+) -> Any:
+    """Pre-slice a ``DataArray`` or ``LazyMask`` to match a region-cropped target array."""
+    unwrapped = unwrap_lazy_mask_spec(mask)
+    if isinstance(unwrapped, LazyMask):
+        return unwrapped.slice_for_region(region, target_da, time_dim, raw_to_target)
+    if isinstance(mask, xr.DataArray):
+        return _slice_single_da_for_region(mask, region, target_da, time_dim, raw_to_target)
+    return mask
+
+
+def _combine_conditions(
+    conds: list[xr.DataArray | np.ndarray],
+    ref_da: xr.DataArray | None,
+    *,
+    align_time: Literal["exact", "date"] = "exact",
+) -> xr.DataArray | np.ndarray:
     if ref_da is None:
         acc = conds[0]
         for c in conds[1:]:
@@ -223,12 +1251,15 @@ def _combine_conditions(conds: list[xr.DataArray | np.ndarray], ref_da: xr.DataA
         return acc
 
     acc_da: xr.DataArray | None = None
+    ref_dims_str = [str(d) for d in ref_da.dims]
     for c in conds:
         if isinstance(c, xr.DataArray):
-            unknown = [d for d in c.dims if d not in ref_da.dims]
+            c = _maybe_rename_time_dim(c, ref_dims_str, align_time)
+            unknown = [str(d) for d in c.dims if d not in ref_da.dims]
             if unknown:
-                raise ValueError(f"Mask condition has unexpected dims {unknown}; expected subset of {ref_da.dims}.")
-            cur = _align_da(ref_da, c, "mask condition")
+                hint = _dim_mismatch_hint(unknown, ref_dims_str)
+                raise ValueError(f"Mask condition has unexpected dims {unknown}; expected subset of {ref_da.dims}.{hint}")
+            cur = _align_da(ref_da, c, "mask condition", align_time=align_time)
         else:
             if c.ndim == 0:
                 cur = xr.DataArray(bool(c))
@@ -241,18 +1272,28 @@ def _combine_conditions(conds: list[xr.DataArray | np.ndarray], ref_da: xr.DataA
                 )
         acc_da = cur if acc_da is None else (acc_da & cur)
     assert acc_da is not None
-    return acc_da
+    ordered = [d for d in ref_da.dims if d in acc_da.dims]
+    return acc_da.transpose(*ordered)
 
 
 def normalize_mask(
-    mask: xr.DataArray | np.ndarray | None,
+    mask: xr.DataArray | np.ndarray | LazyMask | None,
     opened: OpenedInput,
     *,
     squeeze_singleton: bool | str | Sequence[str] = False,
-) -> xr.DataArray | None:
+    mem_bytes: int | None = None,
+    align_time: Literal["exact", "date"] = "exact",
+) -> xr.DataArray | LazyMask | None:
     """Validate and align an explicit boolean mask onto ``opened`` without eager full-array evaluation."""
+    eff_align = _validate_align_time(align_time)
     if mask is None:
         return None
+    unwrapped = unwrap_lazy_mask_spec(mask)
+    if isinstance(unwrapped, LazyMask):
+        return unwrapped.align_to_opened(
+            opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=eff_align
+        )
+
     checked = _check_bool_array(mask, "mask")
 
     n_time = int(opened.da.sizes[opened.time_dim])
@@ -261,13 +1302,15 @@ def normalize_mask(
 
     if isinstance(checked, xr.DataArray):
         da = _squeeze_singleton_dims(checked, opened.time_dim, squeeze_singleton)
-        allowed = {opened.time_dim, *sp_dims}
-        unknown = [d for d in da.dims if d not in allowed]
+        allowed = (opened.time_dim, *sp_dims)
+        da = _maybe_rename_time_dim(da, allowed, eff_align)
+        unknown = [str(d) for d in da.dims if d not in set(allowed)]
         if unknown:
+            hint = _dim_mismatch_hint(unknown, allowed)
             raise ValueError(
-                f"mask has unexpected dims {unknown}; expected subset of ({opened.time_dim!r}, *{sp_dims})."
+                f"mask has unexpected dims {unknown}; expected subset of ({opened.time_dim!r}, *{sp_dims}).{hint}"
             )
-        return _align_da(opened.da, da, "mask")
+        return _align_da(opened.da, da, "mask", align_time=eff_align)
 
     arr = np.asarray(checked, dtype=bool)
     if arr.ndim == 0:
@@ -313,7 +1356,8 @@ def build_mask(
     scope: Literal["step", "pixel"] = "step",
     max_excluded_fraction: float = 0.0,
     time_dim: str | int | None = "auto",
-) -> xr.DataArray | np.ndarray:
+    align_time: Literal["exact", "date"] = "exact",
+) -> xr.DataArray | np.ndarray | LazyMask:
     """Build a lazy boolean mask (``True``=keep, ``False``=exclude) from explicit rules.
 
     Supports any combination of:
@@ -326,9 +1370,15 @@ def build_mask(
     - Custom data value or range rules (``exclude_value``, ``exclude_range``, ``valid_range``),
       preserving existing ``NaN`` gaps in ``data`` as unexcluded so missingness is not
       conflated with masked phenomena under ``scope="pixel"``.
+
+    Returns a ``LazyMask`` (zero full-array disk read, zero Dask requirement) when any input
+    is a file-backed non-Dask ``xarray.DataArray``, a lazy Dask ``xarray.DataArray`` (with
+    single-read tile metadata attached) for Dask inputs, or an in-memory ``xarray.DataArray``
+    / ``numpy.ndarray`` for in-memory inputs.
     """
     if scope not in ("step", "pixel"):
         raise ValueError(f"scope must be 'step' or 'pixel', got {scope!r}.")
+    eff_align = _validate_align_time(align_time)
     max_frac = _check_finite_float(max_excluded_fraction, "max_excluded_fraction")
     if not (0.0 <= max_frac <= 1.0):
         raise ValueError(f"max_excluded_fraction must be in [0.0, 1.0], got {max_excluded_fraction!r}.")
@@ -361,20 +1411,15 @@ def build_mask(
     if data is not None:
         data = _as_numpy_or_da(data, "data")
 
-    conds: list[xr.DataArray | np.ndarray] = []
-    ref_da: xr.DataArray | None = data if isinstance(data, xr.DataArray) else None
-    if ref_da is None:
-        # Reference must cover the union of condition dims (e.g. spatial mask + time-varying aux).
-        for cand in (mask, aux):
-            if isinstance(cand, xr.DataArray) and (ref_da is None or len(cand.dims) > len(ref_da.dims)):
-                ref_da = cand
-
+    m_arr: xr.DataArray | np.ndarray | None = None
     if mask is not None:
         m_arr = _check_bool_array(mask, "mask")
-        if ref_da is None and isinstance(m_arr, xr.DataArray):
-            ref_da = m_arr
-        conds.append(~m_arr if invert_mask else m_arr)
 
+    lo_a: float | None = None
+    hi_a: float | None = None
+    na_vals: list[int | float] | None = None
+    ex_vals: list[int | float] | None = None
+    aux_nan_valid_bool: bool | None = None
     if aux is not None:
         aux = _as_numpy_or_da(aux, "aux")
         if aux_max is None and aux_min is None and aux_exclude_value is None and aux_na_value is None:
@@ -383,6 +1428,7 @@ def build_mask(
             raise ValueError(
                 "aux requires explicit boolean aux_nan_as_valid (True if aux=NaN means valid/ice-free, False if invalid)."
             )
+        aux_nan_valid_bool = bool(aux_nan_as_valid)
         lo_a = None if aux_min is None else _check_finite_float(aux_min, "aux_min")
         hi_a = None if aux_max is None else _check_finite_float(aux_max, "aux_max")
         if lo_a is not None and hi_a is not None:
@@ -392,7 +1438,7 @@ def build_mask(
                 raise ValueError(f"aux_min == aux_max ({lo_a}) produces an empty interval with aux_inclusive={aux_inclusive!r}.")
         na_vals = None if aux_na_value is None else _normalize_values(aux_na_value, "aux_na_value")
         ex_vals = None if aux_exclude_value is None else _normalize_values(aux_exclude_value, "aux_exclude_value")
-        if aux_max is None and aux_min is None and aux_exclude_value is None and bool(aux_nan_as_valid):
+        if aux_max is None and aux_min is None and aux_exclude_value is None and aux_nan_valid_bool:
             raise ValueError(
                 "aux_na_value with aux_nan_as_valid=True has no effect without aux_max, aux_min, or aux_exclude_value "
                 "(use aux_nan_as_valid=False or aux_exclude_value to exclude those codes)."
@@ -404,33 +1450,145 @@ def build_mask(
                         raise ValueError(
                             f"aux_na_value ({a}) and aux_exclude_value ({b}) must not overlap within 2*atol={2.0 * tol}."
                         )
-        if ref_da is None and isinstance(aux, xr.DataArray):
-            ref_da = aux
-        is_aux_na = np.isnan(aux)
-        if na_vals is not None:
-            is_aux_na = is_aux_na | _match_normalized_values(aux, na_vals, tol)
-        valid_aux = np.isfinite(aux) & (~is_aux_na)
-        if lo_a is not None or hi_a is not None:
-            valid_aux = valid_aux & _in_bounds(aux, lo_a, hi_a, inc_lo=inc_lo, inc_hi=inc_hi)
-        keep_aux = (is_aux_na | valid_aux) if bool(aux_nan_as_valid) else valid_aux
-        if ex_vals is not None:
-            keep_aux = keep_aux & (~_match_normalized_values(aux, ex_vals, tol))
-        conds.append(keep_aux)
+
+    data_ex_vals: list[int | float] | None = None
+    data_ex_range: tuple[float | None, float | None] | None = None
+    data_valid_range: tuple[float | None, float | None] | None = None
+    if need_data:
+        if exclude_value is not None:
+            data_ex_vals = _normalize_values(exclude_value, "exclude_value")
+        if exclude_range is not None:
+            data_ex_range = _normalize_range(exclude_range, "exclude_range")
+        if valid_range is not None:
+            data_valid_range = _normalize_range(valid_range, "valid_range")
+
+    ref_da: xr.DataArray | None = data if isinstance(data, xr.DataArray) else None
+    if ref_da is None:
+        # Reference must cover the union of condition dims (e.g. spatial mask + time-varying aux).
+        for cand in (m_arr, aux):
+            if isinstance(cand, xr.DataArray) and (ref_da is None or len(cand.dims) > len(ref_da.dims)):
+                ref_da = cand
+
+    active_inputs = [x for x in (m_arr, aux, data if need_data else None) if x is not None]
+    has_file_backed = any(_is_file_backed_non_dask(x) for x in active_inputs)
+    has_dask = any(_is_dask_da(x) for x in active_inputs)
+
+    def _build_lazy_spec() -> LazyMask:
+        assert ref_da is not None
+
+        def _align_operand(op: xr.DataArray | np.ndarray | None, name: str) -> xr.DataArray | None:
+            if op is None:
+                return None
+            if op is ref_da:
+                return op
+            if isinstance(op, xr.DataArray):
+                ref_dims_str = [str(d) for d in ref_da.dims]
+                op = _maybe_rename_time_dim(op, ref_dims_str, eff_align)
+                unknown = [str(d) for d in op.dims if d not in ref_da.dims]
+                if unknown:
+                    hint = _dim_mismatch_hint(unknown, ref_dims_str)
+                    raise ValueError(f"Mask condition has unexpected dims {unknown}; expected subset of {ref_da.dims}.{hint}")
+                return _align_da(ref_da, op, name, align_time=eff_align)
+            if op.ndim == 0:
+                return xr.DataArray(op.item())
+            if op.shape == ref_da.shape:
+                return xr.DataArray(op, dims=ref_da.dims, coords={d: ref_da.coords[d] for d in ref_da.dims if d in ref_da.coords})
+            raise ValueError(
+                f"NumPy mask condition shape {op.shape} does not match reference DataArray shape {ref_da.shape}; "
+                "pass an xarray.DataArray with labeled dimensions for lower-dimensional masks."
+            )
+
+        al_mask = _align_operand(m_arr, "mask condition")
+        al_aux = _align_operand(aux, "mask condition")
+        al_data = _align_operand(data, "mask condition") if need_data else None
+        ops = [a for a in (al_mask, al_aux, al_data) if a is not None]
+        full_dims = tuple(str(d) for d in ref_da.dims if any(d in a.dims for a in ops))
+        full_sizes = {d: int(ref_da.sizes[d]) for d in full_dims}
+        full_coords = {d: ref_da.coords[d] for d in full_dims if d in ref_da.coords}
+
+        t_name: str | None = None
+        if scope == "pixel":
+            if isinstance(time_dim, int):
+                if not (-len(full_dims) <= time_dim < len(full_dims)):
+                    raise ValueError(f"time_dim axis {time_dim} out of range for {len(full_dims)}D mask.")
+                t_name = full_dims[time_dim]
+            else:
+                # Build a tiny metadata-only template DataArray (no data touched) to resolve time_dim
+                probe = next((a for a in ops if len(a.dims) == len(full_dims)), ref_da)
+                t_req = "auto" if time_dim is None else str(time_dim)
+                try:
+                    t_name = str(resolve_time_dim(probe, t_req))
+                except ValueError as exc:
+                    raise ValueError("scope='pixel' requires an input with a resolvable time dimension.") from exc
+                if t_name not in full_dims:
+                    raise ValueError("scope='pixel' requires the time dimension to be present in the mask.")
+
+        return LazyMask(
+            full_dims=full_dims,
+            full_sizes=full_sizes,
+            full_coords=full_coords,
+            scope=scope,
+            max_excluded_fraction=max_frac,
+            time_dim_name=t_name,
+            mask_arr=al_mask,
+            invert_mask=invert_mask,
+            aux_arr=al_aux,
+            aux_min=lo_a,
+            aux_max=hi_a,
+            inc_lo=inc_lo,
+            inc_hi=inc_hi,
+            aux_na_vals=na_vals,
+            aux_ex_vals=ex_vals,
+            aux_nan_as_valid=aux_nan_valid_bool,
+            data_arr=al_data,
+            data_ex_vals=data_ex_vals,
+            data_ex_range=data_ex_range,
+            data_valid_range=data_valid_range,
+            tol=tol,
+            align_time=eff_align,
+        )
+
+    # Zero-copy lazy path for file-backed (non-Dask) DataArrays: never eagerly materialize full arrays.
+    if has_file_backed:
+        return _build_lazy_spec()
+
+    conds: list[xr.DataArray | np.ndarray] = []
+    if m_arr is not None:
+        conds.append(~m_arr if invert_mask else m_arr)
+
+    if aux is not None:
+        assert aux_nan_valid_bool is not None
+        conds.append(
+            _eval_aux_keep(
+                aux,
+                lo_a=lo_a,
+                hi_a=hi_a,
+                inc_lo=inc_lo,
+                inc_hi=inc_hi,
+                na_vals=na_vals,
+                ex_vals=ex_vals,
+                aux_nan_as_valid=aux_nan_valid_bool,
+                tol=tol,
+            )
+        )
 
     if need_data:
         assert data is not None
-        is_nan_d = np.isnan(data)
-        if exclude_value is not None:
-            conds.append(~((~is_nan_d) & _match_values(data, exclude_value, tol, "exclude_value")))
-        if exclude_range is not None:
-            lo_e, hi_e = _normalize_range(exclude_range, "exclude_range")
-            conds.append(~((~is_nan_d) & _in_bounds(data, lo_e, hi_e)))
-        if valid_range is not None:
-            lo_v, hi_v = _normalize_range(valid_range, "valid_range")
-            conds.append(is_nan_d | (np.isfinite(data) & _in_bounds(data, lo_v, hi_v)))
+        conds.append(
+            _eval_data_keep(
+                data,
+                ex_vals=data_ex_vals,
+                ex_range=data_ex_range,
+                val_range=data_valid_range,
+                tol=tol,
+            )
+        )
 
-    keep = _combine_conditions(conds, ref_da)
+    keep = _combine_conditions(conds, ref_da, align_time=eff_align)
     if scope == "step":
+        if has_dask and isinstance(keep, xr.DataArray) and ref_da is not None:
+            # Attach lazy spec so detect()/compute_climatology() avoid reading primary data twice.
+            attach_lazy_mask_spec(keep, _build_lazy_spec())
         return keep
 
     if isinstance(keep, xr.DataArray):
@@ -446,7 +1604,10 @@ def build_mask(
                 raise ValueError("scope='pixel' requires an input with a resolvable time dimension.") from exc
             if t_name not in keep.dims:
                 raise ValueError("scope='pixel' requires the time dimension to be present in the mask.")
-        return ((~keep).mean(dim=t_name)) <= max_frac
+        out_px = ((~keep).mean(dim=t_name)) <= max_frac
+        if has_dask and ref_da is not None:
+            attach_lazy_mask_spec(out_px, _build_lazy_spec())
+        return out_px
 
     if keep.ndim == 0:
         raise ValueError("scope='pixel' cannot collapse a 0D mask.")

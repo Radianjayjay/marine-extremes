@@ -2,6 +2,28 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.15] - 2026-12-04
+
+Zero-copy `LazyMask` for file-backed NetCDF/Zarr without Dask, single-pass `clim_out` + `return_valid_count`, automatic `transpose_spool` and reusable `mx.open_spool(...)`, `align_time="date"`, compact Parquet with `BYTE_STREAM_SPLIT` + `events_dtype`, and progress/timing observability.
+
+### Added
+- Zero-copy `mx.LazyMask` in `masking.py`: `mx.build_mask(...)` on plain file-backed NetCDF/Zarr inputs never eagerly materializes full 3D/4D boolean arrays, evaluates masks per tile, and applies primary-data `valid_range`/`exclude_value`/`exclude_range` rules in memory without reading primary data twice.
+- Single-pass climatology side output (`clim_out="clim.nc"` or `.zarr`) and `return_valid_count=True` (`n_valid` `int32` in Rust `FixedPlan`/`MovingPlan`, gridded outputs, and `clim_out`), eliminating the second full-dataset scan when writing tabular outputs (`.parquet`/`.csv`/`.feather`).
+- File-backed I/O strategies (`io_strategy="auto" | "tile" | "preread" | "transpose_spool"`, `spool_dir=...`): `"auto"` uses single-pass time-batched RAM pre-read when `<= 50%` of `memory_limit` (including with time-varying masks) and auto-spools compressed full-frame NetCDF files (`>= 4` tiles) when free disk space is `>= 1.15x`.
+- Reusable `mx.open_spool(...)` / `SpoolHandle` context manager (256 MiB bounded strips, GC finalizer cleanup, input overwrite protection): decompresses and masks once for multi-baseline runs (such as `FixedBaseline` + `MovingBaseline`) across `mx.detect()` and `mx.compute_climatology()`.
+- `align_time="exact" | "date"` across `mx.build_mask()`, `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, and `config.yaml`: aligns time-like dim names (`valid_time` vs `time`), matches `12:00` vs `00:00` timestamps by calendar day, and tolerates `float32`/`float64` spatial coordinate rounding while still rejecting real calendar date shifts.
+- `events_dtype="float64" | "float32"` across `mx.detect()`, `config.yaml`, `mcp_server.detect_extremes()`, and `docs/config-builder.html`, plus Parquet `BYTE_STREAM_SPLIT` on float metric columns and `262,144`-row coalesced row groups.
+- `progress=True` stderr tile ETA logging and structured `result.metadata["timing_breakdown"]` (`io_strategy`, `n_tiles`, `preread_sec`, `io_sec`, `compute_sec`, `write_sec`, `total_sec`).
+
+### Changed
+- Union-aware memory budgeting in `estimate_max_tile_pixels()` (`n_input_time`, `1.5x` safety factor) reduces tile fragmentation on tabular runs when climatology and detection share the input slice.
+- Polished `docs/marine_extremes_overview.html` and `docs/config-builder.html` accessibility, contrast (`>= 4.58:1`), reduced-motion/high-contrast support, and bilingual documentation across `README*.md`, `docs/reference*.md`, `config.yaml`, `mcp_server.py`, and `skills/marine-extremes/SKILL.md`.
+
+### Fixed
+- `_NetCDFWriter` and `_ZarrWriter` serialize dict root attributes (such as `timing_breakdown`) as valid JSON on init and `finalize()`.
+- Overwrite guards block `out` and `clim_out` from overlapping input datasets, `mask.file`, `mask.aux_file`, `clim_data`, `ExternalClimatology` sources, and `SpoolHandle` source paths.
+- `config.py:_parse_mask` forwards `squeeze_singleton`, `time_dim`, and `align_time` to `aux_file` and `mask.file` inputs.
+
 ## [0.1.14] - 2026-12-03
 
 Separate no-data sentinel handling (`aux_na_value`) from forced bad-value exclusion (`aux_exclude_value`) in `mx.build_mask`, exact integer-dtype sentinel matching, config-builder validation, and MCP `MemoryError` forwarding.

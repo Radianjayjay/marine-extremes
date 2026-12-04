@@ -22,14 +22,14 @@
 
 - **Rust parallel core (Rayon):** Releases the Python GIL (`py.detach()`), skips all-NaN land pixels automatically, and defaults to compact `float32` input tiles (`working_dtype="auto"`) with internal `f64` accumulation, roughly halving memory use without losing precision.
 - **High and low events in one pass:** With `event="both"`, climatology is computed once and both tails are scanned together across temperature (MHW / MCS), salinity, `pCO2`, pH, and dissolved oxygen.
-- **Bounded-memory streaming and regional slicing:** Multi-file NetCDF or Zarr globs (such as `sst.day.mean.*.nc`) run tile by tile under `memory_limit`, or switch to a single-pass pre-read when the array fits inside 45% of that budget. `region` crops 1D spatial boxes before reading tiles, matching `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev` aliases, converting `0-360°` and `-180-180°` longitudes, wrapping across `180°` or `0°`, and pre-slicing matching masks.
-- **Single-file output across formats:** Passing `out=...` writes one target in `.nc`, `.mat` (HDF5 v7.3 without the 2 GB cap, either struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet`, `.feather`, or `.csv` (plus `out_format="csv_entries"` / `res.events.to_entries()` for chronological `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` rows) with no sidecar files.
+- **Bounded-memory streaming, auto transpose spool, and regional slicing:** Multi-file NetCDF or Zarr globs (such as `sst.day.mean.*.nc`) run tile by tile under `memory_limit`, switch to a single-pass time-batched RAM pre-read when the array fits inside 50% of that budget (including with time-varying masks), or auto-spool compressed full-frame NetCDF files (`io_strategy="transpose_spool"`, configurable `spool_dir`) to avoid repeated serial decompression. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), `with mx.open_spool(...) as sp:` transposes once and serves every `mx.detect()` / `mx.compute_climatology()` call. `region` crops 1D spatial boxes before reading tiles, matching `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev` aliases, converting `0-360°` and `-180-180°` longitudes, wrapping across `180°` or `0°`, and pre-slicing matching masks.
+- **Single-file output, `clim_out`, and compact Parquet:** Passing `out=...` writes one target in `.nc`, `.mat` (HDF5 v7.3 without the 2 GB cap, either struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet` (`zstd` + `BYTE_STREAM_SPLIT` on float metrics, `262,144`-row coalesced row groups, optional `events_dtype="float32"`), `.feather`, or `.csv` (plus `out_format="csv_entries"` / `res.events.to_entries()` for chronological `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` rows). Pass `clim_out="clim.nc"` (or `.zarr`) with optional `return_valid_count=True` to stream lightweight climatology + `n_valid` in the same pass alongside tabular outputs, and `progress=True` for stderr tile ETA (structured `result.metadata["timing_breakdown"]` is always recorded).
 - **Fast point lookup and summary stats:** `.nc`, `.mat`, `.zarr`, `.npz`, and `.parquet` outputs store events sorted by grid cell alongside `int64` CSR `grid_offsets`, so `res.events.sel(...)` and `isel(...)` read one cell from disk in O(1) and `count_map()` needs no table scan.
 - **Five baseline models:** `FixedBaseline` (including external `clim_data`), `DetrendedBaseline` (linear or quadratic OLS detrending, jointly deseasonalized by default via `deseasonalize=True`), `MovingBaseline` (sliding multi-year window with `clamp` or `shrink` edges), `FixedThreshold`, and `ExternalClimatology`.
 - **Percentile or standard-deviation thresholds across daily and monthly data:** Supports Gregorian and CMIP6 `cftime` calendars (`standard`, `proleptic_gregorian`, `noleap`/`365_day`, `360_day`, `all_leap`/`366_day`), `freq="monthly"` mode (Jacox et al., 2020), and `threshold_method="std"` (`mean ± k * std` via `std_high` / `std_low`) alongside `threshold_method="percentile"`.
 - **Cross-tool compatibility presets:** Pass `compat="standard"`, `"m_mhw"`, `"m_mhw_python"`, `"oliver"`, or `"heatwaveR"` to match the quantile interpolation rule, threshold inequality, Feb 29 alignment, and variance `ddof` of your reference toolbox.
 - **Missing-data and physical-bound safeguards:** Supports detection-only `max_pad_length` interpolation, `min_valid_fraction` / `min_valid_count` sample filtering (without NaN bleed during circular smoothing), `event="both"` threshold-overlap guards, `truncated_start`/`truncated_end` flags, and `lower_bound` handling (`flag`, `mask`, or `floor` with zero-division guards). All-NaN land pixels are skipped in `0 ms`, and sea-ice or QC masking stays opt-in via `mx.build_mask(...)`.
-- **Lazy masking helper:** `mx.build_mask(...)` builds lazy `step` or `pixel` masks from boolean arrays, sea-ice concentration or QC variables (`aux_min`/`aux_max`, `aux_inclusive`, no-data `aux_na_value`, forced-exclude `aux_exclude_value`), or value/range rules for `mx.detect(..., mask=...)` and `mx.compute_climatology(..., mask=...)`.
+- **Lazy masking helper:** `mx.build_mask(...)` builds zero-copy `LazyMask` (for plain file-backed NetCDF/Zarr without Dask) or Dask/NumPy `step`/`pixel` masks from boolean arrays, sea-ice/QC variables (`aux_min`/`aux_max`, `aux_inclusive`, no-data `aux_na_value`, forced-exclude `aux_exclude_value`), or value/range rules (`valid_range`/`exclude_value` applied in-memory on loaded tiles without reading primary data twice). Pass `align_time="date"` when SST and auxiliary masks differ in time dim name (`valid_time` vs `time`), time-of-day (`12:00` vs `00:00`), or `float32`/`float64` coordinate precision.
 - **CF-aware variable matching:** Built-in CF metadata resolution (with optional `cf-xarray` support) infers non-`time` axes (`valid_time`, `time_counter`, `ocean_time`), skips `*_bnds`/`grid_mapping`/`ancillary_variables`, matches `standard_name` and marine aliases, and warns if units look Kelvin while `lower_bound` looks Celsius.
 - **AI agent skill and MCP server:** Ships with an Agent Skill ([skills/marine-extremes/SKILL.md](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) providing `inspect_dataset`, `run_config`, `detect_extremes`, `query_events`, and `summarize_result`.
 
@@ -96,8 +96,10 @@ res = mx.detect(
     working_dtype="auto",            # auto-uses compact float32 tiles for float32/int16 NetCDF
     clim_dtype="float32",            # halves 4D MovingBaseline clim/thresh RAM, disk size & write time
     intensity_dtype="float32",       # halves intensity_ts / intensity_high_ts / intensity_low_ts RAM and disk size
-    memory_limit="8GB",              # use "10GB" on ~4 GB global 1° inputs for single-pass pre-read
-    out="outputs/oisst_mhw.nc",      # .nc | .mat | .zarr | .npz | .parquet | .feather | .csv
+    events_dtype="float32",          # cuts Parquet event metrics by ~40-50% (default "float64")
+    memory_limit="8GB",              # >= 2x raw array size triggers single-pass RAM pre-read; else auto tile/spool
+    progress=True,                   # per-tile progress & ETA on stderr (also in res.metadata["timing_breakdown"])
+    out="outputs/oisst_mhw.nc",      # .nc | .mat | .zarr | .npz | .parquet | .feather | .csv (add clim_out="clim.nc" for tabular + clim)
 )
 
 # Separate high/low intensity grids sit in res.intensity_high_ts and res.intensity_low_ts
@@ -188,7 +190,7 @@ If a desktop client does not inherit your Conda/virtualenv `PATH`, point directl
 | --- | --- |
 | `inspect_dataset` | Inspect variables, dims, 1D coordinate ranges (flagging curvilinear grids), CF calendar, singleton dims, and Kelvin vs. Celsius notes before running detection. |
 | `run_config` | Run detection from one `config.yaml` (every `detect()` setting in a single file, same as the `marine-extremes-run` CLI). Returns metadata, warnings, and sample rows. |
-| `detect_extremes` | Run streamed detection across fixed, detrended, moving, or fixed-threshold baselines (supporting `percentile` or `std` thresholds, `region` slicing with longitude wraparound, `clim_dtype`, split `intensity_high_ts` / `intensity_low_ts`, and `out_format="csv_entries"`) into one `out` file. Returns metadata, warnings, and up to 50 sample rows while refusing to overwrite inputs or non-Zarr dirs. |
+| `detect_extremes` | Run streamed detection across fixed, detrended, moving, or fixed-threshold baselines (supporting `percentile` or `std` thresholds, `region` slicing with longitude wraparound, `clim_dtype`, `events_dtype`, `clim_out`, `return_valid_count`, `io_strategy`, `spool_dir`, split `intensity_high_ts` / `intensity_low_ts`, and `out_format="csv_entries"`) into one `out` file. Returns metadata, warnings, and up to 50 sample rows while refusing to overwrite inputs or non-Zarr dirs. |
 | `query_events` | Look up one grid cell in O(1) via CSR `coords` or `indices`, or filter in chunks (type, duration, category, `YYYY` / `YYYY-MM` / `YYYY-MM-DD` dates) with top-k sorting (up to 500 rows) or `limit=0` counts. |
 | `summarize_result` | Aggregate pixel coverage, counts by type, category, and start year, duration stats, and peak absolute intensity in bounded chunks without loading the full table. |
 
@@ -218,7 +220,7 @@ Want to tweak parameters later? Edit `config.yaml` and run the same command agai
 
 ## Inputs, parameters, and outputs
 
-`mx.detect()` and `mx.compute_climatology()` accept NetCDF files, multi-file globs, Zarr stores, `xarray` objects, `pandas.Series`, and `numpy.ndarray` across Gregorian and CMIP6 `cftime` calendars. They support five baseline models (`FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, `ExternalClimatology`), percentile or standard-deviation thresholds (`threshold_method="percentile" | "std"`), 1D `region` cropping with alias matching and longitude wraparound, five cross-tool `compat` presets, opt-in masking via `mx.build_mask(...)`, and single-target output across `.nc`, `.mat` (v7.3 / `detectc`), `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`, and `csv_entries`.
+`mx.detect()`, `mx.compute_climatology()`, and `mx.open_spool()` accept NetCDF files, multi-file globs, Zarr stores, `xarray` objects, `pandas.Series`, and `numpy.ndarray` across Gregorian and CMIP6 `cftime` calendars. They support five baseline models (`FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, `ExternalClimatology`), percentile or standard-deviation thresholds (`threshold_method="percentile" | "std"`), 1D `region` cropping with alias matching and longitude wraparound, five cross-tool `compat` presets, opt-in lazy masking via `mx.build_mask(...)` (with optional `align_time="date"`), single-pass `clim_out` + `return_valid_count`, `events_dtype`, and single-target output across `.nc`, `.mat` (v7.3 / `detectc`), `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`, and `csv_entries`.
 
 Full tables and schema definitions live in [docs/reference.md](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md):
 
@@ -247,19 +249,19 @@ marine-extremes/
 │   ├── baseline.rs                   # OLS detrending, WindowPlan, MovingSchedule, circular smoothing
 │   └── detect.rs                     # Padding, threshold scan, transitive gap merge, metrics & categories
 ├── python/marine_extremes/           # Python orchestration & persistence modules
-│   ├── __init__.py                   # Public exports (detect, compute_climatology, build_mask, open, baselines)
-│   ├── api.py                        # Public entry points (detect, compute_climatology)
+│   ├── __init__.py                   # Public exports (detect, compute_climatology, open_spool, build_mask, LazyMask, open, baselines)
+│   ├── api.py                        # Public entry points (detect, compute_climatology, open_spool)
 │   ├── baselines.py                  # Baseline specifications & PreparedBaseline adapters
 │   ├── calendar.py                   # Unified Gregorian/cftime encoding, period slicing & date/CF-time codecs
 │   ├── catalog.py                    # Canonical EventSchema, EventStore seam & CSR grid-indexed EventCatalog
 │   ├── cf.py                         # Built-in lightweight CF resolver & optional cf-xarray support
 │   ├── compat.py                     # Cross-tool compatibility presets
 │   ├── config.py                     # YAML/JSON config loader & marine-extremes-run CLI
-│   ├── io_formats.py                 # OutputSpec, ResultSink seam & single-file format adapters (including csv_entries)
-│   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask) & input mask normalization
+│   ├── io_formats.py                 # OutputSpec, ResultSink, ClimSideWriter & single-file format adapters (including csv_entries)
+│   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask, align_time="date") & input mask normalization
 │   ├── mcp_server.py                 # Optional stdio MCP server (5 tools for AI clients)
 │   ├── result.py                     # DetectResult container (save, to_mat, open, to_dataset)
-│   └── streaming.py                  # Multi-file glob reader, singleton squeeze & memory tiling
+│   └── streaming.py                  # Multi-file glob reader, singleton squeeze, memory tiling & TileSpoolStore/SpoolHandle
 ├── skills/marine-extremes/SKILL.md   # Agent Skill guide for Claude Code / Codex / Cursor / etc.
 ├── tests/                            # Unit, CF, MCP, parity, adversarial, streaming & MATLAB R2025b tests
 ├── examples/
@@ -323,13 +325,13 @@ Send pull requests for bug fixes, calendar or I/O adapters, parity tests, or doc
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.14) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.1.15) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.1.14},
+  version   = {0.1.15},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

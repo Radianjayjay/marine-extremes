@@ -16,7 +16,7 @@
 
     --ink: #1d1d1f;
     --ink-muted: #6e6e73;
-    --ink-subtle: #86868b;
+    --ink-subtle: #636366;
     --ink-dark: #f5f5f7;
     --ink-dark-muted: #a1a1a6;
 
@@ -37,6 +37,7 @@
     --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
     --ease-apple: cubic-bezier(0.25, 0.1, 0.25, 1);
+    --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
     --ease-switch: cubic-bezier(0.4, 0, 0.2, 1);
     --max-w: 1300px;
   }
@@ -51,10 +52,25 @@
     color: var(--ink);
     font-size: 15px;
     line-height: 1.5;
-    letter-spacing: -0.016em;
+    letter-spacing: -0.011em;
+    font-optical-sizing: auto;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
+  a, button, summary, label, input, select { touch-action: manipulation; }
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    background: var(--apple-blue);
+    color: #ffffff;
+    padding: 8px 14px;
+    border-radius: 980px;
+    font-size: 13px;
+    font-weight: 500;
+    z-index: 250;
+  }
+  .skip-link:focus { left: 16px; }
   body.lang-zh { letter-spacing: 0; }
   body.lang-en .zh, body.lang-en .zh-only { display: none !important; }
   body.lang-zh .en, body.lang-zh .en-only { display: none !important; }
@@ -78,6 +94,7 @@
     backdrop-filter: saturate(180%) blur(20px);
     -webkit-backdrop-filter: saturate(180%) blur(20px);
     border-bottom: 1px solid var(--line-light);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
   }
   .nav__bar {
     height: 52px;
@@ -126,9 +143,10 @@
     border-radius: 980px;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 160ms var(--ease-apple);
+    transition: background-color 160ms var(--ease-apple), transform 100ms ease-out;
   }
   .nav__btn:hover { background: rgba(0, 113, 227, 0.09); }
+  .nav__btn:active { transform: scale(0.96); }
 
   .lang-toggle {
     margin-left: auto;
@@ -142,16 +160,18 @@
   .lang-toggle button {
     border: 0;
     background: transparent;
-    color: var(--ink-muted);
+    color: #515154;
     font-family: var(--font-sans);
     font-size: 12px;
     font-weight: 500;
+    letter-spacing: 0.005em;
     height: 26px;
     padding: 0 12px;
     border-radius: 980px;
     cursor: pointer;
-    transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple);
+    transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple), transform 100ms ease-out;
   }
+  .lang-toggle button:active { transform: scale(0.96); }
   .lang-toggle button.on {
     background: #ffffff;
     color: var(--ink);
@@ -235,14 +255,15 @@
     font-family: var(--font-mono);
     font-size: 12px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
     width: 22px;
     height: 22px;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: rgba(0, 113, 227, 0.11);
-    color: var(--apple-blue);
+    background: rgba(0, 113, 227, 0.08);
+    color: var(--link-blue);
     flex-shrink: 0;
   }
 
@@ -293,9 +314,10 @@
     padding: 12px 14px;
     cursor: pointer;
     font-family: var(--font-sans);
-    transition: border-color 150ms var(--ease-apple), background-color 150ms var(--ease-apple), box-shadow 150ms var(--ease-apple);
+    transition: border-color 150ms var(--ease-apple), background-color 150ms var(--ease-apple), box-shadow 150ms var(--ease-apple), transform 100ms ease-out;
   }
   .scale-btn:hover { border-color: rgba(0, 113, 227, 0.35); background: #fff; }
+  .scale-btn:active { transform: scale(0.985); }
   .scale-btn.on {
     border-color: var(--apple-blue);
     background: rgba(0, 113, 227, 0.06);
@@ -345,14 +367,15 @@
     font-family: var(--font-mono);
     font-size: 12.5px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
     width: 26px;
     height: 26px;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: rgba(0, 113, 227, 0.11);
-    color: var(--apple-blue);
+    background: rgba(0, 113, 227, 0.08);
+    color: var(--link-blue);
     flex-shrink: 0;
   }
   .sec-title {
@@ -370,17 +393,20 @@
     font-family: var(--font-sans);
     font-size: 11.5px;
     font-weight: 500;
+    letter-spacing: 0.008em;
     padding: 3px 10px;
     border-radius: 980px;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background-color 150ms var(--ease-apple);
+    transition: background-color 150ms var(--ease-apple), transform 100ms ease-out;
   }
   .sec-doc-btn:hover { background: rgba(0, 113, 227, 0.16); }
+  .sec-doc-btn:active { transform: scale(0.96); }
   .sec-hint {
     margin-left: 4px;
     font-size: 11.5px;
     font-weight: 500;
+    letter-spacing: 0.008em;
     color: var(--ink-muted);
     background: var(--bg-gray);
     padding: 3px 10px;
@@ -419,6 +445,7 @@
     margin: 0 -10px;
   }
   .f-q {
+    position: relative;
     margin-left: auto;
     border: 0;
     background: var(--bg-gray);
@@ -426,8 +453,8 @@
     font-family: var(--font-sans);
     font-size: 11px;
     font-weight: 600;
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     padding: 0;
     border-radius: 50%;
     display: inline-flex;
@@ -435,9 +462,11 @@
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background-color 150ms var(--ease-apple), color 150ms var(--ease-apple);
+    transition: background-color 150ms var(--ease-apple), color 150ms var(--ease-apple), transform 100ms ease-out;
   }
+  .f-q::after { content: ""; position: absolute; inset: -10px; }
   .f-q:hover { background: rgba(0, 113, 227, 0.14); color: var(--link-blue); }
+  .f-q:active { transform: scale(0.92); }
   .field + .field { border-top: 1px solid var(--line-soft); }
   .field label.f-label {
     display: flex;
@@ -452,6 +481,7 @@
     font-family: var(--font-mono);
     font-size: 11.5px;
     font-weight: 500;
+    letter-spacing: 0.005em;
     color: var(--ink-muted);
     background: var(--bg-gray);
     border: 1px solid var(--line-soft);
@@ -554,10 +584,12 @@
     border-radius: 50%;
     background: #ffffff;
     box-shadow: 0 2px 5px rgba(0, 0, 0, 0.22), 0 0 1px rgba(0, 0, 0, 0.08);
-    transition: transform 200ms var(--ease-switch);
+    transition: transform 200ms var(--ease-switch), width 120ms ease-out;
   }
+  .switch input[type="checkbox"]:active::after { width: 26px; }
   .switch input[type="checkbox"]:checked { background: var(--apple-blue); }
   .switch input[type="checkbox"]:checked::after { transform: translateX(16px); }
+  .switch input[type="checkbox"]:checked:active::after { transform: translateX(12px); }
   .switch input[type="checkbox"]:focus-visible { box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.24); }
 
   .toggles-wrap {
@@ -750,8 +782,9 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    overscroll-behavior: contain;
     transform: translateY(10px) scale(0.985);
-    transition: transform 200ms var(--ease-apple);
+    transition: transform 260ms var(--ease-sheet);
   }
   .ref-backdrop.open .ref-sheet {
     transform: translateY(0) scale(1);
@@ -820,7 +853,7 @@
     height: 20px;
     border: 0;
     border-radius: 50%;
-    background: rgba(0, 0, 0, 0.14);
+    background: #636366;
     color: #ffffff;
     font-size: 12px;
     line-height: 1;
@@ -828,8 +861,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: background-color 150ms var(--ease-apple), transform 100ms ease-out;
   }
-  .ref-search-clear:hover { background: rgba(0, 0, 0, 0.26); }
+  .ref-search-clear::after { content: ""; position: absolute; inset: -10px; }
+  .ref-search-clear:hover { background: #3a3a3c; }
+  .ref-search-clear:active { transform: translateY(-50%) scale(0.92); }
   .ref-gh {
     font-size: 12.5px;
     font-weight: 500;
@@ -841,17 +877,18 @@
     border: 0;
     background: var(--bg-gray);
     color: var(--ink-muted);
-    width: 30px;
-    height: 30px;
+    width: 32px;
+    height: 32px;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background-color 150ms var(--ease-apple), color 150ms var(--ease-apple);
+    transition: background-color 150ms var(--ease-apple), color 150ms var(--ease-apple), transform 100ms ease-out;
   }
   .ref-close:hover { background: #e5e5ea; color: var(--ink); }
+  .ref-close:active { transform: scale(0.92); }
 
   /* Single-Row Top Navigation Bar (maximizes horizontal room for tables) */
   .ref-nav {
@@ -886,9 +923,10 @@
     gap: 6px;
     white-space: nowrap;
     flex-shrink: 0;
-    transition: background-color 140ms var(--ease-apple), color 140ms var(--ease-apple);
+    transition: background-color 140ms var(--ease-apple), color 140ms var(--ease-apple), transform 100ms ease-out;
   }
   .ref-nav-btn:hover { background: rgba(0, 0, 0, 0.045); color: var(--ink); }
+  .ref-nav-btn:active { transform: scale(0.97); }
   .ref-nav-btn.on {
     background: rgba(0, 113, 227, 0.11);
     color: var(--link-blue);
@@ -903,6 +941,7 @@
     font-family: var(--font-mono);
     font-size: 11px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
     width: 18px;
     height: 18px;
     border-radius: 50%;
@@ -910,7 +949,7 @@
     align-items: center;
     justify-content: center;
     background: var(--bg-pill-track);
-    color: var(--ink-muted);
+    color: #515154;
     flex-shrink: 0;
   }
   .ref-nav-btn.on .ref-nav__num {
@@ -919,13 +958,14 @@
   }
   .ref-nav.searching .ref-nav-btn.on .ref-nav__num {
     background: var(--bg-pill-track);
-    color: var(--ink-muted);
+    color: #515154;
   }
 
   /* Full-Width Reading Canvas inside Sheet */
   .ref-body {
     flex: 1;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 18px 24px 26px;
     background: var(--bg-gray);
     min-width: 0;
@@ -982,6 +1022,7 @@
     display: inline-block;
     font-size: 11px;
     font-weight: 500;
+    letter-spacing: 0.008em;
     padding: 1px 6px;
     border-radius: 980px;
     white-space: nowrap;
@@ -1004,13 +1045,15 @@
     font-family: var(--font-sans);
     font-size: 11.5px;
     font-weight: 500;
+    letter-spacing: 0.006em;
     padding: 2px 9px;
     border-radius: 980px;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 150ms var(--ease-apple);
+    transition: background-color 150ms var(--ease-apple), transform 100ms ease-out;
   }
   .ref-jump:hover { background: rgba(0, 113, 227, 0.16); }
+  .ref-jump:active { transform: scale(0.95); }
   .ref-table code, .ref-note code, .ref-lead code {
     font-family: var(--font-mono);
     font-size: 12px;
@@ -1071,6 +1114,7 @@
     border-collapse: collapse;
     font-size: 13px;
     line-height: 1.5;
+    font-variant-numeric: tabular-nums;
   }
   .ref-table th, .ref-table td {
     text-align: left;
@@ -1251,12 +1295,45 @@
     .ref-foot-note { display: none; }
   }
 
+  @media (pointer: coarse) {
+    .lang-toggle button { height: 34px; padding: 0 14px; }
+    .nav__btn { min-height: 36px; padding: 6px 12px; }
+    .btn { height: 38px; padding: 0 15px; }
+    .ref-close { width: 40px; height: 40px; }
+    .ref-nav-btn { min-height: 38px; }
+  }
   @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { transition: none !important; }
+    .ref-sheet { transform: none !important; }
+    .btn:active, .scale-btn:active, .nav__btn:active, .sec-doc-btn:active,
+    .ref-nav-btn:active, .ref-close:active, .f-q:active, .ref-jump:active,
+    .lang-toggle button:active { transform: none !important; }
+    .switch input[type="checkbox"]:active::after { width: 22px; }
+    .switch input[type="checkbox"]:checked:active::after { transform: translateX(16px); }
+    *, *::before, *::after { transition-duration: 120ms !important; }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .nav { background: #ffffff; backdrop-filter: none; -webkit-backdrop-filter: none; }
+    .ref-backdrop { background: rgba(18, 18, 20, 0.72); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  }
+  @media (prefers-contrast: more) {
+    :root {
+      --ink-muted: #1d1d1f;
+      --ink-subtle: #1d1d1f;
+      --ink-dark-muted: #f5f5f7;
+      --line-light: rgba(0, 0, 0, 0.28);
+      --line-soft: rgba(0, 0, 0, 0.22);
+      --line-input: rgba(0, 0, 0, 0.45);
+    }
+    a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--apple-blue);
+      outline-offset: 2px;
+    }
   }
 </style>
 </head>
 <body class="lang-en">
+
+<a class="skip-link" href="#main-content"><span class="en">Skip to config form</span><span class="zh" aria-hidden="true">跳到配置表单</span></a>
 
 <header class="nav">
   <div class="wrap nav__bar">
@@ -1272,9 +1349,9 @@
     <a class="nav__link" href="marine_extremes_overview.html"><span class="en">Project overview</span><span class="zh">项目总览</span></a>
     <button class="nav__btn" type="button" data-open-ref="sec-1"><span class="en">Reference</span><span class="zh">参数说明</span></button>
 
-    <div class="lang-toggle">
-      <button id="lang-en" class="on" type="button">English</button>
-      <button id="lang-zh" type="button">中文</button>
+    <div class="lang-toggle" role="group" aria-label="Language">
+      <button id="lang-en" class="on" type="button" aria-pressed="true">English</button>
+      <button id="lang-zh" type="button" aria-pressed="false">中文</button>
     </div>
 
     <a class="nav__ext" href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a>
@@ -1301,7 +1378,7 @@
   </div>
 </section>
 
-<div class="workspace">
+<main class="workspace" id="main-content">
   <div class="wrap">
     <div class="layout">
       <div class="form-col">
@@ -1373,6 +1450,11 @@
                 <option value="v73" data-en="v73 (HDF5 struct, h5py)" data-zh="v73：HDF5 结构体（推荐）">v73 (HDF5 struct, h5py)</option>
                 <option value="detectc" data-en="detectc (MATLAB v7.3 cell)" data-zh="detectc：MATLAB v7.3 元胞布局">detectc (MATLAB v7.3 cell)</option>
               </select>
+            </div>
+            <div class="field">
+              <label class="f-label" for="clim_out"><span class="zh">独立气候态副输出（可选）</span><span class="en">Climatology side output (optional)</span> <span class="f-key">clim_out</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="clim_out" aria-label="Help: clim_out">?</button></label>
+              <p class="f-help"><span class="zh">可选填 .nc 或 .zarr 路径，同遍导出轻量化气候态文件（seas、上下阈值、可选 n_valid），主输出为 .parquet 或 .csv 时也能同步保存。</span><span class="en">Optional .nc or .zarr path streamed in the same pass (seas, thresholds, optional n_valid), even when out is .parquet or .csv.</span></p>
+              <input type="text" id="clim_out" placeholder="outputs/oisst_clim.nc" />
             </div>
           </div>
         </details>
@@ -1694,13 +1776,40 @@
               </div>
             </div>
             <div class="field">
+              <label class="f-label" for="events_dtype"><span class="zh">事件指标列精度</span><span class="en">Event metrics precision</span> <span class="f-key">events_dtype</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="events_dtype" aria-label="Help: events_dtype">?</button></label>
+              <p class="f-help"><span class="zh">控制事件表中 int_max、int_mean、int_cum 等浮点指标列的存储精度；设 float32 可把 Parquet 体积缩小约 40% 至 50%。</span><span class="en">Storage precision for float columns (int_max, int_mean, int_cum, rates, category shares); float32 shrinks Parquet files by about 40% to 50%.</span></p>
+              <select id="events_dtype">
+                <option value="float64">float64</option>
+                <option value="float32" data-en="float32: ~40-50% smaller Parquet" data-zh="float32：Parquet 体积约减 40–50%">float32: ~40-50% smaller Parquet</option>
+              </select>
+            </div>
+            <div class="field">
               <label class="f-label"><span class="zh">输出网格内容</span><span class="en">Output grids</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="return_clim" aria-label="Help: output grids">?</button></label>
               <p class="f-help"><span class="zh">事件表无论如何都会写入结果文件；下面几个开关只决定要不要顺便存<span class="unit-daily">逐日</span><span class="unit-monthly">逐月</span>和气候态格点场。</span><span class="en">The event table is always saved; choose below which <span class="unit-daily">daily</span><span class="unit-monthly">monthly</span> and climatology gridded arrays you want alongside it.</span></p>
               <div class="toggles-wrap">
                 <label class="switch"><input type="checkbox" id="return_clim" checked /><span class="switch-text"><span><span class="zh">气候态与阈值</span><span class="en">Clim / thresholds</span></span><span class="f-key">return_clim</span></span></label>
+                <label class="switch"><input type="checkbox" id="return_valid_count" /><span class="switch-text"><span><span class="zh">有效样本数</span><span class="en">Valid sample count</span></span><span class="f-key">return_valid_count</span></span></label>
                 <label class="switch"><input type="checkbox" id="return_intensity_ts" checked /><span class="switch-text"><span><span class="zh"><span class="unit-daily">逐日</span><span class="unit-monthly">逐月</span>强度场</span><span class="en"><span class="unit-daily">Daily</span><span class="unit-monthly">Monthly</span> intensity</span></span><span class="f-key">return_intensity_ts</span></span></label>
                 <label class="switch"><input type="checkbox" id="return_daily_category_ts" checked /><span class="switch-text"><span><span class="zh"><span class="unit-daily">逐日</span><span class="unit-monthly">逐月</span>等级场</span><span class="en"><span class="unit-daily">Daily</span><span class="unit-monthly">Monthly</span> category</span></span><span class="f-key">return_daily_category_ts</span></span></label>
                 <label class="switch"><input type="checkbox" id="return_event_category_ts" /><span class="switch-text"><span><span class="zh">事件峰值等级场</span><span class="en">Event peak category</span></span><span class="f-key">return_event_category_ts</span></span></label>
+                <label class="switch"><input type="checkbox" id="progress" /><span class="switch-text"><span><span class="zh">打印分块进度</span><span class="en">Tile progress (stderr)</span></span><span class="f-key">progress</span></span></label>
+              </div>
+            </div>
+            <div class="field">
+              <div class="row2">
+                <div>
+                  <label class="f-label" for="io_strategy"><span class="zh">读取策略</span><span class="en">I/O strategy</span> <span class="f-key">io_strategy</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="io_strategy" aria-label="Help: io_strategy">?</button></label>
+                  <select id="io_strategy">
+                    <option value="auto" data-en="auto (recommended)" data-zh="auto：自动选择（推荐）">auto (recommended)</option>
+                    <option value="preread" data-en="preread (single-pass RAM)" data-zh="preread：单遍内存预读">preread (single-pass RAM)</option>
+                    <option value="transpose_spool" data-en="transpose_spool (temp disk spool)" data-zh="transpose_spool：临时落盘转置">transpose_spool (temp disk spool)</option>
+                    <option value="tile" data-en="tile (direct per-tile read)" data-zh="tile：逐瓦片直读">tile (direct per-tile read)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="f-label" for="spool_dir"><span class="zh">转置临时目录（可选）</span><span class="en">Spool directory (optional)</span> <span class="f-key">spool_dir</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="spool_dir" aria-label="Help: spool_dir">?</button></label>
+                  <input type="text" id="spool_dir" placeholder="/scratch/tmp" />
+                </div>
               </div>
             </div>
           </div>
@@ -1716,9 +1825,21 @@
           </summary>
           <div class="card-body">
             <div class="field">
-              <label class="f-label" for="squeeze_singleton"><span class="zh">移除长度为 1 的冗余维度</span><span class="en">Drop length-1 dims</span> <span class="f-key">squeeze_singleton</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="squeeze_singleton" aria-label="Help: squeeze_singleton">?</button></label>
-              <p class="f-help"><span class="zh">像 NOAA OISST 自带了一层长度为 1 的 zlev 深度维，填 zlev 就能把它压平。</span><span class="en">NOAA OISST ships with a length-1 zlev depth axis; enter zlev to drop it before tiling.</span></p>
-              <input type="text" id="squeeze_singleton" placeholder="false / true / zlev" />
+              <div class="row2">
+                <div>
+                  <label class="f-label" for="squeeze_singleton"><span class="zh">移除长度为 1 的冗余维度</span><span class="en">Drop length-1 dims</span> <span class="f-key">squeeze_singleton</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="squeeze_singleton" aria-label="Help: squeeze_singleton">?</button></label>
+                  <p class="f-help"><span class="zh">像 NOAA OISST 自带长度为 1 的 zlev 深度维，填 zlev 即可压平。</span><span class="en">NOAA OISST ships with a length-1 zlev depth axis; enter zlev to drop it before tiling.</span></p>
+                  <input type="text" id="squeeze_singleton" placeholder="false / true / zlev" />
+                </div>
+                <div>
+                  <label class="f-label" for="align_time"><span class="zh">掩膜时间与坐标对齐</span><span class="en">Mask coordinate alignment</span> <span class="f-key">align_time</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="align_time" aria-label="Help: align_time">?</button></label>
+                  <p class="f-help"><span class="zh">主数据与掩膜存在 valid_time/time、12:00/00:00 或 float32 坐标尾差时选 date。</span><span class="en">Pick date when data and masks differ in time dim name (valid_time vs time), time of day (12:00 vs 00:00), or float32/float64 coords.</span></p>
+                  <select id="align_time">
+                    <option value="exact" data-en="exact (strict match)" data-zh="exact：严格一致（默认）">exact (strict match)</option>
+                    <option value="date" data-en="date (match calendar day &amp; float32 coords)" data-zh="date：按日历日与浮点容差对齐">date (match calendar day &amp; float32 coords)</option>
+                  </select>
+                </div>
+              </div>
             </div>
             <div class="field">
               <div class="row2">
@@ -1793,7 +1914,7 @@
             <button class="btn primary" id="dl-btn" type="button"><span class="en">Download config</span><span class="zh">下载配置文件</span></button>
           </div>
           <pre id="yaml"></pre>
-          <div class="warns" id="warns"></div>
+          <div class="warns" id="warns" role="status" aria-live="polite"></div>
           <div class="run-hint">
             <span class="en">After uploading config.yaml to your server, run:</span><span class="zh">将配置文件上传到服务器后运行：</span><br />
             <code>marine-extremes-run config.yaml</code>
@@ -2122,7 +2243,7 @@
                   <tbody data-ref-param="memory_limit">
                     <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">memory_limit</span></div><div class="param-meta"><span class="param-name"><span class="en">Memory budget</span><span class="zh">内存预算</span></span><button type="button" class="ref-jump" data-focus-field="memory_limit"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Uses 80% of free RAM on Linux (cgroup-aware) or 80% of total RAM on macOS and Windows.</span><span class="zh">Linux 下按可用内存的 80% 算（会识别容器 cgroup 限额），macOS 和 Windows 按总内存的 80% 算。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">"4GB" / "8GiB"</span></td><td><span class="en">Manual cap for shared nodes where you want to leave memory for other jobs.</span><span class="zh">多人共用的计算节点上，手动设个上限更稳妥。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">"10GB"+</span></td><td><span class="en">Reads the input in one sequential pass when the array fits inside 45% of the budget (about 10 GB for a 4 GB file).</span><span class="zh">原数组小于预算的 45% 时会整份顺序预读（约 4 GB 的 1° 全球数据设 10GB 以上就能触发）。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">"10GB"+</span></td><td><span class="en">Reads the input in one sequential pass when the array fits inside 50% of the budget (about 10 GB for a 4 GB file).</span><span class="zh">原数组小于预算的 50% 时会整份顺序预读（约 4 GB 的 1° 全球数据设 10GB 以上就能触发）。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="clim_dtype">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">clim_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Clim precision</span><span class="zh">气候态精度</span></span><button type="button" class="ref-jump" data-focus-field="clim_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">float64</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Saves clim, thresh_high, and thresh_low as 64-bit floats.</span><span class="zh">气候态和阈值按 64 位双精度保存。</span></td></tr>
@@ -2131,6 +2252,30 @@
                   <tbody data-ref-param="intensity_dtype">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">intensity_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Intensity precision</span><span class="zh">强度场精度</span></span><button type="button" class="ref-jump" data-focus-field="intensity_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">float64</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Saves intensity_ts, intensity_high_ts, and intensity_low_ts as 64-bit floats.</span><span class="zh">逐日强度场按 64 位双精度保存。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">float32</span></td><td><span class="en">Cuts intensity grid size and memory in half on large grids.</span><span class="zh">跑大网格时文件体积减半，写盘也更快。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="events_dtype">
+                    <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">events_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Event metrics precision</span><span class="zh">事件指标列精度</span></span><button type="button" class="ref-jump" data-focus-field="events_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">float64</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Stores event metric columns (int_max, int_mean, int_cum, rates, category shares) as 64-bit floats.</span><span class="zh">事件表浮点指标列（int_max、int_mean、int_cum、变化率、等级占比）按 64 位双精度保存。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">float32</span></td><td><span class="en">Cuts Parquet size by about 40% to 50% and speeds up downstream table scans.</span><span class="zh">可将 Parquet 体积缩小约 40% 至 50%，并加快下游扫表速度。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="clim_out">
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">clim_out</span></div><div class="param-meta"><span class="param-name"><span class="en">Climatology side output</span><span class="zh">独立气候态副输出</span></span><button type="button" class="ref-jump" data-focus-field="clim_out"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">.nc / .zarr</span></td><td><span class="en">Streams seas, thresh_high, thresh_low (plus optional n_valid and trend) in the same pass alongside a tabular out file.</span><span class="zh">在写出表格主文件的同一遍流式保存 seas、上下阈值（及可选 n_valid、trend），无需二次扫盘。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="io_strategy">
+                    <tr><td class="col-param" rowspan="4"><div class="param-head"><span class="param-key">io_strategy</span></div><div class="param-meta"><span class="param-name"><span class="en">I/O strategy</span><span class="zh">读取策略</span></span><button type="button" class="ref-jump" data-focus-field="io_strategy"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Pre-reads in RAM when the array fits inside 50% of memory_limit, auto-spools compressed full-frame NetCDF files when disk space allows, or streams tile by tile.</span><span class="zh">原数组占内存预算 50% 以内时走内存预读；压缩全帧 NetCDF 在磁盘空间充足时自动落盘转置，否则逐瓦片直读。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">preread</span></td><td><span class="en">Forces single-pass sequential RAM pre-read.</span><span class="zh">强制按时间分批单遍读入内存。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">transpose_spool</span></td><td><span class="en">Decompresses once into temporary uncompressed tile files under spool_dir (cleaned up automatically).</span><span class="zh">顺序解压一次写入 spool_dir 下的临时未压缩瓦片文件，结束后自动清理。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">tile</span></td><td><span class="en">Reads each spatial tile directly from the input files.</span><span class="zh">每个空间瓦片直接从输入文件读取。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="spool_dir">
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">spool_dir</span></div><div class="param-meta"><span class="param-name"><span class="en">Spool directory</span><span class="zh">转置临时目录</span></span><button type="button" class="ref-jump" data-focus-field="spool_dir"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">/scratch/tmp</span></td><td><span class="en">Directory for temporary transpose_spool files; defaults to out's parent folder or the system temp directory.</span><span class="zh">transpose_spool 临时目录；留空默认使用 out 所在目录或系统临时目录。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="return_valid_count">
+                    <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">return_valid_count</span></div><div class="param-meta"><span class="param-name"><span class="en">Valid sample count</span><span class="zh">有效样本数</span></span><button type="button" class="ref-jump" data-focus-field="return_valid_count"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">false</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Omits n_valid counts.</span><span class="zh">不输出 n_valid 计数。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">true</span></td><td><span class="en">Writes per-DOY finite sample count n_valid (int32) to gridded outputs and clim_out.</span><span class="zh">将每个年积日的有效样本数 n_valid（int32）写入格点输出与 clim_out。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="progress">
+                    <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">progress</span></div><div class="param-meta"><span class="param-name"><span class="en">Tile progress</span><span class="zh">分块进度</span></span><button type="button" class="ref-jump" data-focus-field="progress"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">false</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Silent stderr; timing breakdown is still saved in result metadata.</span><span class="zh">不向 stderr 打印进度，耗时拆解仍记录在结果元数据中。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">true</span></td><td><span class="en">Prints throttled per-tile progress, ETA, and I/O vs compute timing to stderr.</span><span class="zh">向 stderr 定时输出瓦片进度、预计剩余时间以及 I/O 与计算耗时。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="return_clim">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">return_clim</span></div><div class="param-meta"><span class="param-name"><span class="en">Clim / thresholds</span><span class="zh">气候态与阈值</span></span><button type="button" class="ref-jump" data-focus-field="return_clim"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">true</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Includes clim, thresh_high, and thresh_low in grid-capable output files.</span><span class="zh">在支持格点的输出文件里写入气候态和上下阈值场。</span></td></tr>
@@ -2176,6 +2321,10 @@
                   <tbody data-ref-param="time_dim">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">time_dim</span></div><div class="param-meta"><span class="param-name"><span class="en">Time dim name</span><span class="zh">时间维度名</span></span><button type="button" class="ref-jump" data-focus-field="time_dim"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Finds the time axis from CF attributes (axis='T', units) and names like time, valid_time, or ocean_time.</span><span class="zh">按 CF 属性和常见名字（time、valid_time、ocean_time 等）自动识别。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">&lt;name&gt;</span></td><td><span class="en">Set an explicit dimension name if auto-detection misses a custom axis.</span><span class="zh">文件里的命名很特殊、自动认不出来时再手填。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="align_time">
+                    <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">align_time</span></div><div class="param-meta"><span class="param-name"><span class="en">Mask alignment</span><span class="zh">掩膜坐标对齐</span></span><button type="button" class="ref-jump" data-focus-field="align_time"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">exact</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Requires exact dimension names, timestamps, and coordinates between data and masks.</span><span class="zh">要求主数据与掩膜的维度名、时间戳与坐标完全一致。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">date</span></td><td><span class="en">Aligns time-like dim names (valid_time vs time), 12:00 vs 00:00 by calendar day, and float32/float64 spatial coords; real calendar date mismatches still raise an error.</span><span class="zh">自动对齐 valid_time/time 维名、按日历日匹配 12:00 与 00:00，并容忍 float32/float64 坐标尾差；真正跨日错位仍会报错。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="calendar">
                     <tr><td class="col-param" rowspan="5"><div class="param-head"><span class="param-key">calendar</span></div><div class="param-meta"><span class="param-name"><span class="en">Calendar override</span><span class="zh">时间日历</span></span><button type="button" class="ref-jump" data-focus-field="calendar"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Uses the file's cftime calendar attribute, or Gregorian if none is stored.</span><span class="zh">先读文件里的 cftime 日历属性，没有就按公历算。</span></td></tr>
@@ -2392,7 +2541,7 @@
       <div><a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">marine-extremes</a> · MIT</div>
     </footer>
   </div>
-</div>
+</main>
 
 <script>
 "use strict";
@@ -2627,16 +2776,23 @@ function buildConfig() {
   }
 
   cfg.memory_limit = val("memory_limit") || "auto";
+  if (val("clim_out")) cfg.clim_out = val("clim_out");
   if (val("clim_dtype") !== "float64") cfg.clim_dtype = val("clim_dtype");
   if (val("intensity_dtype") !== "float64") cfg.intensity_dtype = val("intensity_dtype");
+  if (val("events_dtype") && val("events_dtype") !== "float64") cfg.events_dtype = val("events_dtype");
   if (!checked("return_clim")) cfg.return_clim = false;
+  if (checked("return_valid_count")) cfg.return_valid_count = true;
   if (!checked("return_intensity_ts")) cfg.return_intensity_ts = false;
   if (!checked("return_daily_category_ts")) cfg.return_daily_category_ts = false;
   if (checked("return_event_category_ts")) cfg.return_event_category_ts = true;
+  if (checked("progress")) cfg.progress = true;
+  if (val("io_strategy") && val("io_strategy") !== "auto") cfg.io_strategy = val("io_strategy");
+  if (val("spool_dir")) cfg.spool_dir = val("spool_dir");
 
   const sq = val("squeeze_singleton");
   if (sq && sq !== "false") cfg.squeeze_singleton = sq === "true" ? true : sq;
   if (val("time_dim") && val("time_dim") !== "auto") cfg.time_dim = val("time_dim");
+  if (val("align_time") && val("align_time") !== "exact") cfg.align_time = val("align_time");
   if (!monthly && val("calendar")) cfg.calendar = val("calendar");
   if (!monthly) {
     for (const k of ["window_half_width", "smooth_width", "max_pad_length"]) {
@@ -2659,6 +2815,12 @@ function buildConfig() {
   if (!cfg.data) warns.push(["还没有填写 data 输入数据路径。", "Enter the data input path before downloading."]);
   if (!cfg.out) warns.push(["还没有填写 out 输出文件路径。", "Enter the out output path before downloading."]);
   if (cfg.data && cfg.out && cfg.data === cfg.out) warns.push(["out 和 data 写成了同一个路径，运行会覆盖原始输入文件。", "out matches data, so running this config would overwrite your input file."]);
+  if (cfg.clim_out && (cfg.clim_out === cfg.data || cfg.clim_out === cfg.out)) warns.push(["clim_out 不能与 data 或 out 路径相同。", "clim_out must not match data or out."]);
+  if (cfg.clim_out && !/\.(nc|nc4|cdf|zarr)$/i.test(cfg.clim_out)) warns.push(["clim_out 必须以 .nc、.nc4、.cdf 或 .zarr 结尾。", "clim_out must end with .nc, .nc4, .cdf, or .zarr."]);
+  const maskPaths = [cfg.mask?.file, cfg.mask?.aux_file].filter(Boolean);
+  if (cfg.out && maskPaths.includes(cfg.out)) warns.push(["out 不能与 mask.file 或 mask.aux_file 路径相同。", "out must not match mask.file or mask.aux_file."]);
+  if (cfg.clim_out && maskPaths.includes(cfg.clim_out)) warns.push(["clim_out 不能与 mask.file 或 mask.aux_file 路径相同。", "clim_out must not match mask.file or mask.aux_file."]);
+  if ((kind === "threshold" || kind === "external") && (cfg.clim_out || cfg.return_valid_count)) warns.push(["threshold / external 基线不生成气候态，不能同时启用 clim_out 或 return_valid_count。", "clim_out and return_valid_count require fixed, detrended, or moving baseline (not threshold/external)."]);
   return { cfg, warns };
 }
 
@@ -2671,7 +2833,7 @@ function emitYaml(cfg) {
     if (Array.isArray(v)) return "[" + v.map(scalar).join(", ") + "]";
     return yScalar(v);
   };
-  const order = ["data", "var", "out", "out_format", "mat_layout", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "working_dtype", "clim_dtype", "intensity_dtype", "return_clim", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "squeeze_singleton", "time_dim", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
+  const order = ["data", "var", "out", "out_format", "mat_layout", "clim_out", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "io_strategy", "spool_dir", "working_dtype", "clim_dtype", "intensity_dtype", "events_dtype", "return_clim", "return_valid_count", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "progress", "squeeze_singleton", "time_dim", "align_time", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
   L.push("# Generated by marine-extremes config builder");
   L.push("# Run: marine-extremes-run config.yaml");
   for (const k of order) {
@@ -2982,7 +3144,8 @@ function focusFormField(fieldId) {
   if (fieldId === "bkind" && $("bkind").classList.contains("hidden")) el = $("b-start");
   if (fieldId === "std_high" && $("fld-stds").classList.contains("hidden")) el = $("threshold_method");
   const box = el.closest(".field") || el.closest(".scale-card") || el;
-  box.scrollIntoView({ behavior: "smooth", block: "center" });
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  box.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
   try { el.focus({ preventScroll: true }); } catch { el.focus(); }
   document.querySelectorAll(".field.field-flash").forEach((f) => f.classList.remove("field-flash"));
   box.classList.add("field-flash");
@@ -2991,13 +3154,18 @@ function focusFormField(fieldId) {
 }
 
 function setLang(lang) {
-  document.body.classList.toggle("lang-zh", lang === "zh");
-  document.body.classList.toggle("lang-en", lang === "en");
-  $("lang-zh").classList.toggle("on", lang === "zh");
-  $("lang-en").classList.toggle("on", lang === "en");
-  document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-  document.querySelectorAll("option[data-en]").forEach((o) => { o.textContent = o.getAttribute(lang === "zh" ? "data-zh" : "data-en"); });
-  document.querySelectorAll("[data-ref-search]").forEach((inp) => { inp.placeholder = inp.getAttribute(lang === "zh" ? "data-ph-zh" : "data-ph-en") || ""; });
+  const isZh = lang === "zh";
+  document.body.classList.toggle("lang-zh", isZh);
+  document.body.classList.toggle("lang-en", !isZh);
+  $("lang-zh").classList.toggle("on", isZh);
+  $("lang-zh").setAttribute("aria-pressed", String(isZh));
+  $("lang-en").classList.toggle("on", !isZh);
+  $("lang-en").setAttribute("aria-pressed", String(!isZh));
+  document.documentElement.lang = isZh ? "zh-CN" : "en";
+  document.querySelectorAll("span.en, span.en-only").forEach((el) => el.setAttribute("aria-hidden", isZh ? "true" : "false"));
+  document.querySelectorAll("span.zh, span.zh-only").forEach((el) => el.setAttribute("aria-hidden", isZh ? "false" : "true"));
+  document.querySelectorAll("option[data-en]").forEach((o) => { o.textContent = o.getAttribute(isZh ? "data-zh" : "data-en"); });
+  document.querySelectorAll("[data-ref-search]").forEach((inp) => { inp.placeholder = inp.getAttribute(isZh ? "data-ph-zh" : "data-ph-en") || ""; });
   try { localStorage.setItem("mx-lang", lang); } catch {}
   updateRefLink();
   if (refOpen) filterRef();

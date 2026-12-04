@@ -98,10 +98,13 @@ Fallback, only when the user cannot open a web page (headless terminal, no GUI) 
    - Kelvin SST (OSTIA/ERA5): `lower_bound: 271.35, bound_policy: flag`, or omit.
    - Non-temperature scalars: `lower_bound: 0` for non-negative fields (salinity, `pCO2`, dissolved oxygen, chlorophyll), or omit for pH unless a domain cutoff applies.
 2. `mask`: sea-ice/QC aux variable (`aux`, `aux_max`, `aux_inclusive`, `aux_na_value`, `aux_exclude_value`, `aux_nan_as_valid`, `scope`), value rules (`exclude_value`, `exclude_range`, `valid_range`), or an external mask file. See config.yaml section 4.
-3. `working_dtype`, `clim_dtype`, `intensity_dtype`, and return fields:
-   - Fast & compact: `clim_dtype: float32, intensity_dtype: float32`. For `moving` + `return_clim: true`, float32 halves the 4D `(..., year, doy)` cube size and write time.
+3. `working_dtype`, `clim_dtype`, `intensity_dtype`, `events_dtype`, and return fields:
+   - Fast & compact: `clim_dtype: float32, intensity_dtype: float32, events_dtype: float32`. For `moving` + `return_clim: true`, float32 halves the 4D `(..., year, doy)` cube size and write time; `events_dtype: float32` cuts Parquet size by ~40–50%.
+   - Events + lightweight climatology in one pass: `out: events.parquet` + `clim_out: clim.nc` (with optional `return_valid_count: true`).
+   - Multi-baseline on one compressed dataset (e.g. `raw` + `moving`): wrap once with `with mx.open_spool(data, mask=..., align_time="date", spool_dir=...) as sp:` and pass `sp` to multiple `mx.detect()` / `mx.compute_climatology()` calls.
+   - Time-of-day / `valid_time` vs `time` / float32 coord mismatches between SST and aux masks: pass `align_time="date"` to `mx.build_mask` / `mx.detect`.
    - Events + intensity only: add `return_clim: false` (or omit daily grids too with `return_intensity_ts: false, return_daily_category_ts: false`).
-4. `memory_limit`: keep `auto` `(Recommended)`; set a fixed budget (`"4GB"`, `"8GB"`) only when the run must leave RAM for other jobs, or `"10GB"`+ (`>= 2.3x` raw uncompressed input size) for single-pass pre-read (`~17%` faster on global 1° OISST).
+4. `memory_limit` and `io_strategy`: keep `auto` `(Recommended)`. It uses a single-pass time-batched RAM pre-read when the array fits inside 50% of `memory_limit` (including with time-varying masks), and auto-spools compressed full-frame NetCDF files (`io_strategy: transpose_spool`, configurable `spool_dir`) when free disk space allows. Pass `progress: true` for stderr tile ETA; timing breakdown is always recorded in `result.metadata["timing_breakdown"]`.
 5. `detect_period` is already covered in group A; revisit here only if the user wants to change it.
 6. Percentiles, duration/gap, windows, `calendar`, custom `compat` profile: config.yaml sections 2 and 6.
 
@@ -168,8 +171,10 @@ res = mx.detect(
     working_dtype="auto",               # compact float32 tiles for float32/int16 NetCDF with f64 accumulation
     clim_dtype="float32",               # halves 4D MovingBaseline clim/thresh RAM, disk size & write time
     intensity_dtype="float32",          # halves intensity_ts / intensity_high_ts / intensity_low_ts size
+    events_dtype="float32",             # cuts Parquet event metrics by ~40-50% (default "float64")
     memory_limit="8GB",
-    out="outputs/oisst_mhw.nc",         # single-target .nc | .mat | .zarr | .npz | .parquet | .feather | .csv
+    progress=True,                      # per-tile ETA on stderr (timing always in res.metadata["timing_breakdown"])
+    out="outputs/oisst_mhw.nc",         # .nc | .mat | .zarr | .npz | .parquet | .feather | .csv (add clim_out="clim.nc" for tabular + clim)
 )
 ```
 
@@ -186,7 +191,7 @@ res = mx.detect(
 - **Filter small/medium tables**: `res.events.filter(event_type="high", min_duration=5, min_category=2)` (use `event_type="low"` for lower-tail extremes; `"mhw"`/`"mcs"` remain supported as temperature aliases)
 - **Chronological human-readable event entries**: `res.events.to_entries()` or `out_format="csv_entries"` exports events sorted by start date with `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` columns.
 - **Climatology only**: `clim_ds = mx.compute_climatology(data, var=..., baseline=..., mask=...)`
-- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (`aux=ds["ice"], aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True` for scaled `0..1` sea-ice concentration; `aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=True` for raw `uint8` `0..100` files where `255` means no data; `aux_exclude_value=...` to always exclude bad QC flags; also `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`. When combined with `region`, matching masks are pre-sliced before evaluation.
+- **Explicit optional masking (sea ice, QC, ROI)**: `mask=None` leaves ocean observations unaltered. When sea-ice removal or value/QC filtering is needed, build a lazy boolean mask with `mx.build_mask(...)` (returns zero-copy `mx.LazyMask` for plain file-backed NetCDF/Zarr without needing Dask, applies primary-data `valid_range`/`exclude_value` in memory without double disk reads, and keeps single-file unscaled `uint8` `aux_file` compact in `config.yaml`; examples: `aux=ds["ice"], aux_max=0.15, aux_inclusive=False, aux_nan_as_valid=True` for scaled `0..1` sea-ice concentration; `aux_max=15, aux_inclusive="left", aux_na_value=255, aux_nan_as_valid=True` for raw `uint8` `0..100` files where `255` means no data; `aux_exclude_value=...` to always exclude bad QC flags; also `exclude_value=...`, `exclude_range=...`, `valid_range=...`, or a direct boolean array), then pass it to `mx.detect(..., mask=...)`. Pass `align_time="date"` when SST and auxiliary masks differ in time dim name (`valid_time` vs `time`), time-of-day (`12:00` vs `00:00`), or `float32`/`float64` coordinate precision. Avoid wrapping file-backed NetCDF inputs in manual Dask `chunks=` or `.where(...)` before calling `mx.build_mask`/`mx.detect` (`.where()` strips NetCDF `encoding`, disabling automatic `transpose_spool`, and mismatched Dask chunks amplify disk reads). When combined with `region`, matching masks are pre-sliced before evaluation.
 
 ## Baselines & Compatibility Presets
 
@@ -212,7 +217,7 @@ res = mx.detect(
    - **OSTIA** (`units="kelvin"`) and **ERA5** (`units="K"`) store Kelvin! Passing `lower_bound=-1.8` on Kelvin triggers a `UserWarning`. Either convert `da = da - 273.15` (and update `da.attrs["units"] = "degC"`) or pass `lower_bound=271.35`.
    - All-NaN land pixels are skipped automatically; with `mask=None`, valid ocean data remain unaltered (see `mx.build_mask(...)` above when sea-ice, QC, or value filtering is needed). Generic controls `min_valid_fraction`, `min_valid_count`, `max_pad_length`, and `lower_bound` (`bound_policy="flag" | "mask" | "floor"`) also apply.
 3. **Large grids & multi-agency timestamps**:
-   - Pass `out=...`; `memory_limit="auto"` (default) budgets 80% of available RAM. Use `"4GB"`/`"8GB"` when the run must leave RAM for other jobs, or `"10GB"` (`>= 2.3x` raw uncompressed array size) on ~4 GB inputs for single-pass pre-read. Buffered formats (`mat_detectc`, `npz`, `csv_entries`) raise `MemoryError` when grids or events exceed `memory_limit`.
+   - Pass `out=...`; `memory_limit="auto"` (default) budgets 80% of available RAM. Use `"4GB"`/`"8GB"` when the run must leave RAM for other jobs, or `>= 2x` raw uncompressed array size (e.g. `"10GB"` on ~4 GB inputs) for single-pass RAM pre-read. Compressed full-frame NetCDF files auto-spool (`io_strategy="transpose_spool"`) when free disk space allows; for multi-baseline runs on the same file (e.g. `FixedBaseline` + `MovingBaseline`), wrap once with `with mx.open_spool(...) as sp:` and pass `sp` to each `mx.detect()` / `mx.compute_climatology()` call. Pair tabular `.parquet` (`events_dtype="float32"`) with `clim_out="clim.nc"` and `return_valid_count=True` to avoid a second scan. Buffered formats (`mat_detectc`, `npz`, `csv_entries`) raise `MemoryError` when grids or events exceed `memory_limit`.
    - Never call `res.events.to_pandas()` on huge global catalogs just to compute totals or check one point; use `res.summary()`, `res.events.sel(...)`, `res.events.count_map()`, or `res.events.iter_chunks()`.
    - `freq="daily"` and `freq="monthly"` reject duplicate or skipped calendar steps (resample sub-daily inputs or reindex gappy series with NaN fill first); tz-aware UTC, undecoded CF numeric coords, `YYYYMMDD` integers, and ISO strings all normalize cleanly.
 4. **Low-event sign convention (`"low"` / `"mcs"`, low pH, low O2, low salinity)**:

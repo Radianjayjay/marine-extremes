@@ -37,6 +37,7 @@ from marine_extremes.calendar import (
 from marine_extremes.catalog import (
     CSV_STANDARD_DTYPES,
     DATE_EVENT_COLS,
+    EVENT_FIXED_COLS,
     DiskEventStore,
     EventCatalog,
     MemoryEventStore,
@@ -65,7 +66,7 @@ TREND_VAR_KEYS: tuple[tuple[str, str], ...] = (
     ("slope_per_step", "trend_slope_per_step"),
     ("quadratic_per_step2", "trend_quadratic_per_step2"),
 )
-CLIM_VAR_NAMES: tuple[str, ...] = ("clim", "thresh_high", "thresh_low")
+CLIM_VAR_NAMES: tuple[str, ...] = ("clim", "thresh_high", "thresh_low", "n_valid")
 TS_VAR_NAMES: tuple[str, ...] = (
     "intensity_ts",
     "intensity_high_ts",
@@ -91,6 +92,11 @@ _GRID_VAR_META: dict[str, tuple[str, str, bool]] = {
         "Lower extreme threshold",
         "Lower percentile or fixed threshold defining low extreme events (e.g., MCSs).",
         True,
+    ),
+    "n_valid": (
+        "Valid climatology sample count",
+        "Number of finite observations contributing to each day-of-year (or month) climatology window.",
+        False,
     ),
     "intensity_ts": (
         "Combined extreme event intensity anomaly (value - clim)",
@@ -203,6 +209,7 @@ class OutputSpec:
     write_clim: bool = False
     write_thresh_high: bool = False
     write_thresh_low: bool = False
+    write_n_valid: bool = False
     clim_dtype: np.dtype = field(default_factory=lambda: np.dtype(np.float64))
     write_intensity_ts: bool = False
     write_intensity_high_ts: bool = False
@@ -212,6 +219,7 @@ class OutputSpec:
     write_event_category_ts: bool = False
     write_trend: bool = False
     write_events: bool = True
+    events_dtype: np.dtype = field(default_factory=lambda: np.dtype(np.float64))
     attrs: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -220,7 +228,7 @@ class OutputSpec:
 
     @property
     def has_clim(self) -> bool:
-        return self.write_clim or self.write_thresh_high or self.write_thresh_low
+        return self.write_clim or self.write_thresh_high or self.write_thresh_low or self.write_n_valid
 
     @property
     def has_ts(self) -> bool:
@@ -269,6 +277,8 @@ class OutputSpec:
             ):
                 if flag:
                     out.append((name, self.clim_dims, self.clim_shape, np.dtype(self.clim_dtype), np.nan))
+            if self.write_n_valid:
+                out.append(("n_valid", self.clim_dims, self.clim_shape, np.dtype(np.int32), np.int32(0)))
         if self.has_ts:
             for flag, name in (
                 (self.write_intensity_ts, "intensity_ts"),
@@ -340,6 +350,7 @@ class OutputSpec:
                     result.clim,
                     result.thresh_high,
                     result.thresh_low,
+                    result.n_valid,
                 )
                 if da is not None
             ),
@@ -357,14 +368,15 @@ class OutputSpec:
         else:
             spatial_dims, spatial_shape, spatial_coords = (), (), {}
 
-        clim_ref = result.clim if result.clim is not None else (result.thresh_high if result.thresh_high is not None else result.thresh_low)
+        clim_float_ref = result.clim if result.clim is not None else (result.thresh_high if result.thresh_high is not None else result.thresh_low)
+        clim_ref = clim_float_ref if clim_float_ref is not None else result.n_valid
         year_len = int(clim_ref.sizes["doy"]) if (clim_ref is not None and "doy" in clim_ref.dims) else 366
         moving_years = (
             np.asarray(clim_ref.coords["year"].values, dtype=np.int32)
             if (clim_ref is not None and "year" in clim_ref.dims)
             else None
         )
-        clim_dtype = np.dtype(clim_ref.dtype) if clim_ref is not None else np.dtype(np.float64)
+        clim_dtype = np.dtype(clim_float_ref.dtype) if clim_float_ref is not None else np.dtype(np.float64)
         int_ref = next((da for da in (result.intensity_ts, result.intensity_high_ts, result.intensity_low_ts) if da is not None), None)
         int_dtype = np.dtype(int_ref.dtype) if int_ref is not None else np.dtype(np.float64)
         meta_out = {**result.metadata, "out_format": fmt}
@@ -380,6 +392,7 @@ class OutputSpec:
             write_clim=result.clim is not None,
             write_thresh_high=result.thresh_high is not None,
             write_thresh_low=result.thresh_low is not None,
+            write_n_valid=result.n_valid is not None,
             clim_dtype=clim_dtype,
             write_intensity_ts=result.intensity_ts is not None,
             write_intensity_high_ts=result.intensity_high_ts is not None,
@@ -397,6 +410,7 @@ class OutputSpec:
             ("clim", result.clim, spec.clim_dims),
             ("thresh_high", result.thresh_high, spec.clim_dims),
             ("thresh_low", result.thresh_low, spec.clim_dims),
+            ("n_valid", result.n_valid, spec.clim_dims),
             ("intensity_ts", result.intensity_ts, spec.ts_dims),
             ("intensity_high_ts", result.intensity_high_ts, spec.ts_dims),
             ("intensity_low_ts", result.intensity_low_ts, spec.ts_dims),
@@ -815,6 +829,32 @@ class _BufferedGridWriter:
 # ============================================================================
 
 
+def _write_nc_spatial_coords(
+    ds: Any,
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[int, ...],
+    spatial_coords: dict[str, np.ndarray],
+) -> dict[str, int]:
+    """Create NetCDF4 spatial dimensions and 1D/S1-string coordinate variables."""
+    str_max_bytes: dict[str, int] = {}
+    for d, n in zip(spatial_dims, spatial_shape):
+        ds.createDimension(d, int(n))
+        cvals = np.asarray(spatial_coords[d])
+        if is_str_dtype(cvals.dtype):
+            strs = to_str_list(cvals.tolist())
+            max_b = max(1, max((len(s.encode("utf-8")) for s in strs), default=1))
+            str_max_bytes[d] = max_b
+            sdim = f"{d}_strlen"
+            ds.createDimension(sdim, max_b)
+            v = ds.createVariable(d, "S1", (d, sdim))
+            v._Encoding = "utf-8"
+            v[:] = _str_to_s1_2d(strs, max_b)
+        else:
+            v = ds.createVariable(d, cvals.dtype, (d,))
+            v[:] = cvals
+    return str_max_bytes
+
+
 class _NetCDFWriter:
     writes_grids: bool = True
 
@@ -837,25 +877,18 @@ class _NetCDFWriter:
         try:
             for k, v in spec.attrs.items():
                 if v is not None:
-                    ds.setncattr(k, int(v) if isinstance(v, bool) else (v if isinstance(v, (str, int, float)) else str(v)))
+                    ds.setncattr(
+                        k,
+                        int(v)
+                        if isinstance(v, bool)
+                        else (v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)),
+                    )
             for k, v in _common_meta_attrs(spec, "netcdf", include_coords=False).items():
                 ds.setncattr(k, int(v) if isinstance(v, bool) else v)
 
-            for d, n in zip(spec.spatial_dims, spec.spatial_shape):
-                ds.createDimension(d, int(n))
-                cvals = np.asarray(spec.spatial_coords[d])
-                if is_str_dtype(cvals.dtype):
-                    strs = to_str_list(cvals.tolist())
-                    max_b = max(1, max((len(s.encode("utf-8")) for s in strs), default=1))
-                    self._str_coord_max_bytes[d] = max_b
-                    sdim = f"{d}_strlen"
-                    ds.createDimension(sdim, max_b)
-                    v = ds.createVariable(d, "S1", (d, sdim))
-                    v._Encoding = "utf-8"
-                    v[:] = _str_to_s1_2d(strs, max_b)
-                else:
-                    v = ds.createVariable(d, cvals.dtype, (d,))
-                    v[:] = cvals
+            self._str_coord_max_bytes = _write_nc_spatial_coords(
+                ds, spec.spatial_dims, spec.spatial_shape, spec.spatial_coords
+            )
 
             if spec.has_clim:
                 ds.createDimension("doy", int(spec.year_len))
@@ -881,6 +914,9 @@ class _NetCDFWriter:
                 if dt == np.dtype(np.int8):
                     # Omit _FillValue on int8 category vars so xarray.open_dataset does not upcast int8 -> float.
                     v = ds.createVariable(name, "i1", dims, **kw)
+                elif dt == np.dtype(np.int32):
+                    # Omit _FillValue on int32 n_valid so xarray.open_dataset keeps int32 (not float64).
+                    v = ds.createVariable(name, "i4", dims, **kw)
                 else:
                     code = "f4" if dt == np.dtype(np.float32) else "f8"
                     v = ds.createVariable(name, code, dims, fill_value=fill, **kw)
@@ -927,7 +963,15 @@ class _NetCDFWriter:
             v[:] = data
 
     def write_empty_tile(self, tile: SpatialTile) -> None:
-        # NetCDF int8 category vars intentionally omit _FillValue; fill pure-land tiles explicitly here.
+        # NetCDF int8 category vars and int32 n_valid omit _FillValue; fill pure-land tiles explicitly here.
+        if self.spec.write_n_valid:
+            clim_extra = (
+                (int(self.spec.moving_years.shape[0]), self.spec.year_len)
+                if self.spec.moving_years is not None
+                else (self.spec.year_len,)
+            )
+            zeros = np.zeros((*tile.tile_shape, *clim_extra), dtype=np.int32)
+            self.write_grid_tile("n_valid", tile, zeros, len(clim_extra))
         if not self.spec.has_ts:
             return
         n_det = int(self.spec.det_time.shape[0])
@@ -971,7 +1015,12 @@ class _NetCDFWriter:
         self._ds.setncattr("marine_extremes_metadata_json", json.dumps(self.spec.attrs, default=str))
         for k, v in self.spec.attrs.items():
             if v is not None and k not in self._ds.ncattrs():
-                self._ds.setncattr(k, int(v) if isinstance(v, bool) else (v if isinstance(v, (str, int, float)) else str(v)))
+                self._ds.setncattr(
+                    k,
+                    int(v)
+                    if isinstance(v, bool)
+                    else (v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)),
+                )
         self._ds.close()
         self._ds = None
         self._ev_grp = None
@@ -1564,7 +1613,7 @@ class _ZarrWriter:
         self._ev_cols_order: list[str] = []
 
         safe_attrs: dict[str, Any] = {
-            k: (v if isinstance(v, (str, int, float, bool)) else str(v))
+            k: (v if isinstance(v, (str, int, float, bool)) else json.dumps(v, default=str))
             for k, v in spec.attrs.items()
             if v is not None
         }
@@ -1667,6 +1716,9 @@ class _ZarrWriter:
             if self._ev_grp is not None:
                 self._ev_grp.create_array("grid_offsets", data=np.asarray(grid_offsets, dtype=np.int64))
         if self._group is not None:
+            for k, v in self.spec.attrs.items():
+                if v is not None:
+                    self._group.attrs[k] = v if isinstance(v, (str, int, float, bool)) else json.dumps(v, default=str)
             self._group.attrs["marine_extremes_metadata_json"] = json.dumps(self.spec.attrs, default=str)
         self._ev_grp = None
         self._group = None
@@ -1877,7 +1929,7 @@ class _MatDetectcWriter(_BufferedGridWriter):
         for src_k, dst_k in rename.items():
             if src_k in self._grids:
                 payload[dst_k] = self._grids[src_k]
-        for extra_k in ("intensity_high_ts", "intensity_low_ts"):
+        for extra_k in ("n_valid", "intensity_high_ts", "intensity_low_ts"):
             if extra_k in self._grids:
                 payload[extra_k] = self._grids[extra_k]
         if "event_category_ts" in self._grids:
@@ -2042,7 +2094,7 @@ class _MatDetectcAdapter:
         units_str = str(metadata.get("units", "")).strip()
         data_vars: dict[str, xr.DataArray] = {}
         clim_dims = (*spatial_dims, "year", "doy") if has_mov else (*spatial_dims, "doy")
-        for mat_k, std_k in (("mclim", "clim"), ("m90", "thresh_high"), ("m10", "thresh_low")):
+        for mat_k, std_k in (("mclim", "clim"), ("m90", "thresh_high"), ("m10", "thresh_low"), ("n_valid", "n_valid")):
             if mat_k in mat:
                 da_v = _unwrap_mat(mat[mat_k], clim_dims)
                 da_v.attrs = grid_var_attrs(std_k, units_str)
@@ -2210,6 +2262,31 @@ class _NpzAdapter:
 # ============================================================================
 
 
+_PARQUET_ROW_GROUP_ROWS = 262144
+_PARQUET_FLOAT_METRIC_COLS: frozenset[str] = frozenset(
+    name for name, dt in EVENT_FIXED_COLS if dt is np.float64
+)
+
+
+def _parquet_writer_kwargs(schema: pa.Schema) -> dict[str, Any]:
+    # Apply BYTE_STREAM_SPLIT to continuous float metric columns (requires disabling dictionary on them);
+    # keep dictionary encoding for low-cardinality spatial coords (lat/lon), dates, and event_type.
+    bss_cols = [
+        f.name
+        for f in schema
+        if f.name in _PARQUET_FLOAT_METRIC_COLS and pa.types.is_floating(f.type)
+    ]
+    if not bss_cols:
+        return {"compression": "zstd"}
+    bss_set = set(bss_cols)
+    dict_cols = [f.name for f in schema if f.name not in bss_set]
+    return {
+        "compression": "zstd",
+        "use_dictionary": dict_cols,
+        "use_byte_stream_split": bss_cols,
+    }
+
+
 class _TabularWriter:
     writes_grids: bool = False
 
@@ -2223,6 +2300,8 @@ class _TabularWriter:
         self._schema: pa.Schema | None = None
         self._writer: Any = None
         self._sink: pa.OSFile | None = None
+        self._pq_buf: list[pa.Table] = []
+        self._pq_buf_rows: int = 0
         self._base_meta = {
             "spatial_dims": list(spec.spatial_dims),
             "spatial_shape": list(spec.spatial_shape),
@@ -2234,6 +2313,17 @@ class _TabularWriter:
         existing = dict(tbl.schema.metadata or {})
         existing[b"marine_extremes_meta"] = json.dumps(self._base_meta, default=str).encode("utf-8")
         return tbl.replace_schema_metadata(existing)
+
+    def _flush_parquet_buffer(self) -> None:
+        if not self._pq_buf:
+            return
+        combined = self._pq_buf[0] if len(self._pq_buf) == 1 else pa.concat_tables(self._pq_buf)
+        self._pq_buf.clear()
+        self._pq_buf_rows = 0
+        t_meta = self._attach_schema_meta(combined)
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(self._tmp_path, t_meta.schema, **_parquet_writer_kwargs(t_meta.schema))
+        self._writer.write_table(t_meta, row_group_size=_PARQUET_ROW_GROUP_ROWS)
 
     def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
         return
@@ -2247,10 +2337,10 @@ class _TabularWriter:
         if tbl.num_rows == 0:
             return
         if self.fmt == "parquet":
-            t_meta = self._attach_schema_meta(tbl)
-            if self._writer is None:
-                self._writer = pq.ParquetWriter(self._tmp_path, t_meta.schema, compression="zstd")
-            self._writer.write_table(t_meta, row_group_size=65536)
+            self._pq_buf.append(tbl)
+            self._pq_buf_rows += tbl.num_rows
+            if self._pq_buf_rows >= _PARQUET_ROW_GROUP_ROWS:
+                self._flush_parquet_buffer()
         elif self.fmt == "feather":
             flat = self._attach_schema_meta(_flatten_dict_cols(tbl))
             if self._writer is None:
@@ -2270,9 +2360,12 @@ class _TabularWriter:
         schema = self._schema or empty_schema
         assert schema is not None
         if self.fmt == "parquet":
+            self._flush_parquet_buffer()
             if self._writer is None:
                 t_empty = self._attach_schema_meta(schema.empty_table())
-                self._writer = pq.ParquetWriter(self._tmp_path, t_empty.schema, compression="zstd")
+                self._writer = pq.ParquetWriter(
+                    self._tmp_path, t_empty.schema, **_parquet_writer_kwargs(t_empty.schema)
+                )
             kv_meta: dict[bytes, bytes] = {
                 b"marine_extremes_meta": json.dumps(self._base_meta, default=str).encode("utf-8"),
             }
@@ -2300,6 +2393,8 @@ class _TabularWriter:
         self._finalized = True
 
     def close(self) -> None:
+        self._pq_buf.clear()
+        self._pq_buf_rows = 0
         for attr in ("_writer", "_sink"):
             obj = getattr(self, attr, None)
             if obj is not None:
@@ -2603,6 +2698,7 @@ class _BaseResultSink:
         clim: np.ndarray | None = None,
         thresh_high: np.ndarray | None = None,
         thresh_low: np.ndarray | None = None,
+        n_valid: np.ndarray | None = None,
         intensity_ts: np.ndarray | None = None,
         intensity_high_ts: np.ndarray | None = None,
         intensity_low_ts: np.ndarray | None = None,
@@ -2627,6 +2723,7 @@ class _BaseResultSink:
             self.spec.spatial_shape,
             self.spec.spatial_coords,
             pixel_offset_base=tile.flat_start,
+            float_dtype=self.spec.events_dtype,
         )
         if self._empty_schema is None:
             self._empty_schema = tile_tbl.schema
@@ -2637,6 +2734,7 @@ class _BaseResultSink:
             clim=clim,
             thresh_high=thresh_high,
             thresh_low=thresh_low,
+            n_valid=n_valid,
             intensity_ts=intensity_ts,
             intensity_high_ts=intensity_high_ts,
             intensity_low_ts=intensity_low_ts,
@@ -2649,7 +2747,11 @@ class _BaseResultSink:
         if self._empty_schema is not None:
             return self._empty_schema
         return empty_event_table(
-            cal_det, self.spec.spatial_dims, self.spec.spatial_shape, self.spec.spatial_coords
+            cal_det,
+            self.spec.spatial_dims,
+            self.spec.spatial_shape,
+            self.spec.spatial_coords,
+            float_dtype=self.spec.events_dtype,
         ).schema
 
     def _on_empty_tile(self, tile: SpatialTile) -> None: ...
@@ -2677,6 +2779,7 @@ class InMemoryResultSink(_BaseResultSink):
         self._clim = np.full(c_shape, np.nan, dtype=spec.clim_dtype) if spec.write_clim else None
         self._hi = np.full(c_shape, np.nan, dtype=spec.clim_dtype) if spec.write_thresh_high else None
         self._lo = np.full(c_shape, np.nan, dtype=spec.clim_dtype) if spec.write_thresh_low else None
+        self._n_valid = np.zeros(c_shape, dtype=np.int32) if spec.write_n_valid else None
         self._int = np.full((n_pix, n_det), np.nan, dtype=spec.intensity_dtype) if spec.write_intensity_ts else None
         self._int_hi = np.full((n_pix, n_det), np.nan, dtype=spec.intensity_dtype) if spec.write_intensity_high_ts else None
         self._int_lo = np.full((n_pix, n_det), np.nan, dtype=spec.intensity_dtype) if spec.write_intensity_low_ts else None
@@ -2697,6 +2800,7 @@ class InMemoryResultSink(_BaseResultSink):
             (self._clim, arrays.get("clim")),
             (self._hi, arrays.get("thresh_high")),
             (self._lo, arrays.get("thresh_low")),
+            (self._n_valid, arrays.get("n_valid")),
             (self._int, arrays.get("intensity_ts")),
             (self._int_hi, arrays.get("intensity_high_ts")),
             (self._int_lo, arrays.get("intensity_low_ts")),
@@ -2748,6 +2852,7 @@ class InMemoryResultSink(_BaseResultSink):
             clim=_da(self._clim, "clim", spec.clim_dims, spec.clim_shape, clim_coords),
             thresh_high=_da(self._hi, "thresh_high", spec.clim_dims, spec.clim_shape, clim_coords),
             thresh_low=_da(self._lo, "thresh_low", spec.clim_dims, spec.clim_shape, clim_coords),
+            n_valid=_da(self._n_valid, "n_valid", spec.clim_dims, spec.clim_shape, clim_coords),
             intensity_ts=_da(self._int, "intensity_ts", spec.ts_dims, spec.ts_shape, ts_coords),
             intensity_high_ts=_da(self._int_hi, "intensity_high_ts", spec.ts_dims, spec.ts_shape, ts_coords),
             intensity_low_ts=_da(self._int_lo, "intensity_low_ts", spec.ts_dims, spec.ts_shape, ts_coords),
@@ -2799,6 +2904,7 @@ class FileResultSink(_BaseResultSink):
         _scatter_write("clim", arrays.pop("clim", None), spec.write_clim, clim_extra_shape, spec.clim_dtype, np.nan)
         _scatter_write("thresh_high", arrays.pop("thresh_high", None), spec.write_thresh_high, clim_extra_shape, spec.clim_dtype, np.nan)
         _scatter_write("thresh_low", arrays.pop("thresh_low", None), spec.write_thresh_low, clim_extra_shape, spec.clim_dtype, np.nan)
+        _scatter_write("n_valid", arrays.pop("n_valid", None), spec.write_n_valid, clim_extra_shape, np.int32, np.int32(0))
         n_det = int(spec.det_time.shape[0])
         _scatter_write("intensity_ts", arrays.pop("intensity_ts", None), spec.write_intensity_ts, (n_det,), spec.intensity_dtype, np.nan)
         _scatter_write("intensity_high_ts", arrays.pop("intensity_high_ts", None), spec.write_intensity_high_ts, (n_det,), spec.intensity_dtype, np.nan)
@@ -2872,3 +2978,217 @@ def create_result_sink(
         assert resolved_fmt is not None
         return FileResultSink(out_path, resolved_fmt, spec, mem_bytes=mem_bytes)
     return InMemoryResultSink(spec)
+
+
+# ============================================================================
+# Side-output streaming climatology writer (detect(..., clim_out=...))
+# ============================================================================
+
+_CLIM_OUT_NC_SUFFIXES: frozenset[str] = frozenset({".nc", ".nc4", ".cdf"})
+
+
+class ClimSideWriter:
+    """Streaming lightweight climatology side writer (.nc/.zarr) matching compute_climatology() schema."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        spatial_dims: tuple[str, ...],
+        spatial_shape: tuple[int, ...],
+        spatial_coords: dict[str, np.ndarray],
+        year_len: int,
+        moving_years: np.ndarray | None,
+        write_thresh_high: bool,
+        write_thresh_low: bool,
+        write_n_valid: bool,
+        write_trend: bool,
+        clim_dtype: np.dtype,
+        attrs: dict[str, Any],
+    ) -> None:
+        suffix = path.suffix.lower()
+        if suffix in _CLIM_OUT_NC_SUFFIXES:
+            self._fmt = "netcdf"
+        elif suffix == ".zarr":
+            self._fmt = "zarr"
+        else:
+            raise ValueError(
+                f"clim_out must end with .nc, .nc4, .cdf, or .zarr, got '{path}'."
+            )
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self._tmp_path = _staging_path(path, self)
+        self._finalized = False
+        self._spatial_dims = spatial_dims
+        self._spatial_shape = spatial_shape
+        self._year_len = int(year_len)
+        self._moving_years = moving_years
+        self._write_hi = bool(write_thresh_high)
+        self._write_lo = bool(write_thresh_low)
+        self._write_nv = bool(write_n_valid)
+        self._write_trend = bool(write_trend)
+        self._clim_dtype = np.dtype(clim_dtype)
+        self._ds: Any = None
+        self._group: Any = None
+
+        clim_dims = (*spatial_dims, "year", "doy") if moving_years is not None else (*spatial_dims, "doy")
+        clim_shape = (
+            (*spatial_shape, int(moving_years.shape[0]), self._year_len)
+            if moving_years is not None
+            else (*spatial_shape, self._year_len)
+        )
+        self._clim_extra_shape = (
+            (int(moving_years.shape[0]), self._year_len) if moving_years is not None else (self._year_len,)
+        )
+
+        var_specs: list[tuple[str, str, tuple[str, ...], tuple[int, ...], np.dtype, Any]] = [
+            ("seas", "clim", clim_dims, clim_shape, self._clim_dtype, np.nan),
+        ]
+        if self._write_hi:
+            var_specs.append(("thresh_high", "thresh_high", clim_dims, clim_shape, self._clim_dtype, np.nan))
+        if self._write_lo:
+            var_specs.append(("thresh_low", "thresh_low", clim_dims, clim_shape, self._clim_dtype, np.nan))
+        if self._write_nv:
+            var_specs.append(("n_valid", "n_valid", clim_dims, clim_shape, np.dtype(np.int32), np.int32(0)))
+        if self._write_trend:
+            for tname in TREND_VAR_NAMES:
+                var_specs.append((tname, tname, spatial_dims, spatial_shape, np.dtype(np.float64), np.nan))
+
+        units_str = str(attrs.get("units", "")).strip()
+        clean_attrs: dict[str, Any] = {
+            k: (int(v) if isinstance(v, bool) else (v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)))
+            for k, v in attrs.items()
+            if v is not None
+        }
+
+        try:
+            if self._fmt == "netcdf":
+                import netCDF4 as nc4
+
+                ds = nc4.Dataset(str(self._tmp_path), mode="w", format="NETCDF4")
+                self._ds = ds
+                for k, v in clean_attrs.items():
+                    ds.setncattr(k, v)
+                _write_nc_spatial_coords(ds, spatial_dims, spatial_shape, spatial_coords)
+                ds.createDimension("doy", self._year_len)
+                ds.createVariable("doy", "i4", ("doy",))[:] = np.arange(1, self._year_len + 1, dtype=np.int32)
+                if moving_years is not None:
+                    ds.createDimension("year", int(moving_years.shape[0]))
+                    ds.createVariable("year", "i4", ("year",))[:] = moving_years.astype(np.int32)
+                for name, meta_key, dims, shape, dt, fill in var_specs:
+                    chunks = _compute_bounded_chunks(shape, dt.itemsize) if dims else None
+                    kw: dict[str, Any] = {"zlib": True, "complevel": 1} if dims else {}
+                    if chunks:
+                        kw["chunksizes"] = chunks
+                    if dt == np.dtype(np.int32):
+                        v = ds.createVariable(name, "i4", dims, **kw)
+                    else:
+                        code = "f4" if dt == np.dtype(np.float32) else "f8"
+                        v = ds.createVariable(name, code, dims, fill_value=fill, **kw)
+                    for ak, av in grid_var_attrs(meta_key, units_str).items():
+                        v.setncattr(ak, av)
+            else:
+                import dask.array as da_mod
+                import zarr
+
+                coords: dict[str, Any] = {}
+                for d in spatial_dims:
+                    cvals = np.asarray(spatial_coords[d])
+                    coords[d] = np.asarray(to_str_list(cvals.tolist()), dtype=str) if is_str_dtype(cvals.dtype) else cvals
+                coords["doy"] = np.arange(1, self._year_len + 1, dtype=np.int32)
+                if moving_years is not None:
+                    coords["year"] = moving_years.astype(np.int32)
+                data_vars: dict[str, xr.DataArray] = {}
+                for name, meta_key, dims, shape, dt, fill in var_specs:
+                    chunks = _compute_bounded_chunks(shape, dt.itemsize) if shape else ()
+                    data_vars[name] = xr.DataArray(
+                        da_mod.full(shape, fill, chunks=chunks, dtype=dt),
+                        dims=dims,
+                        name=name,
+                        attrs=grid_var_attrs(meta_key, units_str),
+                    )
+                xr.Dataset(data_vars, coords=coords, attrs=clean_attrs).to_zarr(
+                    self._tmp_path, compute=False, mode="w", consolidated=False
+                )
+                self._group = zarr.open_group(str(self._tmp_path), mode="r+")
+        except BaseException:
+            self.close()
+            raise
+
+    def _write_var(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
+        if self._fmt == "netcdf":
+            assert self._ds is not None
+            v = self._ds.variables[name]
+            if self._spatial_dims:
+                idx = tuple(tile.isel_dict[d] for d in self._spatial_dims) + (slice(None),) * extra_ndims
+                v[idx] = data
+            elif extra_ndims == 0:
+                v.assignValue(float(np.asarray(data).reshape(())))
+            else:
+                v[:] = data
+        else:
+            assert self._group is not None
+            arr = self._group[name]
+            if self._spatial_dims:
+                idx = tuple(tile.isel_dict[d] for d in self._spatial_dims) + (slice(None),) * extra_ndims
+                arr[idx] = data
+            elif extra_ndims == 0:
+                arr[()] = float(np.asarray(data).reshape(()))
+            else:
+                arr[:] = data
+
+    def record_tile(
+        self,
+        tile: SpatialTile,
+        active_local: np.ndarray,
+        *,
+        clim: np.ndarray | None = None,
+        thresh_high: np.ndarray | None = None,
+        thresh_low: np.ndarray | None = None,
+        n_valid: np.ndarray | None = None,
+        trend: np.ndarray | None = None,
+    ) -> None:
+        extra = self._clim_extra_shape
+        if active_local.size == 0:
+            if self._write_nv and self._fmt == "netcdf":
+                self._write_var("n_valid", tile, np.zeros((*tile.tile_shape, *extra), dtype=np.int32), len(extra))
+            return
+
+        def _scatter(name: str, val: np.ndarray | None, enabled: bool, extra_shape: tuple[int, ...], dt: Any, fill: Any) -> None:
+            if not enabled or val is None:
+                return
+            full = np.full((tile.n_pixels, *extra_shape), fill, dtype=dt)
+            full[active_local] = val.astype(dt, copy=False) if val.dtype != np.dtype(dt) else val
+            self._write_var(name, tile, full.reshape((*tile.tile_shape, *extra_shape)), len(extra_shape))
+
+        _scatter("seas", clim, True, extra, self._clim_dtype, np.nan)
+        _scatter("thresh_high", thresh_high, self._write_hi, extra, self._clim_dtype, np.nan)
+        _scatter("thresh_low", thresh_low, self._write_lo, extra, self._clim_dtype, np.nan)
+        _scatter("n_valid", n_valid, self._write_nv, extra, np.int32, np.int32(0))
+        if self._write_trend and trend is not None:
+            for ci, tname in enumerate(TREND_VAR_NAMES):
+                _scatter(tname, trend[:, ci], True, (), np.float64, np.nan)
+
+    def finalize(self) -> Path:
+        if self._fmt == "netcdf":
+            if self._ds is not None:
+                self._ds.close()
+                self._ds = None
+            os.replace(self._tmp_path, self.path)
+        else:
+            self._group = None
+            _replace_directory(self._tmp_path, self.path)
+        self._finalized = True
+        return self.path
+
+    def close(self) -> None:
+        if self._ds is not None:
+            try:
+                self._ds.close()
+            except Exception:
+                pass
+            self._ds = None
+        self._group = None
+        if not self._finalized:
+            _cleanup_path(self._tmp_path)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -172,6 +173,8 @@ class RunContext:
     eff_return_dcat: bool
     eff_return_ecat: bool
     writes_grids: bool
+    eff_return_n_valid: bool = False
+    has_clim_out: bool = False
 
 
 def _validate_percentiles(
@@ -393,14 +396,17 @@ class PreparedBaseline:
     extra_curves_count: int = 0
     moving_years: np.ndarray | None = None
     n_clim_eff: int = 0
+    n_input_eff: int | None = None
 
     def __init__(self, ctx: RunContext) -> None:
         self.ctx = ctx
         self._closers: list[Any] = []
+        self.last_tile_io_sec: float = 0.0
+        self.last_tile_compute_sec: float = 0.0
 
     @property
     def want_clim_out(self) -> bool:
-        return self.ctx.eff_return_clim and self.produces_clim
+        return (self.ctx.eff_return_clim or self.ctx.has_clim_out) and self.produces_clim
 
     @property
     def want_hi_out(self) -> bool:
@@ -411,8 +417,12 @@ class PreparedBaseline:
         return self.want_clim_out and self.ctx.ev_mode in ("low", "both")
 
     @property
+    def want_n_valid_out(self) -> bool:
+        return self.ctx.eff_return_n_valid and self.produces_clim
+
+    @property
     def want_trend_out(self) -> bool:
-        return self.ctx.writes_grids and self.produces_trend
+        return (self.ctx.writes_grids or self.ctx.has_clim_out) and self.produces_trend
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         raise NotImplementedError
@@ -457,6 +467,11 @@ class _PreparedFixed(PreparedBaseline):
                 u_stop = max(ctx.det_slice.stop, clim_slice.stop)
                 if (u_stop - u_start) <= 1.5 * ((ctx.det_slice.stop - ctx.det_slice.start) + (clim_slice.stop - clim_slice.start)):
                     self._union_slice = slice(u_start, u_stop)
+            self.n_input_eff = (
+                int(self._union_slice.stop - self._union_slice.start)
+                if self._union_slice is not None
+                else (self.n_clim_eff + int(ctx.cal_det.years.size))
+            )
 
             self._plan = _core.FixedPlan(
                 c_years,
@@ -489,21 +504,29 @@ class _PreparedFixed(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
+        self.last_tile_io_sec = 0.0
+        self.last_tile_compute_sec = 0.0
+        need_clim_pixels = self.want_clim_out or self.want_n_valid_out
         preloaded_clim: np.ndarray | None = None
+        t0 = time.perf_counter()
         if self._union_slice is not None:
             u0 = self._union_slice.start
-            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, self._union_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
+            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, self._union_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask, spool=ctx.opened.spool)
+            self.last_tile_io_sec += time.perf_counter() - t0
             det_tile = full_tile[:, ctx.det_slice.start - u0 : ctx.det_slice.stop - u0]
             preloaded_clim = full_tile[:, self._clim_slice.start - u0 : self._clim_slice.stop - u0]
             active_mask = np.any(np.isfinite(det_tile), axis=1)
-            if self.want_clim_out:
+            if need_clim_pixels:
                 active_mask |= np.any(np.isfinite(preloaded_clim), axis=1)
         else:
-            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
+            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask, spool=ctx.opened.spool)
+            self.last_tile_io_sec += time.perf_counter() - t0
             active_mask = np.any(np.isfinite(det_tile), axis=1)
-            if self.want_clim_out:
+            if need_clim_pixels:
                 src = self._ext_opened if self._ext_opened is not None else ctx.opened
-                preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype, mask=src.mask)
+                t1 = time.perf_counter()
+                preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype, mask=src.mask, spool=src.spool)
+                self.last_tile_io_sec += time.perf_counter() - t1
                 active_mask |= np.any(np.isfinite(preloaded_clim), axis=1)
 
         active_local = np.flatnonzero(active_mask).astype(np.int64)
@@ -512,7 +535,9 @@ class _PreparedFixed(PreparedBaseline):
 
         if preloaded_clim is None:
             src = self._ext_opened if self._ext_opened is not None else ctx.opened
-            preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype, mask=src.mask)
+            t1 = time.perf_counter()
+            preloaded_clim = load_tile_as_pixels_x_time(src.da, tile, src.time_dim, self._clim_slice, dtype=ctx.tile_dtype, mask=src.mask, spool=src.spool)
+            self.last_tile_io_sec += time.perf_counter() - t1
         clim_act = np.ascontiguousarray(preloaded_clim[active_local], dtype=ctx.tile_dtype)
         det_act = (
             clim_act
@@ -520,16 +545,19 @@ class _PreparedFixed(PreparedBaseline):
             else np.ascontiguousarray(det_tile[active_local], dtype=ctx.tile_dtype)
         )
         del det_tile, preloaded_clim
+        tc = time.perf_counter()
         res = self._plan.run_tile(
             clim_act,
             det_act,
             active_local,
             tile.n_pixels,
             return_clim=self.want_clim_out,
+            return_valid_count=self.want_n_valid_out,
             return_intensity_ts=ctx.eff_return_int,
             return_daily_category_ts=ctx.eff_return_dcat,
             return_event_category_ts=ctx.eff_return_ecat,
         )
+        self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
 
 
@@ -549,6 +577,7 @@ class _PreparedDetrended(PreparedBaseline):
         c_years = np.ascontiguousarray(ctx.cal_full.years[clim_slice], dtype=np.int32)
         c_doys = np.ascontiguousarray(ctx.cal_full.doys[clim_slice], dtype=np.uint16)
         self.n_clim_eff = int(ctx.cal_full.years.size)
+        self.n_input_eff = int(ctx.cal_full.years.size)
 
         self._plan = _core.FixedPlan(
             c_years,
@@ -586,25 +615,32 @@ class _PreparedDetrended(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
+        self.last_tile_io_sec = 0.0
+        self.last_tile_compute_sec = 0.0
+        t0 = time.perf_counter()
+        full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype, mask=ctx.opened.mask, spool=ctx.opened.spool)
+        self.last_tile_io_sec = time.perf_counter() - t0
         det_tile = full_tile[:, ctx.det_slice]
         active_mask = np.any(np.isfinite(det_tile), axis=1)
-        if self.want_clim_out or self.want_trend_out:
+        if self.want_clim_out or self.want_n_valid_out or self.want_trend_out:
             active_mask |= np.any(np.isfinite(full_tile), axis=1)
         active_local = np.flatnonzero(active_mask).astype(np.int64)
         if active_local.size == 0:
             return active_local, None
 
         full_act = np.ascontiguousarray(full_tile[active_local], dtype=ctx.tile_dtype)
+        tc = time.perf_counter()
         res = self._plan.run_detrended_tile(
             full_act,
             active_local,
             tile.n_pixels,
             return_clim=self.want_clim_out,
+            return_valid_count=self.want_n_valid_out,
             return_intensity_ts=ctx.eff_return_int,
             return_daily_category_ts=ctx.eff_return_dcat,
             return_event_category_ts=ctx.eff_return_ecat,
         )
+        self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
 
 
@@ -626,6 +662,11 @@ class _PreparedMoving(PreparedBaseline):
                 c_years, c_doys = ctx.cal_full.years, ctx.cal_full.doys
 
             self.n_clim_eff = int(c_years.size)
+            self.n_input_eff = (
+                int(ctx.cal_full.years.size)
+                if self._ext_opened is None
+                else (self.n_clim_eff + int(ctx.cal_det.years.size))
+            )
             self._plan = _core.MovingPlan(
                 c_years,
                 c_doys,
@@ -661,19 +702,27 @@ class _PreparedMoving(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
+        self.last_tile_io_sec = 0.0
+        self.last_tile_compute_sec = 0.0
+        need_clim_pixels = self.want_clim_out or self.want_n_valid_out
         preloaded_clim: np.ndarray | None = None
+        t0 = time.perf_counter()
         if self._ext_opened is None:
-            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
+            full_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, dtype=ctx.tile_dtype, mask=ctx.opened.mask, spool=ctx.opened.spool)
+            self.last_tile_io_sec += time.perf_counter() - t0
             det_tile = full_tile[:, ctx.det_slice]
             preloaded_clim = full_tile
             active_mask = np.any(np.isfinite(det_tile), axis=1)
-            if self.want_clim_out:
+            if need_clim_pixels:
                 active_mask |= np.any(np.isfinite(full_tile), axis=1)
         else:
-            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
+            det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask, spool=ctx.opened.spool)
+            self.last_tile_io_sec += time.perf_counter() - t0
             active_mask = np.any(np.isfinite(det_tile), axis=1)
-            if self.want_clim_out:
-                preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype, mask=self._ext_opened.mask)
+            if need_clim_pixels:
+                t1 = time.perf_counter()
+                preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype, mask=self._ext_opened.mask, spool=self._ext_opened.spool)
+                self.last_tile_io_sec += time.perf_counter() - t1
                 active_mask |= np.any(np.isfinite(preloaded_clim), axis=1)
 
         active_local = np.flatnonzero(active_mask).astype(np.int64)
@@ -682,7 +731,9 @@ class _PreparedMoving(PreparedBaseline):
 
         if preloaded_clim is None:
             assert self._ext_opened is not None
-            preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype, mask=self._ext_opened.mask)
+            t1 = time.perf_counter()
+            preloaded_clim = load_tile_as_pixels_x_time(self._ext_opened.da, tile, self._ext_opened.time_dim, dtype=ctx.tile_dtype, mask=self._ext_opened.mask, spool=self._ext_opened.spool)
+            self.last_tile_io_sec += time.perf_counter() - t1
         clim_act = np.ascontiguousarray(preloaded_clim[active_local], dtype=ctx.tile_dtype)
         det_act = (
             clim_act
@@ -690,16 +741,19 @@ class _PreparedMoving(PreparedBaseline):
             else np.ascontiguousarray(det_tile[active_local], dtype=ctx.tile_dtype)
         )
         del det_tile, preloaded_clim
+        tc = time.perf_counter()
         res = self._plan.run_tile(
             clim_act,
             det_act,
             active_local,
             tile.n_pixels,
             return_clim=self.want_clim_out,
+            return_valid_count=self.want_n_valid_out,
             return_intensity_ts=ctx.eff_return_int,
             return_daily_category_ts=ctx.eff_return_dcat,
             return_event_category_ts=ctx.eff_return_ecat,
         )
+        self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
 
 
@@ -838,6 +892,7 @@ class _PreparedFixedThreshold(PreparedBaseline):
         for spec_val in (base.climatology, base.threshold_high, base.threshold_low):
             _validate_fixed_threshold_spec(spec_val, ctx.opened.spatial_dims, ctx.opened.spatial_shape)
         self._base = base
+        self.n_input_eff = int(ctx.cal_det.years.size)
         self._plan = _core.CurvesPlan(
             ctx.ev_mode,
             ctx.min_dur,
@@ -851,13 +906,18 @@ class _PreparedFixedThreshold(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
+        self.last_tile_io_sec = 0.0
+        self.last_tile_compute_sec = 0.0
+        t0 = time.perf_counter()
+        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask, spool=ctx.opened.spool)
+        self.last_tile_io_sec = time.perf_counter() - t0
         active_local = np.flatnonzero(np.any(np.isfinite(det_tile), axis=1)).astype(np.int64)
         if active_local.size == 0:
             return active_local, None
 
         n_det = int(ctx.cal_det.years.size)
         det_act = np.ascontiguousarray(det_tile[active_local], dtype=ctx.tile_dtype)
+        t1 = time.perf_counter()
         seas_ts = _validate_and_broadcast_spatial(
             self._base.climatology, tile, ctx.opened.spatial_dims, ctx.opened.spatial_shape, n_det, default=0.0
         )[active_local]
@@ -867,6 +927,8 @@ class _PreparedFixedThreshold(PreparedBaseline):
         lo_ts = _validate_and_broadcast_spatial(
             self._base.threshold_low, tile, ctx.opened.spatial_dims, ctx.opened.spatial_shape, n_det, default=np.nan
         )[active_local]
+        self.last_tile_io_sec += time.perf_counter() - t1
+        tc = time.perf_counter()
         res = self._plan.run_curves(
             det_act,
             np.ascontiguousarray(seas_ts, dtype=np.float64),
@@ -878,6 +940,7 @@ class _PreparedFixedThreshold(PreparedBaseline):
             return_daily_category_ts=ctx.eff_return_dcat,
             return_event_category_ts=ctx.eff_return_ecat,
         )
+        self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
 
 
@@ -906,6 +969,7 @@ class _PreparedExternalClimatology(PreparedBaseline):
             sp_dims, sp_shape = ctx.opened.spatial_dims, ctx.opened.spatial_shape
             yl = ctx.cal_full.year_len
             n_det = int(ctx.cal_det.years.size)
+            self.n_input_eff = n_det
 
             if isinstance(ref, xr.DataArray) and "year" in ref.dims and "doy" in ref.dims:
                 self._mode = "year_doy"
@@ -961,7 +1025,11 @@ class _PreparedExternalClimatology(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask)
+        self.last_tile_io_sec = 0.0
+        self.last_tile_compute_sec = 0.0
+        t0 = time.perf_counter()
+        det_tile = load_tile_as_pixels_x_time(ctx.opened.da, tile, ctx.opened.time_dim, ctx.det_slice, dtype=ctx.tile_dtype, mask=ctx.opened.mask, spool=ctx.opened.spool)
+        self.last_tile_io_sec = time.perf_counter() - t0
         active_local = np.flatnonzero(np.any(np.isfinite(det_tile), axis=1)).astype(np.int64)
         if active_local.size == 0:
             return active_local, None
@@ -972,9 +1040,12 @@ class _PreparedExternalClimatology(PreparedBaseline):
         sp_dims, sp_shape = ctx.opened.spatial_dims, ctx.opened.spatial_shape
 
         if self._mode == "doy":
+            t1 = time.perf_counter()
             s_t = _extract_external_clim_tile(self._seas, tile, sp_dims, sp_shape, ("doy",), (yl,))[active_local]
             h_t = _extract_external_clim_tile(self._hi, tile, sp_dims, sp_shape, ("doy",), (yl,))[active_local]
             l_t = _extract_external_clim_tile(self._lo, tile, sp_dims, sp_shape, ("doy",), (yl,))[active_local]
+            self.last_tile_io_sec += time.perf_counter() - t1
+            tc = time.perf_counter()
             res = self._plan.run_doy_curves(
                 det_act,
                 np.ascontiguousarray(s_t, dtype=np.float64),
@@ -986,8 +1057,10 @@ class _PreparedExternalClimatology(PreparedBaseline):
                 return_daily_category_ts=ctx.eff_return_dcat,
                 return_event_category_ts=ctx.eff_return_ecat,
             )
+            self.last_tile_compute_sec = time.perf_counter() - tc
             return active_local, res
 
+        t1 = time.perf_counter()
         if self._mode == "year_doy":
             assert self._doy_idx is not None
 
@@ -1014,7 +1087,9 @@ class _PreparedExternalClimatology(PreparedBaseline):
                 _extract_external_clim_tile(self._lo, tile, sp_dims, sp_shape, (self._ext_time_dim,), (n_det,), **kw)[active_local],
                 dtype=np.float64,
             )
+        self.last_tile_io_sec += time.perf_counter() - t1
 
+        tc = time.perf_counter()
         res = self._plan.run_curves(
             det_act,
             s_c,
@@ -1026,6 +1101,7 @@ class _PreparedExternalClimatology(PreparedBaseline):
             return_daily_category_ts=ctx.eff_return_dcat,
             return_event_category_ts=ctx.eff_return_ecat,
         )
+        self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
 
 
@@ -1114,7 +1190,7 @@ def run_climatology_only(
         lo_out = np.full_like(seas_out, np.nan)
         nv_out = np.zeros((total_pixels, uy.size, cal.year_len), dtype=np.int32) if return_valid_count else None
         for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
-            tile_vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, dtype=tile_dtype, mask=opened.mask)
+            tile_vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, dtype=tile_dtype, mask=opened.mask, spool=opened.spool)
             active_mask = np.any(np.isfinite(tile_vals), axis=1)
             if not np.any(active_mask):
                 continue
@@ -1191,7 +1267,7 @@ def run_climatology_only(
 
     for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
         t_slice = None if is_detrended else clim_slice
-        vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, t_slice, dtype=tile_dtype, mask=opened.mask)
+        vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, t_slice, dtype=tile_dtype, mask=opened.mask, spool=opened.spool)
         active_mask = np.any(np.isfinite(vals), axis=1)
         if not np.any(active_mask):
             continue
