@@ -420,8 +420,8 @@ memory_limit: auto
 # 文件型输入的 I/O 策略：auto（自动）| tile（逐块直读）| preread（内存单遍预读）| transpose_spool（临时落盘转置避免重复解压）
 # io_strategy: auto
 
-# Optional directory for temporary transpose_spool files (defaults to out parent directory or system temp dir)
-# 可选：transpose_spool 临时转置目录（默认使用 out 所在目录或系统临时目录）
+# Optional directory for temporary transpose_spool files (when null, prefers local $TMPDIR / /tmp with >= 1.15x free space, else out parent dir)
+# 可选：transpose_spool 临时转置目录（留空时优先选空间充足的本地 $TMPDIR 或 /tmp，不足时回退 out 所在目录）
 # spool_dir: null
 
 

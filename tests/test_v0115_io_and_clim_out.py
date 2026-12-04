@@ -193,11 +193,20 @@ def test_progress_logging_and_timing_breakdown(tmp_path: Path, capsys, caplog, m
     with caplog.at_level(logging.INFO, logger="marine_extremes"):
         with mx.detect(sst_da, event="high", out=out_nc, progress=True) as res:
             tb = res.metadata["timing_breakdown"]
-            expected_keys = {"io_strategy", "n_tiles", "preread_sec", "io_sec", "compute_sec", "write_sec", "total_sec"}
+            expected_keys = {
+                "io_strategy",
+                "n_tiles",
+                "preread_sec",
+                "io_sec",
+                "prep_sec",
+                "compute_sec",
+                "write_sec",
+                "total_sec",
+            }
             assert set(tb.keys()) == expected_keys
             assert tb["io_strategy"] == "tile"
             assert tb["n_tiles"] == 3
-            for k in ("preread_sec", "io_sec", "compute_sec", "write_sec", "total_sec"):
+            for k in ("preread_sec", "io_sec", "prep_sec", "compute_sec", "write_sec", "total_sec"):
                 assert isinstance(tb[k], (int, float)) and tb[k] >= 0.0
 
     err = capsys.readouterr().err

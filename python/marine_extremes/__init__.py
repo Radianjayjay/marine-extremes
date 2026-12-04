@@ -19,7 +19,7 @@ from marine_extremes.streaming import SpoolHandle
 # Top-level convenience alias for reopening any self-contained marine-extremes output.
 open = DetectResult.open
 
-__version__ = "0.1.15"
+__version__ = "0.1.16"
 
 __all__ = [
     "__version__",

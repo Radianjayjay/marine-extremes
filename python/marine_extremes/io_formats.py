@@ -12,7 +12,7 @@ import warnings
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Iterator, Literal, Protocol, Sequence
 
 import numpy as np
 import pandas as pd
@@ -40,6 +40,7 @@ from marine_extremes.catalog import (
     EVENT_FIXED_COLS,
     DiskEventStore,
     EventCatalog,
+    EventSummaryAccumulator,
     MemoryEventStore,
     build_arrow_table_from_core,
     decode_event_column,
@@ -2356,7 +2357,13 @@ class _TabularWriter:
                 self._writer = pa_csv.CSVWriter(self._sink, flat.schema)
             self._writer.write_table(flat)
 
-    def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
+    def finalize(
+        self,
+        empty_schema: pa.Schema | None,
+        grid_offsets: np.ndarray | None,
+        *,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
         schema = self._schema or empty_schema
         assert schema is not None
         if self.fmt == "parquet":
@@ -2371,6 +2378,8 @@ class _TabularWriter:
             }
             if grid_offsets is not None:
                 kv_meta[b"marine_extremes_csr"] = _encode_csr_counts(grid_offsets).encode("ascii")
+            if summary is not None:
+                kv_meta[b"marine_extremes_summary"] = json.dumps(summary).encode("utf-8")
             self._writer.add_key_value_metadata(kv_meta)
             self._writer.close()
             self._writer = None
@@ -2431,6 +2440,19 @@ class _ParquetAdapter:
                 break
         return pa.concat_tables(parts) if parts else pf.schema_arrow.empty_table()
 
+    @staticmethod
+    def _iter_columns(path: Path, columns: Sequence[str], batch_size: int) -> Iterator[pa.Table]:
+        if batch_size < 1:
+            raise ValueError(f"chunk_rows must be >= 1, got {batch_size}")
+        pf = pq.ParquetFile(path)
+        avail = set(pf.schema_arrow.names)
+        cols = [c for c in columns if c in avail]
+        if pf.metadata.num_rows == 0:
+            yield pf.schema_arrow.empty_table().select(cols)
+            return
+        for batch in pf.iter_batches(batch_size=int(batch_size), columns=cols):
+            yield pa.Table.from_batches([batch])
+
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         pf = pq.ParquetFile(path)
         schema_meta = pf.schema_arrow.metadata or {}
@@ -2461,6 +2483,36 @@ class _ParquetAdapter:
             pix = pq.read_table(path, columns=["pixel_idx"]).column("pixel_idx").to_numpy(zero_copy_only=False)
             grid_offsets = _offsets_from_pixel_idx(pix, n_pixels)
 
+        cached_summary: dict[str, Any] | None = None
+        raw_sum = file_meta.get(b"marine_extremes_summary")
+        if raw_sum is not None:
+            try:
+                cand_sum = json.loads(raw_sum.decode("utf-8"))
+                req_keys = {
+                    "n_events",
+                    "spatial_dims",
+                    "spatial_shape",
+                    "spatial_counts",
+                    "by_event_type",
+                    "by_category_max",
+                    "by_start_year",
+                    "duration",
+                    "max_abs_intensity",
+                }
+                if (
+                    isinstance(cand_sum, dict)
+                    and req_keys.issubset(cand_sum.keys())
+                    and type(cand_sum.get("n_events")) is int
+                    and cand_sum["n_events"] == pf.metadata.num_rows
+                    and cand_sum.get("spatial_dims") == list(spatial_dims)
+                    and cand_sum.get("spatial_shape") == list(spatial_shape)
+                    and isinstance(cand_sum.get("spatial_counts"), dict)
+                    and isinstance(cand_sum.get("duration"), dict)
+                ):
+                    cached_summary = cand_sum
+            except Exception:
+                cached_summary = None
+
         if events_in_memory:
             store: Any = MemoryEventStore(pq.read_table(path), calendar=cal, date_resolution=dres)
         else:
@@ -2468,10 +2520,19 @@ class _ParquetAdapter:
                 path,
                 slice_fn=lambda s, e: self._slice_events(path, s, e),
                 read_all_fn=lambda: pq.read_table(path),
+                iter_columns_fn=lambda cols, bs: self._iter_columns(path, cols, bs),
                 calendar=cal,
                 date_resolution=dres,
             )
-        catalog = EventCatalog(None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store)
+        catalog = EventCatalog(
+            None,
+            grid_offsets,
+            spatial_dims,
+            spatial_shape,
+            spatial_coords,
+            store=store,
+            cached_summary=cached_summary,
+        )
         return None, catalog, metadata, []
 
 
@@ -2687,6 +2748,10 @@ class _BaseResultSink:
         self._offsets = np.zeros(spec.total_pixels + 1, dtype=np.int64)
         self._running_events = 0
         self._empty_schema: pa.Schema | None = None
+        self._summary_acc = EventSummaryAccumulator()
+
+    def _build_summary(self) -> dict[str, Any]:
+        return self._summary_acc.finalize(self._offsets, self.spec.spatial_dims, self.spec.spatial_shape)
 
     def record_tile(
         self,
@@ -2715,6 +2780,7 @@ class _BaseResultSink:
         tile_offsets = raw_events["grid_offsets"]
         self._offsets[tile.flat_start : tile.flat_end + 1] = tile_offsets + self._running_events
         self._running_events += int(tile_offsets[-1])
+        self._summary_acc.update_raw(raw_events, cal_det, float_dtype=self.spec.events_dtype)
 
         tile_tbl = build_arrow_table_from_core(
             raw_events,
@@ -2823,6 +2889,7 @@ class InMemoryResultSink(_BaseResultSink):
             spec.spatial_coords,
             calendar=spec.attrs.get("calendar"),
             date_resolution=spec.attrs.get("date_resolution"),
+            cached_summary=self._build_summary(),
         )
         sp_coords: dict[str, Any] = {d: spec.spatial_coords[d] for d in spec.spatial_dims}
         doy_coord = np.arange(1, spec.year_len + 1, dtype=np.int32)
@@ -2919,9 +2986,13 @@ class FileResultSink(_BaseResultSink):
     def finalize(self, cal_det: CalendarInfo) -> DetectResult:
         assert self._writer is not None
         schema = self._resolve_empty_schema(cal_det)
+        cached_summary = self._build_summary()
         canonical_tbl: pa.Table | None = None
         try:
-            self._writer.finalize(schema, self._offsets)
+            if isinstance(self._writer, _TabularWriter) and self.fmt == "parquet":
+                self._writer.finalize(schema, self._offsets, summary=cached_summary)
+            else:
+                self._writer.finalize(schema, self._offsets)
             if isinstance(self._writer, _CsvEntriesWriter):
                 canonical_tbl = self._writer.canonical_table
         finally:
@@ -2938,6 +3009,7 @@ class FileResultSink(_BaseResultSink):
                 self.spec.spatial_coords,
                 calendar=cal,
                 date_resolution=dres,
+                cached_summary=cached_summary,
             )
             return DetectResult(events=cat, metadata=dict(self.spec.attrs), out_path=self.path)
         if self.fmt == "csv":
@@ -2953,9 +3025,13 @@ class FileResultSink(_BaseResultSink):
                 self.spec.spatial_coords,
                 calendar=cal,
                 date_resolution=dres,
+                cached_summary=cached_summary,
             )
             return DetectResult(events=cat, metadata=dict(self.spec.attrs), out_path=self.path)
-        return DetectResult.open(self.path, events_in_memory=False)
+        res = DetectResult.open(self.path, events_in_memory=False)
+        if res.events is not None and res.events._cached_summary is None:
+            res.events._cached_summary = cached_summary
+        return res
 
     def close(self) -> None:
         if self._writer is not None:

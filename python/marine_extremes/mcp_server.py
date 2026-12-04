@@ -265,7 +265,7 @@ def detect_extremes(
     clim_out: Annotated[str | None, _Field(description="Optional lightweight .nc/.zarr climatology side output (seas, thresh_high, thresh_low, optional n_valid/trend) written in the same pass.")] = None,
     return_valid_count: Annotated[bool, _Field(description="Include per-DOY finite sample count n_valid (int32) in gridded outputs and clim_out.")] = False,
     io_strategy: Annotated[Literal["auto", "tile", "preread", "transpose_spool"], _Field(description="I/O strategy for file-backed inputs: 'auto', 'tile', 'preread', or 'transpose_spool'.")] = "auto",
-    spool_dir: Annotated[str | None, _Field(description="Optional directory for temporary uncompressed spool files under io_strategy='transpose_spool' (or 'auto' fallback).")] = None,
+    spool_dir: Annotated[str | None, _Field(description="Optional directory for temporary uncompressed spool files under io_strategy='transpose_spool' (or 'auto' fallback). When omitted, prefers local $TMPDIR//tmp with >=1.15x free space over network mounts.")] = None,
     region: Annotated[dict[str, list[float]] | None, _Field(description="Optional 1D spatial subset mapping dim -> [min, max] (lon as [west, east]), e.g. {'lat': [-35, -25], 'lon': [145, 160]}. Matches lat/latitude, lon/longitude, and depth/lev aliases, converts 0-360/-180-180 longitudes, and wraps across 180 or 0 degrees.")] = None,
     sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
 ) -> dict[str, Any]:

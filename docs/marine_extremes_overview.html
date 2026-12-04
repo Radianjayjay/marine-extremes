@@ -1123,7 +1123,7 @@
     <div class="wrap">
       <div class="hero__eyebrow">
         <span class="hero__dot" aria-hidden="true"></span>
-        <span>marine-extremes · v0.1.15</span>
+        <span>marine-extremes · v0.1.16</span>
       </div>
       <h1 id="hero-h" class="hero__h1">
         <span class="en">Find marine extremes fast.<br>High and low, one scan.</span>
@@ -1159,7 +1159,7 @@
           <div class="mac-win__bar">
             <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="mac-win__title">oisst/global · bash</span>
-            <span class="mac-win__pill">v0.1.15</span>
+            <span class="mac-win__pill">v0.1.16</span>
           </div>
           <div class="term-body" aria-hidden="true">
             <div class="term-cmd"><span class="prompt">$</span><span>marine-extremes-run config.yaml</span></div>
@@ -1248,7 +1248,7 @@
         <article class="bento-card">
           <span class="bento-num">02</span>
           <h3><span class="en">Stream straight through</span><span class="zh" aria-hidden="true">一行命令流式计算</span></h3>
-          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. It skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code>, crops 1D <code>region</code> boxes and zero-copy <code>LazyMask</code> masks upfront, auto-spools compressed full-frame NetCDF files (or shares one <code>mx.open_spool()</code> across baselines), and streams <code>clim_out</code> + <code>n_valid</code> in the same pass.</span><span class="zh" aria-hidden="true">运行 <code>marine-extremes-run config.yaml</code>。<code>22,558</code> 个纯 NaN 陆地格点在 <code>0 ms</code> 内跳过，提前裁剪 1D <code>region</code> 与零拷贝 <code>LazyMask</code>，压缩全帧 NetCDF 自动转置暂存（多基线可用 <code>mx.open_spool()</code> 共享单次解压），并可同遍写出 <code>clim_out</code> 与 <code>n_valid</code>。</span></p>
+          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. It skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code>, crops 1D <code>region</code> boxes and zero-copy <code>LazyMask</code> masks upfront, auto-spools compressed full-frame NetCDF files onto local temp (or shares one <code>mx.open_spool()</code> across baselines), streams <code>clim_out</code> + <code>n_valid</code> in the same pass, and caches Parquet summaries for O(1) <code>res.summary()</code>.</span><span class="zh" aria-hidden="true">运行 <code>marine-extremes-run config.yaml</code>。<code>22,558</code> 个纯 NaN 陆地格点在 <code>0 ms</code> 内跳过，提前裁剪 1D <code>region</code> 与零拷贝 <code>LazyMask</code>，压缩全帧 NetCDF 自动优先落本地盘转置（多基线可用 <code>mx.open_spool()</code> 共享单次解压），同遍写出 <code>clim_out</code> 与 <code>n_valid</code>，并在 Parquet 页脚缓存汇总实现 <code>res.summary()</code> 瞬时返回。</span></p>
         </article>
         <article class="bento-card">
           <span class="bento-num">03</span>

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 from collections import Counter
 from pathlib import Path
-from typing import Any, Callable, Iterator, Protocol
+from typing import Any, Callable, Iterator, Protocol, Sequence
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import xarray as xr
 
 from marine_extremes.calendar import CalendarInfo, dates_to_yyyymmdd, format_date_column, yyyymmdd_to_dates
@@ -348,6 +350,133 @@ class MemoryEventStore:
             yield self._table.slice(s0, min(chunk_rows, total - s0))
 
 
+SUMMARY_EVENT_COLS: tuple[str, ...] = ("event_type", "category_max", "date_start", "duration", "int_max")
+
+
+class EventSummaryAccumulator:
+    """Online O(1)-memory accumulator matching ``EventCatalog.summary()`` schema exactly."""
+
+    def __init__(self) -> None:
+        self.n_events: int = 0
+        self.by_type: Counter[str] = Counter()
+        self.by_cat: Counter[int] = Counter()
+        self.by_year: Counter[int] = Counter()
+        self.dur_min: int | None = None
+        self.dur_max: int | None = None
+        self.dur_sum: int = 0
+        self.max_abs_int: float | None = None
+
+    def update_raw(
+        self,
+        raw_events: dict[str, np.ndarray],
+        cal_det: CalendarInfo,
+        *,
+        float_dtype: np.dtype | type = np.float64,
+    ) -> None:
+        codes = raw_events["event_type"]
+        n = int(codes.size)
+        if n == 0:
+            return
+        self.n_events += n
+        n_high = int(np.count_nonzero(codes > 0))
+        n_low = n - n_high
+        if n_high > 0:
+            self.by_type["high"] += n_high
+        if n_low > 0:
+            self.by_type["low"] += n_low
+
+        vals, cnts = np.unique(raw_events["category_max"], return_counts=True)
+        self.by_cat.update({int(k): int(v) for k, v in zip(vals.tolist(), cnts.tolist())})
+
+        yrs = cal_det.years[raw_events["index_start"]]
+        y_vals, y_cnts = np.unique(yrs, return_counts=True)
+        self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist())})
+
+        durs = raw_events["duration"]
+        d_min = int(np.min(durs))
+        d_max = int(np.max(durs))
+        self.dur_min = d_min if self.dur_min is None else min(self.dur_min, d_min)
+        self.dur_max = d_max if self.dur_max is None else max(self.dur_max, d_max)
+        self.dur_sum += int(np.sum(durs, dtype=np.int64))
+
+        imax = raw_events["int_max"]
+        f_dt = np.dtype(float_dtype)
+        if f_dt != np.float64:
+            imax = imax.astype(f_dt, copy=False)
+        abs_vals = np.abs(imax.astype(np.float64, copy=False))
+        fin = abs_vals[np.isfinite(abs_vals)]
+        if fin.size > 0:
+            abs_i = float(np.max(fin))
+            self.max_abs_int = abs_i if self.max_abs_int is None else max(self.max_abs_int, abs_i)
+
+    def update_arrow(self, tbl: pa.Table) -> None:
+        n = tbl.num_rows
+        if n == 0:
+            return
+        self.n_events += n
+
+        vc = pc.value_counts(tbl["event_type"])
+        for entry in vc.to_pylist():
+            val = entry["values"]
+            cnt = int(entry["counts"])
+            if val is not None and cnt > 0:
+                self.by_type[str(val)] += cnt
+
+        cats = tbl["category_max"].to_numpy(zero_copy_only=False)
+        c_vals, c_cnts = np.unique(cats, return_counts=True)
+        self.by_cat.update({int(k): int(v) for k, v in zip(c_vals.tolist(), c_cnts.tolist())})
+
+        dcol = tbl["date_start"]
+        if pa.types.is_timestamp(dcol.type) or pa.types.is_date(dcol.type):
+            yrs = pc.year(dcol).to_numpy(zero_copy_only=False)
+        else:
+            yrs = dates_to_yyyymmdd(dcol.to_pandas()) // 10000
+        y_vals, y_cnts = np.unique(yrs, return_counts=True)
+        self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist())})
+
+        durs = tbl["duration"].to_numpy(zero_copy_only=False)
+        d_min = int(np.min(durs))
+        d_max = int(np.max(durs))
+        self.dur_min = d_min if self.dur_min is None else min(self.dur_min, d_min)
+        self.dur_max = d_max if self.dur_max is None else max(self.dur_max, d_max)
+        self.dur_sum += int(np.sum(durs, dtype=np.int64))
+
+        abs_vals = np.abs(tbl["int_max"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False))
+        fin = abs_vals[np.isfinite(abs_vals)]
+        if fin.size > 0:
+            abs_i = float(np.max(fin))
+            self.max_abs_int = abs_i if self.max_abs_int is None else max(self.max_abs_int, abs_i)
+
+    def finalize(
+        self,
+        grid_offsets: np.ndarray,
+        spatial_dims: tuple[str, ...],
+        spatial_shape: tuple[int, ...],
+    ) -> dict[str, Any]:
+        counts = np.diff(grid_offsets)
+        n_total = int(grid_offsets[-1])
+        return {
+            "n_events": n_total,
+            "spatial_dims": list(spatial_dims),
+            "spatial_shape": list(spatial_shape),
+            "spatial_counts": {
+                "n_pixels": int(counts.size),
+                "pixels_with_events": int(np.count_nonzero(counts)),
+                "max_events_per_pixel": int(np.max(counts)) if counts.size else 0,
+                "mean_events_per_pixel": float(np.mean(counts)) if counts.size else 0.0,
+            },
+            "by_event_type": dict(self.by_type),
+            "by_category_max": {str(k): int(self.by_cat[k]) for k in sorted(self.by_cat)},
+            "by_start_year": {str(k): int(self.by_year[k]) for k in sorted(self.by_year)},
+            "duration": {
+                "min": self.dur_min,
+                "mean": (self.dur_sum / n_total) if n_total > 0 else None,
+                "max": self.dur_max,
+            },
+            "max_abs_intensity": self.max_abs_int,
+        }
+
+
 class DiskEventStore:
     """Disk-backed lazy-slicing adapter for EventStore (zero dependency on format internals)."""
 
@@ -357,12 +486,14 @@ class DiskEventStore:
         *,
         slice_fn: Callable[[int, int], pa.Table],
         read_all_fn: Callable[[], pa.Table],
+        iter_columns_fn: Callable[[Sequence[str], int], Iterator[pa.Table]] | None = None,
         calendar: str | None = None,
         date_resolution: str | None = None,
     ) -> None:
         self._path = Path(path)
         self._slice_fn = slice_fn
         self._read_all_fn = read_all_fn
+        self._iter_columns_fn = iter_columns_fn
         self._calendar = calendar
         self._date_resolution = date_resolution
 
@@ -424,6 +555,7 @@ class EventCatalog:
         store: EventStore | None = None,
         calendar: str | None = None,
         date_resolution: str | None = None,
+        cached_summary: dict[str, Any] | None = None,
     ) -> None:
         if store is not None:
             self._store: EventStore = store
@@ -436,6 +568,7 @@ class EventCatalog:
         self.spatial_dims = tuple(spatial_dims)
         self.spatial_shape = tuple(spatial_shape)
         self.spatial_coords = {k: np.asarray(v) for k, v in spatial_coords.items()}
+        self._cached_summary: dict[str, Any] | None = copy.deepcopy(cached_summary) if cached_summary is not None else None
 
         expected_pixels = int(np.prod(self.spatial_shape)) if self.spatial_shape else 1
         if self.grid_offsets.shape != (expected_pixels + 1,):
@@ -564,56 +697,18 @@ class EventCatalog:
 
     def summary(self, *, chunk_rows: int = 200_000) -> dict[str, Any]:
         """Aggregate event counts, categories, start years, duration stats, and peak intensity in chunks."""
-        cmap = np.asarray(self.count_map().values)
-        by_type: Counter[str] = Counter()
-        by_cat: Counter[int] = Counter()
-        by_year: Counter[int] = Counter()
-        dur_min: int | None = None
-        dur_max: int | None = None
-        dur_sum = 0
-        n_total = len(self)
-        max_abs_int: float | None = None
-
-        for chunk in self.iter_chunks(chunk_rows=chunk_rows):
-            df = chunk.to_pandas()
-            if df.empty:
-                continue
-            vc = df["event_type"].astype(str).value_counts()
-            by_type.update({str(k): int(v) for k, v in vc.items()})
-            for counter, arr in (
-                (by_cat, df["category_max"].to_numpy()),
-                (by_year, dates_to_yyyymmdd(df["date_start"]) // 10000),
-            ):
-                vals, cnts = np.unique(arr, return_counts=True)
-                counter.update({int(k): int(v) for k, v in zip(vals.tolist(), cnts.tolist())})
-
-            durs = df["duration"].to_numpy()
-            dur_min = int(np.min(durs)) if dur_min is None else min(dur_min, int(np.min(durs)))
-            dur_max = int(np.max(durs)) if dur_max is None else max(dur_max, int(np.max(durs)))
-            dur_sum += int(np.sum(durs))
-
-            abs_vals = np.abs(df["int_max"].to_numpy(dtype=np.float64))
-            fin = abs_vals[np.isfinite(abs_vals)]
-            if fin.size > 0:
-                abs_i = float(np.max(fin))
-                max_abs_int = abs_i if max_abs_int is None else max(max_abs_int, abs_i)
-
-        return {
-            "n_events": n_total,
-            "spatial_dims": list(self.spatial_dims),
-            "spatial_shape": list(self.spatial_shape),
-            "spatial_counts": {
-                "n_pixels": int(cmap.size),
-                "pixels_with_events": int(np.count_nonzero(cmap)),
-                "max_events_per_pixel": int(np.max(cmap)) if cmap.size else 0,
-                "mean_events_per_pixel": float(np.mean(cmap)) if cmap.size else 0.0,
-            },
-            "by_event_type": dict(by_type),
-            "by_category_max": {str(k): int(by_cat[k]) for k in sorted(by_cat)},
-            "by_start_year": {str(k): int(by_year[k]) for k in sorted(by_year)},
-            "duration": {"min": dur_min, "mean": (dur_sum / n_total) if n_total > 0 else None, "max": dur_max},
-            "max_abs_intensity": max_abs_int,
-        }
+        if self._cached_summary is not None:
+            return copy.deepcopy(self._cached_summary)
+        acc = EventSummaryAccumulator()
+        if isinstance(self._store, DiskEventStore) and self._store._iter_columns_fn is not None:
+            chunks: Iterator[pa.Table] = self._store._iter_columns_fn(SUMMARY_EVENT_COLS, chunk_rows)
+        else:
+            chunks = self.iter_chunks(chunk_rows=chunk_rows)
+        for chunk in chunks:
+            acc.update_arrow(chunk)
+        result = acc.finalize(self.grid_offsets, self.spatial_dims, self.spatial_shape)
+        self._cached_summary = copy.deepcopy(result)
+        return result
 
     def to_arrow(self) -> pa.Table:
         """Return the full catalog as a PyArrow Table."""
@@ -688,12 +783,26 @@ class EventCatalog:
         )
         writer = open_file_writer(out_path, out_fmt, spec, mem_bytes=parse_memory_limit("auto"))
         ev_schema: pa.Schema | None = None
+        want_pq_summary = out_fmt == "parquet"
+        acc = EventSummaryAccumulator() if (want_pq_summary and self._cached_summary is None) else None
         try:
             for part in self.iter_chunks():
                 if ev_schema is None:
                     ev_schema = part.schema
+                if acc is not None:
+                    acc.update_arrow(part)
                 writer.write_events_table(part)
-            writer.finalize(ev_schema, self.grid_offsets)
+            if want_pq_summary:
+                pq_summary = (
+                    self._cached_summary
+                    if self._cached_summary is not None
+                    else acc.finalize(self.grid_offsets, self.spatial_dims, self.spatial_shape)  # type: ignore[union-attr]
+                )
+                if self._cached_summary is None:
+                    self._cached_summary = copy.deepcopy(pq_summary)
+                writer.finalize(ev_schema, self.grid_offsets, summary=pq_summary)  # type: ignore[call-arg]
+            else:
+                writer.finalize(ev_schema, self.grid_offsets)
         finally:
             writer.close()
         return out_path

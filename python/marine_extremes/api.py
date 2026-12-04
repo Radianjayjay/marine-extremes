@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import math
 import sys
-import tempfile
 import time as time_mod
 import warnings
 from pathlib import Path
@@ -53,6 +52,7 @@ from marine_extremes.streaming import (
     preread_time_batched,
     resolve_config_input_paths,
     resolve_region_dim,
+    resolve_spool_root,
     resolve_working_dtype,
     slice_region,
     validate_output_path,
@@ -170,7 +170,17 @@ def _validate_common_params(
         raise ValueError(f"lower_bound must be finite or None, got {lower_bound!r}")
 
 
-_OPEN_SPOOL_STRIP_MAX_BYTES = 256 * 1024**2
+_OPEN_SPOOL_STRIP_MAX_BYTES = 512 * 1024**2
+
+
+def _warn_if_network_spool(spool_root: Path, is_net: bool, fs_type: str | None) -> None:
+    if is_net:
+        warnings.warn(
+            f"Spool directory '{spool_root}' is on network filesystem ({fs_type}); "
+            "pass spool_dir=... on local disk (e.g. /tmp or $TMPDIR) for faster I/O.",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _collect_source_paths(obj: Any) -> list[Path]:
@@ -243,6 +253,7 @@ def open_spool(
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
     memory_limit: str | int = "auto",
     spool_dir: str | Path | None = None,
+    progress: bool = False,
 ) -> SpoolHandle:
     """Read and mask ``data`` once into a reusable on-disk transpose spool for multi-baseline runs.
 
@@ -271,13 +282,14 @@ def open_spool(
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
         arr_mem_bytes = total_pixels * n_time_full * tile_dtype.itemsize
 
-        spool_root = Path(spool_dir) if spool_dir is not None else Path(tempfile.gettempdir())
+        spool_root, is_net, fs_type = resolve_spool_root(spool_dir, None, arr_mem_bytes)
         ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
         if not ok:
             raise OSError(
                 f"Insufficient free disk space in '{spool_root}' for open_spool: "
                 f"need ~{req_b / (1024**2):.1f} MiB, available {free_b / (1024**2):.1f} MiB."
             )
+        _warn_if_network_spool(spool_root, is_net, fs_type)
 
         max_tile = estimate_max_tile_pixels(
             mem_bytes,
@@ -290,12 +302,17 @@ def open_spool(
             input_itemsize=tile_dtype.itemsize,
             n_input_time=n_time_full,
         )
-        # Bound per-strip size to ~256 MiB so cross-strip reads by callers with different tile sizes stay lean.
+        # Bound per-strip size to ~512 MiB so cross-strip reads by callers with different tile sizes stay lean.
         strip_cap = max(1, _OPEN_SPOOL_STRIP_MAX_BYTES // max(1, n_time_full * tile_dtype.itemsize))
         tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, min(max_tile, strip_cap)))
 
+        def _emit_spool(msg: str) -> None:
+            _logger.info(msg)
+            if progress:
+                print(msg, file=sys.stderr, flush=True)
+
         t0 = time_mod.perf_counter()
-        spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root)
+        spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root, progress_cb=_emit_spool)
         preread_sec = time_mod.perf_counter() - t0
 
         # Materialize lightweight 1D coords and zero-byte broadcast shell so input files close immediately.
@@ -668,12 +685,10 @@ def detect(
             "transpose_spool" if opened.spool is not None else "tile"
         )
 
-        def _resolve_spool_root() -> Path:
-            if spool_dir is not None:
-                return Path(spool_dir)
-            if out_path is not None:
-                return out_path.parent
-            return Path(tempfile.gettempdir())
+        def _emit_progress(msg: str) -> None:
+            _logger.info(msg)
+            if progress:
+                print(msg, file=sys.stderr, flush=True)
 
         if opened.spool is not None:
             pass
@@ -697,7 +712,7 @@ def detect(
                 )
                 tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
         elif io_strategy == "transpose_spool":
-            spool_root = _resolve_spool_root()
+            spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, arr_mem_bytes)
             ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
             if not ok:
                 raise OSError(
@@ -705,8 +720,9 @@ def detect(
                     f"need ~{req_b / (1024**2):.1f} MiB, available {free_b / (1024**2):.1f} MiB. "
                     "Pass spool_dir=... on a larger filesystem or use io_strategy='tile'."
                 )
+            _warn_if_network_spool(spool_root, is_net, fs_type)
             t_pre = time_mod.perf_counter()
-            opened.spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root)
+            opened.spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root, progress_cb=_emit_progress)
             opened.mask = None
             preread_sec = time_mod.perf_counter() - t_pre
             active_io_strategy = "transpose_spool"
@@ -726,15 +742,28 @@ def detect(
                 )
                 tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
             elif len(tiles) >= 4 and detect_compressed_fullframe_netcdf(opened.da, opened.time_dim):
-                spool_root = _resolve_spool_root()
-                ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
+                spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, arr_mem_bytes)
+                try:
+                    ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
+                except OSError as exc:
+                    warnings.warn(
+                        f"Compressed full-frame NetCDF detected ({len(tiles)} tiles) but checking free disk space in "
+                        f"'{spool_root}' failed ({exc}); falling back to io_strategy='tile'. "
+                        "Pass spool_dir=... on an accessible local disk to avoid repeated decompression.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    ok, req_b, free_b = False, 0, -1
                 if ok:
+                    _warn_if_network_spool(spool_root, is_net, fs_type)
                     t_pre = time_mod.perf_counter()
-                    opened.spool = TileSpoolStore(opened, tiles, tile_dtype, mem_bytes, spool_root)
+                    opened.spool = TileSpoolStore(
+                        opened, tiles, tile_dtype, mem_bytes, spool_root, progress_cb=_emit_progress
+                    )
                     opened.mask = None
                     preread_sec = time_mod.perf_counter() - t_pre
                     active_io_strategy = "transpose_spool"
-                else:
+                elif free_b >= 0:
                     warnings.warn(
                         f"Compressed full-frame NetCDF detected ({len(tiles)} tiles) but free disk space in "
                         f"'{spool_root}' ({free_b / (1024**2):.1f} MiB) is below ~{req_b / (1024**2):.1f} MiB "
@@ -745,11 +774,6 @@ def detect(
                     )
 
         n_tiles = len(tiles)
-
-        def _emit_progress(msg: str) -> None:
-            _logger.info(msg)
-            if progress:
-                print(msg, file=sys.stderr, flush=True)
 
         _emit_progress(
             f"[marine_extremes] io_strategy={active_io_strategy} n_tiles={n_tiles} preread={preread_sec:.2f}s"
@@ -845,6 +869,7 @@ def detect(
         crossed_steps = 0
         degenerate_steps = 0
         io_sec = 0.0
+        prep_sec = 0.0
         compute_sec = 0.0
         write_sec = 0.0
         t_loop_start = time_mod.perf_counter()
@@ -852,6 +877,7 @@ def detect(
         for tile_i, tile in enumerate(tiles, 1):
             active_local, res_core = prepared.run_tile(tile)
             io_sec += prepared.last_tile_io_sec
+            prep_sec += prepared.last_tile_prep_sec
             compute_sec += prepared.last_tile_compute_sec
             if opened.spool is not None and opened.owns_spool:
                 opened.spool.release_tile(tile.flat_start)
@@ -906,7 +932,7 @@ def detect(
                 _emit_progress(
                     f"[marine_extremes] tile {tile_i}/{n_tiles} ({100.0 * tile_i / n_tiles:.1f}%) "
                     f"elapsed={now - t_total_start:.2f}s eta={eta:.2f}s "
-                    f"io={io_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s"
+                    f"io={io_sec:.2f}s prep={prep_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s"
                 )
                 last_log_t = now
 
@@ -931,6 +957,7 @@ def detect(
             "n_tiles": n_tiles,
             "preread_sec": round(preread_sec, 4),
             "io_sec": round(io_sec, 4),
+            "prep_sec": round(prep_sec, 4),
             "compute_sec": round(compute_sec, 4),
             "write_sec": round(write_sec, 4),
             "total_sec": round(time_mod.perf_counter() - t_total_start, 4),
@@ -951,7 +978,7 @@ def detect(
         sink = None
         _emit_progress(
             f"[marine_extremes] done total={total_sec:.2f}s "
-            f"(preread={preread_sec:.2f}s io={io_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s)"
+            f"(preread={preread_sec:.2f}s io={io_sec:.2f}s prep={prep_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s)"
         )
         return result
     finally:

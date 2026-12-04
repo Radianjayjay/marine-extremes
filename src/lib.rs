@@ -19,8 +19,8 @@ use pyo3::types::PyDict;
 use rayon::prelude::*;
 
 use baseline::{
-    build_moving_schedule, build_window_plan, compute_pixel_climatology, detrend_pixel,
-    MovingSchedule, WindowPlan,
+    build_moving_schedule, build_window_plan, compute_pixel_climatology_into, detrend_pixel,
+    ClimatologyScratch, MovingSchedule, WindowPlan,
 };
 use compat::{
     BoundPolicy, CompatConfig, DetrendOrder, EventMode, Feb29Mode, MovingBoundary, SmoothNanPolicy,
@@ -657,13 +657,13 @@ impl FixedPlan {
         pixel_id: i64,
         outs: PixelOuts<'_>,
         diag: &mut DetectDiagnostics,
-        scratch: &mut Vec<f64>,
+        clim_sc: &mut ClimatologyScratch,
         seas_t: &mut Vec<f64>,
         th_h_t: &mut Vec<f64>,
         th_l_t: &mut Vec<f64>,
         pad_buf: &mut Vec<f64>,
     ) -> Vec<EventRecord> {
-        let clim = compute_pixel_climatology(
+        compute_pixel_climatology_into(
             clim_row,
             &self.plan,
             self.pctile_high,
@@ -673,24 +673,24 @@ impl FixedPlan {
             self.min_valid_fraction,
             self.min_valid_count,
             &self.compat,
-            scratch,
+            clim_sc,
         );
         if let Some(ps) = outs.clim {
-            ps.copy_from_slice(&clim.seas);
+            ps.copy_from_slice(&clim_sc.seas);
         }
         if let Some(ph) = outs.hi {
-            ph.copy_from_slice(&clim.thresh_high);
+            ph.copy_from_slice(&clim_sc.thresh_high);
         }
         if let Some(pl) = outs.lo {
-            pl.copy_from_slice(&clim.thresh_low);
+            pl.copy_from_slice(&clim_sc.thresh_low);
         }
         if let Some(pnv) = outs.n_valid {
-            pnv.copy_from_slice(&clim.n_valid);
+            pnv.copy_from_slice(&clim_sc.n_valid);
         }
         if det_row.is_empty() {
             return Vec::new();
         }
-        expand_doy_curves(&self.det_doys, &clim.seas, &clim.thresh_high, &clim.thresh_low, seas_t, th_h_t, th_l_t);
+        expand_doy_curves(&self.det_doys, &clim_sc.seas, &clim_sc.thresh_high, &clim_sc.thresh_low, seas_t, th_h_t, th_l_t);
         detect_pixel_with_curves(
             pixel_id,
             det_row,
@@ -871,18 +871,18 @@ impl FixedPlan {
                     .zip(nv_slots.into_par_iter())
                     .enumerate()
                     .for_each_init(
-                        || (Vec::<f64>::with_capacity(512), Vec::<f64>::with_capacity(self.n_clim)),
-                        |(scratch, row_buf), (p, (((so, ho), lo), nvo))| {
-                            let res = compute_pixel_climatology(
+                        || (ClimatologyScratch::new(yl), Vec::<f64>::with_capacity(self.n_clim)),
+                        |(clim_sc, row_buf), (p, (((so, ho), lo), nvo))| {
+                            compute_pixel_climatology_into(
                                 mat.row_f64(p, row_buf), &self.plan, self.pctile_high, self.pctile_low,
                                 self.threshold_method, self.smooth_width, self.min_valid_fraction,
-                                self.min_valid_count, &self.compat, scratch,
+                                self.min_valid_count, &self.compat, clim_sc,
                             );
-                            so.copy_from_slice(&res.seas);
-                            ho.copy_from_slice(&res.thresh_high);
-                            lo.copy_from_slice(&res.thresh_low);
+                            so.copy_from_slice(&clim_sc.seas);
+                            ho.copy_from_slice(&clim_sc.thresh_high);
+                            lo.copy_from_slice(&clim_sc.thresh_low);
                             if let Some(dst) = nvo {
-                                dst.copy_from_slice(&res.n_valid);
+                                dst.copy_from_slice(&clim_sc.n_valid);
                             }
                         },
                     );
@@ -933,22 +933,22 @@ impl FixedPlan {
                     .zip(nv_slots.into_par_iter())
                     .enumerate()
                     .for_each_init(
-                        || (Vec::<f64>::with_capacity(512), Vec::<f64>::with_capacity(mat.ncols())),
-                        |(scratch, row_buf), (p, ((((so, ho), lo), to), nvo))| {
+                        || (ClimatologyScratch::new(yl), Vec::<f64>::with_capacity(mat.ncols())),
+                        |(clim_sc, row_buf), (p, ((((so, ho), lo), to), nvo))| {
                             let (det_full, coeffs) = detrend_pixel(
                                 mat.row_f64(p, row_buf), &self.fit_mask, self.detrend_order, det_doys_opt, yl,
                             );
                             to.copy_from_slice(&coeffs);
-                            let res = compute_pixel_climatology(
+                            compute_pixel_climatology_into(
                                 &det_full[c0..c1], &self.plan, self.pctile_high, self.pctile_low,
                                 self.threshold_method, self.smooth_width, self.min_valid_fraction,
-                                self.min_valid_count, &self.compat, scratch,
+                                self.min_valid_count, &self.compat, clim_sc,
                             );
-                            so.copy_from_slice(&res.seas);
-                            ho.copy_from_slice(&res.thresh_high);
-                            lo.copy_from_slice(&res.thresh_low);
+                            so.copy_from_slice(&clim_sc.seas);
+                            ho.copy_from_slice(&clim_sc.thresh_high);
+                            lo.copy_from_slice(&clim_sc.thresh_low);
                             if let Some(dst) = nvo {
-                                dst.copy_from_slice(&res.n_valid);
+                                dst.copy_from_slice(&clim_sc.n_valid);
                             }
                         },
                     );
@@ -964,12 +964,12 @@ impl FixedPlan {
         ))
     }
 
-    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
+    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, clim_slice_start=None, clim_slice_stop=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_tile<'py>(
         &self,
         py: Python<'py>,
-        clim_data: FloatArray2<'py>,
+        clim_data: Option<FloatArray2<'py>>,
         det_data: FloatArray2<'py>,
         active_pixel_indices: PyReadonlyArray1<'py, i64>,
         total_grid_pixels: usize,
@@ -978,36 +978,74 @@ impl FixedPlan {
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
+        clim_slice_start: Option<usize>,
+        clim_slice_stop: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let c_mat = clim_data.as_matrix("clim_data")?;
         let d_mat = det_data.as_matrix("det_data")?;
         let active_idx = active_pixel_indices.as_slice().map_err(|_| PyValueError::new_err("active_pixel_indices must be contiguous"))?;
         let (n_active, n_det) = (d_mat.nrows(), d_mat.ncols());
-        if c_mat.nrows() != n_active {
-            return Err(PyValueError::new_err("clim_data and det_data must have matching n_active rows"));
-        }
-        if c_mat.ncols() != self.n_clim || n_det != self.det_doys.len() {
+        if n_det != self.det_doys.len() {
             return Err(PyValueError::new_err("Tile time length does not match compiled FixedPlan"));
         }
         validate_active_indices(active_idx, n_active, total_grid_pixels)?;
 
+        let c_mat_opt = match clim_data {
+            Some(ref arr) => {
+                if clim_slice_start.is_some() || clim_slice_stop.is_some() {
+                    return Err(PyValueError::new_err(
+                        "Cannot pass clim_slice_start/clim_slice_stop when clim_data is provided",
+                    ));
+                }
+                let c_mat = arr.as_matrix("clim_data")?;
+                if c_mat.nrows() != n_active {
+                    return Err(PyValueError::new_err("clim_data and det_data must have matching n_active rows"));
+                }
+                if c_mat.ncols() != self.n_clim {
+                    return Err(PyValueError::new_err("Tile time length does not match compiled FixedPlan"));
+                }
+                Some(c_mat)
+            }
+            None => None,
+        };
+        let shared_clim_bounds = if c_mat_opt.is_none() {
+            let cs = clim_slice_start.ok_or_else(|| {
+                PyValueError::new_err("clim_slice_start and clim_slice_stop are required when clim_data is None")
+            })?;
+            let ce = clim_slice_stop.ok_or_else(|| {
+                PyValueError::new_err("clim_slice_start and clim_slice_stop are required when clim_data is None")
+            })?;
+            if cs > ce || ce > n_det || (ce - cs) != self.n_clim {
+                return Err(PyValueError::new_err("clim_slice bounds invalid for det_data / FixedPlan n_clim"));
+            }
+            Some((cs, ce))
+        } else {
+            None
+        };
+
+        let yl = self.year_len;
         let flags = TileFlags::with_clim(
-            self.detect_params.event_mode, self.year_len, return_clim, return_valid_count, false,
+            self.detect_params.event_mode, yl, return_clim, return_valid_count, false,
             return_intensity_ts, return_daily_category_ts, return_event_category_ts,
         );
         let bufs = py.detach(|| {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, true,
-                || (Vec::with_capacity(512), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(self.n_clim), Vec::with_capacity(n_det)),
-                |(scratch, st, ht, lt, pad, cbuf, dbuf), p, outs, diag| {
+                || (ClimatologyScratch::new(yl), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(self.n_clim), Vec::with_capacity(n_det)),
+                |(clim_sc, st, ht, lt, pad, cbuf, dbuf), p, outs, diag| {
+                    let d_row = d_mat.row_f64(p, dbuf);
+                    let c_row = match (&c_mat_opt, shared_clim_bounds) {
+                        (Some(c_mat), _) => c_mat.row_f64(p, cbuf),
+                        (None, Some((cs, ce))) => &d_row[cs..ce],
+                        _ => unreachable!(),
+                    };
                     self.run_clim_and_detect_pixel(
-                        c_mat.row_f64(p, cbuf), d_mat.row_f64(p, dbuf), active_idx[p], outs, diag,
-                        scratch, st, ht, lt, pad,
+                        c_row, d_row, active_idx[p], outs, diag,
+                        clim_sc, st, ht, lt, pad,
                     )
                 },
             )
         });
-        bufs.into_pydict(py, n_active, n_det, flags, None, self.year_len)
+        bufs.into_pydict(py, n_active, n_det, flags, None, yl)
     }
 
     #[pyo3(signature = (full_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
@@ -1038,14 +1076,14 @@ impl FixedPlan {
         let det_doys_opt = self.detrend_doys();
         let yl = self.year_len;
         let flags = TileFlags::with_clim(
-            self.detect_params.event_mode, self.year_len, return_clim, return_valid_count, true,
+            self.detect_params.event_mode, yl, return_clim, return_valid_count, true,
             return_intensity_ts, return_daily_category_ts, return_event_category_ts,
         );
         let bufs = py.detach(|| {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, true,
-                || (Vec::with_capacity(512), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_full)),
-                |(scratch, st, ht, lt, pad, fbuf), p, mut outs, diag| {
+                || (ClimatologyScratch::new(yl), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_full)),
+                |(clim_sc, st, ht, lt, pad, fbuf), p, mut outs, diag| {
                     let (det_full, coeffs) = detrend_pixel(
                         f_mat.row_f64(p, fbuf), &self.fit_mask, self.detrend_order, det_doys_opt, yl,
                     );
@@ -1054,12 +1092,12 @@ impl FixedPlan {
                     }
                     self.run_clim_and_detect_pixel(
                         &det_full[c0..c1], &det_full[d0..d1], active_idx[p], outs, diag,
-                        scratch, st, ht, lt, pad,
+                        clim_sc, st, ht, lt, pad,
                     )
                 },
             )
         });
-        bufs.into_pydict(py, n_active, n_det, flags, None, self.year_len)
+        bufs.into_pydict(py, n_active, n_det, flags, None, yl)
     }
 }
 
@@ -1214,27 +1252,25 @@ impl MovingPlan {
                     .zip(nv_slots.into_par_iter())
                     .enumerate()
                     .for_each_init(
-                        || (Vec::<f64>::with_capacity(512), Vec::<f64>::with_capacity(self.n_clim)),
-                        |(scratch, row_buf), (p, (((so, ho), lo), nvo))| {
+                        || (ClimatologyScratch::new(yl), Vec::<f64>::with_capacity(self.n_clim)),
+                        |(clim_sc, row_buf), (p, (((so, ho), lo), mut nvo))| {
                             let row = mat.row_f64(p, row_buf);
-                            let win_clims: Vec<_> = (0..n_win)
-                                .map(|w| {
-                                    compute_pixel_climatology(
-                                        row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
-                                        self.threshold_method, self.smooth_width, self.min_valid_fraction,
-                                        self.min_valid_count, &self.compat, scratch,
-                                    )
-                                })
-                                .collect();
-                            for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
-                                let dst = yi * yl..(yi + 1) * yl;
-                                so[dst.clone()].copy_from_slice(&win_clims[wi].seas);
-                                ho[dst.clone()].copy_from_slice(&win_clims[wi].thresh_high);
-                                lo[dst].copy_from_slice(&win_clims[wi].thresh_low);
-                            }
-                            if let Some(dst_nv) = nvo {
-                                for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
-                                    dst_nv[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].n_valid);
+                            for w in 0..n_win {
+                                compute_pixel_climatology_into(
+                                    row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
+                                    self.threshold_method, self.smooth_width, self.min_valid_fraction,
+                                    self.min_valid_count, &self.compat, clim_sc,
+                                );
+                                for &yi in &self.sched.window_output_years[w] {
+                                    let dst = yi * yl..(yi + 1) * yl;
+                                    so[dst.clone()].copy_from_slice(&clim_sc.seas);
+                                    ho[dst.clone()].copy_from_slice(&clim_sc.thresh_high);
+                                    lo[dst].copy_from_slice(&clim_sc.thresh_low);
+                                }
+                                if let Some(ref mut dst_nv) = nvo {
+                                    for &yi in &self.sched.window_output_years[w] {
+                                        dst_nv[yi * yl..(yi + 1) * yl].copy_from_slice(&clim_sc.n_valid);
+                                    }
                                 }
                             }
                         },
@@ -1286,54 +1322,47 @@ impl MovingPlan {
         let bufs = py.detach(|| {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, false,
-                || (Vec::with_capacity(512), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(self.n_clim), Vec::with_capacity(n_det)),
-                |(scratch, st, ht, lt, pad, cbuf, dbuf), p, outs, diag| {
+                || (ClimatologyScratch::new(yl), vec![f64::NAN; n_det], vec![f64::NAN; n_det], vec![f64::NAN; n_det], Vec::with_capacity(n_det), Vec::with_capacity(self.n_clim), Vec::with_capacity(n_det)),
+                |(clim_sc, st, ht, lt, pad, cbuf, dbuf), p, mut outs, diag| {
                     let c_row = c_mat.row_f64(p, cbuf);
-                    let win_clims: Vec<_> = (0..n_win)
-                        .map(|w| {
-                            compute_pixel_climatology(
-                                c_row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
-                                self.threshold_method, self.smooth_width, self.min_valid_fraction,
-                                self.min_valid_count, &self.compat, scratch,
-                            )
-                        })
-                        .collect();
-                    st.clear();
-                    ht.clear();
-                    lt.clear();
-                    for t in 0..n_det {
-                        let wi = self.sched.det_window_idx[t];
-                        let di = (self.det_doys[t] as usize) - 1;
-                        st.push(win_clims[wi].seas[di]);
-                        ht.push(win_clims[wi].thresh_high[di]);
-                        lt.push(win_clims[wi].thresh_low[di]);
+                    for w in 0..n_win {
+                        compute_pixel_climatology_into(
+                            c_row, &self.sched.plans[w], self.pctile_high, self.pctile_low,
+                            self.threshold_method, self.smooth_width, self.min_valid_fraction,
+                            self.min_valid_count, &self.compat, clim_sc,
+                        );
+                        for &t in &self.sched.window_det_positions[w] {
+                            let di = (self.det_doys[t] as usize) - 1;
+                            st[t] = clim_sc.seas[di];
+                            ht[t] = clim_sc.thresh_high[di];
+                            lt[t] = clim_sc.thresh_low[di];
+                        }
+                        if let Some(ref mut ps) = outs.clim {
+                            for &yi in &self.sched.window_output_years[w] {
+                                ps[yi * yl..(yi + 1) * yl].copy_from_slice(&clim_sc.seas);
+                            }
+                        }
+                        if let Some(ref mut ph) = outs.hi {
+                            for &yi in &self.sched.window_output_years[w] {
+                                ph[yi * yl..(yi + 1) * yl].copy_from_slice(&clim_sc.thresh_high);
+                            }
+                        }
+                        if let Some(ref mut pl) = outs.lo {
+                            for &yi in &self.sched.window_output_years[w] {
+                                pl[yi * yl..(yi + 1) * yl].copy_from_slice(&clim_sc.thresh_low);
+                            }
+                        }
+                        if let Some(ref mut pnv) = outs.n_valid {
+                            for &yi in &self.sched.window_output_years[w] {
+                                pnv[yi * yl..(yi + 1) * yl].copy_from_slice(&clim_sc.n_valid);
+                            }
+                        }
                     }
-                    let evs = detect_pixel_with_curves(
+                    detect_pixel_with_curves(
                         active_idx[p], d_mat.row_f64(p, dbuf), st, ht, lt,
                         &self.detect_params, pad, outs.intensity, outs.intensity_high, outs.intensity_low,
                         outs.daily_cat, outs.event_cat, Some(diag),
-                    );
-                    if let Some(ps) = outs.clim {
-                        for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
-                            ps[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].seas);
-                        }
-                    }
-                    if let Some(ph) = outs.hi {
-                        for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
-                            ph[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].thresh_high);
-                        }
-                    }
-                    if let Some(pl) = outs.lo {
-                        for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
-                            pl[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].thresh_low);
-                        }
-                    }
-                    if let Some(pnv) = outs.n_valid {
-                        for (yi, &wi) in self.sched.year_window_idx.iter().enumerate() {
-                            pnv[yi * yl..(yi + 1) * yl].copy_from_slice(&win_clims[wi].n_valid);
-                        }
-                    }
-                    evs
+                    )
                 },
             )
         });

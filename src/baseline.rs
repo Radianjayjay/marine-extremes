@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::compat::{CompatConfig, DetrendOrder, Feb29Mode, MovingBoundary, SmoothNanPolicy, ThresholdMethod};
-use crate::quantile::{quantile_sorted, sort_finite};
+use crate::quantile::quantiles_unsorted;
 
 /// A precomputed sample reference into a 1D pixel time series.
 /// Using `u32` halves cache footprint for multi-decade / multi-century moving baselines.
@@ -14,39 +14,69 @@ pub enum SampleRef {
     Avg(u32, u32),
 }
 
+/// Storage for per-DOY sample indices inside a `WindowPlan`.
+#[derive(Debug, Clone)]
+pub enum WindowSamples {
+    /// Compact contiguous `[start, start + len)` runs for pure direct-index plans (default & `m_mhw`).
+    /// Shrinks multi-window `MovingSchedule` cache footprint by ~16x so plans stay L2/L3 resident.
+    DirectRuns {
+        runs: Vec<Vec<(u32, u16)>>,
+        expected: Vec<usize>,
+    },
+    /// General per-sample refs supporting synthetic Feb 29 `Avg(a, b)` (OliverMatrix / HeatwaveRSeries).
+    General(Vec<Vec<SampleRef>>),
+}
+
 /// Precomputed DOY sample index plan shared across all spatial/depth pixels.
 #[derive(Debug, Clone)]
 pub struct WindowPlan {
     pub year_len: usize,
-    /// For each 0-based DOY `0..year_len`, list of sample references to gather.
-    pub doy_samples: Vec<Vec<SampleRef>>,
+    pub samples: WindowSamples,
     /// If true, DOY index 59 (1-based DOY 60, Feb 29) is interpolated from DOY 58 and 60 before smoothing.
     pub interp_feb29_after: bool,
 }
 
-/// Result of computing a single climatology curve for one pixel.
+/// Reusable per-worker scratch buffers eliminating heap allocations inside pixel climatology loops.
 #[derive(Debug, Clone)]
-pub struct PixelClimatology {
+pub struct ClimatologyScratch {
+    pub samples: Vec<f64>,
+    pub raw_seas: Vec<f64>,
+    pub raw_high: Vec<f64>,
+    pub raw_low: Vec<f64>,
+    pub n_valid: Vec<i32>,
     pub seas: Vec<f64>,
     pub thresh_high: Vec<f64>,
     pub thresh_low: Vec<f64>,
-    pub n_valid: Vec<i32>,
+    pub smooth_pad: Vec<f64>,
+}
+
+impl ClimatologyScratch {
+    pub fn new(year_len: usize) -> Self {
+        Self {
+            samples: Vec::with_capacity(512),
+            raw_seas: vec![f64::NAN; year_len],
+            raw_high: vec![f64::NAN; year_len],
+            raw_low: vec![f64::NAN; year_len],
+            n_valid: vec![0i32; year_len],
+            seas: vec![f64::NAN; year_len],
+            thresh_high: vec![f64::NAN; year_len],
+            thresh_low: vec![f64::NAN; year_len],
+            smooth_pad: Vec::with_capacity(year_len + 64),
+        }
+    }
 }
 
 /// Schedule mapping each detection time step to one of several deduplicated moving climatology windows.
 #[derive(Debug, Clone)]
 pub struct MovingSchedule {
-    /// Distinct (win_start_year, win_end_year) windows.
-    #[allow(dead_code)]
-    pub windows: Vec<(i32, i32)>,
     /// Precomputed WindowPlan for each distinct window.
     pub plans: Vec<WindowPlan>,
-    /// For each detection time step `t`, index into `windows`/`plans`.
-    pub det_window_idx: Vec<usize>,
-    /// Unique sorted detection years corresponding to `year_window_idx`.
+    /// Unique sorted detection years corresponding to `window_output_years`.
     pub det_unique_years: Vec<i32>,
-    /// For each unique detection year, index into `windows`/`plans`.
-    pub year_window_idx: Vec<usize>,
+    /// For each window `w`, detection step indices `t` mapped to window `w`.
+    pub window_det_positions: Vec<Vec<usize>>,
+    /// For each window `w`, unique-year indices `yi` mapped to window `w`.
+    pub window_output_years: Vec<Vec<usize>>,
 }
 
 /// Detrend a single pixel's 1D time series using OLS (linear or quadratic), ignoring NaNs.
@@ -381,7 +411,8 @@ pub fn build_window_plan(
     match effective_mode {
         Feb29Mode::Interp5961 | Feb29Mode::WindowDirect => {
             let interp_feb29_after = effective_mode == Feb29Mode::Interp5961;
-            let mut doy_samples = vec![Vec::new(); year_len];
+            let mut runs = vec![Vec::new(); year_len];
+            let mut expected = vec![0usize; year_len];
             let mut included = vec![false; n];
 
             for d_zero in 0..year_len {
@@ -402,18 +433,35 @@ pub fn build_window_plan(
                     }
                 }
                 if any_match {
-                    let mut list = Vec::new();
-                    for (k, &inc) in included.iter().enumerate() {
-                        if inc {
-                            list.push(SampleRef::Direct(k as u32));
+                    let mut list: Vec<(u32, u16)> = Vec::new();
+                    let mut total = 0usize;
+                    let mut k = 0usize;
+                    while k < n {
+                        if included[k] {
+                            let start = k;
+                            while k < n && included[k] {
+                                k += 1;
+                            }
+                            let mut cur = start;
+                            let mut rem = k - start;
+                            total += rem;
+                            while rem > 0 {
+                                let chunk = rem.min(u16::MAX as usize);
+                                list.push((cur as u32, chunk as u16));
+                                cur += chunk;
+                                rem -= chunk;
+                            }
+                        } else {
+                            k += 1;
                         }
                     }
-                    doy_samples[d_zero] = list;
+                    runs[d_zero] = list;
+                    expected[d_zero] = total;
                 }
             }
             WindowPlan {
                 year_len,
-                doy_samples,
+                samples: WindowSamples::DirectRuns { runs, expected },
                 interp_feb29_after,
             }
         }
@@ -473,7 +521,7 @@ pub fn build_window_plan(
             }
             WindowPlan {
                 year_len: 366,
-                doy_samples,
+                samples: WindowSamples::General(doy_samples),
                 interp_feb29_after: true,
             }
         }
@@ -537,7 +585,7 @@ pub fn build_window_plan(
             }
             WindowPlan {
                 year_len: 366,
-                doy_samples,
+                samples: WindowSamples::General(doy_samples),
                 interp_feb29_after: true,
             }
         }
@@ -628,18 +676,27 @@ pub fn build_moving_schedule(
         ));
     }
 
+    let n_win = windows.len();
+    let mut window_det_positions: Vec<Vec<usize>> = vec![Vec::new(); n_win];
+    for (t, &wi) in det_window_idx.iter().enumerate() {
+        window_det_positions[wi].push(t);
+    }
+    let mut window_output_years: Vec<Vec<usize>> = vec![Vec::new(); n_win];
+    for (yi, &wi) in year_window_idx.iter().enumerate() {
+        window_output_years[wi].push(yi);
+    }
+
     MovingSchedule {
-        windows,
         plans,
-        det_window_idx,
         det_unique_years,
-        year_window_idx,
+        window_det_positions,
+        window_output_years,
     }
 }
 
-/// Compute climatology (`seas`, `thresh_high`, `thresh_low`, `n_valid`) for one pixel using a precomputed `WindowPlan`.
+/// Compute climatology (`seas`, `thresh_high`, `thresh_low`, `n_valid`) for one pixel into reusable `ClimatologyScratch` buffers (zero heap allocations).
 #[allow(clippy::too_many_arguments)]
-pub fn compute_pixel_climatology(
+pub fn compute_pixel_climatology_into(
     clim_values: &[f64],
     plan: &WindowPlan,
     param_high: f64,
@@ -649,52 +706,80 @@ pub fn compute_pixel_climatology(
     min_valid_fraction: f64,
     min_valid_count: usize,
     compat: &CompatConfig,
-    scratch: &mut Vec<f64>,
-) -> PixelClimatology {
+    sc: &mut ClimatologyScratch,
+) {
     let l = plan.year_len;
-    let mut raw_seas = vec![f64::NAN; l];
-    let mut raw_high = vec![f64::NAN; l];
-    let mut raw_low = vec![f64::NAN; l];
-    let mut n_valid = vec![0i32; l];
+    sc.raw_seas.resize(l, f64::NAN);
+    sc.raw_seas.fill(f64::NAN);
+    sc.raw_high.resize(l, f64::NAN);
+    sc.raw_high.fill(f64::NAN);
+    sc.raw_low.resize(l, f64::NAN);
+    sc.raw_low.fill(f64::NAN);
+    sc.n_valid.resize(l, 0);
+    sc.n_valid.fill(0);
 
     let need_high = param_high.is_finite();
     let need_low = param_low.is_finite();
+    let q_hi_opt = if need_high { Some(param_high) } else { None };
+    let q_lo_opt = if need_low { Some(param_low) } else { None };
 
     for d in 0..l {
         if plan.interp_feb29_after && d == 59 {
             continue;
         }
-        let refs = &plan.doy_samples[d];
-        let expected = refs.len();
-        if expected == 0 {
-            continue;
-        }
-        scratch.clear();
+        sc.samples.clear();
         let mut sum = 0.0f64;
-        for &sref in refs {
-            let val = match sref {
-                SampleRef::Direct(i) => clim_values[i as usize],
-                SampleRef::Avg(a, b) => {
-                    let va = clim_values[a as usize];
-                    let vb = clim_values[b as usize];
-                    if va.is_finite() && vb.is_finite() {
-                        0.5 * (va + vb)
-                    } else if va.is_finite() {
-                        va
-                    } else if vb.is_finite() {
-                        vb
-                    } else {
-                        f64::NAN
+        let expected = match &plan.samples {
+            WindowSamples::DirectRuns { runs, expected } => {
+                let exp = expected[d];
+                if exp == 0 {
+                    continue;
+                }
+                for &(start, len) in &runs[d] {
+                    let s = start as usize;
+                    let e = s + (len as usize);
+                    for &val in &clim_values[s..e] {
+                        if val.is_finite() {
+                            sc.samples.push(val);
+                            sum += val;
+                        }
                     }
                 }
-            };
-            if val.is_finite() {
-                scratch.push(val);
-                sum += val;
+                exp
             }
-        }
-        let valid = scratch.len();
-        n_valid[d] = valid as i32;
+            WindowSamples::General(doy_samples) => {
+                let refs = &doy_samples[d];
+                let exp = refs.len();
+                if exp == 0 {
+                    continue;
+                }
+                for &sref in refs {
+                    let val = match sref {
+                        SampleRef::Direct(i) => clim_values[i as usize],
+                        SampleRef::Avg(a, b) => {
+                            let va = clim_values[a as usize];
+                            let vb = clim_values[b as usize];
+                            if va.is_finite() && vb.is_finite() {
+                                0.5 * (va + vb)
+                            } else if va.is_finite() {
+                                va
+                            } else if vb.is_finite() {
+                                vb
+                            } else {
+                                f64::NAN
+                            }
+                        }
+                    };
+                    if val.is_finite() {
+                        sc.samples.push(val);
+                        sum += val;
+                    }
+                }
+                exp
+            }
+        };
+        let valid = sc.samples.len();
+        sc.n_valid[d] = valid as i32;
         if valid == 0 || valid < min_valid_count {
             continue;
         }
@@ -704,27 +789,32 @@ pub fn compute_pixel_climatology(
         }
 
         let mean = sum / (valid as f64);
-        raw_seas[d] = mean;
+        sc.raw_seas[d] = mean;
         if need_high || need_low {
             match threshold_method {
                 ThresholdMethod::Percentile => {
-                    sort_finite(scratch);
+                    let (qh, ql) = quantiles_unsorted(
+                        &mut sc.samples,
+                        q_hi_opt,
+                        q_lo_opt,
+                        compat.quantile_method,
+                    );
                     if need_high {
-                        raw_high[d] = quantile_sorted(scratch, param_high, compat.quantile_method);
+                        sc.raw_high[d] = qh;
                     }
                     if need_low {
-                        raw_low[d] = quantile_sorted(scratch, param_low, compat.quantile_method);
+                        sc.raw_low[d] = ql;
                     }
                 }
                 ThresholdMethod::Std => {
                     if valid > compat.var_ddof {
-                        let sum_sq: f64 = scratch.iter().map(|&v| { let dv = v - mean; dv * dv }).sum();
+                        let sum_sq: f64 = sc.samples.iter().map(|&v| { let dv = v - mean; dv * dv }).sum();
                         let sd = (sum_sq / ((valid - compat.var_ddof) as f64)).sqrt();
                         if need_high {
-                            raw_high[d] = mean + param_high * sd;
+                            sc.raw_high[d] = mean + param_high * sd;
                         }
                         if need_low {
-                            raw_low[d] = mean - param_low * sd;
+                            sc.raw_low[d] = mean - param_low * sd;
                         }
                     }
                 }
@@ -733,57 +823,70 @@ pub fn compute_pixel_climatology(
     }
 
     if plan.interp_feb29_after && l == 366 {
-        raw_seas[59] = mean_pair_omitnan(raw_seas[58], raw_seas[60]);
+        sc.raw_seas[59] = mean_pair_omitnan(sc.raw_seas[58], sc.raw_seas[60]);
         if need_high {
-            raw_high[59] = mean_pair_omitnan(raw_high[58], raw_high[60]);
+            sc.raw_high[59] = mean_pair_omitnan(sc.raw_high[58], sc.raw_high[60]);
         }
         if need_low {
-            raw_low[59] = mean_pair_omitnan(raw_low[58], raw_low[60]);
+            sc.raw_low[59] = mean_pair_omitnan(sc.raw_low[58], sc.raw_low[60]);
         }
-        n_valid[59] = match (raw_seas[58].is_finite(), raw_seas[60].is_finite()) {
-            (true, true) => n_valid[58].min(n_valid[60]),
-            (true, false) => n_valid[58],
-            (false, true) => n_valid[60],
-            (false, false) => match (n_valid[58] > 0, n_valid[60] > 0) {
-                (true, true) => n_valid[58].min(n_valid[60]),
-                (true, false) => n_valid[58],
-                (false, true) => n_valid[60],
+        sc.n_valid[59] = match (sc.raw_seas[58].is_finite(), sc.raw_seas[60].is_finite()) {
+            (true, true) => sc.n_valid[58].min(sc.n_valid[60]),
+            (true, false) => sc.n_valid[58],
+            (false, true) => sc.n_valid[60],
+            (false, false) => match (sc.n_valid[58] > 0, sc.n_valid[60] > 0) {
+                (true, true) => sc.n_valid[58].min(sc.n_valid[60]),
+                (true, false) => sc.n_valid[58],
+                (false, true) => sc.n_valid[60],
                 (false, false) => 0,
             },
         };
     }
 
-    let mut seas = circular_smooth(&raw_seas, smooth_width, compat.smooth_nan_policy);
-    let mut thresh_high = if need_high {
-        circular_smooth(&raw_high, smooth_width, compat.smooth_nan_policy)
+    circular_smooth_into(
+        &sc.raw_seas,
+        smooth_width,
+        compat.smooth_nan_policy,
+        &mut sc.smooth_pad,
+        &mut sc.seas,
+    );
+    if need_high {
+        circular_smooth_into(
+            &sc.raw_high,
+            smooth_width,
+            compat.smooth_nan_policy,
+            &mut sc.smooth_pad,
+            &mut sc.thresh_high,
+        );
     } else {
-        raw_high.clone()
-    };
-    let mut thresh_low = if need_low {
-        circular_smooth(&raw_low, smooth_width, compat.smooth_nan_policy)
+        sc.thresh_high.resize(l, f64::NAN);
+        sc.thresh_high.copy_from_slice(&sc.raw_high);
+    }
+    if need_low {
+        circular_smooth_into(
+            &sc.raw_low,
+            smooth_width,
+            compat.smooth_nan_policy,
+            &mut sc.smooth_pad,
+            &mut sc.thresh_low,
+        );
     } else {
-        raw_low.clone()
-    };
+        sc.thresh_low.resize(l, f64::NAN);
+        sc.thresh_low.copy_from_slice(&sc.raw_low);
+    }
 
     // Do not let neighboring finite days bleed across circular smoothing into DOYs that
     // were intentionally masked out (e.g., sea-ice DOYs failing min_valid_fraction/min_valid_count).
     for d in 0..l {
-        if !raw_seas[d].is_finite() {
-            seas[d] = f64::NAN;
+        if !sc.raw_seas[d].is_finite() {
+            sc.seas[d] = f64::NAN;
         }
-        if need_high && !raw_high[d].is_finite() {
-            thresh_high[d] = f64::NAN;
+        if need_high && !sc.raw_high[d].is_finite() {
+            sc.thresh_high[d] = f64::NAN;
         }
-        if need_low && !raw_low[d].is_finite() {
-            thresh_low[d] = f64::NAN;
+        if need_low && !sc.raw_low[d].is_finite() {
+            sc.thresh_low[d] = f64::NAN;
         }
-    }
-
-    PixelClimatology {
-        seas,
-        thresh_high,
-        thresh_low,
-        n_valid,
     }
 }
 
@@ -798,26 +901,37 @@ fn mean_pair_omitnan(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Circular moving average smoothing across a periodic DOY array.
-pub fn circular_smooth(arr: &[f64], width: usize, policy: SmoothNanPolicy) -> Vec<f64> {
+/// Circular moving average smoothing across a periodic DOY array into a reusable output buffer.
+/// Pre-pads wrapped ends once so the inner window sum runs over contiguous slices without `rem_euclid`.
+pub fn circular_smooth_into(
+    arr: &[f64],
+    width: usize,
+    policy: SmoothNanPolicy,
+    pad_buf: &mut Vec<f64>,
+    out: &mut Vec<f64>,
+) {
     let l = arr.len();
+    out.resize(l, f64::NAN);
     if width <= 1 || l <= 1 {
-        return arr.to_vec();
+        out.copy_from_slice(arr);
+        return;
     }
     let half_left = (width / 2) as isize;
-    let half_right = (width - 1) as isize - half_left;
     let li = l as isize;
-    let mut out = vec![f64::NAN; l];
+    let pad_len = l + width - 1;
+    pad_buf.clear();
+    pad_buf.reserve(pad_len);
+    for k in 0..pad_len {
+        let idx = (k as isize - half_left).rem_euclid(li) as usize;
+        pad_buf.push(arr[idx]);
+    }
 
     for i in 0..l {
         let mut base = 0.0f64;
         let mut sum = 0.0f64;
         let mut count = 0usize;
         let mut has_nan = false;
-        let ii = i as isize;
-        for off in -half_left..=half_right {
-            let idx = (ii + off).rem_euclid(li) as usize;
-            let v = arr[idx];
+        for &v in &pad_buf[i..i + width] {
             if v.is_finite() {
                 if count == 0 {
                     base = v;
@@ -845,6 +959,14 @@ pub fn circular_smooth(arr: &[f64], width: usize, policy: SmoothNanPolicy) -> Ve
             }
         };
     }
+}
+
+/// Circular moving average smoothing across a periodic DOY array.
+#[cfg(test)]
+pub fn circular_smooth(arr: &[f64], width: usize, policy: SmoothNanPolicy) -> Vec<f64> {
+    let mut pad_buf = Vec::new();
+    let mut out = Vec::new();
+    circular_smooth_into(arr, width, policy, &mut pad_buf, &mut out);
     out
 }
 

@@ -2,6 +2,25 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.16] - 2026-12-04
+
+Faster Rust climatology and moving-baseline engine (bit-exact O(n) quantile selection, compact `DirectRuns` window plans, zero-alloc scratch buffers), local-disk-first spool routing with 3x lower read peak RAM, online and Parquet-cached `summary()`, and `open_spool(..., progress=True)`.
+
+### Added
+- `open_spool(..., progress=True)` throttled progress logging (written GiB, throughput MB/s, ETA) matching `detect(..., progress=True)`.
+- Online `EventSummaryAccumulator` and Parquet footer metadata (`marine_extremes_summary`) written by `detect(..., out="*.parquet")` and `EventCatalog.save()` / `DetectResult.save()`, making `res.summary()` and `DetectResult.open(...).summary()` O(1) zero-I/O, with a 5-column PyArrow projection fallback for older Parquet files.
+- `prep_sec` in `result.metadata["timing_breakdown"]` and `progress=True` stderr logs covering active-pixel mask filtering and tile array staging.
+- Linux `/proc/mounts` network-filesystem detection (`filesystem_type_for_path`, `is_network_filesystem`, `resolve_spool_root`) handling stacked/overmounted entries (e.g. `autofs` + `nfs4`) and warning when a spool lands on NFS/Lustre/GPFS.
+
+### Changed
+- Rust climatology engine (`src/quantile.rs`, `src/baseline.rs`, `src/lib.rs`): switched percentile calculation to bit-exact O(n) `select_nth_unstable_by`, compacted direct-index `WindowPlan`s to contiguous `(start, len)` runs (~16x smaller L2/L3 cache footprint for multi-window `MovingBaseline`), reused thread-local `ClimatologyScratch` buffers to eliminate per-pixel heap allocations, pre-padded `circular_smooth_into` to remove inner-loop modulo divisions, and sliced shared `det_data` in place inside `FixedPlan::run_tile` when `clim_slice` is contained within `det_slice`.
+- Spool I/O (`streaming.py`, `api.py`): `spool_dir=None` now prefers local system temp (`$TMPDIR`/`/tmp`) when free space is `>= 1.15x` and falls back to `out.parent`; raised `TileSpoolStore` batch budget cap to `min(2 GiB, 25% memory_limit)` with adaptive write buffering and `512 MiB` strip cap; rewrote multi-strip `TileSpoolStore.read_tile` to preallocate once and transpose strips directly into place (cutting peak read RAM from 3x tile to 1x tile + 1 strip).
+- Documented `min_valid_count` mask-before-smooth vs. smooth-before-mask ordering under `compat="m_mhw"` in `docs/reference.md` and `docs/reference.zh-CN.md`.
+
+### Fixed
+- Guarded `resolve_spool_root` and `io_strategy="auto"` against `OSError` from inaccessible temp or parent directories (falling back cleanly to `io_strategy="tile"` with a `UserWarning`).
+- Validated Parquet `marine_extremes_summary` footer schema, types, and spatial dimensions before trusting cached stats, and raised `ValueError` for `chunk_rows < 1` on column-projected Parquet scans and ambiguous `clim_data` + `clim_slice_*` arguments in `FixedPlan::run_tile`.
+
 ## [0.1.15] - 2026-12-04
 
 Zero-copy `LazyMask` for file-backed NetCDF/Zarr without Dask, single-pass `clim_out` + `return_valid_count`, automatic `transpose_spool` and reusable `mx.open_spool(...)`, `align_time="date"`, compact Parquet with `BYTE_STREAM_SPLIT` + `events_dtype`, and progress/timing observability.

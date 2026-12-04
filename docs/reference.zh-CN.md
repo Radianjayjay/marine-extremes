@@ -110,12 +110,12 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `align_time` | `"exact"` | 掩膜/辅助变量时间与坐标对齐方式：`"exact"`（默认严格对齐）或 `"date"`（自动对齐 `valid_time`/`time` 等时间维名、按日历日匹配 12:00 与 00:00、兼容 `float32`/`float64` 坐标尾差；真正跨日错位仍显式报错）。 |
 | `memory_limit` | `"auto"` | 空间分块估算的内存上限：`"auto"`（自适应取可用内存的 80%，容器内感知 cgroup 限额）、整数字节数或字符串（如 `"512MB"`、`"4GB"`、`"8GiB"`）。 |
 | `io_strategy` | `"auto"` | 文件型输入的读取策略：`"auto"` 在内存占用 `<= 50% memory_limit` 时采用单遍分批内存预读（含时变掩膜）；若内存装不下且检测到压缩全帧 NetCDF（`>= 4` 瓦片）且磁盘剩余空间 `>= 1.15x` 则自动切换 `"transpose_spool"` 临时落盘转置，否则退回 `"tile"`。也可显式指定 `"tile"`、`"preread"` 或 `"transpose_spool"`。 |
-| `spool_dir` | `None` | `io_strategy="transpose_spool"`（或 `"auto"` 自动触发时）临时未压缩瓦片文件的存放目录；默认取 `out` 所在目录或系统临时目录，运行结束或出错时自动清理。若同一数据源需跑多个基线方案（如 `FixedBaseline` + `MovingBaseline`），可用 `with mx.open_spool(data, mask=..., spool_dir=...) as sp:` 一次性转置并共享给多次 `mx.detect()` / `mx.compute_climatology()` 调用。 |
+| `spool_dir` | `None` | `io_strategy="transpose_spool"`（或 `"auto"` 自动触发时）临时未压缩瓦片文件的存放目录；为 `None` 时优先使用本地系统临时目录（`$TMPDIR`/`/tmp`，需非网络挂载且剩余空间 `>= 1.15x`），不足时回退到 `out` 所在目录（若落在 NFS/Lustre 等网络盘会发出告警），运行结束或出错时自动清理。若同一数据源需跑多个基线方案（如 `FixedBaseline` + `MovingBaseline`），可用 `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` 一次性转置并共享给多次 `mx.detect()` / `mx.compute_climatology()` 调用。 |
 | `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 返回纯内存 `DetectResult`；传入路径后按空间瓦片流式写出，不产生伴随副文件。 |
 | `out_format` | `None` | 强制指定输出格式，优先级高于 `out` 扩展名（若后缀对不上会自动改写成所选格式的后缀）：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`、`"csv_entries"`（`"entries"`）。 |
 | `mat_layout` | `"v73"` | `.mat` 写入布局，两档都是无 2 GB 上限的 v7.3 HDF5：`"v73"` 流式写入格点场、事件结构体与 CSR `grid_offsets`（支持 O(1) 懒查表）；`"detectc"` 缓冲组装并写入兼容 MATLAB `m_mhw1.0` 的 `MHW` 元胞结构。 |
 | `clim_out` | `None` | 可选轻量化气候态副输出路径（`.nc`/`.zarr`），同遍流式写出 `seas`、`thresh_high`、`thresh_low`（及可选 `n_valid`、`trend_*`），即使主输出 `out` 为表格格式（`.parquet`/`.csv`/`.feather`）或纯内存也可用；格式与 `mx.compute_climatology()` 及 `ExternalClimatology.from_dataset()` 完全一致。 |
-| `progress` | `False` | 向 `stderr` 节流打印分块进度与 ETA（同时写入 `logging.getLogger("marine_extremes")`）。结构化耗时拆解（`io_strategy`、`n_tiles`、`preread_sec`、`io_sec`、`compute_sec`、`write_sec`、`total_sec`）始终记录在返回的 `result.metadata["timing_breakdown"]`（落盘元数据记录 finalize 前瓦片耗时，`.feather` 仅在内存中保留）。 |
+| `progress` | `False` | 向 `stderr` 节流打印分块进度与 ETA（同时写入 `logging.getLogger("marine_extremes")`）。结构化耗时拆解（`io_strategy`、`n_tiles`、`preread_sec`、`io_sec`、`prep_sec`、`compute_sec`、`write_sec`、`total_sec`）始终记录在返回的 `result.metadata["timing_breakdown"]`（落盘元数据记录 finalize 前瓦片耗时，`.feather` 仅在内存中保留）。 |
 
 ## 基线类型
 
@@ -138,6 +138,8 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `"m_mhw_python"` | Type-7 | `>=` / `<=` | `interp_59_61` | `1` | `m_mhw` Python 移植口径 |
 | `"oliver"` | Type-7 | `>` / `<` | `interp_59_61` | `0` | `ecjoliver/marineHeatWaves.py` |
 | `"heatwaveR"` | Type-7 | `>` / `<` | `heatwaver_series` | `1` | R `heatwaveR` / C++ `heatwave3` |
+
+> **说明（`min_valid_count` / `min_valid_fraction` 与循环平滑顺序）**：`marine-extremes` 采用“先掩膜低有效样本 DOY，再做 31 天循环平滑（且平滑后保持低样本 DOY 为 `NaN`，不让邻日跨缺测渗入）”；若自定义 MATLAB `m_mhw` 脚本采用“先平滑再掩膜”，在季节性海冰边缘紧邻 DOY 上会出现微小差异，跨工具复核时需注意此口径。
 
 ## 输出格式
 

@@ -8,7 +8,41 @@ pub enum QuantileMethod {
     Type5,
 }
 
+/// Compute `(lo, hi, frac)` interpolation indices for quantile `q` on a sorted slice of length `n >= 2`.
+#[inline]
+fn quantile_indices(n: usize, q: f64, method: QuantileMethod) -> (usize, usize, f64) {
+    let q = q.clamp(0.0, 1.0);
+    match method {
+        // R/NumPy default: linear interpolation at index q * (n - 1).
+        QuantileMethod::Type7 => {
+            let pos = (n - 1) as f64 * q;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(n - 1);
+            let frac = pos - lo as f64;
+            (lo, hi, frac)
+        }
+        // MATLAB Hazen rule: piecewise-linear on midpoint grid (i + 0.5) / n.
+        QuantileMethod::Type5 => {
+            let nf = n as f64;
+            let p_min = 0.5 / nf;
+            let p_max = (nf - 0.5) / nf;
+            if q <= p_min {
+                return (0, 0, 0.0);
+            }
+            if q >= p_max {
+                return (n - 1, n - 1, 0.0);
+            }
+            let pos = (q * nf - 0.5).clamp(0.0, (n - 1) as f64);
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(n - 1);
+            let frac = pos - lo as f64;
+            (lo, hi, frac)
+        }
+    }
+}
+
 /// Compute quantile `q` in [0, 1] from a **sorted** slice of finite f64 values.
+#[cfg(test)]
 #[inline]
 pub fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
     let n = sorted.len();
@@ -18,37 +52,90 @@ pub fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
     if n == 1 {
         return sorted[0];
     }
-    let q = q.clamp(0.0, 1.0);
-    match method {
-        // R/NumPy default: linear interpolation at index q * (n - 1).
-        QuantileMethod::Type7 => {
-            let pos = (n - 1) as f64 * q;
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(n - 1);
-            let frac = pos - lo as f64;
-            sorted[lo] + frac * (sorted[hi] - sorted[lo])
-        }
-        // MATLAB Hazen rule: piecewise-linear on midpoint grid (i + 0.5) / n.
-        QuantileMethod::Type5 => {
-            let nf = n as f64;
-            let p_min = 0.5 / nf;
-            let p_max = (nf - 0.5) / nf;
-            if q <= p_min {
-                return sorted[0];
+    let (lo, hi, frac) = quantile_indices(n, q, method);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Compute one or two quantiles from an **unsorted** finite slice in O(n) time via `select_nth_unstable_by`.
+///
+/// Produces bit-for-bit identical results to `sort_finite` followed by `quantile_sorted`.
+#[inline]
+pub fn quantiles_unsorted(
+    buf: &mut [f64],
+    q_high: Option<f64>,
+    q_low: Option<f64>,
+    method: QuantileMethod,
+) -> (f64, f64) {
+    let n = buf.len();
+    let qh = q_high.filter(|q| q.is_finite());
+    let ql = q_low.filter(|q| q.is_finite());
+    if n == 0 || (qh.is_none() && ql.is_none()) {
+        return (f64::NAN, f64::NAN);
+    }
+    if n == 1 {
+        let v = buf[0];
+        return (
+            if qh.is_some() { v } else { f64::NAN },
+            if ql.is_some() { v } else { f64::NAN },
+        );
+    }
+
+    #[inline]
+    fn min_f64(slice: &[f64]) -> f64 {
+        let mut best = slice[0];
+        for &v in &slice[1..] {
+            if v < best {
+                best = v;
             }
-            if q >= p_max {
-                return sorted[n - 1];
-            }
-            let pos = (q * nf - 0.5).clamp(0.0, (n - 1) as f64);
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(n - 1);
-            let frac = pos - lo as f64;
-            sorted[lo] + frac * (sorted[hi] - sorted[lo])
         }
+        best
+    }
+
+    match (qh, ql) {
+        (Some(q_h), None) => {
+            let (lo, hi, frac) = quantile_indices(n, q_h, method);
+            let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+            let vhi = if hi > lo { min_f64(right) } else { vlo };
+            (vlo + frac * (vhi - vlo), f64::NAN)
+        }
+        (None, Some(q_l)) => {
+            let (lo, hi, frac) = quantile_indices(n, q_l, method);
+            let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+            let vhi = if hi > lo { min_f64(right) } else { vlo };
+            (f64::NAN, vlo + frac * (vhi - vlo))
+        }
+        (Some(q_h), Some(q_l)) => {
+            let ih = quantile_indices(n, q_h, method);
+            let il = quantile_indices(n, q_l, method);
+            let swap = il.0 < ih.0;
+            let ((lo_a, hi_a, frac_a), (lo_b, hi_b, frac_b)) = if swap { (il, ih) } else { (ih, il) };
+
+            let (_, &mut va_lo, right_a) = buf.select_nth_unstable_by(lo_a, f64::total_cmp);
+            let va_hi = if hi_a > lo_a { min_f64(right_a) } else { va_lo };
+            let val_a = va_lo + frac_a * (va_hi - va_lo);
+
+            let val_b = if lo_b == lo_a {
+                let vb_hi = if hi_b > lo_b {
+                    if hi_a > lo_a { va_hi } else { min_f64(right_a) }
+                } else {
+                    va_lo
+                };
+                va_lo + frac_b * (vb_hi - va_lo)
+            } else {
+                let rel = lo_b - (lo_a + 1);
+                let (_, &mut vb_lo, right_b) = right_a.select_nth_unstable_by(rel, f64::total_cmp);
+                let vb_hi = if hi_b > lo_b { min_f64(right_b) } else { vb_lo };
+                vb_lo + frac_b * (vb_hi - vb_lo)
+            };
+
+            if swap { (val_b, val_a) } else { (val_a, val_b) }
+        }
+        (None, None) => (f64::NAN, f64::NAN),
     }
 }
 
 /// Sort a scratch buffer of finite f64 values in-place (NaNs must already be excluded).
+#[cfg(test)]
 #[inline]
 pub fn sort_finite(buf: &mut [f64]) {
     buf.sort_unstable_by(|a, b| a.total_cmp(b));
@@ -77,5 +164,44 @@ mod tests {
         assert!((quantile_sorted(&v, 0.8, QuantileMethod::Type5) - 45.0).abs() < 1e-12);
         assert!((quantile_sorted(&v, 0.1, QuantileMethod::Type5) - 10.0).abs() < 1e-12);
         assert!((quantile_sorted(&v, 0.2, QuantileMethod::Type5) - 15.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_quantiles_unsorted_bit_exact_with_sorted() {
+        let pairs = [
+            (Some(0.90), Some(0.10)),
+            (Some(0.10), Some(0.90)),
+            (Some(0.50), Some(0.50)),
+            (Some(0.0), Some(1.0)),
+            (Some(0.01), Some(0.05)),
+            (Some(0.95), None),
+            (None, Some(0.05)),
+        ];
+        for method in [QuantileMethod::Type7, QuantileMethod::Type5] {
+            for n in [1usize, 2, 3, 5, 11, 30, 121, 330] {
+                let mut seed = 0x9e3779b97f4a7c15u64 ^ (n as u64);
+                let raw: Vec<f64> = (0..n)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        // Include some ties too
+                        if i % 7 == 0 {
+                            12.5
+                        } else {
+                            ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 35.0 - 2.0
+                        }
+                    })
+                    .collect();
+                let mut sorted = raw.clone();
+                sort_finite(&mut sorted);
+                for &(qh, ql) in &pairs {
+                    let mut buf = raw.clone();
+                    let (got_h, got_l) = quantiles_unsorted(&mut buf, qh, ql, method);
+                    let exp_h = qh.map_or(f64::NAN, |q| quantile_sorted(&sorted, q, method));
+                    let exp_l = ql.map_or(f64::NAN, |q| quantile_sorted(&sorted, q, method));
+                    assert_eq!(got_h.to_bits(), exp_h.to_bits(), "high mismatch n={n} method={method:?} qh={qh:?} ql={ql:?}");
+                    assert_eq!(got_l.to_bits(), exp_l.to_bits(), "low mismatch n={n} method={method:?} qh={qh:?} ql={ql:?}");
+                }
+            }
+        }
     }
 }

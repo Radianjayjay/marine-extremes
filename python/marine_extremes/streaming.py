@@ -9,10 +9,11 @@ import os
 import re
 import shutil
 import tempfile
+import time as time_mod
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
@@ -843,6 +844,92 @@ def _max_open_spool_handles() -> int:
     return 256
 
 
+_NETWORK_FS_TYPES: frozenset[str] = frozenset({
+    "nfs", "nfs4", "lustre", "gpfs", "cifs", "smb3", "smbfs",
+    "fuse.sshfs", "ceph", "glusterfs", "beegfs", "panfs", "wekafs", "afs", "ocfs2",
+})
+
+
+def _unescape_proc_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def filesystem_type_for_path(path: Path, *, mounts_file: Path = Path("/proc/mounts")) -> str | None:
+    """Return the Linux mount filesystem type for ``path`` via ``/proc/mounts``, or ``None`` if unavailable."""
+    if not mounts_file.is_file():
+        return None
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        resolved = str(probe.resolve())
+    except OSError:
+        resolved = str(probe)
+    best_len = -1
+    best_fs: str | None = None
+    try:
+        with open(mounts_file, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = _unescape_proc_mount_path(parts[1])
+                if resolved == mp or (mp == "/" and resolved.startswith("/")) or resolved.startswith(mp.rstrip("/") + "/"):
+                    # Later entries at the same mountpoint overmount earlier ones (e.g. autofs -> nfs4).
+                    if len(mp) >= best_len:
+                        best_len = len(mp)
+                        best_fs = parts[2].lower()
+    except OSError:
+        return None
+    return best_fs
+
+
+def is_network_filesystem(path: Path) -> tuple[bool, str | None]:
+    """Return ``(is_network, fs_type)`` for ``path`` (best-effort; returns ``(False, None)`` outside Linux)."""
+    fs = filesystem_type_for_path(path)
+    return (fs in _NETWORK_FS_TYPES if fs is not None else False), fs
+
+
+def _safe_spool_space_ok(root: Path, expected_bytes: int) -> bool:
+    try:
+        ok, _, _ = check_spool_disk_space(root, expected_bytes)
+        return ok
+    except OSError:
+        return False
+
+
+def resolve_spool_root(
+    spool_dir: str | Path | None,
+    out_path: Path | None,
+    expected_bytes: int,
+) -> tuple[Path, bool, str | None]:
+    """Choose the fastest spool directory with sufficient space, preferring local temp over network mounts."""
+    if spool_dir is not None:
+        p = Path(spool_dir)
+        is_net, fs = is_network_filesystem(p)
+        return p, is_net, fs
+
+    tmp = Path(tempfile.gettempdir())
+    tmp_ok = _safe_spool_space_ok(tmp, expected_bytes)
+    tmp_net, tmp_fs = is_network_filesystem(tmp)
+    if tmp_ok and not tmp_net:
+        return tmp, False, tmp_fs
+
+    if out_path is not None:
+        op = Path(out_path).parent
+        op_ok = _safe_spool_space_ok(op, expected_bytes)
+        op_net, op_fs = is_network_filesystem(op)
+        if op_ok and (not op_net or not tmp_ok):
+            return op, op_net, op_fs
+
+    return tmp, tmp_net, tmp_fs
+
+
 class TileSpoolStore:
     """Temporary uncompressed per-tile binary spool written once in sequential time batches."""
 
@@ -853,6 +940,8 @@ class TileSpoolStore:
         tile_dtype: np.dtype,
         mem_bytes: int,
         spool_root: Path,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
     ) -> None:
         # shortcut: spools full 0..n_time so slice indices (det_slice/clim_slice/fit_mask) stay unchanged
         self._dtype = np.dtype(tile_dtype)
@@ -864,20 +953,25 @@ class TileSpoolStore:
 
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
         full_tile = _full_spatial_tile(opened)
-        batch_budget = min(512 * 1024**2, max(8 * 1024**2, int(mem_bytes * 0.15)))
+        batch_budget = min(2 * 1024**3, max(8 * 1024**2, int(mem_bytes * 0.25)))
         batch_steps = _compute_time_batch_steps(
             total_pixels, self._n_time, np.dtype(opened.da.dtype).itemsize, self._dtype.itemsize, batch_budget
         )
 
         keep_open = len(tiles) <= _max_open_spool_handles()
+        # Bound aggregate Python write buffers across open strip handles to <= mem_bytes / 16 (64 KiB..4 MiB each).
+        buf_bytes = min(4 * 1024**2, max(64 * 1024, (mem_bytes // 16) // max(1, len(tiles))))
         handles: list[Any] = []
+        total_bytes = total_pixels * self._n_time * self._dtype.itemsize
+        t_start = time_mod.perf_counter()
+        last_log = t_start
         try:
             for idx, tile in enumerate(tiles):
                 p = self._dir / f"tile_{idx:05d}.bin"
                 self._tile_paths[tile.flat_start] = (p, tile.n_pixels)
                 self._strips.append((tile.flat_start, tile.flat_end, p))
                 if keep_open:
-                    handles.append(open(p, "wb"))
+                    handles.append(open(p, "wb", buffering=buf_bytes))
 
             for t0 in range(0, self._n_time, batch_steps):
                 t1 = min(self._n_time, t0 + batch_steps)
@@ -893,6 +987,19 @@ class TileSpoolStore:
                         with open(self._tile_paths[tile.flat_start][0], "ab") as fh:
                             fh.write(memoryview(chunk))
                 del batch_px_t
+                if progress_cb is not None:
+                    now = time_mod.perf_counter()
+                    if t0 == 0 or t1 == self._n_time or (now - last_log) >= 5.0:
+                        elapsed = max(now - t_start, 1e-6)
+                        written_b = total_pixels * t1 * self._dtype.itemsize
+                        frac = t1 / max(1, self._n_time)
+                        eta = (elapsed / frac) * (1.0 - frac) if t1 < self._n_time else 0.0
+                        progress_cb(
+                            f"[marine_extremes] spool {t1}/{self._n_time} ({100.0 * frac:.1f}%) "
+                            f"written={written_b / (1024**3):.2f}/{total_bytes / (1024**3):.2f} GiB "
+                            f"rate={written_b / (1024**2) / elapsed:.1f} MB/s eta={eta:.1f}s"
+                        )
+                        last_log = now
 
             for fh in handles:
                 fh.close()
@@ -906,6 +1013,15 @@ class TileSpoolStore:
             handles.clear()
             self.close()
             raise
+
+    def _time_slice_len(self, time_slice: slice | np.ndarray | None) -> int:
+        if time_slice is None:
+            return self._n_time
+        if isinstance(time_slice, slice):
+            start, stop, step = time_slice.indices(self._n_time)
+            return len(range(start, stop, step))
+        arr = np.asarray(time_slice)
+        return int(np.count_nonzero(arr)) if arr.dtype == np.bool_ else int(arr.size)
 
     def _read_strip(
         self,
@@ -937,8 +1053,9 @@ class TileSpoolStore:
         if entry is not None and entry[1] == tile.n_pixels:
             raw = self._read_strip(entry[0], entry[1], time_slice)
             return np.ascontiguousarray(raw.T, dtype=dtype)
-        # General contiguous pixel-range assembly across strips (supports reused spools with arbitrary tile sizes).
-        parts: list[np.ndarray] = []
+        # Preallocate (n_pixels, n_t) once and transpose each strip directly into place (1x tile RAM + 1 strip).
+        n_t = self._time_slice_len(time_slice)
+        out = np.empty((tile.n_pixels, n_t), dtype=dtype)
         covered = tile.flat_start
         for s_start, s_end, path in self._strips:
             if s_end <= tile.flat_start:
@@ -950,13 +1067,12 @@ class TileSpoolStore:
             if lo != covered:
                 raise KeyError(f"Spool gap covering [{tile.flat_start}, {tile.flat_end}) at pixel {covered}")
             strip = self._read_strip(path, s_end - s_start, time_slice)
-            parts.append(np.array(strip[:, lo - s_start : hi - s_start], copy=True))
+            out[lo - tile.flat_start : hi - tile.flat_start, :] = strip[:, lo - s_start : hi - s_start].T
             del strip
             covered = hi
         if covered != tile.flat_end:
             raise KeyError(f"Spool tile missing for flat_range=[{tile.flat_start}, {tile.flat_end})")
-        raw = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=1)
-        return np.ascontiguousarray(raw.T, dtype=dtype)
+        return out
 
     def release_tile(self, flat_start: int) -> None:
         """Delete a finished tile's spool file immediately to reclaim disk space."""
