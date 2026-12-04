@@ -289,21 +289,70 @@ def test_cftime_summary_corrupted_footer_and_save_persists_summary(tmp_path: Pat
         re_ok.events._cached_summary = None
         assert re_ok.events.summary(chunk_rows=3) == sum_mem
         with pytest.raises(ValueError, match="chunk_rows must be >= 1"):
+            re_ok.events.summary(chunk_rows=0)
+        with pytest.raises(ValueError, match="chunk_rows must be >= 1"):
             re_ok.events._cached_summary = None
             re_ok.events.summary(chunk_rows=0)
+        # Same-target save preserves marine_extremes_summary cleanly.
+        re_ok.save(pq_saved)
 
-    # 2. Corrupted / truncated / bool-typed footer summary is rejected and falls back cleanly.
+    with mx.DetectResult.open(pq_saved) as re_same:
+        assert re_same.events is not None
+        assert re_same.events._cached_summary is not None
+        assert re_same.events.summary() == sum_mem
+
+    # Empty catalog saved via EventCatalog.save() also persists valid marine_extremes_summary.
+    pq_empty_saved = tmp_path / "empty_saved.parquet"
+    with mx.detect(xr.full_like(da, np.nan), event="both", calendar="360_day") as res_empty:
+        res_empty.save(pq_empty_saved)
+    with mx.DetectResult.open(pq_empty_saved) as re_empty:
+        assert re_empty.events is not None
+        assert re_empty.events._cached_summary is not None
+        assert re_empty.events.summary()["n_events"] == 0
+
+    # 2. Corrupted footers (bool n_events OR non-dict by_event_type) are rejected and fall back cleanly.
     tbl = pq.read_table(pq_saved)
-    pq_bad = tmp_path / "bad_summary.parquet"
-    meta = dict(pf.metadata.metadata or {})
-    meta[b"marine_extremes_summary"] = b'{"n_events": true}'
-    with pq.ParquetWriter(pq_bad, tbl.schema) as w:
-        w.write_table(tbl)
-        w.add_key_value_metadata(meta)
-    with mx.DetectResult.open(pq_bad) as re_bad:
-        assert re_bad.events is not None
-        assert re_bad.events._cached_summary is None
-        assert re_bad.events.summary() == sum_mem
+    for idx, bad_payload in enumerate(
+        (
+            b'{"n_events": true}',
+            (
+                f'{{"n_events": {tbl.num_rows}, "spatial_dims": ["lat", "lon"], "spatial_shape": [2, 2], '
+                f'"spatial_counts": {{"n_pixels": 4, "pixels_with_events": 1, "max_events_per_pixel": 1, "mean_events_per_pixel": 0.25}}, '
+                f'"by_event_type": ["not", "a", "dict"], "by_category_max": {{}}, "by_start_year": {{}}, '
+                f'"duration": {{"min": 5, "mean": 5.0, "max": 5}}, "max_abs_intensity": 1.0}}'
+            ).encode("utf-8"),
+        )
+    ):
+        pq_bad = tmp_path / f"bad_summary_{idx}.parquet"
+        meta = dict(pf.metadata.metadata or {})
+        meta[b"marine_extremes_summary"] = bad_payload
+        with pq.ParquetWriter(pq_bad, tbl.schema) as w:
+            w.write_table(tbl)
+            w.add_key_value_metadata(meta)
+        with mx.DetectResult.open(pq_bad) as re_bad:
+            assert re_bad.events is not None
+            assert re_bad.events._cached_summary is None
+            assert re_bad.events.summary() == sum_mem
+
+
+def test_auto_io_strategy_oserror_falls_back_to_tile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    da = _make_grid(n_years=2, n_lat=4, n_lon=4)
+    nc_path = tmp_path / "compressed.nc"
+    da.to_dataset(name="sst").to_netcdf(
+        nc_path, encoding={"sst": {"zlib": True, "complevel": 1, "chunksizes": (1, 4, 4)}}
+    )
+
+    monkeypatch.setattr(api_mod, "estimate_max_tile_pixels", lambda *a, **k: 4)
+    monkeypatch.setattr(
+        streaming_mod.tempfile, "gettempdir", lambda: (_ for _ in ()).throw(FileNotFoundError("no tmpdir"))
+    )
+
+    with pytest.warns(UserWarning, match="falling back to io_strategy='tile'"):
+        with mx.detect(nc_path, var="sst", event="high", memory_limit="4KB", io_strategy="auto") as res:
+            assert res.metadata["timing_breakdown"]["io_strategy"] == "tile"
+            assert res.events is not None
 
 
 def test_fixed_baseline_non_subset_clim_and_rust_bounds_validation() -> None:

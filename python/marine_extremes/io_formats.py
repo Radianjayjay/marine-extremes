@@ -2507,7 +2507,25 @@ class _ParquetAdapter:
                     and cand_sum.get("spatial_dims") == list(spatial_dims)
                     and cand_sum.get("spatial_shape") == list(spatial_shape)
                     and isinstance(cand_sum.get("spatial_counts"), dict)
+                    and {
+                        "n_pixels",
+                        "pixels_with_events",
+                        "max_events_per_pixel",
+                        "mean_events_per_pixel",
+                    }.issubset(cand_sum["spatial_counts"].keys())
                     and isinstance(cand_sum.get("duration"), dict)
+                    and {"min", "mean", "max"}.issubset(cand_sum["duration"].keys())
+                    and all(
+                        isinstance(cand_sum.get(k), dict)
+                        for k in ("by_event_type", "by_category_max", "by_start_year")
+                    )
+                    and (
+                        cand_sum.get("max_abs_intensity") is None
+                        or (
+                            isinstance(cand_sum.get("max_abs_intensity"), (int, float))
+                            and not isinstance(cand_sum.get("max_abs_intensity"), bool)
+                        )
+                    )
                 ):
                     cached_summary = cand_sum
             except Exception:

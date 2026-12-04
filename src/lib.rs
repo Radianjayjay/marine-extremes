@@ -1027,10 +1027,11 @@ impl FixedPlan {
             self.detect_params.event_mode, yl, return_clim, return_valid_count, false,
             return_intensity_ts, return_daily_category_ts, return_event_category_ts,
         );
+        let cbuf_cap = if c_mat_opt.is_some() { self.n_clim } else { 0 };
         let bufs = py.detach(|| {
             run_tile_parallel(
                 n_active, n_det, total_grid_pixels, active_idx, flags, true,
-                || (ClimatologyScratch::new(yl), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(self.n_clim), Vec::with_capacity(n_det)),
+                || (ClimatologyScratch::new(yl), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(n_det), Vec::with_capacity(cbuf_cap), Vec::with_capacity(n_det)),
                 |(clim_sc, st, ht, lt, pad, cbuf, dbuf), p, outs, diag| {
                     let d_row = d_mat.row_f64(p, dbuf);
                     let c_row = match (&c_mat_opt, shared_clim_bounds) {

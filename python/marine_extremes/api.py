@@ -742,19 +742,23 @@ def detect(
                 )
                 tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
             elif len(tiles) >= 4 and detect_compressed_fullframe_netcdf(opened.da, opened.time_dim):
-                spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, arr_mem_bytes)
+                spool_root: Path | None = None
+                is_net = False
+                fs_type: str | None = None
                 try:
+                    spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, arr_mem_bytes)
                     ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
                 except OSError as exc:
+                    loc = f"'{spool_root}'" if spool_root is not None else "spool directory"
                     warnings.warn(
-                        f"Compressed full-frame NetCDF detected ({len(tiles)} tiles) but checking free disk space in "
-                        f"'{spool_root}' failed ({exc}); falling back to io_strategy='tile'. "
+                        f"Compressed full-frame NetCDF detected ({len(tiles)} tiles) but checking {loc} "
+                        f"failed ({exc}); falling back to io_strategy='tile'. "
                         "Pass spool_dir=... on an accessible local disk to avoid repeated decompression.",
                         UserWarning,
                         stacklevel=2,
                     )
                     ok, req_b, free_b = False, 0, -1
-                if ok:
+                if ok and spool_root is not None:
                     _warn_if_network_spool(spool_root, is_net, fs_type)
                     t_pre = time_mod.perf_counter()
                     opened.spool = TileSpoolStore(

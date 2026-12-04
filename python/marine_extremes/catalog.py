@@ -697,6 +697,8 @@ class EventCatalog:
 
     def summary(self, *, chunk_rows: int = 200_000) -> dict[str, Any]:
         """Aggregate event counts, categories, start years, duration stats, and peak intensity in chunks."""
+        if chunk_rows < 1:
+            raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
         if self._cached_summary is not None:
             return copy.deepcopy(self._cached_summary)
         acc = EventSummaryAccumulator()

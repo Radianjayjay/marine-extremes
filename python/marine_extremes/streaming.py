@@ -897,6 +897,11 @@ def is_network_filesystem(path: Path) -> tuple[bool, str | None]:
 
 def _safe_spool_space_ok(root: Path, expected_bytes: int) -> bool:
     try:
+        probe = root
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        if not os.access(probe, os.W_OK):
+            return False
         ok, _, _ = check_spool_disk_space(root, expected_bytes)
         return ok
     except OSError:
@@ -914,11 +919,19 @@ def resolve_spool_root(
         is_net, fs = is_network_filesystem(p)
         return p, is_net, fs
 
-    tmp = Path(tempfile.gettempdir())
-    tmp_ok = _safe_spool_space_ok(tmp, expected_bytes)
-    tmp_net, tmp_fs = is_network_filesystem(tmp)
-    if tmp_ok and not tmp_net:
-        return tmp, False, tmp_fs
+    tmp: Path | None
+    try:
+        tmp = Path(tempfile.gettempdir())
+    except OSError:
+        tmp = None
+
+    if tmp is not None:
+        tmp_ok = _safe_spool_space_ok(tmp, expected_bytes)
+        tmp_net, tmp_fs = is_network_filesystem(tmp)
+        if tmp_ok and not tmp_net:
+            return tmp, False, tmp_fs
+    else:
+        tmp_ok, tmp_net, tmp_fs = False, False, None
 
     if out_path is not None:
         op = Path(out_path).parent
@@ -926,7 +939,11 @@ def resolve_spool_root(
         op_net, op_fs = is_network_filesystem(op)
         if op_ok and (not op_net or not tmp_ok):
             return op, op_net, op_fs
+        if tmp is None:
+            return op, op_net, op_fs
 
+    if tmp is None:
+        raise FileNotFoundError("No usable temporary directory found for spool_dir.")
     return tmp, tmp_net, tmp_fs
 
 
@@ -997,7 +1014,7 @@ class TileSpoolStore:
                         progress_cb(
                             f"[marine_extremes] spool {t1}/{self._n_time} ({100.0 * frac:.1f}%) "
                             f"written={written_b / (1024**3):.2f}/{total_bytes / (1024**3):.2f} GiB "
-                            f"rate={written_b / (1024**2) / elapsed:.1f} MB/s eta={eta:.1f}s"
+                            f"rate={written_b / (1024**2) / elapsed:.1f} MiB/s eta={eta:.1f}s"
                         )
                         last_log = now
 

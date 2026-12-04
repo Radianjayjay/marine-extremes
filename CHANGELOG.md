@@ -2,6 +2,19 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.17] - 2026-12-05
+
+Hardening patch for `v0.1.16`: read-only/missing temp-dir resilience in `resolve_spool_root` and `io_strategy="auto"`, stricter Parquet summary footer validation, and minor Rust/logging cleanups.
+
+### Fixed
+- Guarded `resolve_spool_root` against read-only temp directories (`os.access(..., os.W_OK)`) and `tempfile.gettempdir()` `OSError`, and moved `resolve_spool_root` inside the `io_strategy="auto"` `try/except OSError` fallback so `detect()` degrades cleanly to `"tile"` with a `UserWarning`.
+- Tightened Parquet `marine_extremes_summary` footer validation in `_ParquetAdapter.open` to check `by_event_type`/`by_category_max`/`by_start_year` dicts, required `spatial_counts`/`duration` subkeys, and non-bool numeric/None `max_abs_intensity`.
+- Validated `chunk_rows >= 1` upfront in `EventCatalog.summary()` even on cache hits.
+
+### Changed
+- Avoided unused per-thread `cbuf` allocation in `FixedPlan::run_tile` when running in shared-slice mode (`clim_data=None`).
+- Fixed base-2 throughput label (`MiB/s`) in `TileSpoolStore` progress logs and `$TMPDIR or /tmp` wording in `mcp_server.py`.
+
 ## [0.1.16] - 2026-12-04
 
 Faster Rust climatology and moving-baseline engine (bit-exact O(n) quantile selection, compact `DirectRuns` window plans, zero-alloc scratch buffers), local-disk-first spool routing with 3x lower read peak RAM, online and Parquet-cached `summary()`, and `open_spool(..., progress=True)`.
