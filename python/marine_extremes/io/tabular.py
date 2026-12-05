@@ -1,0 +1,498 @@
+"""Single-file tabular format adapters: Parquet, Feather, CSV, and csv_entries."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.csv as pa_csv
+import pyarrow.feather as pa_feather
+import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
+import xarray as xr
+
+from marine_extremes.calendar import parse_csv_date_series
+from marine_extremes.catalog import (
+    CSV_STANDARD_DTYPES,
+    DATE_EVENT_COLS,
+    EVENT_FIXED_COLS,
+    DiskEventStore,
+    EventCatalog,
+    MemoryEventStore,
+    format_event_entries,
+)
+from marine_extremes.io.common import (
+    OutputSpec,
+    _cleanup_path,
+    _decode_csr_counts,
+    _deserialize_spatial_coords,
+    _encode_csr_counts,
+    _flatten_dict_cols,
+    _fmt_bytes,
+    _offsets_from_pixel_idx,
+    _serialize_spatial_coords,
+    _staging_path,
+)
+from marine_extremes.streaming import SpatialTile
+
+_PARQUET_ROW_GROUP_ROWS = 262144
+_PARQUET_FLOAT_METRIC_COLS: frozenset[str] = frozenset(
+    name for name, dt in EVENT_FIXED_COLS if dt is np.float64
+)
+
+
+def _parquet_writer_kwargs(schema: pa.Schema) -> dict[str, Any]:
+    # Apply BYTE_STREAM_SPLIT to continuous float metric columns (requires disabling dictionary on them);
+    # keep dictionary encoding for low-cardinality spatial coords (lat/lon), dates, and event_type.
+    bss_cols = [
+        f.name
+        for f in schema
+        if f.name in _PARQUET_FLOAT_METRIC_COLS and pa.types.is_floating(f.type)
+    ]
+    if not bss_cols:
+        return {"compression": "zstd"}
+    bss_set = set(bss_cols)
+    dict_cols = [f.name for f in schema if f.name not in bss_set]
+    return {
+        "compression": "zstd",
+        "use_dictionary": dict_cols,
+        "use_byte_stream_split": bss_cols,
+    }
+
+
+class _TabularWriter:
+    writes_grids: bool = False
+
+    def __init__(self, path: Path, fmt: Literal["parquet", "feather", "csv"], spec: OutputSpec) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.fmt = fmt
+        self.spec = spec
+        self._tmp_path = _staging_path(path, self)
+        self._finalized = False
+        self._schema: pa.Schema | None = None
+        self._writer: Any = None
+        self._sink: pa.OSFile | None = None
+        self._pq_buf: list[pa.Table] = []
+        self._pq_buf_rows: int = 0
+        self._base_meta = {
+            "spatial_dims": list(spec.spatial_dims),
+            "spatial_shape": list(spec.spatial_shape),
+            "spatial_coords": _serialize_spatial_coords(spec.spatial_coords),
+            "metadata": spec.attrs,
+        }
+
+    def _attach_schema_meta(self, tbl: pa.Table) -> pa.Table:
+        existing = dict(tbl.schema.metadata or {})
+        existing[b"marine_extremes_meta"] = json.dumps(self._base_meta, default=str).encode("utf-8")
+        return tbl.replace_schema_metadata(existing)
+
+    def _flush_parquet_buffer(self) -> None:
+        if not self._pq_buf:
+            return
+        combined = self._pq_buf[0] if len(self._pq_buf) == 1 else pa.concat_tables(self._pq_buf)
+        self._pq_buf.clear()
+        self._pq_buf_rows = 0
+        t_meta = self._attach_schema_meta(combined)
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(self._tmp_path, t_meta.schema, **_parquet_writer_kwargs(t_meta.schema))
+        self._writer.write_table(t_meta, row_group_size=_PARQUET_ROW_GROUP_ROWS)
+
+    def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
+        return
+
+    def write_empty_tile(self, tile: SpatialTile) -> None:
+        return
+
+    def write_events_table(self, tbl: pa.Table) -> None:
+        if self._schema is None:
+            self._schema = tbl.schema
+        if tbl.num_rows == 0:
+            return
+        if self.fmt == "parquet":
+            self._pq_buf.append(tbl)
+            self._pq_buf_rows += tbl.num_rows
+            if self._pq_buf_rows >= _PARQUET_ROW_GROUP_ROWS:
+                self._flush_parquet_buffer()
+        elif self.fmt == "feather":
+            flat = self._attach_schema_meta(_flatten_dict_cols(tbl))
+            if self._writer is None:
+                self._sink = pa.OSFile(str(self._tmp_path), "wb")
+                self._writer = pa_ipc.new_file(
+                    self._sink, flat.schema, options=pa_ipc.IpcWriteOptions(compression="zstd")
+                )
+            self._writer.write_table(flat)
+        else:
+            flat = _flatten_dict_cols(tbl)
+            if self._writer is None:
+                self._sink = pa.OSFile(str(self._tmp_path), "wb")
+                self._writer = pa_csv.CSVWriter(self._sink, flat.schema)
+            self._writer.write_table(flat)
+
+    def finalize(
+        self,
+        empty_schema: pa.Schema | None,
+        grid_offsets: np.ndarray | None,
+        *,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        schema = self._schema or empty_schema
+        assert schema is not None
+        if self.fmt == "parquet":
+            self._flush_parquet_buffer()
+            if self._writer is None:
+                t_empty = self._attach_schema_meta(schema.empty_table())
+                self._writer = pq.ParquetWriter(
+                    self._tmp_path, t_empty.schema, **_parquet_writer_kwargs(t_empty.schema)
+                )
+            kv_meta: dict[bytes, bytes] = {
+                b"marine_extremes_meta": json.dumps(self._base_meta, default=str).encode("utf-8"),
+            }
+            if grid_offsets is not None:
+                kv_meta[b"marine_extremes_csr"] = _encode_csr_counts(grid_offsets).encode("ascii")
+            if summary is not None:
+                kv_meta[b"marine_extremes_summary"] = json.dumps(summary).encode("utf-8")
+            self._writer.add_key_value_metadata(kv_meta)
+            self._writer.close()
+            self._writer = None
+        else:
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
+            if self._sink is not None:
+                self._sink.close()
+                self._sink = None
+            if not self._tmp_path.exists():
+                empty_flat = _flatten_dict_cols(schema.empty_table())
+                if self.fmt == "feather":
+                    pa_feather.write_feather(self._attach_schema_meta(empty_flat), self._tmp_path, compression="zstd")
+                else:
+                    with pa.OSFile(str(self._tmp_path), "wb") as sink:
+                        with pa_csv.CSVWriter(sink, empty_flat.schema) as w:
+                            w.write_table(empty_flat)
+        os.replace(self._tmp_path, self.path)
+        self._finalized = True
+
+    def close(self) -> None:
+        self._pq_buf.clear()
+        self._pq_buf_rows = 0
+        for attr in ("_writer", "_sink"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if not self._finalized:
+            _cleanup_path(self._tmp_path)
+
+
+class _ParquetAdapter:
+    def create_writer(self, path: Path, spec: OutputSpec) -> _TabularWriter:
+        return _TabularWriter(path, "parquet", spec)
+
+    @staticmethod
+    def _slice_events(path: Path, start: int, stop: int) -> pa.Table:
+        pf = pq.ParquetFile(path)
+        if stop <= start:
+            return pf.schema_arrow.empty_table()
+        rg_offset = 0
+        parts: list[pa.Table] = []
+        for rg_idx in range(pf.num_row_groups):
+            rg_rows = pf.metadata.row_group(rg_idx).num_rows
+            rg_end = rg_offset + rg_rows
+            if rg_end > start and rg_offset < stop:
+                rg_tbl = pf.read_row_group(rg_idx)
+                s0 = max(0, start - rg_offset)
+                s1 = min(rg_rows, stop - rg_offset)
+                parts.append(rg_tbl.slice(s0, s1 - s0))
+            rg_offset = rg_end
+            if rg_offset >= stop:
+                break
+        return pa.concat_tables(parts) if parts else pf.schema_arrow.empty_table()
+
+    @staticmethod
+    def _iter_columns(path: Path, columns: Sequence[str], batch_size: int) -> Iterator[pa.Table]:
+        if batch_size < 1:
+            raise ValueError(f"chunk_rows must be >= 1, got {batch_size}")
+        pf = pq.ParquetFile(path)
+        avail = set(pf.schema_arrow.names)
+        cols = [c for c in columns if c in avail]
+        if pf.metadata.num_rows == 0:
+            yield pf.schema_arrow.empty_table().select(cols)
+            return
+        for batch in pf.iter_batches(batch_size=int(batch_size), columns=cols):
+            yield pa.Table.from_batches([batch])
+
+    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        pf = pq.ParquetFile(path)
+        schema_meta = pf.schema_arrow.metadata or {}
+        file_meta = pf.metadata.metadata or {}
+        raw_meta = file_meta.get(b"marine_extremes_meta") or schema_meta.get(b"marine_extremes_meta")
+        blob = json.loads(raw_meta.decode("utf-8")) if raw_meta else {}
+        metadata = blob.get("metadata", {})
+        cal, dres = metadata.get("calendar"), metadata.get("date_resolution")
+        spatial_dims = tuple(blob.get("spatial_dims", []))
+        spatial_shape = tuple(blob.get("spatial_shape", []))
+        spatial_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
+        n_pixels = int(math.prod(spatial_shape)) if spatial_shape else 1
+
+        grid_offsets: np.ndarray | None = None
+        if b"marine_extremes_csr" in file_meta:
+            try:
+                cand = _decode_csr_counts(file_meta[b"marine_extremes_csr"].decode("ascii"), max_bytes=(n_pixels + 1) * 16)
+                if (
+                    cand.size == n_pixels + 1
+                    and cand[0] == 0
+                    and np.all(np.diff(cand) >= 0)
+                    and int(cand[-1]) == pf.metadata.num_rows
+                ):
+                    grid_offsets = cand
+            except Exception:
+                grid_offsets = None
+        if grid_offsets is None:
+            pix = pq.read_table(path, columns=["pixel_idx"]).column("pixel_idx").to_numpy(zero_copy_only=False)
+            grid_offsets = _offsets_from_pixel_idx(pix, n_pixels)
+
+        cached_summary: dict[str, Any] | None = None
+        raw_sum = file_meta.get(b"marine_extremes_summary")
+        if raw_sum is not None:
+            try:
+                cand_sum = json.loads(raw_sum.decode("utf-8"))
+                req_keys = {
+                    "n_events",
+                    "spatial_dims",
+                    "spatial_shape",
+                    "spatial_counts",
+                    "by_event_type",
+                    "by_category_max",
+                    "by_start_year",
+                    "duration",
+                    "max_abs_intensity",
+                }
+                if (
+                    isinstance(cand_sum, dict)
+                    and req_keys.issubset(cand_sum.keys())
+                    and type(cand_sum.get("n_events")) is int
+                    and cand_sum["n_events"] == pf.metadata.num_rows
+                    and cand_sum.get("spatial_dims") == list(spatial_dims)
+                    and cand_sum.get("spatial_shape") == list(spatial_shape)
+                    and isinstance(cand_sum.get("spatial_counts"), dict)
+                    and {
+                        "n_pixels",
+                        "pixels_with_events",
+                        "max_events_per_pixel",
+                        "mean_events_per_pixel",
+                    }.issubset(cand_sum["spatial_counts"].keys())
+                    and isinstance(cand_sum.get("duration"), dict)
+                    and {"min", "mean", "max"}.issubset(cand_sum["duration"].keys())
+                    and all(
+                        isinstance(cand_sum.get(k), dict)
+                        for k in ("by_event_type", "by_category_max", "by_start_year")
+                    )
+                    and (
+                        cand_sum.get("max_abs_intensity") is None
+                        or (
+                            isinstance(cand_sum.get("max_abs_intensity"), (int, float))
+                            and not isinstance(cand_sum.get("max_abs_intensity"), bool)
+                        )
+                    )
+                ):
+                    cached_summary = cand_sum
+            except Exception:
+                cached_summary = None
+
+        if events_in_memory:
+            store: Any = MemoryEventStore(pq.read_table(path), calendar=cal, date_resolution=dres)
+        else:
+            store = DiskEventStore(
+                path,
+                slice_fn=lambda s, e: self._slice_events(path, s, e),
+                read_all_fn=lambda: pq.read_table(path),
+                iter_columns_fn=lambda cols, bs: self._iter_columns(path, cols, bs),
+                calendar=cal,
+                date_resolution=dres,
+            )
+        catalog = EventCatalog(
+            None,
+            grid_offsets,
+            spatial_dims,
+            spatial_shape,
+            spatial_coords,
+            store=store,
+            cached_summary=cached_summary,
+        )
+        return None, catalog, metadata, []
+
+
+class _FeatherAdapter:
+    def create_writer(self, path: Path, spec: OutputSpec) -> _TabularWriter:
+        return _TabularWriter(path, "feather", spec)
+
+    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        tbl = pa_feather.read_table(path)
+        schema_meta = tbl.schema.metadata or {}
+        blob = json.loads(schema_meta[b"marine_extremes_meta"].decode("utf-8")) if b"marine_extremes_meta" in schema_meta else {}
+        metadata = blob.get("metadata", {})
+        cal, dres = metadata.get("calendar"), metadata.get("date_resolution")
+        spatial_dims = tuple(blob.get("spatial_dims", []))
+        spatial_shape = tuple(blob.get("spatial_shape", []))
+        spatial_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
+        n_pixels = int(math.prod(spatial_shape)) if spatial_shape else 1
+        if "pixel_idx" in tbl.column_names:
+            pix = tbl.column("pixel_idx").to_numpy(zero_copy_only=False)
+        elif spatial_dims and tbl.num_rows > 0 and all(f"{d}_idx" in tbl.column_names for d in spatial_dims):
+            idx_tuple = tuple(tbl.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.int64) for d in spatial_dims)
+            pix = np.ravel_multi_index(idx_tuple, spatial_shape).astype(np.int64)
+        else:
+            pix = np.zeros(tbl.num_rows, dtype=np.int64) if (not spatial_dims and tbl.num_rows > 0) else np.array([], dtype=np.int64)
+        catalog = EventCatalog(
+            tbl, _offsets_from_pixel_idx(pix, n_pixels), spatial_dims, spatial_shape, spatial_coords,
+            calendar=cal, date_resolution=dres,
+        )
+        return None, catalog, metadata, []
+
+
+class _CsvAdapter:
+    def create_writer(self, path: Path, spec: OutputSpec) -> _TabularWriter:
+        return _TabularWriter(path, "csv", spec)
+
+    @staticmethod
+    def read_events(
+        path: Path,
+        *,
+        calendar: str | None = None,
+        date_resolution: str | None = None,
+    ) -> pa.Table:
+        df = pd.read_csv(path)
+        raw_dates: dict[str, pd.Series] = {}
+        for col_name in list(df.columns):
+            if col_name in CSV_STANDARD_DTYPES:
+                df[col_name] = df[col_name].astype(CSV_STANDARD_DTYPES[col_name])
+            elif col_name.endswith("_idx"):
+                df[col_name] = df[col_name].astype(np.int32)
+            elif col_name == "event_type":
+                df[col_name] = pd.Categorical(df[col_name], categories=["low", "high"])
+            elif col_name in DATE_EVENT_COLS:
+                raw_dates[col_name] = df[col_name].copy()
+                df[col_name] = parse_csv_date_series(df[col_name], calendar=calendar, date_resolution=date_resolution)
+            elif len(df) == 0 and df[col_name].dtype == object:
+                df[col_name] = df[col_name].astype("string")
+        if calendar is None and date_resolution is None and raw_dates:
+            if any(pd.api.types.is_string_dtype(df[c].dtype) for c in raw_dates):
+                for c, orig in raw_dates.items():
+                    df[c] = orig.astype("string")
+        return pa.Table.from_pandas(df, preserve_index=False)
+
+    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        tbl = self.read_events(path)
+        idx_cols = [c for c in tbl.column_names if c.endswith("_idx") and c != "pixel_idx"]
+        spatial_dims = tuple(c.removesuffix("_idx") for c in idx_cols)
+        if spatial_dims and tbl.num_rows > 0:
+            spatial_shape_list: list[int] = []
+            spatial_coords: dict[str, np.ndarray] = {}
+            for d in spatial_dims:
+                idx_vals = tbl.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.int64)
+                sz = int(idx_vals.max()) + 1
+                spatial_shape_list.append(sz)
+                if d in tbl.column_names:
+                    cvals = tbl.column(d).to_numpy(zero_copy_only=False)
+                    coord_arr = np.full(sz, np.nan, dtype=np.float64) if np.issubdtype(cvals.dtype, np.number) else np.empty(sz, dtype=object)
+                    coord_arr[idx_vals] = cvals
+                    spatial_coords[d] = coord_arr
+                else:
+                    spatial_coords[d] = np.arange(sz, dtype=np.int64)
+            spatial_shape = tuple(spatial_shape_list)
+        else:
+            spatial_dims, spatial_shape, spatial_coords = (), (), {}
+
+        n_pixels = int(math.prod(spatial_shape)) if spatial_shape else 1
+        if spatial_shape and tbl.num_rows > 0:
+            idx_tuple = tuple(tbl.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.int64) for d in spatial_dims)
+            pix = np.ravel_multi_index(idx_tuple, spatial_shape)
+        elif "pixel_idx" in tbl.column_names and tbl.num_rows > 0:
+            pix = tbl.column("pixel_idx").to_numpy(zero_copy_only=False)
+        elif not spatial_dims and tbl.num_rows > 0:
+            pix = np.zeros(tbl.num_rows, dtype=np.int64)
+        else:
+            pix = np.array([], dtype=np.int64)
+
+        if pix.size > 1 and np.any(pix[1:] < pix[:-1]):
+            order = np.argsort(pix, kind="stable")
+            tbl = tbl.take(pa.array(order))
+            pix = pix[order]
+
+        catalog = EventCatalog(tbl, _offsets_from_pixel_idx(pix, n_pixels), spatial_dims, spatial_shape, spatial_coords)
+        return None, catalog, {}, []
+
+
+class _CsvEntriesWriter:
+    """Chronological human-readable CSV writer ('YYYYMMDD-YYYYMMDD', '5°N, 170°W')."""
+
+    writes_grids: bool = False
+
+    def __init__(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.spec = spec
+        self._mem_bytes = mem_bytes
+        self._event_bytes: int = 0
+        self._tmp_path = _staging_path(path, self)
+        self._finalized = False
+        # shortcut: buffers events in RAM for chronological sort, switch to external merge sort if entries exceed RAM
+        self._chunks: list[pa.Table] = []
+        self._schema: pa.Schema | None = None
+        self.canonical_table: pa.Table | None = None
+
+    def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
+        return
+
+    def write_empty_tile(self, tile: SpatialTile) -> None:
+        return
+
+    def write_events_table(self, tbl: pa.Table) -> None:
+        if self._schema is None:
+            self._schema = tbl.schema
+        if tbl.num_rows > 0:
+            self._event_bytes += int(tbl.nbytes)
+            if self._mem_bytes is not None and self._event_bytes > self._mem_bytes:
+                self.close()
+                raise MemoryError(
+                    f"Buffered csv_entries export exceeded memory_limit ({_fmt_bytes(self._mem_bytes)}) "
+                    f"while buffering events (~{_fmt_bytes(self._event_bytes)}). Use streaming '.parquet' or '.csv'."
+                )
+            self._chunks.append(tbl)
+
+    def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
+        schema = self._schema or empty_schema
+        assert schema is not None
+        full = pa.concat_tables(self._chunks) if self._chunks else schema.empty_table()
+        self._chunks.clear()
+        self._event_bytes = 0
+        self.canonical_table = full
+        df_entries = format_event_entries(full, self.spec.spatial_dims, sort_by="time")
+        df_entries.to_csv(self._tmp_path, index=False, encoding="utf-8")
+        os.replace(self._tmp_path, self.path)
+        self._finalized = True
+
+    def close(self) -> None:
+        self._chunks.clear()
+        self._event_bytes = 0
+        if not self._finalized:
+            _cleanup_path(self._tmp_path)
+
+
+class _CsvEntriesAdapter:
+    def create_writer(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> _CsvEntriesWriter:
+        return _CsvEntriesWriter(path, spec, mem_bytes=mem_bytes)
+
+    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        return _CsvAdapter().open(path, events_in_memory=events_in_memory)

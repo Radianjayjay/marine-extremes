@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +41,7 @@ class DetectResult:
                 pass
         self._closers.clear()
 
-    def __enter__(self) -> "DetectResult":
+    def __enter__(self) -> DetectResult:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -107,14 +107,15 @@ class DetectResult:
         closed prior to atomic replacement; reopen with ``marine_extremes.open(path)`` to read
         the updated file.
         """
-        from marine_extremes.io_formats import (
+        from marine_extremes.io import (
             TABULAR_ONLY_FORMATS,
             OutputSpec,
             align_out_suffix,
             open_file_writer,
             resolve_out_format,
         )
-        from marine_extremes.streaming import estimate_max_tile_pixels, iter_spatial_tiles, parse_memory_limit
+        from marine_extremes.runtime import parse_memory_limit
+        from marine_extremes.streaming import estimate_max_tile_pixels, iter_spatial_tiles
 
         out_file = Path(path)
         fmt = resolve_out_format(out_file, out_format=out_format, mat_layout=mat_layout)
@@ -187,9 +188,9 @@ class DetectResult:
         }
 
     @classmethod
-    def open(cls, path: str | Path, events_in_memory: bool = False) -> "DetectResult":
+    def open(cls, path: str | Path, events_in_memory: bool = False) -> DetectResult:
         """Reopen any self-contained ``marine-extremes`` output."""
-        from marine_extremes.io_formats import TREND_VAR_KEYS, open_single_file
+        from marine_extremes.io import TREND_VAR_KEYS, open_single_file
 
         p = Path(path)
         ds, events, metadata, closers = open_single_file(p, events_in_memory=events_in_memory)

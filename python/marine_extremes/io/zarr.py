@@ -1,0 +1,262 @@
+"""Zarr v3 format adapter (streaming root grids + /events subgroup)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import xarray as xr
+
+from marine_extremes.calendar import coerce_time_for_zarr
+from marine_extremes.catalog import (
+    DATE_EVENT_COLS,
+    DiskEventStore,
+    EventCatalog,
+    MemoryEventStore,
+    decode_event_column,
+    is_str_dtype,
+    to_str_list,
+)
+from marine_extremes.io.common import (
+    ALL_GRID_VAR_NAMES,
+    CATEGORY_MISSING,
+    OutputSpec,
+    _cleanup_path,
+    _common_meta_attrs,
+    _compute_bounded_chunks,
+    _deserialize_spatial_coords,
+    _encode_event_col_numpy,
+    _replace_directory,
+    _staging_path,
+    grid_var_attrs,
+)
+from marine_extremes.streaming import SpatialTile
+
+
+class _ZarrWriter:
+    writes_grids: bool = True
+
+    def __init__(self, path: Path, spec: OutputSpec) -> None:
+        import dask.array as da_mod
+        import zarr
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.spec = spec
+        self._tmp_path = _staging_path(path, self)
+        self._finalized = False
+        self._schema: pa.Schema | None = None
+        self._ev_grp: Any = None
+        self._ev_cols_order: list[str] = []
+
+        safe_attrs: dict[str, Any] = {
+            k: (v if isinstance(v, (str, int, float, bool)) else json.dumps(v, default=str))
+            for k, v in spec.attrs.items()
+            if v is not None
+        }
+        safe_attrs.update(_common_meta_attrs(spec, "zarr"))
+
+        try:
+            if spec.has_grids:
+                coords: dict[str, Any] = {}
+                for d in spec.spatial_dims:
+                    cvals = np.asarray(spec.spatial_coords[d])
+                    coords[d] = np.asarray(to_str_list(cvals.tolist()), dtype=str) if is_str_dtype(cvals.dtype) else cvals
+                if spec.has_clim:
+                    coords["doy"] = np.arange(1, spec.year_len + 1, dtype=np.int32)
+                    if spec.moving_years is not None:
+                        coords["year"] = spec.moving_years.astype(np.int32)
+                if spec.has_ts:
+                    coords[spec.time_dim] = coerce_time_for_zarr(spec.det_time)
+
+                units_str = str(spec.attrs.get("units", "")).strip()
+                data_vars: dict[str, xr.DataArray] = {}
+                for name, dims, shape, dt, fill in spec.grid_var_specs():
+                    chunks = _compute_bounded_chunks(shape, dt.itemsize) if shape else ()
+                    data_vars[name] = xr.DataArray(
+                        da_mod.full(shape, fill, chunks=chunks, dtype=dt),
+                        dims=dims,
+                        name=name,
+                        attrs=grid_var_attrs(name, units_str),
+                    )
+                xr.Dataset(data_vars, coords=coords, attrs=safe_attrs).to_zarr(
+                    self._tmp_path, compute=False, mode="w", consolidated=False
+                )
+                self._group: Any = zarr.open_group(str(self._tmp_path), mode="r+")
+            else:
+                self._group = zarr.open_group(str(self._tmp_path), mode="w")
+                for k, v in safe_attrs.items():
+                    self._group.attrs[k] = v
+        except BaseException:
+            self.close()
+            raise
+
+    def _init_events_group(self, schema: pa.Schema) -> None:
+        grp = self._group.create_group("events")
+        self._ev_grp = grp
+        self._ev_cols_order = []
+        for fld in schema:
+            name = fld.name
+            if name == "event_type":
+                dt: Any = np.int8
+            elif name in DATE_EVENT_COLS:
+                dt = np.int32
+            elif pa.types.is_boolean(fld.type):
+                dt = np.bool_
+            elif pa.types.is_string(fld.type) or pa.types.is_large_string(fld.type):
+                dt = str
+            else:
+                dt = fld.type.to_pandas_dtype()
+            grp.create_array(name, shape=(0,), chunks=(4096,), dtype=dt)
+            self._ev_cols_order.append(name)
+        grp.attrs["event_columns"] = list(self._ev_cols_order)
+
+    def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
+        arr = self._group[name]
+        if self.spec.spatial_dims:
+            idx = tuple(tile.isel_dict[d] for d in self.spec.spatial_dims) + (slice(None),) * extra_ndims
+            arr[idx] = data
+        elif extra_ndims == 0:
+            arr[()] = float(np.asarray(data).reshape(()))
+        else:
+            arr[:] = data
+
+    def write_empty_tile(self, tile: SpatialTile) -> None:
+        # to_zarr(compute=False) uses Zarr's default 0 fill_value for int8; write CATEGORY_MISSING explicitly.
+        if not self.spec.has_ts:
+            return
+        n_det = int(self.spec.det_time.shape[0])
+        for name, enabled in (
+            ("daily_category_ts", self.spec.write_daily_category_ts),
+            ("event_category_ts", self.spec.write_event_category_ts),
+        ):
+            if enabled:
+                miss = np.full((*tile.tile_shape, n_det), CATEGORY_MISSING, dtype=np.int8)
+                self.write_grid_tile(name, tile, miss, 1)
+
+    def write_events_table(self, tbl: pa.Table) -> None:
+        if self._schema is None:
+            self._schema = tbl.schema
+        if not self.spec.write_events or tbl.num_rows == 0:
+            return
+        if self._ev_grp is None:
+            self._init_events_group(tbl.schema)
+        for fld in tbl.schema:
+            vals = _encode_event_col_numpy(fld, tbl.column(fld.name), bool_dtype=np.bool_)
+            self._ev_grp[fld.name].append(vals)
+
+    def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None:
+        if self.spec.write_events and grid_offsets is not None:
+            schema = self._schema or empty_schema
+            if self._ev_grp is None and schema is not None:
+                self._init_events_group(schema)
+            if self._ev_grp is not None:
+                self._ev_grp.create_array("grid_offsets", data=np.asarray(grid_offsets, dtype=np.int64))
+        if self._group is not None:
+            for k, v in self.spec.attrs.items():
+                if v is not None:
+                    self._group.attrs[k] = v if isinstance(v, (str, int, float, bool)) else json.dumps(v, default=str)
+            self._group.attrs["marine_extremes_metadata_json"] = json.dumps(self.spec.attrs, default=str)
+        self._ev_grp = None
+        self._group = None
+        _replace_directory(self._tmp_path, self.path)
+        self._finalized = True
+
+    def close(self) -> None:
+        self._ev_grp = None
+        self._group = None
+        if not self._finalized:
+            _cleanup_path(self._tmp_path)
+
+
+def _read_zarr_events_group(
+    grp: Any,
+    *,
+    start: int | None = None,
+    stop: int | None = None,
+    calendar: str | None = None,
+    date_resolution: str | None = None,
+) -> pa.Table:
+    order = list(grp.attrs.get("event_columns", [k for k in grp.keys() if k != "grid_offsets"]))
+    cols: dict[str, Any] = {}
+    is_slice = start is not None and stop is not None
+    length = (stop - start) if is_slice else None
+    for name in order:
+        arr_z = grp[name]
+        if is_slice:
+            assert start is not None and stop is not None and length is not None
+            raw = np.asarray(arr_z[start:stop]) if length > 0 else np.array([], dtype=arr_z.dtype)
+        else:
+            raw = np.asarray(arr_z[:])
+        cols[name] = decode_event_column(name, raw, calendar=calendar, date_resolution=date_resolution)
+    return pa.table(cols)
+
+
+class _ZarrAdapter:
+    def create_writer(self, path: Path, spec: OutputSpec) -> _ZarrWriter:
+        return _ZarrWriter(path, spec)
+
+    def _read_events(
+        self,
+        path: Path,
+        *,
+        start: int | None = None,
+        stop: int | None = None,
+        calendar: str | None = None,
+        date_resolution: str | None = None,
+    ) -> pa.Table:
+        import zarr
+
+        root = zarr.open_group(str(path), mode="r")
+        meta_json = root.attrs.get("marine_extremes_metadata_json", "{}")
+        meta = json.loads(meta_json) if meta_json else {}
+        cal = calendar if calendar is not None else meta.get("calendar")
+        dres = date_resolution if date_resolution is not None else meta.get("date_resolution")
+        return _read_zarr_events_group(root["events"], start=start, stop=stop, calendar=cal, date_resolution=dres)
+
+    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        import zarr
+
+        root = zarr.open_group(str(path), mode="r")
+        meta_json = root.attrs.get("marine_extremes_metadata_json", "{}")
+        metadata = json.loads(meta_json) if meta_json else {}
+        cal = metadata.get("calendar")
+        dres = metadata.get("date_resolution")
+        spatial_dims = tuple(json.loads(root.attrs.get("marine_extremes_spatial_dims", "[]")))
+        spatial_shape = tuple(json.loads(root.attrs.get("marine_extremes_spatial_shape", "[]")))
+        saved_coords = (
+            _deserialize_spatial_coords(json.loads(root.attrs["marine_extremes_spatial_coords_json"]))
+            if "marine_extremes_spatial_coords_json" in root.attrs
+            else {}
+        )
+        spatial_coords = {
+            d: (np.asarray(root[d][:]) if d in root else saved_coords.get(d, np.arange(n, dtype=np.int64)))
+            for d, n in zip(spatial_dims, spatial_shape, strict=False)
+        }
+        has_grids = any(v in root for v in ALL_GRID_VAR_NAMES)
+
+        catalog = None
+        if "events" in root and "grid_offsets" in root["events"]:
+            ev_grp = root["events"]
+            grid_offsets = np.asarray(ev_grp["grid_offsets"][:], dtype=np.int64)
+            if events_in_memory:
+                store = MemoryEventStore(
+                    _read_zarr_events_group(ev_grp, calendar=cal, date_resolution=dres),
+                    calendar=cal,
+                    date_resolution=dres,
+                )
+            else:
+                store = DiskEventStore(
+                    path,
+                    slice_fn=lambda s, e: self._read_events(path, start=s, stop=e, calendar=cal, date_resolution=dres),
+                    read_all_fn=lambda: self._read_events(path, calendar=cal, date_resolution=dres),
+                    calendar=cal,
+                    date_resolution=dres,
+                )
+            catalog = EventCatalog(None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store)
+
+        grids_ds = xr.open_zarr(path, consolidated=False) if has_grids else None
+        return grids_ds, catalog, metadata, ([grids_ds] if grids_ds is not None else [])

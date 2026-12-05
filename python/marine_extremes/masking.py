@@ -6,12 +6,14 @@ import datetime as dt
 import math
 import threading
 import weakref
-from typing import Any, Literal, Sequence
+from collections.abc import Sequence
+from typing import Any, Literal
 
 import numpy as np
 import xarray as xr
 
 from marine_extremes.cf import resolve_time_dim
+from marine_extremes.runtime import parse_memory_limit
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
@@ -19,7 +21,6 @@ from marine_extremes.streaming import (
     broadcast_tile_bool,
     detect_compressed_fullframe_netcdf,
     iter_spatial_tiles,
-    parse_memory_limit,
     resolve_region_dim,
     slice_da_to_tile,
     slice_region,
@@ -492,7 +493,7 @@ def _indexer_key_equal(k1: Any, k2: Any) -> bool:
     t2 = getattr(k2, "tuple", None)
     if t1 is None or t2 is None or len(t1) != len(t2):
         return False
-    for a, b in zip(t1, t2):
+    for a, b in zip(t1, t2, strict=False):
         if type(a) is not type(b):
             return False
         if isinstance(a, np.ndarray):
@@ -551,7 +552,7 @@ def _shares_data_source(mask_da: xr.DataArray | None, target_da: xr.DataArray, i
         leaf_t, keys_t = ut
         if leaf_m is not leaf_t or len(keys_m) != len(keys_t):
             return False
-        return all(_indexer_key_equal(km, kt) for km, kt in zip(keys_m, keys_t))
+        return all(_indexer_key_equal(km, kt) for km, kt in zip(keys_m, keys_t, strict=False))
     return False
 
 
@@ -971,7 +972,7 @@ class LazyMask:
             # Single sequential time-batched pass avoids N-tile re-decompression of compressed full-frame NetCDF/Zarr.
             total_pixels = int(math.prod(sp_shape))
             full_tile = SpatialTile(
-                isel_dict={d: slice(0, n) for d, n in zip(sp_dims, sp_shape)},
+                isel_dict={d: slice(0, n) for d, n in zip(sp_dims, sp_shape, strict=False)},
                 flat_start=0,
                 flat_end=total_pixels,
                 tile_shape=sp_shape,

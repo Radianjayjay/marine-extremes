@@ -1,7 +1,6 @@
 """Tests for YAML/JSON config file loader."""
 
 import json
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -11,8 +10,13 @@ import xarray as xr
 import yaml
 
 import marine_extremes as mx
+from marine_extremes.baselines import (
+    DetrendedBaseline,
+    FixedBaseline,
+    FixedThreshold,
+    MovingBaseline,
+)
 from marine_extremes.config import _load_config, _parse_baseline, _parse_mask, run_from_config
-from marine_extremes.baselines import FixedBaseline, DetrendedBaseline, MovingBaseline, FixedThreshold, ExternalClimatology
 
 
 @pytest.fixture

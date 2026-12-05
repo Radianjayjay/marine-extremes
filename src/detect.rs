@@ -257,7 +257,7 @@ pub fn detect_pixel_with_curves(
             params,
             &mut events,
             intensity_out.as_deref_mut(),
-            intensity_high_out.as_deref_mut(),
+            intensity_high_out,
             daily_cat_out.as_deref_mut(),
             event_cat_out.as_deref_mut(),
         );
@@ -273,10 +273,10 @@ pub fn detect_pixel_with_curves(
             false,
             params,
             &mut events,
-            intensity_out.as_deref_mut(),
-            intensity_low_out.as_deref_mut(),
-            daily_cat_out.as_deref_mut(),
-            event_cat_out.as_deref_mut(),
+            intensity_out,
+            intensity_low_out,
+            daily_cat_out,
+            event_cat_out,
         );
     }
 

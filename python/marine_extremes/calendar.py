@@ -79,7 +79,7 @@ class CalendarInfo:
             + self.days.astype(np.int64)
         )
 
-    def slice(self, sl: slice) -> "CalendarInfo":
+    def slice(self, sl: slice) -> CalendarInfo:
         """Return a contiguous sub-calendar for ``sl``."""
         return CalendarInfo(
             years=np.ascontiguousarray(self.years[sl], dtype=np.int32),
@@ -160,7 +160,7 @@ def _check_contiguous_steps(
 
         midnights = [
             cftime.datetime(int(y), int(m), int(d), calendar=cal_norm)
-            for y, m, d in zip(years, months, days)
+            for y, m, d in zip(years, months, days, strict=False)
         ]
         nums = np.asarray(cftime.date2num(midnights, units=CF_TIME_UNITS, calendar=cal_norm), dtype=np.float64)
         ords = np.rint(nums).astype(np.int64)
@@ -244,7 +244,7 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
             raise
         except ValueError:
             idx = pd.to_datetime(strs, format="mixed", utc=True)
-        if getattr(idx, "dtype", None) == object:
+        if getattr(idx, "dtype", None) == np.dtype(object):
             idx = pd.to_datetime(strs, format="mixed", utc=True)
     except (OverflowError, pd.errors.OutOfBoundsDatetime, ValueError):
         parsed = []
@@ -344,7 +344,7 @@ def encode_time_axis(
                     "Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers."
                 )
             _check_strictly_increasing(vals_i, vectorized=True)
-            iso = [f"{int(y):04d}-{int(m):02d}-{int(d):02d}" for y, m, d in zip(yr_i, mo_i, dy_i)]
+            iso = [f"{int(y):04d}-{int(m):02d}-{int(d):02d}" for y, m, d in zip(yr_i, mo_i, dy_i, strict=False)]
             target_dt = "datetime64[ns]" if _years_in_ns_range(yr_i) else "datetime64[s]"
             try:
                 raw = np.array(iso, dtype=target_dt)
@@ -376,7 +376,7 @@ def encode_time_axis(
             has_tz = any(getattr(t, "tzinfo", None) is not None for t in raw)
             if has_tz:
                 norm_objs = [
-                    t.astimezone(dt.timezone.utc).replace(tzinfo=None)
+                    t.astimezone(dt.UTC).replace(tzinfo=None)
                     if getattr(t, "tzinfo", None) is not None
                     else (t if isinstance(t, dt.datetime) else dt.datetime(t.year, t.month, t.day))
                     for t in raw
@@ -615,7 +615,7 @@ def yyyymmdd_to_dates(
     y = vals // 10000
     m = (vals % 10000) // 100
     d = vals % 100
-    iso = [f"{int(yi):04d}-{int(mi):02d}-{int(di):02d}" for yi, mi, di in zip(y, m, d)]
+    iso = [f"{int(yi):04d}-{int(mi):02d}-{int(di):02d}" for yi, mi, di in zip(y, m, d, strict=False)]
     if use_str:
         return pa.array(iso, type=pa.string())
     target_dtype = "datetime64[s]" if (date_resolution == "s" or not _years_in_ns_range(y)) else "datetime64[ns]"

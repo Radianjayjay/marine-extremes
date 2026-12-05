@@ -1,0 +1,242 @@
+//! Fixed-window pixel climatology computation and raw-DOY finalization.
+
+use crate::compat::{CompatConfig, ThresholdMethod};
+use crate::quantile::quantiles_unsorted;
+
+use super::smooth::circular_smooth_into;
+use super::{ClimatologyScratch, SampleRef, WindowPlan, WindowSamples};
+
+/// Compute climatology (`seas`, `thresh_high`, `thresh_low`, `n_valid`) for one pixel into reusable `ClimatologyScratch` buffers (zero heap allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pixel_climatology_into(
+    clim_values: &[f64],
+    plan: &WindowPlan,
+    param_high: f64,
+    param_low: f64,
+    threshold_method: ThresholdMethod,
+    smooth_width: usize,
+    min_valid_fraction: f64,
+    min_valid_count: usize,
+    compat: &CompatConfig,
+    sc: &mut ClimatologyScratch,
+) {
+    let l = plan.year_len;
+    sc.raw_seas.resize(l, f64::NAN);
+    sc.raw_seas.fill(f64::NAN);
+    sc.raw_high.resize(l, f64::NAN);
+    sc.raw_high.fill(f64::NAN);
+    sc.raw_low.resize(l, f64::NAN);
+    sc.raw_low.fill(f64::NAN);
+    sc.n_valid.resize(l, 0);
+    sc.n_valid.fill(0);
+
+    let need_high = param_high.is_finite();
+    let need_low = param_low.is_finite();
+    let q_hi_opt = if need_high { Some(param_high) } else { None };
+    let q_lo_opt = if need_low { Some(param_low) } else { None };
+
+    for d in 0..l {
+        if plan.interp_feb29_after && d == 59 {
+            continue;
+        }
+        sc.samples.clear();
+        let mut sum = 0.0f64;
+        let expected = match &plan.samples {
+            WindowSamples::DirectRuns { runs, expected } => {
+                let exp = expected[d];
+                if exp == 0 {
+                    continue;
+                }
+                for &(start, len) in &runs[d] {
+                    let s = start as usize;
+                    let e = s + (len as usize);
+                    for &val in &clim_values[s..e] {
+                        if val.is_finite() {
+                            sc.samples.push(val);
+                            sum += val;
+                        }
+                    }
+                }
+                exp
+            }
+            WindowSamples::General(doy_samples) => {
+                let refs = &doy_samples[d];
+                let exp = refs.len();
+                if exp == 0 {
+                    continue;
+                }
+                for &sref in refs {
+                    let val = match sref {
+                        SampleRef::Direct(i) => clim_values[i as usize],
+                        SampleRef::Avg(a, b) => {
+                            let va = clim_values[a as usize];
+                            let vb = clim_values[b as usize];
+                            if va.is_finite() && vb.is_finite() {
+                                0.5 * (va + vb)
+                            } else if va.is_finite() {
+                                va
+                            } else if vb.is_finite() {
+                                vb
+                            } else {
+                                f64::NAN
+                            }
+                        }
+                    };
+                    if val.is_finite() {
+                        sc.samples.push(val);
+                        sum += val;
+                    }
+                }
+                exp
+            }
+        };
+        let valid = sc.samples.len();
+        sc.n_valid[d] = valid as i32;
+        if valid == 0 || valid < min_valid_count {
+            continue;
+        }
+        let frac = (valid as f64) / (expected as f64);
+        if frac + 1e-12 < min_valid_fraction {
+            continue;
+        }
+
+        let mean = sum / (valid as f64);
+        sc.raw_seas[d] = mean;
+        if need_high || need_low {
+            match threshold_method {
+                ThresholdMethod::Percentile => {
+                    let (qh, ql) = quantiles_unsorted(
+                        &mut sc.samples,
+                        q_hi_opt,
+                        q_lo_opt,
+                        compat.quantile_method,
+                    );
+                    if need_high {
+                        sc.raw_high[d] = qh;
+                    }
+                    if need_low {
+                        sc.raw_low[d] = ql;
+                    }
+                }
+                ThresholdMethod::Std => {
+                    if valid > compat.var_ddof {
+                        let sum_sq: f64 = sc
+                            .samples
+                            .iter()
+                            .map(|&v| {
+                                let dv = v - mean;
+                                dv * dv
+                            })
+                            .sum();
+                        let sd = (sum_sq / ((valid - compat.var_ddof) as f64)).sqrt();
+                        if need_high {
+                            sc.raw_high[d] = mean + param_high * sd;
+                        }
+                        if need_low {
+                            sc.raw_low[d] = mean - param_low * sd;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    finalize_climatology_from_raw(
+        plan.interp_feb29_after,
+        need_high,
+        need_low,
+        smooth_width,
+        compat,
+        sc,
+    );
+}
+
+/// Run Feb 29 interpolation, circular smoothing, and NaN bleed protection on populated raw DOY arrays.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_climatology_from_raw(
+    interp_feb29_after: bool,
+    need_high: bool,
+    need_low: bool,
+    smooth_width: usize,
+    compat: &CompatConfig,
+    sc: &mut ClimatologyScratch,
+) {
+    let l = sc.raw_seas.len();
+    if interp_feb29_after && l == 366 {
+        sc.raw_seas[59] = mean_pair_omitnan(sc.raw_seas[58], sc.raw_seas[60]);
+        if need_high {
+            sc.raw_high[59] = mean_pair_omitnan(sc.raw_high[58], sc.raw_high[60]);
+        }
+        if need_low {
+            sc.raw_low[59] = mean_pair_omitnan(sc.raw_low[58], sc.raw_low[60]);
+        }
+        sc.n_valid[59] = match (sc.raw_seas[58].is_finite(), sc.raw_seas[60].is_finite()) {
+            (true, true) => sc.n_valid[58].min(sc.n_valid[60]),
+            (true, false) => sc.n_valid[58],
+            (false, true) => sc.n_valid[60],
+            (false, false) => match (sc.n_valid[58] > 0, sc.n_valid[60] > 0) {
+                (true, true) => sc.n_valid[58].min(sc.n_valid[60]),
+                (true, false) => sc.n_valid[58],
+                (false, true) => sc.n_valid[60],
+                (false, false) => 0,
+            },
+        };
+    }
+
+    circular_smooth_into(
+        &sc.raw_seas,
+        smooth_width,
+        compat.smooth_nan_policy,
+        &mut sc.smooth_pad,
+        &mut sc.seas,
+    );
+    if need_high {
+        circular_smooth_into(
+            &sc.raw_high,
+            smooth_width,
+            compat.smooth_nan_policy,
+            &mut sc.smooth_pad,
+            &mut sc.thresh_high,
+        );
+    } else {
+        sc.thresh_high.resize(l, f64::NAN);
+        sc.thresh_high.fill(f64::NAN);
+    }
+    if need_low {
+        circular_smooth_into(
+            &sc.raw_low,
+            smooth_width,
+            compat.smooth_nan_policy,
+            &mut sc.smooth_pad,
+            &mut sc.thresh_low,
+        );
+    } else {
+        sc.thresh_low.resize(l, f64::NAN);
+        sc.thresh_low.fill(f64::NAN);
+    }
+
+    // Do not let neighboring finite days bleed across circular smoothing into DOYs that
+    // were intentionally masked out (e.g., sea-ice DOYs failing min_valid_fraction/min_valid_count).
+    for d in 0..l {
+        if !sc.raw_seas[d].is_finite() {
+            sc.seas[d] = f64::NAN;
+        }
+        if need_high && !sc.raw_high[d].is_finite() {
+            sc.thresh_high[d] = f64::NAN;
+        }
+        if need_low && !sc.raw_low[d].is_finite() {
+            sc.thresh_low[d] = f64::NAN;
+        }
+    }
+}
+
+/// Mean of two optional finite values (omits a single NaN; matches MATLAB nanmean).
+#[inline]
+fn mean_pair_omitnan(a: f64, b: f64) -> f64 {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => 0.5 * (a + b),
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => f64::NAN,
+    }
+}

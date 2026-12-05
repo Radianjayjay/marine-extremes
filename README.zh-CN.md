@@ -41,7 +41,7 @@
 
 所有测试都在双路 Intel Xeon Gold 6132 节点（28 核，220 GiB 内存）上以独立子进程完成，输入为未裁剪的完整全球 NOAA OISST v2.1 海温（1982–2025 年）。在 `1°` 全球网格（`16,071 × 181 × 360`，`42,602` 个海洋格点外加 `22,558` 个全 NaN 陆地格点在 `0 ms` 内跳过）上，单遍检测 MHW 和 MCS 耗时 `28.94 s`（内存预读 `3.66 GiB`）或 `46.99 s`（`.parquet` 流式 `1.44 GiB`）；同样的双尾任务 `heatwave3 1.5.0` 用时 `227.86 s`（`16.18 GiB`），MATLAB `m_mhw1.0` 用时 `889.55 s`（`40.23 GiB`）。在 `0.25°` 原生全球网格（`16,071 × 720 × 1440`，`691,150` 个海洋格点，检出 `123,147,189` 条事件）上，`.parquet` 流式耗时 `18.0 分钟`、峰值内存 `5.13 GiB` PSS（`.nc` 流式检测 `17.1 分钟`、峰值 `15.00 GiB` PSS）；相比之下，`heatwave3` 仅数组重排就需要约 `267 GiB`，MATLAB `m_mhw1.0` 超过 `620 GiB`，均超出了 220 GiB 节点内存上限。
 
-精度方面，我们在塔斯曼海 `635` 个海洋格点上启用对应 `compat` 预设逐条比对：与 MATLAB `m_mhw1.0`、`marineHeatWaves.py` 以及 `mhw-detect` 的事件起止 `100%` 一致，气候态差值约 `1e-14 °C`；与 `heatwave3` 和 `xmhw` 相比，全年 `290–300` 天的气候态完全相同（`0.0 °C`），仅在 1 月 1 日和 2 月 29 日前后 `±15` 天跨年平滑边界有不超过 `0.008 °C` 的细微差异。各配置的细分表格、进阶基线耗时和能力对照见 [图文总览页实测章节](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html#bench)，本地也可运行 `python examples/bench_oisst_global.py <你的OISST文件.nc>` 复现。
+精度方面，我们在塔斯曼海 `635` 个海洋格点上启用对应 `compat` 预设逐条比对：与 MATLAB `m_mhw1.0`、`marineHeatWaves.py` 以及 `mhw-detect` 的事件起止 `100%` 一致，气候态差值约 `1e-14 °C`；与 `heatwave3` 和 `xmhw` 相比，全年 `290–300` 天的气候态完全相同（`0.0 °C`），仅在 1 月 1 日和 2 月 29 日前后 `±15` 天跨年平滑边界有不超过 `0.008 °C` 的细微差异。各配置的细分表格、进阶基线耗时和能力对照见 [图文总览页实测章节](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html#bench)，本地也可运行 `python benchmarks/bench_oisst_global.py <你的OISST文件.nc>` 复现。
 
 ## 安装
 
@@ -257,20 +257,22 @@ marine-extremes/
 │   ├── cf.py                         # 内置轻量 CF 解析与可选 cf-xarray 支持
 │   ├── compat.py                     # 跨工具数值兼容预设
 │   ├── config.py                     # YAML/JSON 配置加载器与 marine-extremes-run 命令行
-│   ├── io_formats.py                 # OutputSpec、ResultSink、ClimSideWriter 与单文件格式适配器（含 csv_entries）
+│   ├── io/                           # 单文件持久化子包（OutputSpec、ResultSink、ClimSideWriter 与各格式适配器）
 │   ├── masking.py                    # 显式惰性布尔掩膜构造器（build_mask、align_time="date"）与输入掩膜校验适配
 │   ├── mcp_server.py                 # 可选本地 stdio MCP 服务（5 个 AI 工具接口）
 │   ├── result.py                     # DetectResult 结果容器（save、to_mat、open、to_dataset）
-│   └── streaming.py                  # 多文件通配符懒加载、单维压缩、内存分块与 TileSpoolStore/SpoolHandle
+│   ├── runtime.py                    # 内存预算解析、挂载点/文件系统探测与 spool 目录选择
+│   ├── spool.py                      # 临时分块二进制 spool（TileSpoolStore）与可复用 SpoolHandle
+│   └── streaming.py                  # 多文件通配符懒加载、单维压缩、区域切片与内存分块
 ├── skills/marine-extremes/SKILL.md   # Agent Skill（Claude Code / Codex / Cursor 等）
-├── tests/                            # 单元测试、CF、MCP、精度对标、边界压测、流式 I/O 与 MATLAB R2025b 验证
+├── tests/                            # 按领域组织的测试套件（检测、基线、日历、掩膜、I/O、CF、MCP、压测）
 ├── examples/
-│   ├── quickstart.py                 # 无需外部数据的快速入门脚本
+│   └── quickstart.py                 # 无需外部数据的快速入门脚本
+├── benchmarks/
 │   ├── bench_oisst_global.py         # 复现 README 全量全球 OISST 基准中本项目的各行数据
 │   └── bench_global_scale.py         # 合成全球规模吞吐量基准脚本
 ├── docs/
 │   ├── figures/                      # 双语 README 性能与精度对比图表
-│   ├── assets/                       # 旧版页面素材（自包含总览页不再依赖）
 │   ├── marine_extremes_overview.html # 图文总览页面（单文件自包含，离线可用）
 │   ├── config-builder.html           # 静态双语 config.yaml 生成器（离线可用）
 │   ├── reference.md                  # 完整输入、参数、基线、兼容预设与输出参考（英文）
@@ -295,10 +297,10 @@ maturin develop --release --extras io,mcp,dev
 pytest -v
 
 # 运行合成规模吞吐基准
-python examples/bench_global_scale.py
+python benchmarks/bench_global_scale.py
 
 # 复现全量全球 OISST 基准数据（需约 8 GB 的 OISST 文件）
-python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
+python benchmarks/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 ```
 
 ## 常见问题（Issues）

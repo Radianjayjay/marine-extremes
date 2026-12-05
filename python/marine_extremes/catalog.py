@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 from collections import Counter
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Callable, Iterator, Protocol, Sequence
+from typing import Any, Protocol
 
 import numpy as np
 import pandas as pd
@@ -131,7 +132,7 @@ def _add_spatial_event_cols(
         if n_ev > 0
         else tuple(np.array([], dtype=np.int64) for _ in spatial_shape)
     )
-    for dim, idx_arr in zip(spatial_dims, unraveled):
+    for dim, idx_arr in zip(spatial_dims, unraveled, strict=False):
         cols[f"{dim}_idx"] = idx_arr.astype(np.int32, copy=False)
         coord_vals = spatial_coords[dim]
         if is_str_dtype(coord_vals.dtype):
@@ -219,7 +220,7 @@ def format_event_entries(
             d_start, d_end = d_start[order], d_end[order]
             if d_peak is not None:
                 d_peak = d_peak[order]
-        periods = [f"{s:08d}-{e:08d}" for s, e in zip(d_start.tolist(), d_end.tolist())]
+        periods = [f"{s:08d}-{e:08d}" for s, e in zip(d_start.tolist(), d_end.tolist(), strict=False)]
     else:
         d_start = np.array([], dtype=np.int64)
         d_end = np.array([], dtype=np.int64)
@@ -234,7 +235,7 @@ def format_event_entries(
         if lat_dim is not None and lon_dim is not None:
             lats = df[lat_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
             lons = df[lon_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
-            out["location"] = [f"{_fmt_lat(la)}, {_fmt_lon(lo)}" for la, lo in zip(lats, lons)]
+            out["location"] = [f"{_fmt_lat(la)}, {_fmt_lon(lo)}" for la, lo in zip(lats, lons, strict=False)]
         elif lat_dim is not None:
             out["location"] = [_fmt_lat(la) for la in (df[lat_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ())]
         else:
@@ -386,11 +387,11 @@ class EventSummaryAccumulator:
             self.by_type["low"] += n_low
 
         vals, cnts = np.unique(raw_events["category_max"], return_counts=True)
-        self.by_cat.update({int(k): int(v) for k, v in zip(vals.tolist(), cnts.tolist())})
+        self.by_cat.update({int(k): int(v) for k, v in zip(vals.tolist(), cnts.tolist(), strict=False)})
 
         yrs = cal_det.years[raw_events["index_start"]]
         y_vals, y_cnts = np.unique(yrs, return_counts=True)
-        self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist())})
+        self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist(), strict=False)})
 
         durs = raw_events["duration"]
         d_min = int(np.min(durs))
@@ -424,7 +425,7 @@ class EventSummaryAccumulator:
 
         cats = tbl["category_max"].to_numpy(zero_copy_only=False)
         c_vals, c_cnts = np.unique(cats, return_counts=True)
-        self.by_cat.update({int(k): int(v) for k, v in zip(c_vals.tolist(), c_cnts.tolist())})
+        self.by_cat.update({int(k): int(v) for k, v in zip(c_vals.tolist(), c_cnts.tolist(), strict=False)})
 
         dcol = tbl["date_start"]
         if pa.types.is_timestamp(dcol.type) or pa.types.is_date(dcol.type):
@@ -432,7 +433,7 @@ class EventSummaryAccumulator:
         else:
             yrs = dates_to_yyyymmdd(dcol.to_pandas()) // 10000
         y_vals, y_cnts = np.unique(yrs, return_counts=True)
-        self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist())})
+        self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist(), strict=False)})
 
         durs = tbl["duration"].to_numpy(zero_copy_only=False)
         d_min = int(np.min(durs))
@@ -590,7 +591,7 @@ class EventCatalog:
 
     def __repr__(self) -> str:
         shape_str = (
-            ", ".join(f"{d}={n}" for d, n in zip(self.spatial_dims, self.spatial_shape))
+            ", ".join(f"{d}={n}" for d, n in zip(self.spatial_dims, self.spatial_shape, strict=False))
             if self.spatial_dims
             else "1D"
         )
@@ -618,7 +619,7 @@ class EventCatalog:
                 f"missing={missing}, unexpected={extra}"
             )
         idx_tuple = []
-        for dim, size in zip(self.spatial_dims, self.spatial_shape):
+        for dim, size in zip(self.spatial_dims, self.spatial_shape, strict=False):
             i = int(indexers[dim])
             if i < 0:
                 i += size
@@ -681,7 +682,7 @@ class EventCatalog:
             raise IndexError(
                 f"Expected {len(self.spatial_dims)} indices for dims {self.spatial_dims}, got {len(item)}"
             )
-        return self.isel(**dict(zip(self.spatial_dims, item)))
+        return self.isel(**dict(zip(self.spatial_dims, item, strict=False)))
 
     def count_map(self) -> xr.DataArray:
         """Instant spatial map of total detected event counts via CSR offsets (no table scan)."""
@@ -766,8 +767,8 @@ class EventCatalog:
         mat_layout: str = "v73",
     ) -> Path:
         """Save this event catalog as ONE single self-contained file."""
-        from marine_extremes.io_formats import OutputSpec, align_out_suffix, open_file_writer, resolve_out_format
-        from marine_extremes.streaming import parse_memory_limit
+        from marine_extremes.io import OutputSpec, align_out_suffix, open_file_writer, resolve_out_format
+        from marine_extremes.runtime import parse_memory_limit
 
         out_path = Path(path)
         out_fmt = resolve_out_format(out_path, out_format=fmt, mat_layout=mat_layout)
@@ -814,9 +815,9 @@ class EventCatalog:
         return self.save(path, fmt="mat", mat_layout=layout)
 
     @classmethod
-    def open(cls, path: str | Path, in_memory: bool = False) -> "EventCatalog":
+    def open(cls, path: str | Path, in_memory: bool = False) -> EventCatalog:
         """Open a single-file EventCatalog (``.parquet``, ``.feather``, ``.csv``, ``.nc``, ``.mat``, ``.zarr``, ``.npz``)."""
-        from marine_extremes.io_formats import open_single_file
+        from marine_extremes.io import open_single_file
 
         _, catalog, _, closers = open_single_file(path, events_in_memory=in_memory)
         try:

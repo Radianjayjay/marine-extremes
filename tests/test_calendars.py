@@ -1,0 +1,315 @@
+"""Tests for CMIP6 cftime calendars, post-2262 dates, 5-digit years, monthly frequency, and timestamp dedup."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+import marine_extremes as mx
+from marine_extremes.calendar import dates_to_yyyymmdd
+
+
+def _make_grid_da(
+    start: str = "2000-01-01",
+    end: str = "2004-12-31",
+    shape: tuple[int, int] = (2, 3),
+    seed: int = 11,
+) -> xr.DataArray:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range(start, end, freq="D")
+    nt = dates.size
+    doy = dates.dayofyear.to_numpy()
+    data = 18.0 + 3.0 * np.sin(2.0 * np.pi * doy / 365.25)[:, None, None] + rng.normal(0.0, 0.4, (nt, *shape))
+    # Inject strong heatwave in June 2003
+    s0 = int(np.where(dates == pd.Timestamp("2003-06-05"))[0][0])
+    data[s0 : s0 + 12, :, :] += 5.0
+    return xr.DataArray(
+        data,
+        dims=("time", "lat", "lon"),
+        coords={"time": dates, "lat": [10.0 + i for i in range(shape[0])], "lon": [120.0 + j for j in range(shape[1])]},
+        name="sst",
+    )
+
+
+@pytest.mark.parametrize(
+    "calendar_name,expected_year_len",
+    [
+        ("noleap", 365),
+        ("360_day", 360),
+        ("all_leap", 366),
+        ("proleptic_gregorian", 366),
+    ],
+)
+def test_cmip6_cftime_calendars(calendar_name, expected_year_len):
+    n_years = 15
+    t_idx = xr.date_range("2000-01-01", periods=n_years * expected_year_len, freq="D", calendar=calendar_name, use_cftime=True)
+    rng = np.random.default_rng(77)
+    vals = 20.0 + 3.0 * np.sin(2.0 * np.pi * np.arange(t_idx.size) / expected_year_len)
+    noise = rng.normal(0.0, 0.5, size=t_idx.size)
+    ar = np.zeros_like(noise)
+    for t in range(1, t_idx.size):
+        ar[t] = 0.8 * ar[t - 1] + noise[t]
+    da = xr.DataArray(vals + ar, dims=("time",), coords={"time": t_idx}, name="tos")
+
+    res = mx.detect(
+        da,
+        event="both",
+        baseline=mx.FixedBaseline("2000-01-01", "2014-12-30"),
+    )
+    assert res.clim is not None
+    assert res.clim.sizes["doy"] == expected_year_len
+    assert res.metadata["calendar"] == calendar_name
+    assert len(res.events) > 5
+
+
+def test_monthly_frequency_jacox_mode():
+    # 30 years of monthly SST with an explicit 3-month El Nino warm anomaly
+    dates = pd.date_range("1991-01-01", "2020-12-01", freq="MS")
+    rng = np.random.default_rng(55)
+    months = dates.month.to_numpy()
+    sst = 22.0 + 3.0 * np.sin(2.0 * np.pi * (months - 1) / 12.0) + rng.normal(0.0, 0.3, size=dates.size)
+    # Inject a clear 3-month warm event in 2015-10..2015-12
+    sst[24 * 12 + 9 : 24 * 12 + 12] += 3.5
+    da = xr.DataArray(sst, dims=("time",), coords={"time": dates}, name="sst")
+
+    res = mx.detect(da, event="high", freq="monthly")
+    assert res.clim is not None
+    assert res.clim.sizes["doy"] == 12
+    df = res.events.to_pandas()
+    assert len(df) >= 1
+    hit = df[(df["date_start"] <= "2015-10-01") & (df["date_end"] >= "2015-12-01")]
+    assert len(hit) == 1
+    assert hit["duration"].iloc[0] >= 3
+
+
+def test_i2_calendar_guards_post2262_and_360day_consistency(tmp_path: Path):
+    # NaT rejected
+    t_nat = np.array(["2000-01-01", "NaT", "2000-01-03"], dtype="datetime64[ns]")
+    with pytest.raises(ValueError, match="NaT"):
+        mx.detect(np.ones(3), time=t_nat, baseline=mx.FixedThreshold(threshold_high=2.0))
+
+    # Non-monotonic rejected
+    t_rev = pd.to_datetime(["2000-01-02", "2000-01-01", "2000-01-03"])
+    with pytest.raises(ValueError, match="strictly increasing"):
+        mx.detect(np.ones(3), time=t_rev, baseline=mx.FixedThreshold(threshold_high=2.0))
+
+    # Feb 29 in noleap rejected
+    t_leap = pd.date_range("2000-02-27", "2000-03-02", freq="D")
+    with pytest.raises(ValueError, match="February 29"):
+        mx.detect(np.ones(t_leap.size), time=t_leap, calendar="noleap", baseline=mx.FixedThreshold(threshold_high=2.0))
+
+    # 8-digit YYYYMMDD date boundary accepted; junk prefix rejected
+    da = _make_grid_da()
+    r8 = mx.detect(da, baseline=("20000101", "20021231"))
+    assert len(r8.events) > 0
+    with pytest.raises(ValueError, match="Could not parse date string"):
+        mx.detect(da, baseline=("not-2000-01-01", "2002-12-31"))
+
+    # Post-2262 datetime64[s] round-trips without overflow
+    t_far = np.arange(np.datetime64("2295-01-01", "s"), np.datetime64("2297-01-01", "s"), np.timedelta64(1, "D"))
+    vals_far = np.full(t_far.size, 20.0)
+    vals_far[50:60] = 26.0
+    nc_far = tmp_path / "far_2295.nc"
+    with mx.detect(vals_far, time=t_far, baseline=mx.FixedThreshold(threshold_high=23.0, climatology=20.0), out=nc_far) as rf:
+        assert len(rf.events) == 1
+        assert str(rf.events.to_pandas()["date_start"].iloc[0]).startswith("2295-")
+
+    # 360_day consistent string date dtype across cells with and without Feb 30
+    import cftime
+
+    t360 = np.array([cftime.Datetime360Day(y, m, d) for y in range(2000, 2003) for m in range(1, 13) for d in range(1, 31)], dtype=object)
+    v360 = np.full((t360.size, 2), 20.0)
+    v360[54:62, 0] = 26.0   # crosses Feb 25..Mar 2 including Feb 30
+    v360[100:108, 1] = 26.0  # pure April (valid Gregorian dates too)
+    da360 = xr.DataArray(v360, dims=("time", "site"), coords={"time": t360, "site": [0, 1]})
+    nc360 = tmp_path / "c360.nc"
+    with mx.detect(da360, baseline=mx.FixedThreshold(threshold_high=23.0, climatology=20.0), out=nc360) as r360:
+        d0 = r360.events.isel(site=0)["date_start"].dtype
+        d1 = r360.events.isel(site=1)["date_start"].dtype
+        assert d0 == d1
+        assert pd.api.types.is_string_dtype(d1)
+
+
+def test_r2_cross_2262_multitile_schema_and_lazy_consistency(tmp_path: Path):
+    dates = np.arange(np.datetime64("2260-01-01", "s"), np.datetime64("2264-12-31", "s"), np.timedelta64(1, "D"))
+    vals = np.full((dates.size, 3, 2), 20.0)
+    # Tile 0 cell: event in 2260; middle cell: event crossing 2261-12-31 -> 2262-01-06; last cell: event in 2263
+    i_2260 = int(np.where(dates == np.datetime64("2260-06-01", "s"))[0][0])
+    i_cross = int(np.where(dates == np.datetime64("2261-12-28", "s"))[0][0])
+    i_2263 = int(np.where(dates == np.datetime64("2263-06-01", "s"))[0][0])
+    vals[i_2260 : i_2260 + 8, 0, 0] = 26.0
+    vals[i_cross : i_cross + 10, 1, 0] = 26.0
+    vals[i_2263 : i_2263 + 8, 2, 1] = 26.0
+    da = xr.DataArray(vals, dims=("time", "lat", "lon"), coords={"time": dates, "lat": [0.0, 1.0, 2.0], "lon": [0.0, 1.0]})
+
+    # Force multiple tiles via small memory_limit in-memory AND Parquet/NetCDF streaming
+    r_mem = mx.detect(da, baseline=mx.FixedThreshold(threshold_high=23.0, climatology=20.0), memory_limit="200KB")
+    df_mem = r_mem.events.to_pandas()
+    assert len(df_mem) == 3
+    assert df_mem["date_start"].dtype == df_mem["date_end"].dtype
+
+    pq_p = tmp_path / "cross2262.parquet"
+    r_pq = mx.detect(da, baseline=mx.FixedThreshold(threshold_high=23.0, climatology=20.0), memory_limit="200KB", out=pq_p)
+    assert len(r_pq.events) == 3
+
+    nc_p = tmp_path / "cross2262.nc"
+    with mx.detect(da, baseline=mx.FixedThreshold(threshold_high=23.0, climatology=20.0), memory_limit="200KB", out=nc_p) as r_nc:
+        d0 = r_nc.events.isel(lat=0, lon=0)["date_start"].dtype
+        d2 = r_nc.events.isel(lat=2, lon=1)["date_start"].dtype
+        assert d0 == d2
+
+
+def test_r2_validations_5digit_year_julian_monthly_clim_active_and_parquet_csr(tmp_path: Path):
+    da = _make_grid_da(shape=(2, 3))
+
+    # Missing required thresholds rejected
+    with pytest.raises(ValueError, match="pctile_high"):
+        mx.detect(da, event="high", pctile_high=None)
+    with pytest.raises(ValueError, match="threshold_high"):
+        mx.detect(da, event="high", baseline=mx.FixedThreshold())
+    with pytest.raises(ValueError, match="thresh_high"):
+        mx.detect(da, event="high", baseline=mx.ExternalClimatology(seas=np.zeros((2, 3, 366))))
+
+    # Oversized ExternalClimatology spatial dim rejected (no silent truncation)
+    big_clim = xr.DataArray(np.full((5, 5, 366), 20.0), dims=("lat", "lon", "doy"))
+    with pytest.raises(ValueError, match="length 5, expected 2"):
+        mx.detect(da, baseline=mx.ExternalClimatology(seas=big_clim, thresh_high=big_clim + 2.0))
+
+    # Mismatched FixedThreshold ndarray rejected even when shape happens to match a single tile
+    with pytest.raises(ValueError, match="does not match spatial_shape"):
+        mx.detect(da, baseline=mx.FixedThreshold(threshold_high=np.full((1, 1), 23.0)), memory_limit="20KB")
+
+    # ISO string with fractional seconds & Z suffix accepted
+    r_iso = mx.detect(da, baseline=("2000-01-01T00:00:00.000000000", "2002-12-31T23:59:59Z"))
+    assert len(r_iso.events) > 0
+
+    # freq="monthly" rejects daily timestamps in the same month
+    with pytest.raises(ValueError, match="monthly"):
+        mx.detect(da, freq="monthly")
+
+    # 5-digit year dates_to_yyyymmdd must NOT truncate day
+    assert int(dates_to_yyyymmdd(np.array(["10000-01-13"]))[0]) == 100000113
+
+    # detrend_linear with < 2 valid points returns NaN (not raw un-detrended values)
+    t3 = pd.date_range("2000-01-01", periods=3, freq="D")
+    r_1pt = mx.detect(np.array([np.nan, 25.0, np.nan]), time=t3, baseline=mx.DetrendedBaseline(method="linear"))
+    assert np.all(np.isnan(r_1pt.clim.values))
+    assert np.isnan(float(r_1pt.trend["slope_per_step"].values))
+
+    # Active mask when FixedBaseline is far from detect_period (non-union read) still computes clim
+    d_long = pd.date_range("1990-01-01", "2019-12-31", freq="D")
+    v_long = np.full((d_long.size, 2, 2), 20.0)
+    v_long[d_long >= pd.Timestamp("2018-01-01"), 0, 0] = np.nan
+    da_long = xr.DataArray(v_long, dims=("time", "lat", "lon"), coords={"time": d_long, "lat": [0.0, 1.0], "lon": [0.0, 1.0]})
+    r_sep = mx.detect(da_long, baseline=("1990-01-01", "1992-12-31"), detect_period=("2018-01-01", "2019-12-31"))
+    assert np.all(np.isfinite(r_sep.clim.isel(lat=0, lon=0).values))
+
+    # compute_climatology honors base.clim_data
+    da_alt = da + 10.0
+    c_ext = mx.compute_climatology(da, baseline=mx.FixedBaseline("2000-01-01", "2002-12-31", clim_data=da_alt))
+    assert float(c_ext["seas"].mean().values) > 25.0
+
+    # Parquet filtered externally with stale marine_extremes_csr falls back safely to pixel_idx
+    import pyarrow.parquet as pq
+
+    pq_orig = tmp_path / "orig.parquet"
+    mx.detect(da, baseline=("2000-01-01", "2002-12-31"), out=pq_orig)
+    pf = pq.ParquetFile(pq_orig)
+    tbl = pq.read_table(pq_orig)
+    assert tbl.num_rows > 1
+    filtered = tbl.slice(0, 1)
+    pq_stale = tmp_path / "stale_csr.parquet"
+    with pq.ParquetWriter(pq_stale, filtered.schema) as pw:
+        pw.write_table(filtered)
+        pw.add_key_value_metadata(pf.metadata.metadata)  # stale CSR claiming > 1 rows!
+    cat_stale = mx.EventCatalog.open(pq_stale)
+    assert len(cat_stale) == 1
+    assert int(cat_stale.grid_offsets[-1]) == 1
+
+
+def test_multi_agency_timestamps_and_daily_dedup(tmp_path: Path) -> None:
+    import datetime as dt
+
+    cftime = pytest.importorskip("cftime")
+
+    # 1. Noon 12:00:00 input keeps 12:00:00 on intensity_ts.coords['time'], while event dates are uniform midnight across formats
+    t_noon = pd.date_range("2000-01-01 12:00:00", periods=40, freq="D")
+    vals = np.full(40, 20.0, dtype=np.float64)
+    vals[10:18] = 25.0
+    th = mx.FixedThreshold(threshold_high=23.0, climatology=20.0)
+
+    r_mem = mx.detect(vals, time=t_noon, baseline=th)
+    df_mem = r_mem.events.to_pandas()
+    assert df_mem["date_start"].dtype == np.dtype("datetime64[ns]")
+    assert df_mem["date_start"].iloc[0] == pd.Timestamp("2000-01-11")
+
+    for ext in ("out.nc", "out.parquet", "out.zarr", "out.csv"):
+        p = tmp_path / ext
+        with mx.detect(vals, time=t_noon, baseline=th, out=p) as r_out:
+            df_out = r_out.events.to_pandas()
+            assert df_out["date_start"].dtype == df_mem["date_start"].dtype
+            assert df_out["date_start"].iloc[0] == df_mem["date_start"].iloc[0]
+            assert df_out["date_end"].iloc[0] == df_mem["date_end"].iloc[0]
+            if r_out.intensity_ts is not None:
+                assert pd.Timestamp(r_out.intensity_ts.coords["time"].values[0]).hour == 12
+        with mx.open(p) as r_re:
+            assert r_re.events.to_pandas()["date_start"].dtype == df_mem["date_start"].dtype
+
+    # 2. Timezone-aware UTC DatetimeIndex & Python tz-aware datetime list
+    t_utc = pd.date_range("2001-01-01", periods=40, freq="D", tz="UTC")
+    assert len(mx.detect(vals, time=t_utc, baseline=th).events) == 1
+    t_py_utc = [dt.datetime(2001, 1, 1, 12, tzinfo=dt.UTC) + dt.timedelta(days=i) for i in range(40)]
+    r_py_utc = mx.detect(vals, time=t_py_utc, baseline=th)
+    assert len(r_py_utc.events) == 1
+    assert r_py_utc.events.to_pandas()["date_start"].iloc[0] == pd.Timestamp("2001-01-11")
+
+    # 3. datetime64[s], [D], undecoded CF numeric coords, 8-digit YYYYMMDD ints, ISO strings (incl >2262)
+    t_s = np.arange(np.datetime64("2002-01-01", "s"), np.datetime64("2002-02-10", "s"), np.timedelta64(1, "D"))
+    assert len(mx.detect(vals, time=t_s, baseline=th).events) == 1
+
+    da_cf_num = xr.DataArray(
+        vals,
+        dims=("time",),
+        coords={"time": xr.DataArray(np.arange(40, dtype=np.float64), dims=("time",), attrs={"units": "days since 2000-01-01", "calendar": "noleap"})},
+    )
+    r_cf_num = mx.detect(da_cf_num, baseline=th)
+    assert r_cf_num.metadata["calendar"] == "noleap"
+    assert r_cf_num.events.to_pandas()["date_start"].iloc[0] == "2000-01-11"
+
+    da_cf_greg = xr.DataArray(
+        vals,
+        dims=("time",),
+        coords={"time": xr.DataArray(np.arange(40, dtype=np.float64), dims=("time",), attrs={"units": "days since 2000-01-01", "calendar": "standard"})},
+    )
+    assert mx.detect(da_cf_greg, baseline=th).events.to_pandas()["date_start"].iloc[0] == pd.Timestamp("2000-01-11")
+
+    t_ymd = np.array([int((pd.Timestamp("2000-01-01") + pd.Timedelta(days=i)).strftime("%Y%m%d")) for i in range(40)], dtype=np.int32)
+    assert mx.detect(vals, time=t_ymd, baseline=th).events.to_pandas()["date_start"].iloc[0] == pd.Timestamp("2000-01-11")
+
+    t_str_far = [f"2295-01-{1 + i:02d}" for i in range(25)]
+    assert str(mx.detect(vals[:25], time=t_str_far, baseline=th).events.to_pandas()["date_start"].iloc[0]).startswith("2295-01-11")
+
+    t_str_5y = [f"10000-01-{1 + i:02d}" for i in range(25)]
+    assert str(mx.detect(vals[:25], time=t_str_5y, baseline=th).events.to_pandas()["date_start"].iloc[0]).startswith("10000-01-11")
+
+    t_mixed_tz = [f"2000-01-{1 + i:02d}T12:00:00{'+00:00' if i % 2 == 0 else '+02:00'}" for i in range(25)]
+    assert len(mx.detect(vals[:25], time=t_mixed_tz, baseline=th).events) == 1
+
+    t_pre70 = pd.date_range("1950-06-01 12:00:00", periods=40, freq="D")
+    r_pre70 = mx.detect(vals, time=t_pre70, baseline=th)
+    assert r_pre70.events.to_pandas()["date_start"].iloc[0] == pd.Timestamp("1950-06-11")
+    assert pd.Timestamp(r_pre70.intensity_ts.coords["time"].values[0]).hour == 12
+
+    # 4. Invalid numeric coords & sub-daily duplicate calendar day under freq="daily" raise clean ValueError
+    with pytest.raises(ValueError, match="CF '<unit> since ...'"):
+        mx.detect(vals, time=np.arange(40, dtype=np.float64), baseline=th)
+    with pytest.raises(ValueError, match="CF '<unit> since ...'"):
+        mx.detect(vals[:2], time=np.array([20000230, 20000231]), baseline=th)
+    t_6h = pd.date_range("2000-01-01", periods=40, freq="6h")
+    with pytest.raises(ValueError, match="unique calendar dates"):
+        mx.detect(vals, time=t_6h, baseline=th, freq="daily")
+    assert cftime is not None

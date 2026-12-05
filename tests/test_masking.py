@@ -743,3 +743,117 @@ def test_lazy_mask_adversarial_review_regressions(tmp_path: Path) -> None:
     with mx.run_from_config(cfg_atol) as r_at:
         assert len(r_at.events) == 1
         assert float(r_at.events.to_pandas()["lat"].iloc[0]) == 20.0
+
+
+def _make_sst_sic_grid(
+    *,
+    start: str = "2001-01-01",
+    end: str = "2006-12-31",
+    n_lat: int = 8,
+    n_lon: int = 6,
+    seed: int = 2026,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    times = pd.date_range(start, end, freq="D")
+    nt = len(times)
+    doy = times.dayofyear.to_numpy(dtype=np.float64)
+    seasonal = 18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
+    rng = np.random.default_rng(seed)
+    sst = (
+        seasonal[:, None, None]
+        + rng.normal(0.0, 0.6, size=(nt, n_lat, n_lon))
+        + np.linspace(0.0, 0.8, nt)[:, None, None]
+    ).astype(np.float32)
+    # Inject MHW and MCS bursts + one invalid spike
+    sst[120:132, min(2, n_lat - 1), min(2, n_lon - 1)] += 5.5
+    sst[300:312, min(3, n_lat - 1), min(4, n_lon - 1)] -= 5.0
+    sst[400:410, min(4, n_lat - 1), min(1, n_lon - 1)] = 95.0
+    # Make rows 0..1 pure land (NaN) so empty tiles are exercised
+    sst[:, 0 : min(2, n_lat - 1), :] = np.nan
+
+    # Raw uint8 sea-ice (255 = open ocean no-data, 25 = sea ice on last row and seasonal on penultimate row)
+    sic = np.full((nt, n_lat, n_lon), 255, dtype=np.uint8)
+    if n_lat >= 4:
+        sic[:, n_lat - 1, :] = 25
+        winter = (doy < 60) | (doy > 320)
+        sic[winter, n_lat - 2, :] = 20
+
+    coords = {
+        "time": times,
+        "lat": np.linspace(10.0, 45.0, n_lat),
+        "lon": np.linspace(140.0, 165.0, n_lon),
+    }
+    sst_da = xr.DataArray(sst, dims=("time", "lat", "lon"), coords=coords, name="sst", attrs={"units": "degC"})
+    sic_da = xr.DataArray(sic, dims=("time", "lat", "lon"), coords=coords, name="sic")
+    return sst_da, sic_da
+
+
+
+def test_align_time_date_dim_rename_tod_and_float32_coords(tmp_path: Path) -> None:
+    """align_time='date' handles valid_time vs time, 12:00 vs 00:00, and float32/float64 coords safely."""
+    sst_base, _ = _make_sst_sic_grid(start="2001-01-01", end="2004-12-31", n_lat=4, n_lon=4, seed=51)
+    times_12 = sst_base.coords["time"].values + np.timedelta64(12, "h")
+    sst = xr.DataArray(
+        sst_base.values,
+        dims=("valid_time", "lat", "lon"),
+        coords={
+            "valid_time": times_12,
+            "lat": sst_base.coords["lat"].values.astype(np.float64),
+            "lon": sst_base.coords["lon"].values.astype(np.float64),
+        },
+        name="sst",
+    )
+    sic_vals = np.zeros(sst.shape, dtype=np.uint8)
+    sic_vals[:, 2, 1] = 50  # mask active ocean pixel (2, 1) -> flat index 9
+    sic = xr.DataArray(
+        sic_vals,
+        dims=("time", "lat", "lon"),
+        coords={
+            "time": sst_base.coords["time"].values,  # 00:00 vs 12:00
+            "lat": (sst_base.coords["lat"].values + 1e-7).astype(np.float32),
+            "lon": (sst_base.coords["lon"].values - 1e-7).astype(np.float32),
+        },
+        name="sic",
+    )
+    ocean = xr.DataArray(
+        np.ones((4, 4), dtype=bool),
+        dims=("lat", "lon"),
+        coords={"lat": sic.coords["lat"], "lon": sic.coords["lon"]},
+    )
+
+    sst_nc = tmp_path / "era5_like.nc"
+    sic_nc = tmp_path / "sic_like.nc"
+    xr.Dataset({"sst": sst}).to_netcdf(sst_nc)
+    xr.Dataset({"sic": sic}).to_netcdf(sic_nc, encoding={"sic": {"dtype": "uint8", "_FillValue": 255}})
+
+    with xr.open_dataset(sst_nc) as ds_s, xr.open_dataset(sic_nc, mask_and_scale=False) as ds_i:
+        # Default exact mode rejects float32/float64 coord mismatch and dim/time mismatch
+        m_exact = mx.build_mask(mask=ocean, aux=ds_i["sic"], aux_max=15, aux_nan_as_valid=True)
+        with pytest.raises(ValueError, match="coordinate mismatch"):
+            mx.detect(ds_s["sst"], mask=m_exact)
+        m_exact_time = mx.build_mask(aux=ds_i["sic"], aux_max=15, aux_nan_as_valid=True)
+        with pytest.raises(ValueError, match="unexpected dims"):
+            mx.detect(ds_s["sst"], mask=m_exact_time)
+
+        # align_time='date' resolves dim name, 12:00 vs 00:00, and float32 lat/lon
+        m_date = mx.build_mask(
+            data=ds_s["sst"],
+            mask=ocean,
+            aux=ds_i["sic"],
+            aux_max=15,
+            aux_inclusive="left",
+            aux_na_value=255,
+            aux_nan_as_valid=True,
+            valid_range=(-9.0, 60.0),
+            align_time="date",
+        )
+        with mx.detect(ds_s["sst"], event="both", mask=m_date, align_time="date") as r_date:
+            assert r_date.events is not None
+            df_d = r_date.events.to_pandas()
+            assert len(df_d) > 0
+            assert 9 not in set(df_d["pixel_idx"].tolist())
+
+        # Real calendar date shift still fails explicitly
+        sic_shifted = ds_i["sic"].assign_coords(time=ds_i["sic"].coords["time"].values + np.timedelta64(1, "D"))
+        m_bad = mx.build_mask(aux=sic_shifted, aux_max=15, aux_nan_as_valid=True, align_time="date")
+        with pytest.raises(ValueError, match="calendar date mismatch"):
+            mx.detect(ds_s["sst"], mask=m_bad, align_time="date")

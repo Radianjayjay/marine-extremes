@@ -7,8 +7,9 @@ import math
 import sys
 import time as time_mod
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import xarray as xr
@@ -28,7 +29,7 @@ from marine_extremes.baselines import (
 from marine_extremes.calendar import datetime64_resolution, effective_feb29_mode, encode_time_axis
 from marine_extremes.cf import warn_if_units_mismatch
 from marine_extremes.compat import CompatProfile, resolve_compat
-from marine_extremes.io_formats import (
+from marine_extremes.io import (
     GRID_CAPABLE_FORMATS,
     ClimSideWriter,
     MatLayout,
@@ -40,19 +41,16 @@ from marine_extremes.io_formats import (
 )
 from marine_extremes.masking import LazyMask, get_lazy_mask_spec, normalize_mask, slice_mask_for_region
 from marine_extremes.result import DetectResult
+from marine_extremes.runtime import parse_memory_limit, resolve_spool_root
+from marine_extremes.spool import SpoolHandle, TileSpoolStore, check_spool_disk_space
 from marine_extremes.streaming import (
-    SpoolHandle,
-    TileSpoolStore,
-    check_spool_disk_space,
     detect_compressed_fullframe_netcdf,
     estimate_max_tile_pixels,
     iter_spatial_tiles,
     open_data_input,
-    parse_memory_limit,
     preread_time_batched,
     resolve_config_input_paths,
     resolve_region_dim,
-    resolve_spool_root,
     resolve_working_dtype,
     slice_region,
     validate_output_path,

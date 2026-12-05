@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import xarray as xr
 import yaml
@@ -19,7 +20,7 @@ from marine_extremes.baselines import (
 )
 from marine_extremes.cf import resolve_time_dim, select_dataset_var
 from marine_extremes.compat import CompatProfile
-from marine_extremes.io_formats import align_out_suffix, resolve_out_format
+from marine_extremes.io import align_out_suffix, resolve_out_format
 from marine_extremes.masking import LazyMask, _normalize_values, _values_overlap, build_mask, get_lazy_mask_spec
 from marine_extremes.result import DetectResult
 from marine_extremes.streaming import (
@@ -158,6 +159,7 @@ def _open_and_select(
 
 def _scalar_finite_float(val: Any) -> float | None:
     import math
+
     import numpy as np
 
     arr = np.asarray(val)

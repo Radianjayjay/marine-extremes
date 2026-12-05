@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import xarray as xr
@@ -99,7 +100,7 @@ class ExternalClimatology:
     thresh_low: xr.DataArray | np.ndarray | str | Path | None = None
 
     @classmethod
-    def from_dataset(cls, ds: xr.Dataset) -> "ExternalClimatology":
+    def from_dataset(cls, ds: xr.Dataset) -> ExternalClimatology:
         """Construct from a Dataset returned by ``compute_climatology``."""
         seas = ds["seas"] if "seas" in ds else ds["clim"]
         th_h = ds["thresh_high"] if "thresh_high" in ds else None
@@ -217,8 +218,8 @@ def _open_and_validate_clim_source(
         cal_c = encode_time_axis(ext.da.coords[ext.time_dim], freq=ctx.freq, calendar=ctx.calendar)
         if ext.spatial_dims != ctx.opened.spatial_dims or ext.spatial_shape != ctx.opened.spatial_shape:
             raise ValueError(
-                f"External clim_data spatial grid {dict(zip(ext.spatial_dims, ext.spatial_shape))} "
-                f"does not match data grid {dict(zip(ctx.opened.spatial_dims, ctx.opened.spatial_shape))}."
+                f"External clim_data spatial grid {dict(zip(ext.spatial_dims, ext.spatial_shape, strict=False))} "
+                f"does not match data grid {dict(zip(ctx.opened.spatial_dims, ctx.opened.spatial_shape, strict=False))}."
             )
         if cal_c.year_len != ctx.cal_full.year_len:
             raise ValueError(
@@ -911,7 +912,7 @@ def _validate_external_clim_spec(
                     raise ValueError(
                         f"ExternalClimatology DataArray dim '{d}' has length {obj.sizes[d]}, expected {expected_len}."
                     )
-        for d, exp_len in zip(extra_dims, extra_shape):
+        for d, exp_len in zip(extra_dims, extra_shape, strict=False):
             actual = obj.sizes[d]
             if d == time_dim and n_full_time is not None and actual == n_full_time:
                 continue

@@ -69,7 +69,7 @@ io = [
     "dask>=2023.6",
     "cf-xarray>=0.9",
 ]
-dev = ["pytest>=7.4", "maturin>=1.7"]
+dev = ["pytest>=7.4", "maturin>=1.7", "ruff>=0.8"]
 
 [project.scripts]
 marine-extremes-mcp = "marine_extremes.mcp_server:main"
@@ -84,3 +84,12 @@ exclude = ["docs/figures/*", "docs/marine_extremes_overview.html", "docs/config-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["python", "tests", "examples", "benchmarks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]

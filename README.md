@@ -41,7 +41,7 @@
 
 All timings ran in isolated subprocesses on full, uncropped global NOAA OISST v2.1 SST (`1982-2025`, Dual Xeon Gold 6132, 28 cores, 220 GiB RAM). On the `1°` grid (`16,071 x 181 x 360`, `42,602` ocean cells plus `22,558` all-NaN land cells skipped in `0 ms`), a single-pass MHW+MCS run finishes in `28.94 s` (`3.66 GiB` in-RAM) or `46.99 s` (`1.44 GiB` `.parquet` streaming), compared with `227.86 s` (`16.18 GiB`) for two-pass `heatwave3` and `889.55 s` (`40.23 GiB`) for MATLAB `m_mhw1.0`. On the native `0.25°` global grid (`16,071 x 720 x 1440`, `691,150` ocean cells, `123,147,189` events), bounded streaming finishes in `18.0 min` at `5.13 GiB` PSS (`.parquet`) or `17.1 min` detect at `15.00 GiB` PSS (`.nc`), whereas `heatwave3` (`~267 GiB` reorder) and `m_mhw1.0` (`>620 GiB`) ask for more memory than the 220 GiB compute node has.
 
-Across 635 Tasman Sea ocean cells with `compat` presets enabled, `marine-extremes` reproduces `100%` of events to within `~1e-14 °C` against MATLAB `m_mhw1.0`, `marineHeatWaves.py`, and `mhw-detect`. Against `heatwave3` and `xmhw`, climatologies match to `0.0 °C` on 290-300 days of the year, with `<= 0.008 °C` differences limited to the `±15`-day smoothing boundary around Jan 1 and Feb 29. Detailed workload breakdowns, feature tables, and methods sit on the [overview page benchmark section](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html#bench); run `python examples/bench_oisst_global.py <your_oisst_file.nc>` to time your own hardware.
+Across 635 Tasman Sea ocean cells with `compat` presets enabled, `marine-extremes` reproduces `100%` of events to within `~1e-14 °C` against MATLAB `m_mhw1.0`, `marineHeatWaves.py`, and `mhw-detect`. Against `heatwave3` and `xmhw`, climatologies match to `0.0 °C` on 290-300 days of the year, with `<= 0.008 °C` differences limited to the `±15`-day smoothing boundary around Jan 1 and Feb 29. Detailed workload breakdowns, feature tables, and methods sit on the [overview page benchmark section](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html#bench); run `python benchmarks/bench_oisst_global.py <your_oisst_file.nc>` to time your own hardware.
 
 ## Installation
 
@@ -257,20 +257,22 @@ marine-extremes/
 │   ├── cf.py                         # Built-in lightweight CF resolver & optional cf-xarray support
 │   ├── compat.py                     # Cross-tool compatibility presets
 │   ├── config.py                     # YAML/JSON config loader & marine-extremes-run CLI
-│   ├── io_formats.py                 # OutputSpec, ResultSink, ClimSideWriter & single-file format adapters (including csv_entries)
+│   ├── io/                           # Single-file persistence subpackage (OutputSpec, ResultSink, ClimSideWriter & format adapters)
 │   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask, align_time="date") & input mask normalization
 │   ├── mcp_server.py                 # Optional stdio MCP server (5 tools for AI clients)
 │   ├── result.py                     # DetectResult container (save, to_mat, open, to_dataset)
-│   └── streaming.py                  # Multi-file glob reader, singleton squeeze, memory tiling & TileSpoolStore/SpoolHandle
+│   ├── runtime.py                    # Memory budget parsing, mount/filesystem probing & spool root selection
+│   ├── spool.py                      # Temporary per-tile binary spool (TileSpoolStore) & reusable SpoolHandle
+│   └── streaming.py                  # Multi-file glob reader, singleton squeeze, region slicing & memory tiling
 ├── skills/marine-extremes/SKILL.md   # Agent Skill guide for Claude Code / Codex / Cursor / etc.
-├── tests/                            # Unit, CF, MCP, parity, adversarial, streaming & MATLAB R2025b tests
+├── tests/                            # Domain-organized test suite (detect, baselines, calendars, masking, I/O, CF, MCP, stress)
 ├── examples/
-│   ├── quickstart.py                 # Standalone runnable quickstart
+│   └── quickstart.py                 # Standalone runnable quickstart
+├── benchmarks/
 │   ├── bench_oisst_global.py         # Reproduces the marine-extremes full-global OISST benchmark rows
 │   └── bench_global_scale.py         # Synthetic global-scale throughput benchmark
 ├── docs/
 │   ├── figures/                      # Bilingual README speed & accuracy figures
-│   ├── assets/                       # Legacy kit assets (unused by the self-contained overview)
 │   ├── marine_extremes_overview.html # Self-contained illustrated overview with live benchmarks (offline)
 │   ├── config-builder.html           # Static bilingual config.yaml generator (offline)
 │   ├── reference.md                  # Full input, parameter, baseline, compat & output reference (EN)
@@ -295,10 +297,10 @@ maturin develop --release --extras io,mcp,dev
 pytest -v
 
 # Synthetic scale benchmark
-python examples/bench_global_scale.py
+python benchmarks/bench_global_scale.py
 
 # Reproduce the full-global OISST benchmark rows (needs the ~8 GB OISST file)
-python examples/bench_oisst_global.py OISST_1982_2025_r360x180.nc
+python benchmarks/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 ```
 
 ## Issues

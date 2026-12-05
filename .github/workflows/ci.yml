@@ -21,6 +21,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Rust clippy
+        run: cargo clippy --lib -- -D warnings
       - name: Run Rust unit tests
         run: cargo test --lib
       - name: Build and install marine-extremes wheel
@@ -29,6 +33,8 @@ jobs:
           maturin build --release --out dist
           WHEEL=$(ls dist/marine_extremes-*.whl)
           python -m pip install "${WHEEL}[io,mcp,dev]"
+      - name: Run Ruff lint checks
+        run: ruff check python tests examples benchmarks
       - name: Run Python test suite
         run: pytest -v
       - name: Run quickstart smoke test
