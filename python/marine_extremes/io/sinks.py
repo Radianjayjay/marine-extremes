@@ -128,6 +128,7 @@ class _BaseResultSink:
         cal_det: CalendarInfo,
         *,
         raw_events: dict[str, np.ndarray] | None = None,
+        tile_summary: dict[str, Any] | None = None,
         clim: np.ndarray | None = None,
         thresh_high: np.ndarray | None = None,
         thresh_low: np.ndarray | None = None,
@@ -148,7 +149,15 @@ class _BaseResultSink:
         tile_offsets = raw_events["grid_offsets"]
         self._offsets[tile.flat_start : tile.flat_end + 1] = tile_offsets + self._running_events
         self._running_events += int(tile_offsets[-1])
-        self._summary_acc.update_raw(raw_events, cal_det, float_dtype=self.spec.events_dtype)
+        if tile_summary is not None:
+            self._summary_acc.update_from_rust_summary(
+                tile_summary,
+                raw_events=raw_events,
+                cal_det=cal_det,
+                float_dtype=self.spec.events_dtype,
+            )
+        else:
+            self._summary_acc.update_raw(raw_events, cal_det, float_dtype=self.spec.events_dtype)
 
         tile_tbl = build_arrow_table_from_core(
             raw_events,

@@ -903,6 +903,7 @@ def detect(
                     active_local,
                     cal_det,
                     raw_events=res_core.pop("events"),
+                    tile_summary=res_core.pop("tile_summary", None),
                     clim=clim_arr,
                     thresh_high=hi_arr,
                     thresh_low=lo_arr,

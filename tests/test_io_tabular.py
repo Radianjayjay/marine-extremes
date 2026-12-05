@@ -311,3 +311,49 @@ def test_cftime_summary_corrupted_footer_and_save_persists_summary(tmp_path: Pat
             assert re_bad.events is not None
             assert re_bad.events._cached_summary is None
             assert re_bad.events.summary() == sum_mem
+
+
+@pytest.mark.parametrize("event_mode", ["both", "high", "low"])
+@pytest.mark.parametrize("events_dtype", ["float64", "float32"])
+def test_rust_inline_tile_summary_exact_parity_across_plans_and_empty(
+    event_mode: str, events_dtype: str
+) -> None:
+    """Verify Rust inline tile_summary matches full Arrow EventSummaryAccumulator scan across all plans."""
+    from marine_extremes.catalog import EventSummaryAccumulator
+
+    da = _make_grid(n_years=5, n_lat=4, n_lon=4, seed=99)
+    baselines = [
+        mx.FixedBaseline(start="2001-01-01", end="2003-12-31"),
+        mx.DetrendedBaseline("linear", start="2001-01-01", end="2003-12-31"),
+        mx.MovingBaseline(window_years=3, center=True, boundary="clamp"),
+        mx.FixedThreshold(threshold_high=20.0, threshold_low=10.0, climatology=15.0),
+    ]
+    for bl in baselines:
+        with mx.detect(da, event=event_mode, baseline=bl, events_dtype=events_dtype) as res:
+            assert res.events is not None
+            assert res.events._cached_summary is not None
+            rust_summary = res.events.summary()
+
+            acc = EventSummaryAccumulator()
+            acc.update_arrow(res.events.to_arrow())
+            arrow_summary = acc.finalize(
+                res.events.grid_offsets, res.events.spatial_dims, res.events.spatial_shape
+            )
+            assert rust_summary == arrow_summary
+
+    # Empty (all-NaN) input parity
+    da_empty = xr.full_like(da, np.nan)
+    with mx.detect(da_empty, event=event_mode, events_dtype=events_dtype) as res_e:
+        assert res_e.events is not None
+        s_e = res_e.events.summary()
+        acc_e = EventSummaryAccumulator()
+        acc_e.update_arrow(res_e.events.to_arrow())
+        assert s_e == acc_e.finalize(
+            res_e.events.grid_offsets, res_e.events.spatial_dims, res_e.events.spatial_shape
+        )
+        assert s_e["n_events"] == 0
+        assert s_e["by_event_type"] == {}
+        assert s_e["by_category_max"] == {}
+        assert s_e["by_start_year"] == {}
+        assert s_e["duration"] == {"min": None, "mean": None, "max": None}
+        assert s_e["max_abs_intensity"] is None

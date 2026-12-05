@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from marine_extremes import _core
 from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim, select_dataset_var
 
 if TYPE_CHECKING:
@@ -620,36 +621,65 @@ def _load_tile_2d(
     n_time = int(sub.sizes[time_dim])
     out_shape = (n_time, tile.n_pixels) if time_first else (tile.n_pixels, n_time)
 
+    out_dtype = np.dtype(dtype)
+    can_rust_out = out_dtype in (np.dtype(np.float32), np.dtype(np.float64))
     m_flat: np.ndarray | None = None
-    is_lazy_mask = mask is not None and hasattr(mask, "eval_tile_non_data")
+    aux_prepared: tuple[np.ndarray, int | None] | None = None
+    is_lazy_mask = mask is not None and hasattr(mask, "eval_tile_for_rust_inplace")
     if is_lazy_mask:
-        m_flat = mask.eval_tile_non_data(tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first)
-        if m_flat is not None and not np.any(m_flat):
-            return np.full(out_shape, np.nan, dtype=dtype)
-        if mask.has_data_rules and not mask.reuse_primary_data:
-            m_sep = mask.eval_tile_separate_data(
-                tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first
-            )
-            m_flat = mask._combine_flat_masks(m_flat, m_sep, time_first=time_first)
-            if not np.any(m_flat):
-                return np.full(out_shape, np.nan, dtype=dtype)
+        all_excluded, m_flat, aux_prepared = mask.eval_tile_for_rust_inplace(
+            tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first, allow_rust_aux=can_rust_out
+        )
+        if all_excluded:
+            return np.full(out_shape, np.nan, dtype=out_dtype)
     elif mask is not None:
         m_flat = _extract_tile_mask(mask, tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first)
         if not np.any(m_flat):
-            return np.full(out_shape, np.nan, dtype=dtype)
+            return np.full(out_shape, np.nan, dtype=out_dtype)
 
     raw_arr = np.asarray(sub.values)
     target_axis = 0 if time_first else -1
     raw_2d = np.moveaxis(raw_arr, sub.dims.index(time_dim), target_axis).reshape(out_shape)
-    if is_lazy_mask and mask.reuse_primary_data:
-        m_data = mask.eval_data_rules_on_pixels_x_time(raw_2d)
-        m_flat = mask._combine_flat_masks(m_flat, m_data, time_first=time_first)
 
-    out = np.ascontiguousarray(raw_2d, dtype=dtype)
+    def _ensure_writable(arr: np.ndarray) -> np.ndarray:
+        if (not arr.flags.writeable) or (da._in_memory and np.shares_memory(arr, da.values)):
+            return arr.copy()
+        return arr
+
+    if is_lazy_mask and (aux_prepared is not None or mask.reuse_primary_data):
+        can_rust_raw = raw_2d.dtype in (np.dtype(np.float32), np.dtype(np.float64))
+        if mask.reuse_primary_data and raw_2d.dtype != out_dtype:
+            if can_rust_raw:
+                work = _ensure_writable(np.ascontiguousarray(raw_2d))
+                mask.apply_rust_rules_inplace(work, aux_prepared, include_primary_data_rules=True)
+                out = np.ascontiguousarray(work, dtype=out_dtype)
+            else:
+                m_data = mask.eval_data_rules_on_pixels_x_time(raw_2d)
+                m_flat = mask._combine_flat_masks(m_flat, m_data, time_first=time_first)
+                out = np.ascontiguousarray(raw_2d, dtype=out_dtype)
+                if aux_prepared is not None and can_rust_out:
+                    out = _ensure_writable(out)
+                    mask.apply_rust_rules_inplace(out, aux_prepared, include_primary_data_rules=False)
+        elif can_rust_out:
+            out = _ensure_writable(np.ascontiguousarray(raw_2d, dtype=out_dtype))
+            mask.apply_rust_rules_inplace(
+                out, aux_prepared, include_primary_data_rules=mask.reuse_primary_data
+            )
+        else:
+            if mask.reuse_primary_data:
+                m_data = mask.eval_data_rules_on_pixels_x_time(raw_2d)
+                m_flat = mask._combine_flat_masks(m_flat, m_data, time_first=time_first)
+            out = np.ascontiguousarray(raw_2d, dtype=out_dtype)
+    else:
+        out = np.ascontiguousarray(raw_2d, dtype=out_dtype)
+
     if m_flat is not None and not np.all(m_flat):
-        if (not out.flags.writeable) or (da._in_memory and np.shares_memory(out, da.values)):
-            out = out.copy()
-        if m_flat.ndim == 1:
+        out = _ensure_writable(out)
+        if can_rust_out:
+            m_c = np.ascontiguousarray(m_flat, dtype=np.bool_)
+            m_axis = (1 if time_first else 0) if m_c.ndim == 1 else None
+            _core.apply_mask_inplace(out, m_c, aux_axis=m_axis)
+        elif m_flat.ndim == 1:
             if time_first:
                 out[:, ~m_flat] = np.nan
             else:

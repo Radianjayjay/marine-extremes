@@ -410,6 +410,59 @@ class EventSummaryAccumulator:
             abs_i = float(np.max(fin))
             self.max_abs_int = abs_i if self.max_abs_int is None else max(self.max_abs_int, abs_i)
 
+    def update_from_rust_summary(
+        self,
+        tile_summary: dict[str, Any],
+        *,
+        raw_events: dict[str, np.ndarray] | None = None,
+        cal_det: CalendarInfo | None = None,
+        float_dtype: np.dtype | type = np.float64,
+    ) -> None:
+        """O(1) merge of per-tile summary stats accumulated inline inside Rust `pack_events`."""
+        n = int(tile_summary["n_events"])
+        if n == 0:
+            return
+        self.n_events += n
+        n_high = int(tile_summary["n_high"])
+        n_low = int(tile_summary["n_low"])
+        if n_high > 0:
+            self.by_type["high"] += n_high
+        if n_low > 0:
+            self.by_type["low"] += n_low
+
+        for k, v in tile_summary["by_category_max"].items():
+            cnt = int(v)
+            if cnt > 0:
+                self.by_cat[int(k)] += cnt
+
+        by_year = tile_summary.get("by_start_year")
+        if by_year is not None:
+            for k, v in by_year.items():
+                cnt = int(v)
+                if cnt > 0:
+                    self.by_year[int(k)] += cnt
+        elif raw_events is not None and cal_det is not None:
+            yrs = cal_det.years[raw_events["index_start"]]
+            y_vals, y_cnts = np.unique(yrs, return_counts=True)
+            self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist(), strict=False)})
+
+        d_min = tile_summary["dur_min"]
+        d_max = tile_summary["dur_max"]
+        if d_min is not None:
+            d_min_i = int(d_min)
+            self.dur_min = d_min_i if self.dur_min is None else min(self.dur_min, d_min_i)
+        if d_max is not None:
+            d_max_i = int(d_max)
+            self.dur_max = d_max_i if self.dur_max is None else max(self.dur_max, d_max_i)
+        self.dur_sum += int(tile_summary["dur_sum"])
+
+        f_dt = np.dtype(float_dtype)
+        max_key = "max_abs_intensity_f32" if f_dt == np.float32 else "max_abs_intensity"
+        abs_i = tile_summary.get(max_key)
+        if abs_i is not None:
+            abs_f = float(abs_i)
+            self.max_abs_int = abs_f if self.max_abs_int is None else max(self.max_abs_int, abs_f)
+
     def update_arrow(self, tbl: pa.Table) -> None:
         n = tbl.num_rows
         if n == 0:

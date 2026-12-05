@@ -1,6 +1,7 @@
 //! Compiled stateful PyO3 execution plans (`FixedPlan`, `MovingPlan`, `CurvesPlan`),
 //! parameter validators, SoA event packing, and unified Rayon tile runner.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use numpy::ndarray::{Array1, Array2, Array3};
@@ -242,8 +243,113 @@ fn opt_chunks_mut<T>(buf: &mut [T], chunk_len: usize, n_active: usize) -> Vec<Op
 }
 
 // ============================================================================
-// Single SoA event packer & unified Rayon tile runner
+// Single SoA event packer, inline tile summary & unified Rayon tile runner
 // ============================================================================
+
+struct TileSummary {
+    n_events: i64,
+    n_high: i64,
+    n_low: i64,
+    category_counts: Vec<(i8, i64)>,
+    start_year_counts: Option<Vec<(i32, i64)>>,
+    dur_min: Option<i64>,
+    dur_max: Option<i64>,
+    dur_sum: i64,
+    max_abs_intensity: Option<f64>,
+    max_abs_intensity_f32: Option<f64>,
+    pixels_with_events: i64,
+}
+
+enum YearCounter {
+    Dense { min_yr: i32, counts: Vec<i64> },
+    Sparse(BTreeMap<i32, i64>),
+}
+
+impl YearCounter {
+    fn from_det_years(det_years: &[i32]) -> Self {
+        if det_years.is_empty() {
+            return Self::Sparse(BTreeMap::new());
+        }
+        let mut min_yr = det_years[0];
+        let mut max_yr = det_years[0];
+        for &y in det_years {
+            if y < min_yr {
+                min_yr = y;
+            }
+            if y > max_yr {
+                max_yr = y;
+            }
+        }
+        let span = (max_yr as i64) - (min_yr as i64) + 1;
+        if span > 0 && span <= 4096 {
+            Self::Dense {
+                min_yr,
+                counts: vec![0i64; span as usize],
+            }
+        } else {
+            Self::Sparse(BTreeMap::new())
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, yr: i32) {
+        match self {
+            Self::Dense { min_yr, counts } => {
+                if let Some(slot) = usize::try_from(yr as i64 - *min_yr as i64)
+                    .ok()
+                    .and_then(|i| counts.get_mut(i))
+                {
+                    *slot += 1;
+                }
+            }
+            Self::Sparse(map) => {
+                *map.entry(yr).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<(i32, i64)> {
+        match self {
+            Self::Dense { min_yr, counts } => counts
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, c)| (c > 0).then_some((min_yr + i as i32, c)))
+                .collect(),
+            Self::Sparse(map) => map.into_iter().filter(|&(_, c)| c > 0).collect(),
+        }
+    }
+}
+
+fn summary_to_pydict<'py>(py: Python<'py>, s: TileSummary) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("n_events", s.n_events)?;
+    d.set_item("n_high", s.n_high)?;
+    d.set_item("n_low", s.n_low)?;
+    let cats = PyDict::new(py);
+    for (k, v) in s.category_counts {
+        cats.set_item(k, v)?;
+    }
+    d.set_item("by_category_max", cats)?;
+    match s.start_year_counts {
+        Some(yrs) => {
+            let yd = PyDict::new(py);
+            for (k, v) in yrs {
+                yd.set_item(k, v)?;
+            }
+            d.set_item("by_start_year", yd)?;
+        }
+        None => {
+            d.set_item("by_start_year", py.None())?;
+        }
+    }
+    d.set_item("dur_min", s.dur_min)?;
+    d.set_item("dur_max", s.dur_max)?;
+    d.set_item("dur_sum", s.dur_sum)?;
+    d.set_item("max_abs_intensity", s.max_abs_intensity)?;
+    d.set_item("max_abs_intensity_f32", s.max_abs_intensity_f32)?;
+    d.set_item("pixels_with_events", s.pixels_with_events)?;
+    Ok(d)
+}
 
 macro_rules! define_packed_events {
     ($($field:ident : $ty:ty),* $(,)?) => {
@@ -256,7 +362,8 @@ macro_rules! define_packed_events {
             per_pixel_events: Vec<Vec<EventRecord>>,
             total_grid_pixels: usize,
             active_pixel_indices: &[i64],
-        ) -> PackedEvents {
+            det_years: Option<&[i32]>,
+        ) -> (PackedEvents, TileSummary) {
             let cap: usize = per_pixel_events.iter().map(|v| v.len()).sum();
             let mut pe = PackedEvents {
                 $($field: Vec::with_capacity(cap),)*
@@ -264,18 +371,81 @@ macro_rules! define_packed_events {
             };
             let mut cur = 0usize;
             let mut count = 0i64;
+            let mut n_high = 0i64;
+            let mut n_low = 0i64;
+            let mut cat_counts = [0i64; 256];
+            let mut year_acc = det_years.map(YearCounter::from_det_years);
+            let mut dur_min: Option<i64> = None;
+            let mut dur_max: Option<i64> = None;
+            let mut dur_sum = 0i64;
+            let mut max_abs_f64: Option<f64> = None;
+            let mut max_abs_f32: Option<f64> = None;
+            let mut pixels_with_events = 0i64;
+
             for g in 0..total_grid_pixels {
                 pe.grid_offsets[g] = count;
                 if cur < active_pixel_indices.len() && active_pixel_indices[cur] as usize == g {
-                    for ev in &per_pixel_events[cur] {
-                        $(pe.$field.push(ev.$field);)*
+                    let evs = &per_pixel_events[cur];
+                    if !evs.is_empty() {
+                        pixels_with_events += 1;
                     }
-                    count += per_pixel_events[cur].len() as i64;
+                    for ev in evs {
+                        $(pe.$field.push(ev.$field);)*
+                        if ev.event_type > 0 {
+                            n_high += 1;
+                        } else {
+                            n_low += 1;
+                        }
+                        cat_counts[(ev.category_max as u8) as usize] += 1;
+                        let d = ev.duration as i64;
+                        dur_min = Some(dur_min.map_or(d, |m| m.min(d)));
+                        dur_max = Some(dur_max.map_or(d, |m| m.max(d)));
+                        dur_sum += d;
+                        if ev.int_max.is_finite() {
+                            let a64 = ev.int_max.abs();
+                            max_abs_f64 = Some(max_abs_f64.map_or(a64, |m| m.max(a64)));
+                        }
+                        let v32 = ev.int_max as f32;
+                        if v32.is_finite() {
+                            let a32 = (v32 as f64).abs();
+                            max_abs_f32 = Some(max_abs_f32.map_or(a32, |m| m.max(a32)));
+                        }
+                        if let (Some(dy), Some(acc)) = (det_years, year_acc.as_mut()) {
+                            if ev.index_start >= 0 {
+                                if let Some(&yr) = dy.get(ev.index_start as usize) {
+                                    acc.add(yr);
+                                }
+                            }
+                        }
+                    }
+                    count += evs.len() as i64;
                     cur += 1;
                 }
             }
             pe.grid_offsets[total_grid_pixels] = count;
-            pe
+
+            let mut category_counts = Vec::new();
+            for c in -128i16..=127i16 {
+                let ci = c as i8;
+                let cnt = cat_counts[(ci as u8) as usize];
+                if cnt > 0 {
+                    category_counts.push((ci, cnt));
+                }
+            }
+            let summary = TileSummary {
+                n_events: count,
+                n_high,
+                n_low,
+                category_counts,
+                start_year_counts: year_acc.map(YearCounter::into_sorted_vec),
+                dur_min,
+                dur_max,
+                dur_sum,
+                max_abs_intensity: max_abs_f64,
+                max_abs_intensity_f32: max_abs_f32,
+                pixels_with_events,
+            };
+            (pe, summary)
         }
 
         fn packed_to_pydict<'py>(py: Python<'py>, pe: PackedEvents) -> PyResult<Bound<'py, PyDict>> {
@@ -393,6 +563,7 @@ struct PixelOuts<'a> {
 
 struct TileOutBufs {
     packed: PackedEvents,
+    summary: TileSummary,
     clim: Vec<f64>,
     hi: Vec<f64>,
     lo: Vec<f64>,
@@ -414,6 +585,7 @@ fn run_tile_parallel<S, I, F>(
     n_det: usize,
     total_grid_pixels: usize,
     active_idx: &[i64],
+    det_years: Option<&[i32]>,
     flags: TileFlags,
     run_when_empty_det: bool,
     init_scratch: I,
@@ -538,9 +710,10 @@ where
             vec![Vec::new(); n_active]
         };
 
-    let packed = pack_events(per_pixel_events, total_grid_pixels, active_idx);
+    let (packed, summary) = pack_events(per_pixel_events, total_grid_pixels, active_idx, det_years);
     TileOutBufs {
         packed,
+        summary,
         clim,
         hi,
         lo,
@@ -596,6 +769,7 @@ impl TileOutBufs {
     ) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         out.set_item("events", packed_to_pydict(py, self.packed)?)?;
+        out.set_item("tile_summary", summary_to_pydict(py, self.summary)?)?;
         let int_obj = vec_to_opt_array2(py, self.intensity, (n_active, n_det), flags.intensity)?;
         out.set_item("intensity_ts", int_obj.clone_ref(py))?;
         let hi_obj = if flags.intensity_high {
@@ -720,6 +894,7 @@ pub(crate) struct FixedPlan {
     compat: CompatConfig,
     detect_params: DetectParams,
     det_doys: Vec<u16>,
+    det_years: Option<Vec<i32>>,
     detrend_order: DetrendOrder,
     fit_mask: Vec<u8>,
     full_doys: Vec<u16>,
@@ -815,7 +990,7 @@ impl FixedPlan {
         max_pad_length=0, lower_bound=None, bound_policy="flag", strict_inequality=true,
         var_ddof=1, detrend_order="none", fit_mask=None, clim_slice_start=0,
         clim_slice_stop=None, det_slice_start=0, det_slice_stop=None, threshold_method="percentile",
-        min_valid_count=0, full_doys=None, deseasonalize=true
+        min_valid_count=0, full_doys=None, deseasonalize=true, det_years=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -851,6 +1026,7 @@ impl FixedPlan {
         min_valid_count: usize,
         full_doys: Option<PyReadonlyArray1<'_, u16>>,
         deseasonalize: bool,
+        det_years: Option<PyReadonlyArray1<'_, i32>>,
     ) -> PyResult<Self> {
         let c_years = clim_years
             .as_slice()
@@ -878,6 +1054,20 @@ impl FixedPlan {
                 s.to_vec()
             }
             None => Vec::new(),
+        };
+        let d_years_opt = match det_years {
+            Some(ref arr) => {
+                let s = arr
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err("det_years must be contiguous"))?;
+                if !d_doys_vec.is_empty() && s.len() != d_doys_vec.len() {
+                    return Err(PyValueError::new_err(
+                        "det_years length must match det_doys length",
+                    ));
+                }
+                Some(s.to_vec())
+            }
+            None => None,
         };
         let (compat, detect_params) = parse_compat_and_detect(
             quantile_method,
@@ -973,6 +1163,7 @@ impl FixedPlan {
             compat,
             detect_params,
             det_doys: d_doys_vec,
+            det_years: d_years_opt,
             detrend_order: det_ord,
             fit_mask: fit_mask_vec,
             full_doys: full_doys_vec,
@@ -1251,6 +1442,7 @@ impl FixedPlan {
                 n_det,
                 total_grid_pixels,
                 active_idx,
+                self.det_years.as_deref(),
                 flags,
                 true,
                 || {
@@ -1348,6 +1540,7 @@ impl FixedPlan {
                 n_det,
                 total_grid_pixels,
                 active_idx,
+                self.det_years.as_deref(),
                 flags,
                 true,
                 || {
@@ -1414,6 +1607,7 @@ pub(crate) struct MovingPlan {
     compat: CompatConfig,
     detect_params: DetectParams,
     det_doys: Vec<u16>,
+    det_years: Vec<i32>,
 }
 
 #[pymethods]
@@ -1533,6 +1727,7 @@ impl MovingPlan {
             compat,
             detect_params,
             det_doys: d_doys_vec,
+            det_years: d_years.to_vec(),
         })
     }
 
@@ -1732,6 +1927,7 @@ impl MovingPlan {
                 n_det,
                 total_grid_pixels,
                 active_idx,
+                Some(&self.det_years),
                 flags,
                 false,
                 || {
@@ -1832,13 +2028,14 @@ impl MovingPlan {
 pub(crate) struct CurvesPlan {
     params: DetectParams,
     det_doys: Option<Vec<u16>>,
+    det_years: Option<Vec<i32>>,
     year_len: usize,
 }
 
 #[pymethods]
 impl CurvesPlan {
     #[new]
-    #[pyo3(signature = (event_mode, min_duration, max_gap, max_pad_length, lower_bound, bound_policy, strict_inequality, var_ddof, *, det_doys=None, year_len=None))]
+    #[pyo3(signature = (event_mode, min_duration, max_gap, max_pad_length, lower_bound, bound_policy, strict_inequality, var_ddof, *, det_doys=None, year_len=None, det_years=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         event_mode: &str,
@@ -1851,6 +2048,7 @@ impl CurvesPlan {
         var_ddof: usize,
         det_doys: Option<PyReadonlyArray1<'_, u16>>,
         year_len: Option<usize>,
+        det_years: Option<PyReadonlyArray1<'_, i32>>,
     ) -> PyResult<Self> {
         let (_, params) = parse_compat_and_detect(
             "type7",
@@ -1877,9 +2075,26 @@ impl CurvesPlan {
             }
             None => (None, year_len.unwrap_or(0)),
         };
+        let d_years = match det_years {
+            Some(ref arr) => {
+                let s = arr
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err("det_years must be contiguous"))?;
+                if let Some(ref dd) = d_doys {
+                    if s.len() != dd.len() {
+                        return Err(PyValueError::new_err(
+                            "det_years length must match det_doys length",
+                        ));
+                    }
+                }
+                Some(s.to_vec())
+            }
+            None => None,
+        };
         Ok(Self {
             params,
             det_doys: d_doys,
+            det_years: d_years,
             year_len: yl,
         })
     }
@@ -1918,6 +2133,13 @@ impl CurvesPlan {
             ));
         }
         validate_active_indices(active_idx, n_active, total_grid_pixels)?;
+        if let Some(ref dy) = self.det_years {
+            if dy.len() != n_det {
+                return Err(PyValueError::new_err(
+                    "det_years length must match det_data ncols",
+                ));
+            }
+        }
 
         let flags = TileFlags::ts_only(
             self.params.event_mode,
@@ -1931,6 +2153,7 @@ impl CurvesPlan {
                 n_det,
                 total_grid_pixels,
                 active_idx,
+                self.det_years.as_deref(),
                 flags,
                 false,
                 || (Vec::with_capacity(n_det), Vec::with_capacity(n_det)),
@@ -2001,6 +2224,13 @@ impl CurvesPlan {
             ));
         }
         validate_active_indices(active_idx, n_active, total_grid_pixels)?;
+        if let Some(ref dy) = self.det_years {
+            if dy.len() != n_det {
+                return Err(PyValueError::new_err(
+                    "det_years length must match det_data ncols",
+                ));
+            }
+        }
 
         let flags = TileFlags::ts_only(
             self.params.event_mode,
@@ -2014,6 +2244,7 @@ impl CurvesPlan {
                 n_det,
                 total_grid_pixels,
                 active_idx,
+                self.det_years.as_deref(),
                 flags,
                 false,
                 || {
@@ -2055,5 +2286,85 @@ impl CurvesPlan {
             )
         });
         bufs.into_pydict(py, n_active, n_det, flags, None, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_event(
+        pixel_idx: i64,
+        event_type: i8,
+        index_start: i32,
+        duration: i32,
+        int_max: f64,
+        category_max: i8,
+    ) -> EventRecord {
+        EventRecord {
+            pixel_idx,
+            event_type,
+            index_start,
+            index_peak: index_start,
+            index_end: index_start + duration - 1,
+            duration,
+            int_max,
+            int_mean: int_max,
+            int_std: 0.0,
+            int_var: 0.0,
+            int_cum: int_max * (duration as f64),
+            int_max_rel_thresh: 1.0,
+            int_mean_rel_thresh: 1.0,
+            int_cum_rel_thresh: duration as f64,
+            rate_onset: 0.0,
+            rate_decline: 0.0,
+            category_max,
+            p_moderate: 100.0,
+            p_strong: 0.0,
+            p_severe: 0.0,
+            p_extreme: 0.0,
+            truncated_start: false,
+            truncated_end: false,
+            near_lower_bound: false,
+        }
+    }
+
+    #[test]
+    fn pack_events_inline_summary_both_and_empty() {
+        let det_years = vec![2001, 2001, 2002, 2003, 2003];
+        let per_px = vec![
+            vec![
+                mk_event(1, 1, 0, 6, 3.123456789, 2),
+                mk_event(1, -1, 2, 10, -4.5, 3),
+            ],
+            vec![],
+            vec![mk_event(4, 1, 4, 5, 2.0, 1)],
+        ];
+        let (packed, summary) = pack_events(per_px, 6, &[1, 3, 4], Some(&det_years));
+        assert_eq!(packed.grid_offsets, vec![0, 0, 2, 2, 2, 3, 3]);
+        assert_eq!(summary.n_events, 3);
+        assert_eq!(summary.n_high, 2);
+        assert_eq!(summary.n_low, 1);
+        assert_eq!(summary.category_counts, vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(
+            summary.start_year_counts,
+            Some(vec![(2001, 1), (2002, 1), (2003, 1)])
+        );
+        assert_eq!(summary.dur_min, Some(5));
+        assert_eq!(summary.dur_max, Some(10));
+        assert_eq!(summary.dur_sum, 21);
+        assert_eq!(summary.max_abs_intensity, Some(4.5));
+        assert_eq!(summary.max_abs_intensity_f32, Some(4.5));
+        assert_eq!(summary.pixels_with_events, 2);
+
+        // Empty tile
+        let (pe_empty, sum_empty) = pack_events(vec![], 4, &[], Some(&det_years));
+        assert_eq!(pe_empty.grid_offsets, vec![0, 0, 0, 0, 0]);
+        assert_eq!(sum_empty.n_events, 0);
+        assert_eq!(sum_empty.dur_min, None);
+        assert_eq!(sum_empty.dur_max, None);
+        assert_eq!(sum_empty.max_abs_intensity, None);
+        assert_eq!(sum_empty.pixels_with_events, 0);
+        assert_eq!(sum_empty.start_year_counts, Some(vec![]));
     }
 }

@@ -544,6 +544,7 @@ class _PreparedFixed(PreparedBaseline):
                 var_ddof=ctx.prof.var_ddof,
                 threshold_method=ctx.threshold_method,
                 min_valid_count=ctx.min_valid_count,
+                det_years=ctx.cal_det.years,
             )
         except BaseException:
             self.close()
@@ -674,6 +675,7 @@ class _PreparedDetrended(PreparedBaseline):
             min_valid_count=ctx.min_valid_count,
             full_doys=ctx.cal_full.doys,
             deseasonalize=bool(base.deseasonalize),
+            det_years=ctx.cal_det.years,
         )
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
@@ -997,6 +999,7 @@ class _PreparedFixedThreshold(PreparedBaseline):
             ctx.bound_policy,
             ctx.prof.strict_inequality,
             ctx.prof.var_ddof,
+            det_years=ctx.cal_det.years,
         )
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
@@ -1118,6 +1121,7 @@ class _PreparedExternalClimatology(PreparedBaseline):
                 ctx.prof.var_ddof,
                 det_doys=ctx.cal_det.doys if self._mode == "doy" else None,
                 year_len=yl if self._mode == "doy" else None,
+                det_years=ctx.cal_det.years,
             )
         except BaseException:
             self.close()

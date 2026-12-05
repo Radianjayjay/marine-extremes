@@ -249,35 +249,28 @@ def test_review_regressions_v0115_spool_close_zarr_transpose_1d_and_clim_data_gu
     assert list(spool_many.glob(".mx_spool_*")) == []
     monkeypatch.undo()
 
-    # Finding 1: flush/close OSError inside TileSpoolStore.__init__ cleans up .mx_spool_* dir
+    # Finding 1: flush/finish OSError inside TileSpoolStore.__init__ cleans up .mx_spool_* dir
+    from marine_extremes import _core as core_mod
+
     spool_fail = tmp_path / "spool_fail"
     opened = open_data_input(sst_da)
     tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, 12))
-    orig_open = open
+    orig_writer_cls = core_mod.SpoolWriter
 
-    class _FailCloseFile:
-        def __init__(self, real_fh):
-            self._fh = real_fh
-            self._failed = False
+    class _FailFinishWriter:
+        def __init__(self, *a, **k):
+            self._inner = orig_writer_cls(*a, **k)
 
-        def write(self, data):
-            return self._fh.write(data)
+        def submit_batch(self, batch):
+            self._inner.submit_batch(batch)
 
-        def close(self):
-            self._fh.close()
-            if not self._failed:
-                self._failed = True
-                raise OSError("simulated ENOSPC on close")
+        def finish(self):
+            self._inner.finish()
+            raise OSError("simulated ENOSPC on finish")
 
-    def _patched_open(file, mode="r", *a, **k):
-        fh = orig_open(file, mode, *a, **k)
-        if mode == "wb" and ".mx_spool_" in str(file):
-            return _FailCloseFile(fh)
-        return fh
-
-    monkeypatch.setattr("builtins.open", _patched_open)
+    monkeypatch.setattr(core_mod, "SpoolWriter", _FailFinishWriter)
     try:
-        with pytest.raises(OSError, match="simulated ENOSPC on close"):
+        with pytest.raises(OSError, match="simulated ENOSPC on finish"):
             TileSpoolStore(opened, tiles, np.dtype(np.float32), 64 * 1024**2, spool_fail)
     finally:
         monkeypatch.undo()
@@ -584,23 +577,32 @@ def test_spool_fallocate_gate_keep_open_false_cache_and_edge_layouts(
     nt = len(dates)
     raw_3d = rng.normal(18.0, 2.5, (nt, 4, 4)).astype(np.float32)
 
-    # 1. posix_fallocate gate: called on ext4, skipped on nfs4
+    # 1. posix_fallocate / posix_fadvise gate: enabled on ext4, skipped on nfs4
     if hasattr(os, "posix_fallocate"):
-        calls: list[int] = []
-        monkeypatch.setattr(os, "posix_fallocate", lambda fd, off, length: calls.append(length))
+        from marine_extremes import _core as core_mod
+
+        orig_writer_cls = core_mod.SpoolWriter
+        seen_flags: list[tuple[bool, bool]] = []
+
+        def spy_writer(*a, **k):
+            seen_flags.append((bool(k.get("preallocate", False)), bool(k.get("advise_dontneed", False))))
+            return orig_writer_cls(*a, **k)
+
+        monkeypatch.setattr(core_mod, "SpoolWriter", spy_writer)
         da_small = xr.DataArray(raw_3d, dims=("time", "lat", "lon"), coords={"time": dates})
 
         monkeypatch.setattr(runtime_mod, "filesystem_type_for_path", lambda p: "ext4")
         with mx.open_spool(da_small, working_dtype="float32", spool_dir=tmp_path):
             pass
-        assert len(calls) >= 1
+        assert seen_flags == [(True, True)]
 
-        calls.clear()
+        seen_flags.clear()
         monkeypatch.setattr(runtime_mod, "filesystem_type_for_path", lambda p: "nfs4")
         with pytest.warns(UserWarning, match="network filesystem"):
             with mx.open_spool(da_small, working_dtype="float32", spool_dir=tmp_path):
                 pass
-        assert calls == []
+        assert seen_flags == [(False, False)]
+        monkeypatch.setattr(core_mod, "SpoolWriter", orig_writer_cls)
         monkeypatch.setattr(runtime_mod, "filesystem_type_for_path", lambda p: "ext4")
 
     # 2. keep_open=False path + sequential sub-tile strip cache hit (1 read per strip) + dtype/step fallbacks
@@ -706,3 +708,86 @@ def test_spool_fallocate_gate_keep_open_false_cache_and_edge_layouts(
     assert "seas" in c_mov and "n_valid" in c_mov
     c_fix = mx.compute_climatology(da_ext, baseline=mx.FixedBaseline("2000-01-01", "2003-12-31"), return_valid_count=True)
     assert "seas" in c_fix and "n_valid" in c_fix
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("keep_open", [True, False])
+def test_rust_spool_writer_and_reader_direct(tmp_path: Path, dtype: type, keep_open: bool) -> None:
+    """Direct unit tests for Rust SpoolWriter double-buffering, Drop cleanup, error handling, and read_spool_strip_into."""
+    import gc
+
+    from marine_extremes import _core
+
+    rng = np.random.default_rng(123)
+    n_time, n_pix = 95, 73
+    src = rng.normal(15.0, 3.0, size=(n_time, n_pix)).astype(dtype)
+    src[10, 5] = np.nan
+    src[50, 40] = -0.0
+
+    bounds = [(0, 29), (29, 73)]
+    paths = [str(tmp_path / f"s_{i}_{dtype.__name__}_{keep_open}.bin") for i in range(len(bounds))]
+    itemsize = np.dtype(dtype).itemsize
+
+    w = _core.SpoolWriter(
+        paths,
+        bounds,
+        n_time,
+        itemsize,
+        preallocate=True,
+        advise_dontneed=True,
+        keep_open=keep_open,
+        buf_bytes=8192,
+    )
+    for t0 in range(0, n_time, 17):
+        t1 = min(n_time, t0 + 17)
+        w.submit_batch(np.ascontiguousarray(src[t0:t1]))
+    w.finish()
+    # Calling finish() again is a safe no-op; submitting after finish raises ValueError
+    w.finish()
+    with pytest.raises(ValueError, match="already been finished"):
+        w.submit_batch(np.ascontiguousarray(src[:1]))
+
+    # Partial time slice + sub-strip columns + row offset into dst
+    t_start, t_stop = 11, 88
+    dst = np.full((60, t_stop - t_start), -999.0, dtype=dtype)
+    _core.read_spool_strip_into(paths[0], n_time, 29, dst, 3, 4, 25, t_start, t_stop)
+    _core.read_spool_strip_into(paths[1], n_time, 44, dst, 24, 2, 30, t_start, t_stop)
+    np.testing.assert_array_equal(dst[3:24], src[t_start:t_stop, 4:25].T)
+    np.testing.assert_array_equal(dst[24:52], src[t_start:t_stop, 31:59].T)
+
+    # Bounds & overflow guards
+    with pytest.raises(ValueError):
+        _core.read_spool_strip_into(paths[0], n_time, 29, dst, 0, 0, 30, t_start, t_stop)
+    with pytest.raises(ValueError):
+        _core.read_spool_strip_into(paths[0], n_time, 29, dst, 0, 0, 10, t_start, n_time + 1)
+    with pytest.raises(ValueError):
+        _core.read_spool_strip_into(paths[0], n_time, 1 << 61, dst, 0, 0, 1, t_start, t_stop)
+    # Truncated file error
+    trunc_p = tmp_path / "trunc.bin"
+    trunc_p.write_bytes(b"\x00" * 16)
+    with pytest.raises(OSError, match="Truncated spool strip"):
+        _core.read_spool_strip_into(str(trunc_p), n_time, 29, dst, 0, 0, 5, t_start, t_stop)
+
+    # Invalid path fails upfront on constructor
+    with pytest.raises(OSError):
+        _core.SpoolWriter([str(tmp_path / "no_such_dir" / "s.bin")], [(0, 4)], 10, itemsize)
+
+    # Background thread I/O error propagation when keep_open=False and file directory disappears mid-write
+    if not keep_open:
+        err_dir = tmp_path / f"vanish_{dtype.__name__}"
+        err_dir.mkdir()
+        err_p = err_dir / "s0.bin"
+        w_err = _core.SpoolWriter([str(err_p)], [(0, 4)], 10, itemsize, keep_open=False)
+        err_p.unlink()
+        err_dir.rmdir()
+        with pytest.raises(OSError):
+            w_err.submit_batch(np.zeros((2, 4), dtype=dtype))
+            w_err.finish()
+
+    # Drop cleanup without finish() must join cleanly without hanging or leaking
+    drop_p = str(tmp_path / f"drop_{dtype.__name__}_{keep_open}.bin")
+    w_drop = _core.SpoolWriter([drop_p], [(0, 4)], 10, itemsize, keep_open=keep_open)
+    w_drop.submit_batch(np.ones((3, 4), dtype=dtype))
+    del w_drop
+    gc.collect()
+    assert Path(drop_p).stat().st_size == 3 * 4 * itemsize

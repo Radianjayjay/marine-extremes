@@ -12,6 +12,7 @@ from typing import Any, Literal
 import numpy as np
 import xarray as xr
 
+from marine_extremes import _core
 from marine_extremes.cf import resolve_time_dim
 from marine_extremes.runtime import parse_memory_limit
 from marine_extremes.streaming import (
@@ -589,6 +590,57 @@ def _slice_single_da_for_region(
     return out
 
 
+_RUST_AUX_DTYPES: frozenset[np.dtype] = frozenset(
+    {
+        np.dtype(np.float64),
+        np.dtype(np.float32),
+        np.dtype(np.uint8),
+        np.dtype(np.int16),
+        np.dtype(np.int32),
+        np.dtype(np.bool_),
+    }
+)
+
+
+def _prepare_aux_for_rust(
+    vals: np.ndarray,
+    sp_present: list[str],
+    has_time: bool,
+    spatial_dims: tuple[str, ...],
+    tile: SpatialTile,
+    n_time: int,
+    *,
+    time_first: bool = False,
+) -> tuple[np.ndarray, int | None]:
+    """Reshape/broadcast an aux tile to a contiguous 1D or 2D buffer for Rust `apply_mask_inplace`."""
+    if not has_time and not sp_present:
+        return np.ascontiguousarray(np.asarray(vals).reshape(1, 1)), None
+    if has_time and not sp_present:
+        return np.ascontiguousarray(vals.reshape(n_time)), (0 if time_first else 1)
+    shape_with_ones = tuple(tile.tile_shape[i] if d in sp_present else 1 for i, d in enumerate(spatial_dims))
+    if not has_time:
+        if sp_present == list(spatial_dims):
+            arr = vals.reshape(tile.n_pixels)
+        else:
+            arr = np.broadcast_to(vals.reshape(shape_with_ones), tile.tile_shape).reshape(tile.n_pixels)
+        return np.ascontiguousarray(arr), (1 if time_first else 0)
+    if time_first:
+        if sp_present == list(spatial_dims):
+            arr = vals.reshape(n_time, tile.n_pixels)
+        else:
+            arr = np.broadcast_to(vals.reshape((n_time, *shape_with_ones)), (n_time, *tile.tile_shape)).reshape(
+                n_time, tile.n_pixels
+            )
+    else:
+        if sp_present == list(spatial_dims):
+            arr = vals.reshape(tile.n_pixels, n_time)
+        else:
+            arr = np.broadcast_to(vals.reshape((*shape_with_ones, n_time)), (*tile.tile_shape, n_time)).reshape(
+                tile.n_pixels, n_time
+            )
+    return np.ascontiguousarray(arr), None
+
+
 class LazyMask:
     """Zero-copy lazy boolean mask evaluated tile-by-tile during streaming detection.
 
@@ -888,6 +940,146 @@ class LazyMask:
             )
             acc = self._combine_flat_masks(acc, flat_a, time_first=time_first)
         return acc
+
+    def eval_tile_for_rust_inplace(
+        self,
+        tile: SpatialTile,
+        spatial_dims: tuple[str, ...],
+        time_dim: str,
+        time_slice: slice | np.ndarray | None,
+        n_time: int,
+        *,
+        time_first: bool = False,
+        allow_rust_aux: bool = True,
+    ) -> tuple[bool, np.ndarray | None, tuple[np.ndarray, int | None] | None]:
+        """Prepare mask components for zero-bool-array Rust in-place masking, preserving tile short-circuits.
+
+        Returns ``(all_excluded, m_flat, aux_prepared)`` where ``aux_prepared`` is ``(aux_arr, aux_axis)``
+        ready for ``_core.apply_mask_inplace`` when ``aux`` has a Rust-supported dtype.
+        """
+        acc: np.ndarray | None = None
+        if self._mask_arr is not None:
+            vals, sp_present, has_time = (
+                slice_da_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
+                if time_first
+                else self._slice_component_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice)
+            )
+            m_bool = np.asarray(vals, dtype=bool)
+            if self._invert_mask:
+                m_bool = ~m_bool
+            flat_m = broadcast_tile_bool(
+                m_bool, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
+            )
+            acc = self._combine_flat_masks(acc, flat_m, time_first=time_first)
+            if not np.any(acc):
+                return True, None, None
+
+        aux_prepared: tuple[np.ndarray, int | None] | None = None
+        if self._aux_arr is not None:
+            vals, sp_present, has_time = (
+                slice_da_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
+                if time_first
+                else self._slice_component_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice)
+            )
+            assert self._aux_nan_as_valid is not None
+            if allow_rust_aux and np.dtype(vals.dtype) in _RUST_AUX_DTYPES:
+                aux_arr, aux_axis = _prepare_aux_for_rust(
+                    vals, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
+                )
+                has_any = _core.aux_any_valid(
+                    aux_arr,
+                    aux_min=self._aux_min,
+                    aux_max=self._aux_max,
+                    aux_inc_min=self._inc_lo,
+                    aux_inc_max=self._inc_hi,
+                    aux_na_vals=[float(v) for v in self._aux_na_vals] if self._aux_na_vals is not None else None,
+                    aux_excl_vals=[float(v) for v in self._aux_ex_vals] if self._aux_ex_vals is not None else None,
+                    aux_nan_as_valid=bool(self._aux_nan_as_valid),
+                    aux_tol=self._tol,
+                )
+                if not has_any:
+                    return True, None, None
+                aux_prepared = (aux_arr, aux_axis)
+            else:
+                keep_aux = _eval_aux_keep(
+                    vals,
+                    lo_a=self._aux_min,
+                    hi_a=self._aux_max,
+                    inc_lo=self._inc_lo,
+                    inc_hi=self._inc_hi,
+                    na_vals=self._aux_na_vals,
+                    ex_vals=self._aux_ex_vals,
+                    aux_nan_as_valid=self._aux_nan_as_valid,
+                    tol=self._tol,
+                )
+                flat_a = broadcast_tile_bool(
+                    np.asarray(keep_aux, dtype=bool),
+                    sp_present,
+                    has_time,
+                    spatial_dims,
+                    tile,
+                    n_time,
+                    time_first=time_first,
+                )
+                acc = self._combine_flat_masks(acc, flat_a, time_first=time_first)
+                if not np.any(acc):
+                    return True, None, None
+
+        if self.has_data_rules and not self.reuse_primary_data:
+            m_sep = self.eval_tile_separate_data(
+                tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first
+            )
+            acc = self._combine_flat_masks(acc, m_sep, time_first=time_first)
+            if not np.any(acc):
+                return True, None, None
+
+        return False, acc, aux_prepared
+
+    def apply_rust_rules_inplace(
+        self,
+        target_2d: np.ndarray,
+        aux_prepared: tuple[np.ndarray, int | None] | None,
+        *,
+        include_primary_data_rules: bool,
+    ) -> None:
+        """Apply prepared aux rules and/or primary data value rules in-place via Rust Rayon kernel."""
+        use_data = include_primary_data_rules and self.has_data_rules
+        if aux_prepared is None and not use_data:
+            return
+        aux_arr = aux_prepared[0] if aux_prepared is not None else None
+        aux_axis = aux_prepared[1] if aux_prepared is not None else None
+        val_min = self._data_valid_range[0] if (use_data and self._data_valid_range is not None) else None
+        val_max = self._data_valid_range[1] if (use_data and self._data_valid_range is not None) else None
+        excl_ranges = [self._data_ex_range] if (use_data and self._data_ex_range is not None) else None
+        excl_vals = [float(v) for v in self._data_ex_vals] if (use_data and self._data_ex_vals is not None) else None
+        _core.apply_mask_inplace(
+            target_2d,
+            aux_arr,
+            valid_min=val_min,
+            valid_max=val_max,
+            valid_inc_min=True,
+            valid_inc_max=True,
+            excl_ranges=excl_ranges,
+            excl_vals=excl_vals,
+            excl_tol=self._tol if use_data else 0.0,
+            aux_min=self._aux_min if aux_arr is not None else None,
+            aux_max=self._aux_max if aux_arr is not None else None,
+            aux_inc_min=self._inc_lo if aux_arr is not None else True,
+            aux_inc_max=self._inc_hi if aux_arr is not None else True,
+            aux_na_vals=(
+                [float(v) for v in self._aux_na_vals]
+                if (aux_arr is not None and self._aux_na_vals is not None)
+                else None
+            ),
+            aux_excl_vals=(
+                [float(v) for v in self._aux_ex_vals]
+                if (aux_arr is not None and self._aux_ex_vals is not None)
+                else None
+            ),
+            aux_nan_as_valid=bool(self._aux_nan_as_valid) if aux_arr is not None else False,
+            aux_tol=self._tol if aux_arr is not None else 0.0,
+            aux_axis=aux_axis,
+        )
 
     def eval_data_rules_on_pixels_x_time(self, raw_pixels_x_time: np.ndarray) -> np.ndarray:
         """Apply data-value rules directly in memory onto an already-loaded ``(n_pixels, n_time)`` tile."""

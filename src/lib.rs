@@ -7,18 +7,24 @@ mod compat;
 mod detect;
 mod py_plans;
 mod quantile;
+mod spool_io;
 
 use pyo3::prelude::*;
 
-use array_ops::{find_active_rows, transpose_into};
+use array_ops::{apply_mask_inplace, aux_any_valid, find_active_rows, transpose_into};
 use detect::CATEGORY_MISSING;
 use py_plans::{CurvesPlan, FixedPlan, MovingPlan};
+use spool_io::{read_spool_strip_into, SpoolWriter};
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CATEGORY_MISSING", CATEGORY_MISSING)?;
     m.add_function(wrap_pyfunction!(find_active_rows, m)?)?;
     m.add_function(wrap_pyfunction!(transpose_into, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_mask_inplace, m)?)?;
+    m.add_function(wrap_pyfunction!(aux_any_valid, m)?)?;
+    m.add_function(wrap_pyfunction!(read_spool_strip_into, m)?)?;
+    m.add_class::<SpoolWriter>()?;
     m.add_class::<FixedPlan>()?;
     m.add_class::<MovingPlan>()?;
     m.add_class::<CurvesPlan>()?;
