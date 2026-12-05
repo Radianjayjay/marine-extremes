@@ -170,7 +170,7 @@ def _validate_common_params(
         raise ValueError(f"lower_bound must be finite or None, got {lower_bound!r}")
 
 
-_OPEN_SPOOL_STRIP_MAX_BYTES = 512 * 1024**2
+_OPEN_SPOOL_STRIP_MAX_BYTES = 1 * 1024**3
 
 
 def _warn_if_network_spool(spool_root: Path, is_net: bool, fs_type: str | None) -> None:
@@ -302,8 +302,9 @@ def open_spool(
             input_itemsize=tile_dtype.itemsize,
             n_input_time=n_time_full,
         )
-        # Bound per-strip size to ~512 MiB so cross-strip reads by callers with different tile sizes stay lean.
-        strip_cap = max(1, _OPEN_SPOOL_STRIP_MAX_BYTES // max(1, n_time_full * tile_dtype.itemsize))
+        # Balance fewer sequential extents on HDD/NFS against bounded per-strip read RAM.
+        strip_bytes_cap = min(_OPEN_SPOOL_STRIP_MAX_BYTES, max(64 * 1024**2, mem_bytes // 12))
+        strip_cap = max(1, strip_bytes_cap // max(1, n_time_full * tile_dtype.itemsize))
         tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, min(max_tile, strip_cap)))
 
         def _emit_spool(msg: str) -> None:

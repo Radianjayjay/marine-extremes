@@ -416,8 +416,8 @@ memory_limit: auto
 # 向 stderr 打印分块进度与 ETA（耗时拆解始终记录在 result.metadata["timing_breakdown"]）
 # progress: false
 
-# File-backed I/O strategy: auto | tile | preread | transpose_spool
-# 文件型输入的 I/O 策略：auto（自动）| tile（逐块直读）| preread（内存单遍预读）| transpose_spool（临时落盘转置避免重复解压）
+# File-backed I/O strategy: auto | tile | preread | transpose_spool (time-major local spool + cached strip reads)
+# 文件型输入的 I/O 策略：auto（自动）| tile（逐块直读）| preread（内存单遍预读）| transpose_spool（时间优先落盘转置与顺序缓存，避免重复解压）
 # io_strategy: auto
 
 # Optional directory for temporary transpose_spool files (when null, prefers local $TMPDIR / /tmp with >= 1.15x free space, else out parent dir)

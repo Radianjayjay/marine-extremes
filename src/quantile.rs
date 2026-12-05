@@ -1,11 +1,19 @@
 //! Quantile computation supporting both R/NumPy Type-7 and MATLAB Type-5 (Hazen) definitions.
 
+use std::cmp::Ordering;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantileMethod {
     /// Hyndman & Fan Type 7 (linear interpolation on (i)/(n-1)): NumPy default, R default, heatwaveR, marineHeatWaves, m_mhw 'python'.
     Type7,
     /// Hyndman & Fan Type 5 (Hazen, linear interpolation on (i+0.5)/n): MATLAB quantile(), m_mhw default 'matlab'.
     Type5,
+}
+
+/// Fast comparator for NaN-free finite f64 slices (compiles to a single FP compare).
+#[inline]
+pub fn cmp_finite(a: &f64, b: &f64) -> Ordering {
+    a.partial_cmp(b).unwrap_or(Ordering::Equal)
 }
 
 /// Compute `(lo, hi, frac)` interpolation indices for quantile `q` on a sorted slice of length `n >= 2`.
@@ -42,7 +50,6 @@ fn quantile_indices(n: usize, q: f64, method: QuantileMethod) -> (usize, usize, 
 }
 
 /// Compute quantile `q` in [0, 1] from a **sorted** slice of finite f64 values.
-#[cfg(test)]
 #[inline]
 pub fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
     let n = sorted.len();
@@ -94,13 +101,13 @@ pub fn quantiles_unsorted(
     match (qh, ql) {
         (Some(q_h), None) => {
             let (lo, hi, frac) = quantile_indices(n, q_h, method);
-            let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+            let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, cmp_finite);
             let vhi = if hi > lo { min_f64(right) } else { vlo };
             (vlo + frac * (vhi - vlo), f64::NAN)
         }
         (None, Some(q_l)) => {
             let (lo, hi, frac) = quantile_indices(n, q_l, method);
-            let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+            let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, cmp_finite);
             let vhi = if hi > lo { min_f64(right) } else { vlo };
             (f64::NAN, vlo + frac * (vhi - vlo))
         }
@@ -110,7 +117,7 @@ pub fn quantiles_unsorted(
             let swap = il.0 < ih.0;
             let ((lo_a, hi_a, frac_a), (lo_b, hi_b, frac_b)) = if swap { (il, ih) } else { (ih, il) };
 
-            let (_, &mut va_lo, right_a) = buf.select_nth_unstable_by(lo_a, f64::total_cmp);
+            let (_, &mut va_lo, right_a) = buf.select_nth_unstable_by(lo_a, cmp_finite);
             let va_hi = if hi_a > lo_a { min_f64(right_a) } else { va_lo };
             let val_a = va_lo + frac_a * (va_hi - va_lo);
 
@@ -123,7 +130,7 @@ pub fn quantiles_unsorted(
                 va_lo + frac_b * (vb_hi - va_lo)
             } else {
                 let rel = lo_b - (lo_a + 1);
-                let (_, &mut vb_lo, right_b) = right_a.select_nth_unstable_by(rel, f64::total_cmp);
+                let (_, &mut vb_lo, right_b) = right_a.select_nth_unstable_by(rel, cmp_finite);
                 let vb_hi = if hi_b > lo_b { min_f64(right_b) } else { vb_lo };
                 vb_lo + frac_b * (vb_hi - vb_lo)
             };

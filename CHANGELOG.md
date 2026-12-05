@@ -2,6 +2,18 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.1.18] - 2026-12-05
+
+Major throughput release targeting large high-resolution grids and moving baselines: eliminates tile-prep copies and double spool transposes, adds local preallocation and sequential strip caching, and accelerates consecutive `MovingBaseline` windows with L1-resident incremental quantile merging.
+
+### Changed
+- **Zero-copy active-row execution (`src/lib.rs`, `baselines.py`)**: Added Rayon-parallel `find_active_rows` (with first-element short-circuit and 64-element SIMD chunk scan) and `indexed_rows=True` on `FixedPlan.run_tile`, `FixedPlan.run_detrended_tile`, and `MovingPlan.run_tile` (plus shared-slice `det_data=None` support in `MovingPlan.run_tile`), eliminating Python fancy-index tile compaction copies and shrinking `prep_sec` to near-zero.
+- **Time-first spooling, Rust transpose, and sequential strip cache (`src/lib.rs`, `streaming.py`, `masking.py`, `api.py`)**: `TileSpoolStore` now writes time-major batches directly without double transposing, preallocates strip files with `os.posix_fallocate` on native local filesystems (`ext4`, `xfs`, `btrfs`, `tmpfs`, `f2fs` — skipping NFS/FUSE to avoid glibc zero-fill overhead), transposes strips into tile buffers using Rayon-parallel 32x32 cache-blocked `_core.transpose_into`, raises the `open_spool` strip cap to `1 GiB` (`min(1 GiB, max(64 MiB, memory_limit // 12))`), and caches one partially consumed strip cursor so sequential sub-tile reads achieve 1.00x disk I/O without read amplification.
+- **Incremental `MovingBaseline` quantile engine (`src/baseline.rs`, `src/quantile.rs`)**: Added compact `MovingDeltas`, lazy-allocated `MovingScratch`, `cmp_finite` NaN-free float comparisons, and L1-resident incremental sorted-multiset merging across consecutive `DirectRuns` + `Percentile` moving windows, preserving 0-ULP bit-exact `raw_seas` and quantile parity (including `clamp`/`shrink`, `Type7`/`Type5`, `WindowDirect`, and `PropagateNan`).
+
+### Fixed
+- Guarded `_core.transpose_into` against `usize` overflow on `dst_row_offset + n_copy` via `checked_add`, guarded `push_compressed_runs` against `u16`/`u32` truncation with a safe non-incremental fallback, and validated missing `det_doys` when `MovingPlan.run_tile` uses shared `det_data=None`.
+
 ## [0.1.17] - 2026-12-05
 
 Hardening patch for `v0.1.16`: read-only/missing temp-dir resilience in `resolve_spool_root` and `io_strategy="auto"`, stricter Parquet summary footer validation, and minor Rust/logging cleanups.

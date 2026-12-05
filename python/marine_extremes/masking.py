@@ -815,14 +815,14 @@ class LazyMask:
         return slice_da_to_tile(arr, tile, spatial_dims, time_dim, time_slice)
 
     @staticmethod
-    def _combine_flat_masks(a: np.ndarray | None, b: np.ndarray) -> np.ndarray:
+    def _combine_flat_masks(a: np.ndarray | None, b: np.ndarray, *, time_first: bool = False) -> np.ndarray:
         if a is None:
             return b
         if a.ndim == b.ndim:
             return a & b
         if a.ndim == 1 and b.ndim == 2:
-            return a[:, None] & b
-        return a & b[:, None]
+            return (a[None, :] & b) if time_first else (a[:, None] & b)
+        return (a & b[None, :]) if time_first else (a & b[:, None])
 
     def eval_tile_non_data(
         self,
@@ -831,29 +831,38 @@ class LazyMask:
         time_dim: str,
         time_slice: slice | np.ndarray | None,
         n_time: int,
+        *,
+        time_first: bool = False,
     ) -> np.ndarray | None:
         """Evaluate static/aux mask criteria for one tile without reading primary data.
 
-        Returns a flat bool array of shape ``(n_pixels,)`` or ``(n_pixels, n_time)``,
-        or ``None`` when only data-value rules are configured. Short-circuits before reading
-        ``aux`` if a static boolean ``mask`` already excludes every pixel in the tile.
+        Returns a flat bool array of shape ``(n_pixels,)``, ``(n_pixels, n_time)``, or
+        ``(n_time, n_pixels)`` (when ``time_first=True``), or ``None`` when only data-value
+        rules are configured. Short-circuits before reading ``aux`` if a static boolean ``mask``
+        already excludes every pixel in the tile.
         """
         acc: np.ndarray | None = None
         if self._mask_arr is not None:
-            vals, sp_present, has_time = self._slice_component_to_tile(
-                self._mask_arr, tile, spatial_dims, time_dim, time_slice
+            vals, sp_present, has_time = (
+                slice_da_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
+                if time_first
+                else self._slice_component_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice)
             )
             m_bool = np.asarray(vals, dtype=bool)
             if self._invert_mask:
                 m_bool = ~m_bool
-            flat_m = broadcast_tile_bool(m_bool, sp_present, has_time, spatial_dims, tile, n_time)
-            acc = self._combine_flat_masks(acc, flat_m)
+            flat_m = broadcast_tile_bool(
+                m_bool, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
+            )
+            acc = self._combine_flat_masks(acc, flat_m, time_first=time_first)
             if not np.any(acc):
                 return acc
 
         if self._aux_arr is not None:
-            vals, sp_present, has_time = self._slice_component_to_tile(
-                self._aux_arr, tile, spatial_dims, time_dim, time_slice
+            vals, sp_present, has_time = (
+                slice_da_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
+                if time_first
+                else self._slice_component_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice)
             )
             assert self._aux_nan_as_valid is not None
             keep_aux = _eval_aux_keep(
@@ -868,9 +877,15 @@ class LazyMask:
                 tol=self._tol,
             )
             flat_a = broadcast_tile_bool(
-                np.asarray(keep_aux, dtype=bool), sp_present, has_time, spatial_dims, tile, n_time
+                np.asarray(keep_aux, dtype=bool),
+                sp_present,
+                has_time,
+                spatial_dims,
+                tile,
+                n_time,
+                time_first=time_first,
             )
-            acc = self._combine_flat_masks(acc, flat_a)
+            acc = self._combine_flat_masks(acc, flat_a, time_first=time_first)
         return acc
 
     def eval_data_rules_on_pixels_x_time(self, raw_pixels_x_time: np.ndarray) -> np.ndarray:
@@ -892,12 +907,16 @@ class LazyMask:
         time_slice: slice | np.ndarray | None,
         n_time: int,
         data_arr: xr.DataArray | None = None,
+        *,
+        time_first: bool = False,
     ) -> np.ndarray:
         """Evaluate data-value rules from ``data_arr`` (defaulting to ``self._data_arr``)."""
         src = self._data_arr if data_arr is None else data_arr
         assert src is not None
-        vals, sp_present, has_time = self._slice_component_to_tile(
-            src, tile, spatial_dims, time_dim, time_slice
+        vals, sp_present, has_time = (
+            slice_da_to_tile(src, tile, spatial_dims, time_dim, time_slice, time_first=True)
+            if time_first
+            else self._slice_component_to_tile(src, tile, spatial_dims, time_dim, time_slice)
         )
         keep_d = _eval_data_keep(
             vals,
@@ -907,7 +926,7 @@ class LazyMask:
             tol=self._tol,
         )
         return broadcast_tile_bool(
-            np.asarray(keep_d, dtype=bool), sp_present, has_time, spatial_dims, tile, n_time
+            np.asarray(keep_d, dtype=bool), sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
         )
 
     def materialize_pixel_mask(

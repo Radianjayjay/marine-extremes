@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from marine_extremes import _core
 from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim, select_dataset_var
 
 _MEM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?i?b?)?\s*$", re.IGNORECASE)
@@ -621,15 +622,20 @@ def slice_da_to_tile(
     spatial_dims: tuple[str, ...],
     time_dim: str,
     time_slice: slice | np.ndarray | None,
+    *,
+    time_first: bool = False,
 ) -> tuple[np.ndarray, list[str], bool]:
-    """Slice a DataArray onto ``tile`` and return ``(values, sp_present, has_time)`` with time last."""
+    """Slice a DataArray onto ``tile`` and return ``(values, sp_present, has_time)``."""
     has_time = time_dim in arr.dims
     sel: dict[str, Any] = {d: tile.isel_dict[d] for d in spatial_dims if d in arr.dims}
     if has_time and time_slice is not None:
         sel[time_dim] = time_slice
     sub = arr.isel(sel)
     sp_present = [d for d in spatial_dims if d in sub.dims]
-    tr_dims = [*sp_present, time_dim] if has_time else sp_present
+    if has_time:
+        tr_dims = [time_dim, *sp_present] if time_first else [*sp_present, time_dim]
+    else:
+        tr_dims = sp_present
     return np.asarray(sub.transpose(*tr_dims).values), sp_present, has_time
 
 
@@ -640,10 +646,15 @@ def broadcast_tile_bool(
     spatial_dims: tuple[str, ...],
     tile: SpatialTile,
     n_time: int,
+    *,
+    time_first: bool = False,
 ) -> np.ndarray:
-    """Broadcast a tile bool array to flat ``(n_pixels,)`` or ``(n_pixels, n_time)``."""
+    """Broadcast a tile bool array to ``(n_pixels,)``, ``(n_pixels, n_time)``, or ``(n_time, n_pixels)``."""
     shape_with_ones = tuple(tile.tile_shape[i] if d in sp_present else 1 for i, d in enumerate(spatial_dims))
     if has_time:
+        if time_first:
+            bcast = np.broadcast_to(m_arr.reshape((n_time, *shape_with_ones)), (n_time, *tile.tile_shape))
+            return bcast.reshape(n_time, tile.n_pixels)
         bcast = np.broadcast_to(m_arr.reshape((*shape_with_ones, n_time)), (*tile.tile_shape, n_time))
         return bcast.reshape(tile.n_pixels, n_time)
     bcast = np.broadcast_to(m_arr.reshape(shape_with_ones), tile.tile_shape)
@@ -657,10 +668,74 @@ def _extract_tile_mask(
     time_dim: str,
     time_slice: slice | np.ndarray | None,
     n_time: int,
+    *,
+    time_first: bool = False,
 ) -> np.ndarray:
     """Evaluate only the requested spatial tile (and time slice) of a lazy bool mask."""
-    vals, sp_present, has_time = slice_da_to_tile(mask, tile, spatial_dims, time_dim, time_slice)
-    return broadcast_tile_bool(np.asarray(vals, dtype=bool), sp_present, has_time, spatial_dims, tile, n_time)
+    vals, sp_present, has_time = slice_da_to_tile(
+        mask, tile, spatial_dims, time_dim, time_slice, time_first=time_first
+    )
+    return broadcast_tile_bool(
+        np.asarray(vals, dtype=bool), sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
+    )
+
+
+def _load_tile_2d(
+    da: xr.DataArray,
+    tile: SpatialTile,
+    time_dim: str,
+    time_slice: slice | np.ndarray | None,
+    dtype: np.dtype | type,
+    mask: Any | None,
+    *,
+    time_first: bool,
+) -> np.ndarray:
+    """Read one spatial tile as C-contiguous ``(n_time, n_pixels)`` or ``(n_pixels, n_time)``."""
+    spatial_dims = tuple(d for d in da.dims if d != time_dim)
+    sel: dict[str, Any] = dict(tile.isel_dict)
+    if time_slice is not None:
+        sel[time_dim] = time_slice
+    sub = da.isel(sel)
+    n_time = int(sub.sizes[time_dim])
+    out_shape = (n_time, tile.n_pixels) if time_first else (tile.n_pixels, n_time)
+
+    m_flat: np.ndarray | None = None
+    is_lazy_mask = mask is not None and hasattr(mask, "eval_tile_non_data")
+    if is_lazy_mask:
+        m_flat = mask.eval_tile_non_data(tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first)
+        if m_flat is not None and not np.any(m_flat):
+            return np.full(out_shape, np.nan, dtype=dtype)
+        if mask.has_data_rules and not mask.reuse_primary_data:
+            m_sep = mask.eval_tile_separate_data(
+                tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first
+            )
+            m_flat = mask._combine_flat_masks(m_flat, m_sep, time_first=time_first)
+            if not np.any(m_flat):
+                return np.full(out_shape, np.nan, dtype=dtype)
+    elif mask is not None:
+        m_flat = _extract_tile_mask(mask, tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first)
+        if not np.any(m_flat):
+            return np.full(out_shape, np.nan, dtype=dtype)
+
+    raw_arr = np.asarray(sub.values)
+    target_axis = 0 if time_first else -1
+    raw_2d = np.moveaxis(raw_arr, sub.dims.index(time_dim), target_axis).reshape(out_shape)
+    if is_lazy_mask and mask.reuse_primary_data:
+        m_data = mask.eval_data_rules_on_pixels_x_time(raw_2d)
+        m_flat = mask._combine_flat_masks(m_flat, m_data, time_first=time_first)
+
+    out = np.ascontiguousarray(raw_2d, dtype=dtype)
+    if m_flat is not None and not np.all(m_flat):
+        if (not out.flags.writeable) or (da._in_memory and np.shares_memory(out, da.values)):
+            out = out.copy()
+        if m_flat.ndim == 1:
+            if time_first:
+                out[:, ~m_flat] = np.nan
+            else:
+                out[~m_flat, :] = np.nan
+        else:
+            out[~m_flat] = np.nan
+    return out
 
 
 def load_tile_as_pixels_x_time(
@@ -675,44 +750,7 @@ def load_tile_as_pixels_x_time(
     """Read one rectangular spatial tile and return C-contiguous ``(n_pixels, n_time)``."""
     if spool is not None:
         return spool.read_tile(tile, time_slice, dtype=dtype)
-    spatial_dims = tuple(d for d in da.dims if d != time_dim)
-    sel: dict[str, Any] = dict(tile.isel_dict)
-    if time_slice is not None:
-        sel[time_dim] = time_slice
-    sub = da.isel(sel)
-    n_time = int(sub.sizes[time_dim])
-
-    m_flat: np.ndarray | None = None
-    is_lazy_mask = mask is not None and hasattr(mask, "eval_tile_non_data")
-    if is_lazy_mask:
-        m_flat = mask.eval_tile_non_data(tile, spatial_dims, time_dim, time_slice, n_time)
-        if m_flat is not None and not np.any(m_flat):
-            return np.full((tile.n_pixels, n_time), np.nan, dtype=dtype)
-        if mask.has_data_rules and not mask.reuse_primary_data:
-            m_sep = mask.eval_tile_separate_data(tile, spatial_dims, time_dim, time_slice, n_time)
-            m_flat = mask._combine_flat_masks(m_flat, m_sep)
-            if not np.any(m_flat):
-                return np.full((tile.n_pixels, n_time), np.nan, dtype=dtype)
-    elif mask is not None:
-        m_flat = _extract_tile_mask(mask, tile, spatial_dims, time_dim, time_slice, n_time)
-        if not np.any(m_flat):
-            return np.full((tile.n_pixels, n_time), np.nan, dtype=dtype)
-
-    raw_arr = np.asarray(sub.values)
-    raw_arr = np.moveaxis(raw_arr, sub.dims.index(time_dim), -1).reshape(tile.n_pixels, n_time)
-    if is_lazy_mask and mask.reuse_primary_data:
-        m_data = mask.eval_data_rules_on_pixels_x_time(raw_arr)
-        m_flat = mask._combine_flat_masks(m_flat, m_data)
-
-    out = np.ascontiguousarray(raw_arr, dtype=dtype)
-    if m_flat is not None and not np.all(m_flat):
-        if (not out.flags.writeable) or (da._in_memory and np.shares_memory(out, da.values)):
-            out = out.copy()
-        if m_flat.ndim == 1:
-            out[~m_flat, :] = np.nan
-        else:
-            out[~m_flat] = np.nan
-    return out
+    return _load_tile_2d(da, tile, time_dim, time_slice, dtype, mask, time_first=False)
 
 
 # ============================================================================
@@ -726,9 +764,14 @@ def _compute_time_batch_steps(
     raw_itemsize: int,
     tile_itemsize: int,
     batch_budget: int,
+    *,
+    time_first: bool = False,
 ) -> int:
-    bytes_per_step = max(1, total_pixels * (max(raw_itemsize, tile_itemsize) * 2 + tile_itemsize + 4))
-    return max(1, min(512, n_time, batch_budget // bytes_per_step))
+    # time_first avoids allocating an intermediate (n_pixels, dt) transpose buffer per batch.
+    extra = max(raw_itemsize, tile_itemsize) + tile_itemsize + 4 if time_first else max(raw_itemsize, tile_itemsize) * 2 + tile_itemsize + 4
+    bytes_per_step = max(1, total_pixels * extra)
+    cap = 2048 if time_first else 512
+    return max(1, min(cap, n_time, batch_budget // bytes_per_step))
 
 
 def _full_spatial_tile(opened: OpenedInput) -> SpatialTile:
@@ -947,6 +990,9 @@ def resolve_spool_root(
     return tmp, tmp_net, tmp_fs
 
 
+_FALLOCATE_SAFE_FS: frozenset[str] = frozenset({"ext4", "xfs", "btrfs", "tmpfs", "f2fs"})
+
+
 class TileSpoolStore:
     """Temporary uncompressed per-tile binary spool written once in sequential time batches."""
 
@@ -965,6 +1011,8 @@ class TileSpoolStore:
         self._n_time = int(opened.da.sizes[opened.time_dim])
         self._tile_paths: dict[int, tuple[Path, int]] = {}
         self._strips: list[tuple[int, int, Path]] = []
+        # Retain at most one partially consumed strip across consecutive sub-tiles to prevent read amplification.
+        self._cached_strip: tuple[Path, tuple[int, int, int] | None, np.ndarray] | None = None
         spool_root.mkdir(parents=True, exist_ok=True)
         self._dir: Path | None = Path(tempfile.mkdtemp(prefix=".mx_spool_", dir=str(spool_root)))
 
@@ -972,10 +1020,15 @@ class TileSpoolStore:
         full_tile = _full_spatial_tile(opened)
         batch_budget = min(2 * 1024**3, max(8 * 1024**2, int(mem_bytes * 0.25)))
         batch_steps = _compute_time_batch_steps(
-            total_pixels, self._n_time, np.dtype(opened.da.dtype).itemsize, self._dtype.itemsize, batch_budget
+            total_pixels, self._n_time, np.dtype(opened.da.dtype).itemsize, self._dtype.itemsize, batch_budget,
+            time_first=True,
         )
 
         keep_open = len(tiles) <= _max_open_spool_handles()
+        # Gate posix_fallocate on local filesystems with native fallocate(2) to avoid glibc zero-fill emulation on NFS/FUSE.
+        can_fallocate = hasattr(os, "posix_fallocate") and (
+            filesystem_type_for_path(spool_root) in _FALLOCATE_SAFE_FS
+        )
         # Bound aggregate Python write buffers across open strip handles to <= mem_bytes / 16 (64 KiB..4 MiB each).
         buf_bytes = min(4 * 1024**2, max(64 * 1024, (mem_bytes // 16) // max(1, len(tiles))))
         handles: list[Any] = []
@@ -988,22 +1041,30 @@ class TileSpoolStore:
                 self._tile_paths[tile.flat_start] = (p, tile.n_pixels)
                 self._strips.append((tile.flat_start, tile.flat_end, p))
                 if keep_open:
-                    handles.append(open(p, "wb", buffering=buf_bytes))
+                    fh = open(p, "wb", buffering=buf_bytes)
+                    handles.append(fh)
+                    if can_fallocate:
+                        strip_bytes = tile.n_pixels * self._n_time * self._dtype.itemsize
+                        if strip_bytes > 0:
+                            try:
+                                os.posix_fallocate(fh.fileno(), 0, strip_bytes)
+                            except (OSError, AttributeError, ValueError):
+                                pass
 
             for t0 in range(0, self._n_time, batch_steps):
                 t1 = min(self._n_time, t0 + batch_steps)
-                batch_px_t = load_tile_as_pixels_x_time(
-                    opened.da, full_tile, opened.time_dim, slice(t0, t1), dtype=self._dtype, mask=opened.mask
+                batch_t_px = _load_tile_2d(
+                    opened.da, full_tile, opened.time_dim, slice(t0, t1), self._dtype, opened.mask, time_first=True
                 )
                 for idx, tile in enumerate(tiles):
-                    # Store time-major (dt, n_pixels) so each batch is a pure sequential append.
-                    chunk = np.ascontiguousarray(batch_px_t[tile.flat_start : tile.flat_end, :].T, dtype=self._dtype)
+                    # Already time-major (dt, n_pixels); slice strip contiguously without transposing.
+                    chunk = np.ascontiguousarray(batch_t_px[:, tile.flat_start : tile.flat_end], dtype=self._dtype)
                     if keep_open:
                         handles[idx].write(memoryview(chunk))
                     else:
                         with open(self._tile_paths[tile.flat_start][0], "ab") as fh:
                             fh.write(memoryview(chunk))
-                del batch_px_t
+                del batch_t_px
                 if progress_cb is not None:
                     now = time_mod.perf_counter()
                     if t0 == 0 or t1 == self._n_time or (now - last_log) >= 5.0:
@@ -1066,13 +1127,22 @@ class TileSpoolStore:
         *,
         dtype: np.dtype | type,
     ) -> np.ndarray:
+        out_dtype = np.dtype(dtype)
+        use_rust = out_dtype == self._dtype and out_dtype in (np.dtype(np.float32), np.dtype(np.float64))
         entry = self._tile_paths.get(tile.flat_start)
         if entry is not None and entry[1] == tile.n_pixels:
             raw = self._read_strip(entry[0], entry[1], time_slice)
-            return np.ascontiguousarray(raw.T, dtype=dtype)
+            if use_rust and raw.flags.c_contiguous:
+                out = np.empty((tile.n_pixels, raw.shape[0]), dtype=out_dtype)
+                _core.transpose_into(raw, out, 0, 0, tile.n_pixels)
+                return out
+            return np.ascontiguousarray(raw.T, dtype=out_dtype)
         # Preallocate (n_pixels, n_t) once and transpose each strip directly into place (1x tile RAM + 1 strip).
         n_t = self._time_slice_len(time_slice)
-        out = np.empty((tile.n_pixels, n_t), dtype=dtype)
+        out = np.empty((tile.n_pixels, n_t), dtype=out_dtype)
+        slice_key: tuple[int, int, int] | None | bool = (
+            None if time_slice is None else (time_slice.indices(self._n_time) if isinstance(time_slice, slice) else False)
+        )
         covered = tile.flat_start
         for s_start, s_end, path in self._strips:
             if s_end <= tile.flat_start:
@@ -1083,8 +1153,24 @@ class TileSpoolStore:
             hi = min(tile.flat_end, s_end)
             if lo != covered:
                 raise KeyError(f"Spool gap covering [{tile.flat_start}, {tile.flat_end}) at pixel {covered}")
-            strip = self._read_strip(path, s_end - s_start, time_slice)
-            out[lo - tile.flat_start : hi - tile.flat_start, :] = strip[:, lo - s_start : hi - s_start].T
+            if (
+                slice_key is not False
+                and self._cached_strip is not None
+                and self._cached_strip[0] == path
+                and self._cached_strip[1] == slice_key
+            ):
+                strip = self._cached_strip[2]
+            else:
+                self._cached_strip = None
+                strip = self._read_strip(path, s_end - s_start, time_slice)
+            if use_rust and strip.flags.c_contiguous:
+                _core.transpose_into(strip, out, lo - tile.flat_start, lo - s_start, hi - s_start)
+            else:
+                out[lo - tile.flat_start : hi - tile.flat_start, :] = strip[:, lo - s_start : hi - s_start].T
+            if slice_key is not False and hi < s_end:
+                self._cached_strip = (path, slice_key, strip)
+            else:
+                self._cached_strip = None
             del strip
             covered = hi
         if covered != tile.flat_end:
@@ -1095,6 +1181,8 @@ class TileSpoolStore:
         """Delete a finished tile's spool file immediately to reclaim disk space."""
         entry = self._tile_paths.pop(flat_start, None)
         if entry is not None:
+            if self._cached_strip is not None and self._cached_strip[0] == entry[0]:
+                self._cached_strip = None
             self._strips = [s for s in self._strips if s[0] != flat_start]
             try:
                 entry[0].unlink(missing_ok=True)
@@ -1102,6 +1190,7 @@ class TileSpoolStore:
                 pass
 
     def close(self) -> None:
+        self._cached_strip = None
         self._tile_paths.clear()
         self._strips.clear()
         if self._dir is not None:
