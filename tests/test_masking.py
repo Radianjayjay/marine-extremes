@@ -1023,3 +1023,23 @@ def test_rust_bool_aux_numeric_rules_and_mixed_dtype_reuse_primary_data() -> Non
     expected_f32[(expected_f32 >= 10.0) & (expected_f32 <= 11.0)] = np.nan
     expected = expected_f32.astype(np.float64).transpose(1, 2, 0).reshape(4, 2)
     np.testing.assert_array_equal(loaded, expected)
+
+    # Out-of-range i32 integer sentinels with tol=1-1e-10 must keep i32::MAX / i32::MIN identically to NumPy
+    from marine_extremes.masking import _eval_aux_keep
+
+    a_i32 = np.array([[2_147_483_647, -2_147_483_648]], dtype=np.int32)
+    d_i32 = np.array([[10.0, 20.0]], dtype=np.float64)
+    _core.apply_mask_inplace(d_i32, a_i32, aux_excl_vals=[2_147_483_648.0, -2_147_483_649.0], aux_tol=1.0 - 1e-10)
+    keep_np = _eval_aux_keep(
+        a_i32,
+        lo_a=None,
+        hi_a=None,
+        inc_lo=True,
+        inc_hi=True,
+        na_vals=None,
+        ex_vals=[2_147_483_648, -2_147_483_649],
+        aux_nan_as_valid=False,
+        tol=1.0 - 1e-10,
+    )
+    assert keep_np.tolist() == [[True, True]]
+    np.testing.assert_array_equal(d_i32, np.array([[10.0, 20.0]]))

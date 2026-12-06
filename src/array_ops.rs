@@ -174,9 +174,6 @@ fn transpose_typed<'py, T: numpy::Element + Copy + Sync + Send>(
     src_col_start: usize,
     src_col_end: Option<usize>,
 ) -> PyResult<()> {
-    if !s.is_c_contiguous() || !d.is_c_contiguous() {
-        return Err(PyValueError::new_err("src and dst must be C-contiguous"));
-    }
     let (n_t, src_cols) = (s.shape()[0], s.shape()[1]);
     let (dst_rows, dst_cols) = (d.shape()[0], d.shape()[1]);
     let col_end = src_col_end.unwrap_or(src_cols);
@@ -194,12 +191,8 @@ fn transpose_typed<'py, T: numpy::Element + Copy + Sync + Send>(
             "transpose_into destination row slice out of bounds",
         ));
     }
-    let s_sl = s
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("src must be contiguous"))?;
-    let d_sl = d
-        .as_slice_mut()
-        .map_err(|_| PyValueError::new_err("dst must be contiguous"))?;
+    let s_sl = as_c_slice_2d(s, "src")?;
+    let d_sl = as_c_slice_2d_mut(d, "dst")?;
     py.detach(|| {
         transpose_blocked(
             s_sl,
@@ -761,19 +754,30 @@ fn compile_int_val_ranges<I: MaskInt>(vals: Option<&[f64]>, tol: f64) -> Vec<(I,
     };
     let min_f = I::MIN_I64 as f64;
     let max_f = I::MAX_I64 as f64;
+    const EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
+    const EXACT_STEP_CAP: f64 = (1u64 << 54) as f64;
     let mut out = Vec::with_capacity(vs.len());
     for &v in vs {
-        // Exact i64 path for integer sentinels avoids f64 ULP rounding at large i32 values (e.g. 2e9 ± (1-1e-10)).
-        if v.fract() == 0.0 && v >= min_f && v <= max_f {
-            let vi = v as i64;
-            let step = if tol >= i64::MAX as f64 {
-                i64::MAX
+        // Exact i64 path for all exact f64 integers (including out-of-range i32 sentinels)
+        // avoids f64 ULP rounding like (i32::MAX + 1) - (1 - 1e-10) == i32::MAX.
+        if v.fract() == 0.0 && v.abs() <= EXACT_INT_MAX {
+            if tol >= EXACT_STEP_CAP {
+                out.push((
+                    I::from_clamped_i64(I::MIN_I64),
+                    I::from_clamped_i64(I::MAX_I64),
+                ));
             } else {
-                tol.floor() as i64
-            };
-            let lo_i = I::from_clamped_i64(vi.saturating_sub(step).clamp(I::MIN_I64, I::MAX_I64));
-            let hi_i = I::from_clamped_i64(vi.saturating_add(step).clamp(I::MIN_I64, I::MAX_I64));
-            out.push((lo_i, hi_i));
+                let vi = v as i64;
+                let step = tol.floor() as i64;
+                let lo = vi - step;
+                let hi = vi + step;
+                if hi >= I::MIN_I64 && lo <= I::MAX_I64 {
+                    out.push((
+                        I::from_clamped_i64(lo.max(I::MIN_I64)),
+                        I::from_clamped_i64(hi.min(I::MAX_I64)),
+                    ));
+                }
+            }
             continue;
         }
         let lo_f = v - tol;
@@ -960,12 +964,14 @@ fn validate_aux_params(
     Ok(())
 }
 
-fn apply_primary_only<F: MaskFloat>(data: &mut [F], ncols: usize, primary: &PrimaryRules<F>) {
-    if primary.is_noop || ncols == 0 || data.is_empty() {
+const MASK_CHUNK: usize = 4096;
+
+fn apply_primary_only<F: MaskFloat>(data: &mut [F], primary: &PrimaryRules<F>) {
+    if primary.is_noop || data.is_empty() {
         return;
     }
-    data.par_chunks_mut(ncols).for_each(|row| {
-        for v in row.iter_mut() {
+    data.par_chunks_mut(MASK_CHUNK).for_each(|chunk| {
+        for v in chunk.iter_mut() {
             if !primary.keep(*v) {
                 *v = F::NAN_VAL;
             }
@@ -984,19 +990,24 @@ fn apply_with_aux<F: MaskFloat, A: Copy + Sync, K: Fn(A) -> bool + Sync>(
     if ncols == 0 || data.is_empty() {
         return;
     }
-    match bc {
+    let eff_bc = match bc {
+        AuxBroadcast::Col if data.len() == ncols => AuxBroadcast::Full,
+        AuxBroadcast::Col if ncols == 1 => AuxBroadcast::Scalar,
+        other => other,
+    };
+    match eff_bc {
         AuxBroadcast::Full => {
-            data.par_chunks_mut(ncols)
-                .zip(aux.par_chunks(ncols))
-                .for_each(|(row, arow)| {
+            data.par_chunks_mut(MASK_CHUNK)
+                .zip(aux.par_chunks(MASK_CHUNK))
+                .for_each(|(chunk, achunk)| {
                     if primary.is_noop {
-                        for (v, &a) in row.iter_mut().zip(arow.iter()) {
+                        for (v, &a) in chunk.iter_mut().zip(achunk.iter()) {
                             if !aux_keep(a) {
                                 *v = F::NAN_VAL;
                             }
                         }
                     } else {
-                        for (v, &a) in row.iter_mut().zip(arow.iter()) {
+                        for (v, &a) in chunk.iter_mut().zip(achunk.iter()) {
                             if !aux_keep(a) || !primary.keep(*v) {
                                 *v = F::NAN_VAL;
                             }
@@ -1020,44 +1031,34 @@ fn apply_with_aux<F: MaskFloat, A: Copy + Sync, K: Fn(A) -> bool + Sync>(
                 });
         }
         AuxBroadcast::Col => {
-            if data.len() > ncols {
-                // Precompute per-column keep flags once instead of repeating predicates for every row.
-                let col_keep: Vec<bool> = aux.iter().map(|&a| aux_keep(a)).collect();
-                data.par_chunks_mut(ncols).for_each(|row| {
-                    if primary.is_noop {
-                        for (v, &keep) in row.iter_mut().zip(col_keep.iter()) {
-                            if !keep {
-                                *v = F::NAN_VAL;
-                            }
-                        }
-                    } else {
-                        for (v, &keep) in row.iter_mut().zip(col_keep.iter()) {
-                            if !keep || !primary.keep(*v) {
-                                *v = F::NAN_VAL;
-                            }
-                        }
-                    }
-                });
-            } else if primary.is_noop {
-                for (v, &a) in data.iter_mut().zip(aux.iter()) {
-                    if !aux_keep(a) {
-                        *v = F::NAN_VAL;
-                    }
-                }
+            // Precompute per-column keep flags once (parallelized for wide grids) instead of per row.
+            let col_keep: Vec<bool> = if aux.len() >= MASK_CHUNK {
+                aux.par_iter().map(|&a| aux_keep(a)).collect()
             } else {
-                for (v, &a) in data.iter_mut().zip(aux.iter()) {
-                    if !aux_keep(a) || !primary.keep(*v) {
-                        *v = F::NAN_VAL;
+                aux.iter().map(|&a| aux_keep(a)).collect()
+            };
+            data.par_chunks_mut(ncols).for_each(|row| {
+                if primary.is_noop {
+                    for (v, &keep) in row.iter_mut().zip(col_keep.iter()) {
+                        if !keep {
+                            *v = F::NAN_VAL;
+                        }
+                    }
+                } else {
+                    for (v, &keep) in row.iter_mut().zip(col_keep.iter()) {
+                        if !keep || !primary.keep(*v) {
+                            *v = F::NAN_VAL;
+                        }
                     }
                 }
-            }
+            });
         }
         AuxBroadcast::Scalar => {
             if !aux_keep(aux[0]) {
-                data.par_chunks_mut(ncols)
-                    .for_each(|row| row.fill(F::NAN_VAL));
+                data.par_chunks_mut(MASK_CHUNK)
+                    .for_each(|chunk| chunk.fill(F::NAN_VAL));
             } else {
-                apply_primary_only(data, ncols, primary);
+                apply_primary_only(data, primary);
             }
         }
     }
@@ -1131,7 +1132,7 @@ fn apply_mask_typed<F: MaskFloat>(
     p: &AuxParams<'_>,
 ) {
     let Some((aux_slice, bc)) = aux_info else {
-        apply_primary_only(data, ncols, primary);
+        apply_primary_only(data, primary);
         return;
     };
     dispatch_aux_slice!(aux_slice, p, |s, rules| {
@@ -1350,7 +1351,7 @@ mod tests {
             f32::INFINITY,
             f32::NEG_INFINITY,
         ];
-        apply_primary_only(&mut data, 5, &rules);
+        apply_primary_only(&mut data, &rules);
         assert_eq!(data[0], 20.0);
         assert_eq!(data[1], -9.0);
         assert_eq!(data[2], 60.0);
@@ -1461,6 +1462,30 @@ mod tests {
         assert!(rules_i32.keep(1_999_999_999));
         assert!(!rules_i32.keep(2_000_000_000));
         assert!(rules_i32.keep(2_000_000_001));
+
+        // Out-of-range i32 integer sentinels (i32::MAX+1, i32::MIN-1) with tol=1-1e-10 must NOT mask i32::MAX/MIN
+        let rules_oor = IntAuxRules::<i32>::compile(
+            None,
+            None,
+            true,
+            true,
+            None,
+            Some(&[2_147_483_648.0, -2_147_483_649.0]),
+            false,
+            1.0 - 1e-10,
+        );
+        assert!(rules_oor.keep(i32::MAX));
+        assert!(rules_oor.keep(i32::MIN));
+
+        // Wide single-row AuxBroadcast::Col (1 x 10_000) exercises MASK_CHUNK parallel path
+        let primary_noop = PrimaryRules::<f64>::compile(None, None, true, true, None, None, 0.0).unwrap();
+        let mut wide = vec![1.0f64; 10_000];
+        let wide_mask: Vec<bool> = (0..10_000).map(|i| i % 2 == 0).collect();
+        apply_with_aux(&mut wide, 10_000, &primary_noop, &wide_mask, AuxBroadcast::Col, |b| b);
+        assert_eq!(wide[0], 1.0);
+        assert!(wide[1].is_nan());
+        assert_eq!(wide[9998], 1.0);
+        assert!(wide[9999].is_nan());
 
         // Empty integer interval (10 < v < 10) rejects everything unless marked na with nan_as_valid
         let rules_empty = IntAuxRules::<u8>::compile(Some(10.0), Some(10.0), false, false, Some(&[255.0]), None, true, 0.0);

@@ -72,23 +72,55 @@ def _parse_leading_positive_int(raw: str | None) -> int | None:
     return val if val > 0 else None
 
 
+def _parse_slurm_tasks_per_node(raw: str | None) -> int | None:
+    """Parse Slurm SLURM_TASKS_PER_NODE (e.g. '4(x2)', '1(x2),4') for this node (via SLURM_NODEID) or max."""
+    if not raw:
+        return None
+    counts: list[tuple[int, int]] = []
+    for seg in raw.split(","):
+        m = re.match(r"^\s*(\d+)(?:\s*\(\s*x\s*(\d+)\s*\))?\s*$", seg, re.IGNORECASE)
+        if not m:
+            return _parse_leading_positive_int(raw)
+        n = int(m.group(1))
+        rep = int(m.group(2)) if m.group(2) else 1
+        if n <= 0 or rep <= 0:
+            return None
+        counts.append((n, rep))
+    if not counts:
+        return None
+    node_id_raw = os.environ.get("SLURM_NODEID", "").strip()
+    if node_id_raw:
+        try:
+            node_id = int(node_id_raw)
+        except ValueError:
+            node_id = -1
+        if node_id >= 0:
+            cursor = 0
+            for n, rep in counts:
+                if node_id < cursor + rep:
+                    return n
+                cursor += rep
+    return max(n for n, _ in counts)
+
+
 def _local_tasks_per_node() -> int:
     """Return the per-node local task count for shared-node MPI/srun allocations (default 1)."""
     for var in (
         "OMPI_COMM_WORLD_LOCAL_SIZE",
         "PMI_LOCAL_SIZE",
         "SLURM_NTASKS_PER_NODE",
-        "SLURM_TASKS_PER_NODE",
     ):
         val = _parse_leading_positive_int(os.environ.get(var))
         if val is not None:
             return val
-    return 1
+    slurm_tasks = _parse_slurm_tasks_per_node(os.environ.get("SLURM_TASKS_PER_NODE"))
+    return slurm_tasks if slurm_tasks is not None else 1
 
 
 def _scheduler_memory_bytes() -> int | None:
     """Return the active Slurm/PBS memory allocation limit in bytes, or None if unset."""
     limits: list[int] = []
+    local_tasks = _local_tasks_per_node()
 
     raw_slurm_node = os.environ.get("SLURM_MEM_PER_NODE", "").strip()
     if raw_slurm_node == "0":
@@ -97,13 +129,13 @@ def _scheduler_memory_bytes() -> int | None:
     else:
         slurm_node = _parse_scheduler_mem(raw_slurm_node, default_unit="m")
         if slurm_node is not None:
-            limits.append(max(1, slurm_node // _local_tasks_per_node()))
+            limits.append(max(1, slurm_node // local_tasks))
         else:
             slurm_cpu = _parse_scheduler_mem(os.environ.get("SLURM_MEM_PER_CPU"), default_unit="m")
             if slurm_cpu is not None:
                 cpus = _parse_leading_positive_int(os.environ.get("SLURM_CPUS_PER_TASK"))
                 if cpus is None:
-                    multi_task = _local_tasks_per_node() > 1 or (
+                    multi_task = local_tasks > 1 or (
                         (_parse_leading_positive_int(os.environ.get("SLURM_STEP_NUM_TASKS")) or 0) > 1
                     )
                     cpus = (
@@ -115,7 +147,7 @@ def _scheduler_memory_bytes() -> int | None:
 
     pbs_mem = _parse_scheduler_mem(os.environ.get("PBS_RESC_MEM"), default_unit="")
     if pbs_mem is not None:
-        limits.append(pbs_mem)
+        limits.append(max(1, pbs_mem // local_tasks))
 
     return min(limits) if limits else None
 

@@ -716,6 +716,13 @@ def test_rust_spool_writer_and_reader_direct(tmp_path: Path, dtype: type, keep_o
             w_err.submit_batch(np.zeros((2, 4), dtype=dtype))
             w_err.finish()
 
+    # Partial submit followed by finish() must raise ValueError instead of accepting truncated spool
+    part_p = str(tmp_path / f"part_{dtype.__name__}_{keep_open}.bin")
+    w_part = _core.SpoolWriter([part_p], [(0, 4)], 10, itemsize, keep_open=keep_open)
+    w_part.submit_batch(np.ones((3, 4), dtype=dtype))
+    with pytest.raises(ValueError, match="time steps submitted"):
+        w_part.finish()
+
     # Drop cleanup without finish() must join cleanly without hanging or leaking
     drop_p = str(tmp_path / f"drop_{dtype.__name__}_{keep_open}.bin")
     w_drop = _core.SpoolWriter([drop_p], [(0, 4)], 10, itemsize, keep_open=keep_open)
@@ -734,6 +741,7 @@ def test_slurm_mem_per_node_local_tasks_and_pbs_np_cpu_cap(monkeypatch: pytest.M
         "SLURM_CPUS_ON_NODE",
         "SLURM_NTASKS_PER_NODE",
         "SLURM_TASKS_PER_NODE",
+        "SLURM_NODEID",
         "SLURM_STEP_NUM_TASKS",
         "OMPI_COMM_WORLD_LOCAL_SIZE",
         "PMI_LOCAL_SIZE",
@@ -751,8 +759,23 @@ def test_slurm_mem_per_node_local_tasks_and_pbs_np_cpu_cap(monkeypatch: pytest.M
     monkeypatch.setenv("SLURM_TASKS_PER_NODE", "4(x2)")
     assert runtime_mod._scheduler_memory_bytes() == (32768 * 1024**2) // 4
 
+    # Heterogeneous SLURM_TASKS_PER_NODE respects SLURM_NODEID and falls back to max when unset
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "1(x2),4")
+    assert runtime_mod._scheduler_memory_bytes() == (32768 * 1024**2) // 4
+    monkeypatch.setenv("SLURM_NODEID", "1")
+    assert runtime_mod._scheduler_memory_bytes() == 32768 * 1024**2
+    monkeypatch.setenv("SLURM_NODEID", "2")
+    assert runtime_mod._scheduler_memory_bytes() == (32768 * 1024**2) // 4
+    monkeypatch.delenv("SLURM_NODEID")
+
     monkeypatch.setenv("OMPI_COMM_WORLD_LOCAL_SIZE", "8")
     assert runtime_mod._scheduler_memory_bytes() == (32768 * 1024**2) // 8
+
+    # PBS_RESC_MEM also divides by per-node local MPI rank count
+    monkeypatch.delenv("SLURM_MEM_PER_NODE")
+    monkeypatch.delenv("SLURM_TASKS_PER_NODE")
+    monkeypatch.setenv("PBS_RESC_MEM", "16G")
+    assert runtime_mod._scheduler_memory_bytes() == (16 * 1024**3) // 8
 
     # PBS_NP capped by os.cpu_count() when sched_getaffinity is unavailable
     monkeypatch.delattr(runtime_mod.os, "sched_getaffinity", raising=False)
@@ -787,3 +810,13 @@ def test_spool_bounded_strip_cache_streams_oversized_strip(
     finally:
         store.close()
         opened.close()
+
+    # Empty tiles list short-circuits without creating a temp dir or reading input
+    opened_e = open_data_input(da)
+    try:
+        empty_root = tmp_path / "empty_sp"
+        empty_store = TileSpoolStore(opened_e, [], np.dtype(np.float32), 64 * 1024**2, empty_root)
+        assert not empty_root.exists()
+        empty_store.close()
+    finally:
+        opened_e.close()

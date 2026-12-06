@@ -266,26 +266,6 @@ def _coords_match_1d(a: np.ndarray, b: np.ndarray) -> bool:
     return bool(np.array_equal(a, b))
 
 
-def _resolve_outer_slice_for_da(
-    arr: xr.DataArray,
-    outer_dim: str,
-    outer_sl: slice,
-    ref_coord: np.ndarray | None,
-) -> slice:
-    """Return ``outer_sl``, flipping to the complementary end slice if ``arr`` reverses ``ref_coord``."""
-    if ref_coord is None or outer_dim not in arr.coords or arr.coords[outer_dim].dims != (outer_dim,):
-        return outer_sl
-    m_coord = np.asarray(arr.coords[outer_dim].values)
-    if m_coord.shape != ref_coord.shape or m_coord.size <= 1:
-        return outer_sl
-    if _coords_match_1d(m_coord, ref_coord):
-        return outer_sl
-    if _coords_match_1d(m_coord[::-1], ref_coord):
-        n = int(ref_coord.size)
-        return slice(n - int(outer_sl.stop), n - int(outer_sl.start))
-    return outer_sl
-
-
 def _slice_mask_outer(
     mask: Any,
     outer_dim: str,
@@ -304,7 +284,19 @@ def _slice_mask_outer(
     def _slice_da(arr: xr.DataArray) -> xr.DataArray:
         if outer_dim not in arr.dims:
             return arr
-        return arr.isel({outer_dim: _resolve_outer_slice_for_da(arr, outer_dim, outer_sl, ref_coord)})
+        if ref_coord is not None and outer_dim in arr.coords and arr.coords[outer_dim].dims == (outer_dim,):
+            m_coord = np.asarray(arr.coords[outer_dim].values)
+            if m_coord.shape == ref_coord.shape and m_coord.size > 1:
+                if _coords_match_1d(m_coord, ref_coord):
+                    return arr.isel({outer_dim: outer_sl})
+                if _coords_match_1d(m_coord[::-1], ref_coord):
+                    n = int(ref_coord.size)
+                    return arr.isel({outer_dim: slice(n - int(outer_sl.stop), n - int(outer_sl.start))})
+                try:
+                    return arr.sel({outer_dim: ref_coord[outer_sl]})
+                except KeyError:
+                    pass
+        return arr.isel({outer_dim: outer_sl})
 
     if isinstance(mask, LazyMask):
         if outer_dim in mask.sizes and int(mask.sizes[outer_dim]) != expected_outer:
@@ -1214,6 +1206,7 @@ def detect(
                 time_dim=opened.time_dim,
                 det_time=cal_det.raw_time,
                 moving_years=prepared.moving_years,
+                calendar=cal_full.calendar,
             )
         sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
         if clim_out_path is not None:

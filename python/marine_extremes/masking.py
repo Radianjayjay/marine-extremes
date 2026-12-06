@@ -231,10 +231,6 @@ def _match_normalized_values(arr: Any, vals: Sequence[int | float], tol: float) 
     return matched
 
 
-def _match_values(arr: Any, exclude_value: float | Sequence[float] | np.ndarray, tol: float, name: str) -> Any:
-    return _match_normalized_values(arr, _normalize_values(exclude_value, name), tol)
-
-
 _TIME_LIKE_DIMS = frozenset({"time", "valid_time", "time_counter", "ocean_time", "t"})
 
 
@@ -1110,10 +1106,8 @@ class LazyMask:
         """Evaluate data-value rules from ``data_arr`` (defaulting to ``self._data_arr``)."""
         src = self._data_arr if data_arr is None else data_arr
         assert src is not None
-        vals, sp_present, has_time = (
-            slice_da_to_tile(src, tile, spatial_dims, time_dim, time_slice, time_first=True)
-            if time_first
-            else self._slice_component_to_tile(src, tile, spatial_dims, time_dim, time_slice)
+        vals, sp_present, has_time = self._slice_for_tile(
+            src, tile, spatial_dims, time_dim, time_slice, time_first=time_first
         )
         keep_d = _eval_data_keep(
             vals,

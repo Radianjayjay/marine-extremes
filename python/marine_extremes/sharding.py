@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import warnings
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -27,6 +28,7 @@ import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 import xarray as xr
 
+from marine_extremes import runtime
 from marine_extremes.catalog import is_str_dtype, to_str_list
 from marine_extremes.io.common import (
     ALL_GRID_VAR_NAMES,
@@ -48,7 +50,8 @@ from marine_extremes.io.common import (
 )
 from marine_extremes.io.netcdf import _set_nc_attrs, _write_nc_spatial_coords
 from marine_extremes.io.tabular import _PARQUET_ROW_GROUP_ROWS, _parquet_writer_kwargs
-from marine_extremes.streaming import iter_shard_tiles, open_data_input, validate_output_path
+from marine_extremes.io.zarr import _create_zarr_grid_shell
+from marine_extremes.streaming import iter_shard_tiles, iter_spatial_tiles, open_data_input, validate_output_path
 
 SHARD_META_KEYS: frozenset[str] = frozenset(
     {
@@ -67,6 +70,8 @@ SHARD_META_KEYS: frozenset[str] = frozenset(
 )
 
 _SHARD_FILENAME_RE = re.compile(r"\.shard_(\d+)_of_(\d+)(?:\.[^.]+)?$")
+_MERGE_SLAB_BYTES = 64 * 1024 * 1024
+_CSV_MERGE_MAX_FANIN = 256
 
 
 @dataclass(frozen=True)
@@ -375,40 +380,6 @@ def _shard_aligned_zarr_chunks(
     return tuple(base)
 
 
-def _create_zarr_grid_shell(
-    tmp_path: Path,
-    var_items: Sequence[tuple[str, tuple[str, ...], tuple[int, ...], np.dtype, Any, dict[str, Any]]],
-    coords: dict[str, Any],
-    safe_attrs: dict[str, Any],
-    *,
-    outer_gcd: int | None = None,
-    precreate_chunk_dirs: bool = False,
-) -> None:
-    """Create a metadata-only Zarr v3 store shell via ``to_zarr(..., compute=False)``."""
-    import dask.array as da_mod
-
-    data_vars: dict[str, xr.DataArray] = {}
-    for name, dims, shape, dt, fill, vattrs in var_items:
-        if not shape:
-            chunks: tuple[int, ...] = ()
-        elif outer_gcd is not None:
-            chunks = _shard_aligned_zarr_chunks(shape, dt.itemsize, outer_gcd)
-        else:
-            chunks = _compute_bounded_chunks(shape, dt.itemsize)
-        data_vars[name] = xr.DataArray(
-            da_mod.full(shape, fill, chunks=chunks, dtype=dt),
-            dims=dims,
-            name=name,
-            attrs=vattrs,
-        )
-    xr.Dataset(data_vars, coords=coords, attrs=safe_attrs).to_zarr(
-        tmp_path, compute=False, mode="w", consolidated=False
-    )
-    if precreate_chunk_dirs:
-        for name in data_vars:
-            (tmp_path / name / "c").mkdir(parents=True, exist_ok=True)
-
-
 def init_zarr_output(
     data: Any,
     out: str | Path,
@@ -595,7 +566,7 @@ def init_zarr_output(
             var_items,
             coords,
             safe_attrs,
-            outer_gcd=outer_gcd,
+            chunk_fn=lambda sh, sz: _shard_aligned_zarr_chunks(sh, sz, outer_gcd),
             precreate_chunk_dirs=True,
         )
         _replace_directory(tmp_path, out_path)
@@ -607,17 +578,36 @@ def init_zarr_output(
         opened.close()
 
 
+def _format_time_iso_seconds(arr: np.ndarray) -> list[str]:
+    if np.issubdtype(arr.dtype, np.datetime64):
+        return arr.astype("datetime64[s]").astype(str).tolist()
+    out: list[str] = []
+    for item in arr.tolist():
+        if hasattr(item, "year") and hasattr(item, "month") and hasattr(item, "day"):
+            h = int(getattr(item, "hour", 0))
+            mi = int(getattr(item, "minute", 0))
+            s = int(getattr(item, "second", 0))
+            out.append(f"{int(item.year):04d}-{int(item.month):02d}-{int(item.day):02d}T{h:02d}:{mi:02d}:{s:02d}")
+        else:
+            out.append(str(item))
+    return out
+
+
 def _time_coords_equal(a: np.ndarray, b: np.ndarray) -> bool:
     if a.shape != b.shape:
         return False
     if np.issubdtype(a.dtype, np.datetime64) and np.issubdtype(b.dtype, np.datetime64):
-        for unit in ("datetime64[ns]", "datetime64[us]", "datetime64[s]"):
-            try:
-                return bool(np.array_equal(a.astype(unit), b.astype(unit)))
-            except Exception:
-                continue
-    if a.dtype == object or b.dtype == object:
-        return [str(x) for x in a.tolist()] == [str(x) for x in b.tolist()]
+        if a.dtype == b.dtype:
+            return bool(np.array_equal(a, b))
+        # Compare at second resolution (safe across +/-292B years; avoids NumPy 1.x datetime64[ns] wrap outside 1677-2262).
+        return bool(np.array_equal(a.astype("datetime64[s]"), b.astype("datetime64[s]")))
+    if (
+        np.issubdtype(a.dtype, np.datetime64)
+        or np.issubdtype(b.dtype, np.datetime64)
+        or a.dtype == object
+        or b.dtype == object
+    ):
+        return _format_time_iso_seconds(a) == _format_time_iso_seconds(b)
     return _coords_equal(a, b)
 
 
@@ -631,6 +621,7 @@ def validate_zarr_region_store(
     time_dim: str | None = None,
     det_time: np.ndarray | None = None,
     moving_years: np.ndarray | None = None,
+    calendar: str | None = None,
 ) -> None:
     """Verify a pre-initialized ``.zarr`` store matches shard grid shape, coords, variable shapes/dtypes, and chunk alignment."""
     import zarr
@@ -647,6 +638,11 @@ def validate_zarr_region_store(
     if not expected_var_specs:
         raise ValueError("zarr_region=True requires at least one grid output variable to write.")
     root = zarr.open_group(str(zarr_path), mode="r")
+    if not bool(root.attrs.get("marine_extremes_zarr_region_init")):
+        raise ValueError(
+            f"Zarr store '{zarr_path}' was not initialized for zarr_region writes; "
+            "run mx.init_zarr_output(...) or `marine-extremes-run config.yaml --init-zarr --shards N` first."
+        )
     store_dims = tuple(json.loads(root.attrs.get("marine_extremes_spatial_dims", "[]")))
     store_shape = tuple(json.loads(root.attrs.get("marine_extremes_spatial_shape", "[]")))
     if store_dims != spatial_dims or store_shape != bounds.full_spatial_shape:
@@ -655,9 +651,21 @@ def validate_zarr_region_store(
             f"does not match data grid {dict(zip(spatial_dims, bounds.full_spatial_shape, strict=False))}."
         )
     store_shards = root.attrs.get("marine_extremes_shard_count")
-    if store_shards is not None and int(store_shards) != bounds.shard.count:
+    if store_shards is None or int(store_shards) != bounds.shard.count:
         raise ValueError(
-            f"Initialized Zarr store expects {int(store_shards)} shards, but got shard {bounds.shard}."
+            f"Initialized Zarr store expects {store_shards} shards, but got shard {bounds.shard}."
+        )
+    if calendar is not None and root.attrs.get("calendar") is not None and str(root.attrs["calendar"]) != str(calendar):
+        raise ValueError(
+            f"Initialized Zarr store calendar '{root.attrs['calendar']}' does not match shard calendar '{calendar}'."
+        )
+    store_grid_vars = {k for k in root.array_keys() if k in ALL_GRID_VAR_NAMES}
+    exp_grid_vars = {vname for vname, _, _ in expected_var_specs}
+    extra_vars = sorted(store_grid_vars - exp_grid_vars)
+    if extra_vars:
+        raise ValueError(
+            f"Initialized Zarr store '{zarr_path}' contains grid variable(s) {extra_vars} not produced by this shard "
+            "(ensure event/baseline/return_* flags match init_zarr_output)."
         )
     full_n0 = bounds.full_spatial_shape[0]
     for vname, exp_shape, exp_dtype in expected_var_specs:
@@ -898,10 +906,26 @@ def _copy_grid_var_shard(
     if is_outer:
         assert inf.outer_start is not None and inf.outer_end is not None
         n_rows = inf.outer_end - inf.outer_start
-        row_step = max(1, min(n_rows, 64))
-        for r0 in range(0, n_rows, row_step):
-            r1 = min(n_rows, r0 + row_step)
-            dv[inf.outer_start + r0 : inf.outer_start + r1, ...] = sv[r0:r1, ...]
+        itemsize = max(1, int(np.dtype(sv.dtype).itemsize))
+        bytes_per_row = (int(math.prod(sv.shape[1:])) if len(sv.shape) > 1 else 1) * itemsize
+        if bytes_per_row <= _MERGE_SLAB_BYTES or len(spatial_dims) <= 1:
+            row_step = max(1, min(n_rows, 64, _MERGE_SLAB_BYTES // max(1, bytes_per_row)))
+            for r0 in range(0, n_rows, row_step):
+                r1 = min(n_rows, r0 + row_step)
+                dv[inf.outer_start + r0 : inf.outer_start + r1, ...] = sv[r0:r1, ...]
+        else:
+            # Single outer row exceeds 64 MiB (e.g. 4D depth x lat x lon x time): sub-tile inner spatial dims per row.
+            inner_dims = spatial_dims[1:]
+            inner_shape = full_spatial_shape[1:]
+            extra_shape = tuple(int(s) for s in sv.shape[len(spatial_dims) :])
+            elem_per_pix = max(1, int(math.prod(extra_shape))) if extra_shape else 1
+            max_inner_pix = max(1, _MERGE_SLAB_BYTES // (elem_per_pix * itemsize))
+            trailing = (slice(None),) * len(extra_shape)
+            for r in range(n_rows):
+                dst_r = inf.outer_start + r
+                for tile in iter_spatial_tiles(inner_dims, inner_shape, max_inner_pix):
+                    inner_idx = tuple(tile.isel_dict[d] for d in inner_dims)
+                    dv[(dst_r, *inner_idx, *trailing)] = sv[(r, *inner_idx, *trailing)]
         return
     if not spatial_dims:
         if inf.flat_start == 0 and inf.flat_end == 1:
@@ -912,7 +936,7 @@ def _copy_grid_var_shard(
     extra_shape = tuple(int(s) for s in sv.shape[len(spatial_dims) :])
     elem_per_pix = max(1, int(math.prod(extra_shape))) if extra_shape else 1
     itemsize = max(1, int(np.dtype(sv.dtype).itemsize))
-    max_tile_pix = max(1, (64 * 1024 * 1024) // (elem_per_pix * itemsize))
+    max_tile_pix = max(1, _MERGE_SLAB_BYTES // (elem_per_pix * itemsize))
     for tile in iter_shard_tiles(spatial_dims, full_spatial_shape, max_tile_pix, inf.flat_start, inf.flat_end):
         idx = tuple(tile.isel_dict[d] for d in spatial_dims) + (slice(None),) * len(extra_shape)
         dv[idx] = sv[idx]
@@ -1525,6 +1549,27 @@ def _merge_feather_shards(
         raise
 
 
+def _kway_merge_csv_entries(
+    src_paths: Sequence[Path],
+    dst_path: Path,
+    hdr_row: list[str],
+    i_s: int,
+    i_e: int,
+    lt: str,
+) -> None:
+    with contextlib.ExitStack() as stack:
+        readers = []
+        for p in src_paths:
+            fh = stack.enter_context(open(p, encoding="utf-8", newline=""))
+            fh.readline()
+            readers.append(csv.reader(fh))
+        with open(dst_path, "w", encoding="utf-8", newline="") as dst:
+            w = csv.writer(dst, lineterminator=lt)
+            w.writerow(hdr_row)
+            for row in heapq.merge(*readers, key=lambda r: (int(r[i_s]), int(r[i_e]))):
+                w.writerow(row)
+
+
 def _merge_csv_shards(paths: list[Path], out_path: Path) -> tuple[list[Path], Path]:
     parsed: list[tuple[int, int, Path]] = []
     for p in paths:
@@ -1570,21 +1615,30 @@ def _merge_csv_shards(paths: list[Path], out_path: Path) -> tuple[list[Path], Pa
 
         if is_entries and header is not None:
             # Each csv_entries shard is already sorted by (date_start, date_end, pixel_idx);
-            # stream k-way merge directly into tmp_path in O(K) memory for a single atomic commit.
+            # stream bounded-fanin k-way merge directly into tmp_path so large arrays never hit RLIMIT_NOFILE.
             i_s = hdr_row.index("date_start")
             i_e = hdr_row.index("date_end")
             lt = "\r\n" if header.endswith("\r\n") else "\n"
-            with contextlib.ExitStack() as stack:
-                readers = []
-                for p in ordered_paths:
-                    fh = stack.enter_context(open(p, encoding="utf-8", newline=""))
-                    fh.readline()
-                    readers.append(csv.reader(fh))
-                with open(tmp_path, "w", encoding="utf-8", newline="") as dst:
-                    w = csv.writer(dst, lineterminator=lt)
-                    w.writerow(hdr_row)
-                    for row in heapq.merge(*readers, key=lambda r: (int(r[i_s]), int(r[i_e]))):
-                        w.writerow(row)
+            fanin = max(2, min(_CSV_MERGE_MAX_FANIN, runtime._max_open_spool_handles()))
+            if len(ordered_paths) <= fanin:
+                _kway_merge_csv_entries(ordered_paths, tmp_path, hdr_row, i_s, i_e, lt)
+            else:
+                with tempfile.TemporaryDirectory(prefix=".mx_csv_merge_", dir=str(out_path.parent)) as stage_dir:
+                    cur = list(ordered_paths)
+                    pass_i = 0
+                    while len(cur) > fanin:
+                        nxt: list[Path] = []
+                        for b_i in range(0, len(cur), fanin):
+                            batch = cur[b_i : b_i + fanin]
+                            if len(batch) == 1:
+                                nxt.append(batch[0])
+                            else:
+                                mid = Path(stage_dir) / f"p{pass_i}_{b_i}.csv"
+                                _kway_merge_csv_entries(batch, mid, hdr_row, i_s, i_e, lt)
+                                nxt.append(mid)
+                        cur = nxt
+                        pass_i += 1
+                    _kway_merge_csv_entries(cur, tmp_path, hdr_row, i_s, i_e, lt)
         else:
             with open(tmp_path, "w", encoding="utf-8", newline="") as dst:
                 if header is not None:
@@ -1767,17 +1821,18 @@ def _merge_zarr_shards(
 
 
 def _resolve_clim_shard_path(inf: _ShardInfo) -> Path | None:
-    """Resolve companion clim_out path, falling back to sibling lookup for relative paths across cwds."""
+    """Resolve companion clim_out path, preferring the shard's own directory for relative paths."""
     if not inf.clim_out:
         return None
     p = Path(inf.clim_out)
+    if p.is_absolute():
+        return p
+    sibling = inf.path.parent / p.name
+    if sibling.exists():
+        return sibling
     if p.exists():
         return p
-    if not p.is_absolute():
-        sibling = inf.path.parent / p.name
-        if sibling.exists():
-            return sibling
-    return p
+    return sibling
 
 
 def _paths_overlap(a: Path, b: Path) -> bool:
@@ -1899,7 +1954,7 @@ def merge_shards(
     primary_tmp: Path | None = None
     clim_tmp: Path | None = None
     try:
-        _, ordered_paths, primary_tmp = _stage_merge(
+        primary_ordered, ordered_paths, primary_tmp = _stage_merge(
             paths,
             out_path,
             fmt,
@@ -1908,13 +1963,27 @@ def merge_shards(
         )
         if clim_out_path is not None:
             assert clim_fmt is not None
-            _, _, clim_tmp = _stage_merge(clim_shard_paths, clim_out_path, clim_fmt)
-        _commit_staged(primary_tmp, out_path, fmt)
-        primary_tmp = None
+            clim_ordered, _, clim_tmp = _stage_merge(clim_shard_paths, clim_out_path, clim_fmt)
+            if primary_ordered and clim_ordered:
+                p0, c0 = primary_ordered[0], clim_ordered[0]
+                if (
+                    c0.config_hash != p0.config_hash
+                    or c0.count != p0.count
+                    or c0.spatial_dims != p0.spatial_dims
+                    or c0.full_spatial_shape != p0.full_spatial_shape
+                ):
+                    raise ValueError(
+                        f"Companion clim_out shards do not match primary shards "
+                        f"(config_hash {c0.config_hash[:12]} vs {p0.config_hash[:12]}, "
+                        f"grid {c0.spatial_dims}={c0.full_spatial_shape} vs {p0.spatial_dims}={p0.full_spatial_shape})."
+                    )
+        # Commit clim_out before primary out so primary metadata never points at an uncommitted clim_out.
         if clim_out_path is not None and clim_tmp is not None:
             assert clim_fmt is not None
             _commit_staged(clim_tmp, clim_out_path, clim_fmt)
             clim_tmp = None
+        _commit_staged(primary_tmp, out_path, fmt)
+        primary_tmp = None
     except BaseException:
         _cleanup_path(clim_tmp)
         _cleanup_path(primary_tmp)

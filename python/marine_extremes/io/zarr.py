@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,11 +38,40 @@ from marine_extremes.io.common import (
 from marine_extremes.streaming import SpatialTile
 
 
+def _create_zarr_grid_shell(
+    tmp_path: Path,
+    var_items: Sequence[tuple[str, tuple[str, ...], tuple[int, ...], np.dtype, Any, dict[str, Any]]],
+    coords: dict[str, Any],
+    safe_attrs: dict[str, Any],
+    *,
+    chunk_fn: Callable[[tuple[int, ...], int], tuple[int, ...]] | None = None,
+    precreate_chunk_dirs: bool = False,
+) -> None:
+    """Create a metadata-only Zarr v3 store shell via ``to_zarr(..., compute=False)``."""
+    import dask.array as da_mod
+
+    resolve_chunks = _compute_bounded_chunks if chunk_fn is None else chunk_fn
+    data_vars: dict[str, xr.DataArray] = {}
+    for name, dims, shape, dt, fill, vattrs in var_items:
+        chunks = resolve_chunks(shape, dt.itemsize) if shape else ()
+        data_vars[name] = xr.DataArray(
+            da_mod.full(shape, fill, chunks=chunks, dtype=dt),
+            dims=dims,
+            name=name,
+            attrs=vattrs,
+        )
+    xr.Dataset(data_vars, coords=coords, attrs=safe_attrs).to_zarr(
+        tmp_path, compute=False, mode="w", consolidated=False
+    )
+    if precreate_chunk_dirs:
+        for name in data_vars:
+            (tmp_path / name / "c").mkdir(parents=True, exist_ok=True)
+
+
 class _ZarrWriter:
     writes_grids: bool = True
 
     def __init__(self, path: Path, spec: OutputSpec) -> None:
-        import dask.array as da_mod
         import zarr
 
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,18 +104,11 @@ class _ZarrWriter:
                     coords[spec.time_dim] = coerce_time_for_zarr(spec.det_time)
 
                 units_str = str(spec.attrs.get("units", "")).strip()
-                data_vars: dict[str, xr.DataArray] = {}
-                for name, dims, shape, dt, fill in spec.grid_var_specs():
-                    chunks = _compute_bounded_chunks(shape, dt.itemsize) if shape else ()
-                    data_vars[name] = xr.DataArray(
-                        da_mod.full(shape, fill, chunks=chunks, dtype=dt),
-                        dims=dims,
-                        name=name,
-                        attrs=grid_var_attrs(name, units_str),
-                    )
-                xr.Dataset(data_vars, coords=coords, attrs=safe_attrs).to_zarr(
-                    self._tmp_path, compute=False, mode="w", consolidated=False
-                )
+                var_items = [
+                    (name, dims, shape, dt, fill, grid_var_attrs(name, units_str))
+                    for name, dims, shape, dt, fill in spec.grid_var_specs()
+                ]
+                _create_zarr_grid_shell(self._tmp_path, var_items, coords, safe_attrs)
                 self._group: Any = zarr.open_group(str(self._tmp_path), mode="r+")
             else:
                 self._group = zarr.open_group(str(self._tmp_path), mode="w")
@@ -254,6 +277,8 @@ class _ZarrRegionWriter:
         summary: dict[str, Any] | None = None,
     ) -> None:
         if self._ev_writer is not None:
+            # Refresh snapshot so post-loop metadata (crossed/degenerate counts, timing_breakdown) reaches the footer.
+            self._ev_writer._base_meta["metadata"] = {**self.spec.attrs, "out_format": "parquet"}
             self._ev_writer.finalize(empty_schema, grid_offsets, summary=summary)
             self._ev_writer = None
         self._group = None

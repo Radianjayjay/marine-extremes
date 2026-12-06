@@ -442,8 +442,9 @@ class ClimSideWriter:
                     for ak, av in grid_var_attrs(meta_key, units_str).items():
                         v.setncattr(ak, av)
             else:
-                import dask.array as da_mod
                 import zarr
+
+                from marine_extremes.io.zarr import _create_zarr_grid_shell
 
                 coords: dict[str, Any] = {}
                 for d in spatial_dims:
@@ -452,18 +453,11 @@ class ClimSideWriter:
                 coords["doy"] = np.arange(1, self._year_len + 1, dtype=np.int32)
                 if moving_years is not None:
                     coords["year"] = moving_years.astype(np.int32)
-                data_vars: dict[str, xr.DataArray] = {}
-                for name, meta_key, dims, shape, dt, fill in var_specs:
-                    chunks = _compute_bounded_chunks(shape, dt.itemsize) if shape else ()
-                    data_vars[name] = xr.DataArray(
-                        da_mod.full(shape, fill, chunks=chunks, dtype=dt),
-                        dims=dims,
-                        name=name,
-                        attrs=grid_var_attrs(meta_key, units_str),
-                    )
-                xr.Dataset(data_vars, coords=coords, attrs=clean_attrs).to_zarr(
-                    self._tmp_path, compute=False, mode="w", consolidated=False
-                )
+                var_items = [
+                    (name, dims, shape, dt, fill, grid_var_attrs(meta_key, units_str))
+                    for name, meta_key, dims, shape, dt, fill in var_specs
+                ]
+                _create_zarr_grid_shell(self._tmp_path, var_items, coords, clean_attrs)
                 self._group = zarr.open_group(str(self._tmp_path), mode="r+")
         except BaseException:
             self.close()

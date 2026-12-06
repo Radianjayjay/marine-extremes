@@ -66,16 +66,25 @@ struct OpenStrip {
     advised_bytes: u64,
 }
 
+struct AppendStrip {
+    path: String,
+    written_bytes: u64,
+    advised_bytes: u64,
+}
+
 enum WriterMode {
     KeepOpen(Vec<OpenStrip>),
-    ReopenAppend { paths: Vec<String>, buf_bytes: usize },
+    ReopenAppend {
+        strips: Vec<AppendStrip>,
+        scratch: Vec<u8>,
+    },
 }
 
 fn write_batch_to_strips(
     mode: &mut WriterMode,
     strip_bounds: &[(usize, usize)],
     itemsize: usize,
-    advise_dontneed: bool,
+    advise_every: Option<u64>,
     batch: &BatchPayload,
 ) -> io::Result<()> {
     let row_stride = batch.n_pixels * itemsize;
@@ -92,30 +101,50 @@ fn write_batch_to_strips(
                     st.writer.write_all(&batch.bytes[base..base + row_len])?;
                 }
                 st.written_bytes += (batch.n_t as u64) * (row_len as u64);
-                if advise_dontneed
-                    && st.written_bytes.saturating_sub(st.advised_bytes) >= FADVISE_CHUNK_BYTES
-                {
-                    st.writer.flush()?;
-                    // Re-advise from 0 so previously written-back clean chunks are actually evicted.
-                    fadvise_dontneed(st.writer.get_ref(), 0, st.written_bytes);
-                    st.advised_bytes = st.written_bytes;
+                if let Some(thresh) = advise_every {
+                    if st.written_bytes.saturating_sub(st.advised_bytes) >= thresh {
+                        st.writer.flush()?;
+                        // Re-advise from 0 so previously written-back clean chunks are actually evicted.
+                        fadvise_dontneed(st.writer.get_ref(), 0, st.written_bytes);
+                        st.advised_bytes = st.written_bytes;
+                    }
                 }
             }
         }
-        WriterMode::ReopenAppend { paths, buf_bytes } => {
-            for (path, &(col_start, col_end)) in paths.iter().zip(strip_bounds.iter()) {
+        WriterMode::ReopenAppend { strips, scratch } => {
+            let cap = scratch.capacity().max(4096);
+            for (st, &(col_start, col_end)) in strips.iter_mut().zip(strip_bounds.iter()) {
                 let row_len = (col_end - col_start) * itemsize;
                 if row_len == 0 {
                     continue;
                 }
                 let row_off = col_start * itemsize;
-                let file = OpenOptions::new().create(true).append(true).open(path)?;
-                let mut w = BufWriter::with_capacity(*buf_bytes, file);
+                let mut file = OpenOptions::new().create(true).append(true).open(&st.path)?;
+                scratch.clear();
                 for t in 0..batch.n_t {
                     let base = t * row_stride + row_off;
-                    w.write_all(&batch.bytes[base..base + row_len])?;
+                    let slice = &batch.bytes[base..base + row_len];
+                    if !scratch.is_empty() && scratch.len() + row_len > cap {
+                        file.write_all(scratch)?;
+                        scratch.clear();
+                    }
+                    if row_len >= cap {
+                        file.write_all(slice)?;
+                    } else {
+                        scratch.extend_from_slice(slice);
+                    }
                 }
-                w.flush()?;
+                if !scratch.is_empty() {
+                    file.write_all(scratch)?;
+                    scratch.clear();
+                }
+                st.written_bytes += (batch.n_t as u64) * (row_len as u64);
+                if let Some(thresh) = advise_every {
+                    if st.written_bytes.saturating_sub(st.advised_bytes) >= thresh {
+                        fadvise_dontneed(&file, 0, st.written_bytes);
+                        st.advised_bytes = st.written_bytes;
+                    }
+                }
             }
         }
     }
@@ -123,12 +152,27 @@ fn write_batch_to_strips(
 }
 
 fn flush_and_advise_strips(mode: &mut WriterMode, advise_dontneed: bool) -> io::Result<()> {
-    if let WriterMode::KeepOpen(strips) = mode {
-        for st in strips.iter_mut() {
-            st.writer.flush()?;
-            if advise_dontneed && st.written_bytes > 0 {
-                fadvise_dontneed(st.writer.get_ref(), 0, st.written_bytes);
-                st.advised_bytes = st.written_bytes;
+    match mode {
+        WriterMode::KeepOpen(strips) => {
+            for st in strips.iter_mut() {
+                st.writer.flush()?;
+                if advise_dontneed && st.written_bytes > 0 {
+                    fadvise_dontneed(st.writer.get_ref(), 0, st.written_bytes);
+                    st.advised_bytes = st.written_bytes;
+                }
+            }
+        }
+        WriterMode::ReopenAppend { strips, scratch } => {
+            scratch.clear();
+            scratch.shrink_to_fit();
+            if advise_dontneed {
+                for st in strips.iter_mut() {
+                    if st.written_bytes > st.advised_bytes {
+                        let file = File::open(&st.path)?;
+                        fadvise_dontneed(&file, 0, st.written_bytes);
+                        st.advised_bytes = st.written_bytes;
+                    }
+                }
             }
         }
     }
@@ -139,16 +183,20 @@ fn spawn_writer_thread(
     mut mode: WriterMode,
     strip_bounds: Vec<(usize, usize)>,
     itemsize: usize,
-    advise_dontneed: bool,
+    advise_every: Option<u64>,
     rx: Receiver<BatchPayload>,
     buf_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     err_slot: Arc<Mutex<Option<String>>>,
 ) -> JoinHandle<io::Result<()>> {
     thread::spawn(move || {
         while let Ok(batch) = rx.recv() {
-            if let Err(err) =
-                write_batch_to_strips(&mut mode, &strip_bounds, itemsize, advise_dontneed, &batch)
-            {
+            if let Err(err) = write_batch_to_strips(
+                &mut mode,
+                &strip_bounds,
+                itemsize,
+                advise_every,
+                &batch,
+            ) {
                 if let Ok(mut guard) = err_slot.lock() {
                     if guard.is_none() {
                         *guard = Some(err.to_string());
@@ -163,7 +211,7 @@ fn spawn_writer_thread(
                 }
             }
         }
-        if let Err(err) = flush_and_advise_strips(&mut mode, advise_dontneed) {
+        if let Err(err) = flush_and_advise_strips(&mut mode, advise_every.is_some()) {
             if let Ok(mut guard) = err_slot.lock() {
                 if guard.is_none() {
                     *guard = Some(err.to_string());
@@ -244,6 +292,9 @@ impl SpoolWriter {
             }
         }
         let eff_buf = buf_bytes.clamp(4096, 64 * 1024 * 1024);
+        // Scale per-strip eviction threshold inversely with strip count so aggregate dirty cache stays bounded.
+        let advise_every = advise_dontneed
+            .then(|| (FADVISE_CHUNK_BYTES / (strip_paths.len().max(1) as u64)).max(eff_buf as u64));
 
         let mode = if keep_open {
             let mut open_strips = Vec::with_capacity(strip_paths.len());
@@ -263,15 +314,25 @@ impl SpoolWriter {
             }
             WriterMode::KeepOpen(open_strips)
         } else {
-            // Create/truncate strip files upfront so invalid paths fail immediately and append starts clean.
-            for path in &strip_paths {
-                let _ = File::create(path).map_err(|err| {
+            // Create/truncate strip files upfront (and preallocate if requested) so invalid paths fail fast.
+            let mut append_strips = Vec::with_capacity(strip_paths.len());
+            for (path, &(s, e)) in strip_paths.into_iter().zip(strip_bounds.iter()) {
+                let file = File::create(&path).map_err(|err| {
                     SpoolError::Os(format!("Failed to create spool strip '{path}': {err}"))
                 })?;
+                if preallocate {
+                    let strip_bytes = (total_time as u64) * ((e - s) as u64) * (itemsize as u64);
+                    fallocate_file(&file, strip_bytes);
+                }
+                append_strips.push(AppendStrip {
+                    path,
+                    written_bytes: 0,
+                    advised_bytes: 0,
+                });
             }
             WriterMode::ReopenAppend {
-                paths: strip_paths,
-                buf_bytes: eff_buf,
+                strips: append_strips,
+                scratch: Vec::with_capacity(eff_buf),
             }
         };
 
@@ -283,7 +344,7 @@ impl SpoolWriter {
             mode,
             strip_bounds,
             itemsize,
-            advise_dontneed,
+            advise_every,
             rx,
             Arc::clone(&buf_pool),
             Arc::clone(&err_slot),

@@ -55,8 +55,11 @@ class TileSpoolStore:
         self._strips: list[tuple[int, int, Path]] = []
         # Retain at most one partially consumed strip across consecutive sub-tiles to prevent read amplification.
         self._cached_strip: tuple[Path, tuple[int, int, int] | None, np.ndarray] | None = None
+        if not tiles:
+            self._dir: Path | None = None
+            return
         spool_root.mkdir(parents=True, exist_ok=True)
-        self._dir: Path | None = Path(tempfile.mkdtemp(prefix=".mx_spool_", dir=str(spool_root)))
+        self._dir = Path(tempfile.mkdtemp(prefix=".mx_spool_", dir=str(spool_root)))
         writer: Any = None
         try:
             total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1

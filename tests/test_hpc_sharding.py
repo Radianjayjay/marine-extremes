@@ -78,6 +78,7 @@ def _clear_hpc_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "SLURM_CPUS_ON_NODE",
         "SLURM_NTASKS_PER_NODE",
         "SLURM_TASKS_PER_NODE",
+        "SLURM_NODEID",
         "SLURM_STEP_NUM_TASKS",
         "SLURM_PROCID",
         "SLURM_NTASKS",
@@ -1260,28 +1261,50 @@ def test_zarr_string_coords_reversed_lat_mask_and_cli_slurm_guards(
         pd.testing.assert_frame_equal(got_z_str.events.to_pandas(), ref_str_df, check_exact=True)
         np.testing.assert_array_equal(got_z_str.clim.values, ref_str_clim)
 
-    # 3. Reversed-latitude mask (DataArray AND LazyMask) matches unsharded detect bit-exact
+    # 3. Reversed-latitude mask (in-memory DataArray AND file-backed LazyMask) + permuted station mask
     mask_vals = np.ones((da.sizes["lat"], da.sizes["lon"]), dtype=bool)
     mask_vals[1, :] = False  # ascending lat index 1 masked
     mask_rev_da = xr.DataArray(
         mask_vals[::-1, :],
         dims=("lat", "lon"),
         coords={"lat": da.coords["lat"].values[::-1], "lon": da.coords["lon"].values},
+        name="m",
     )
-    lazy_rev = mx.build_mask(mask=mask_rev_da)
-    for m_label, m_obj in (("da", mask_rev_da), ("lazy", lazy_rev)):
-        with mx.detect(da, event="both", baseline=base, mask=m_obj) as ref_m:
-            ref_m_df = ref_m.events.to_pandas()
-            ref_m_clim = ref_m.clim.values.copy()
-        nc_m = tmp_path / f"rev_{m_label}.nc"
-        shards_m = []
-        for i in range(2):
-            with mx.detect(da, event="both", baseline=base, mask=m_obj, out=nc_m, shard=f"{i}/2") as r_m:
-                shards_m.append(r_m.out_path)
-        merged_m = merge_shards(shards_m, tmp_path / f"rev_{m_label}_merged.nc")
-        with mx.open(merged_m) as got_m:
-            pd.testing.assert_frame_equal(got_m.events.to_pandas(), ref_m_df, check_exact=True)
-            np.testing.assert_array_equal(got_m.clim.values, ref_m_clim)
+    mask_rev_nc = tmp_path / "mask_rev.nc"
+    mask_rev_da.to_dataset(name="m").to_netcdf(mask_rev_nc)
+    with xr.open_dataset(mask_rev_nc) as ds_mrev:
+        lazy_rev = mx.build_mask(mask=ds_mrev["m"])
+        assert isinstance(lazy_rev, mx.LazyMask)
+        for m_label, m_obj in (("da", mask_rev_da), ("lazy", lazy_rev)):
+            with mx.detect(da, event="both", baseline=base, mask=m_obj) as ref_m:
+                ref_m_df = ref_m.events.to_pandas()
+                ref_m_clim = ref_m.clim.values.copy()
+            nc_m = tmp_path / f"rev_{m_label}.nc"
+            shards_m = []
+            for i in range(2):
+                with mx.detect(da, event="both", baseline=base, mask=m_obj, out=nc_m, shard=f"{i}/2") as r_m:
+                    shards_m.append(r_m.out_path)
+            merged_m = merge_shards(shards_m, tmp_path / f"rev_{m_label}_merged.nc")
+            with mx.open(merged_m) as got_m:
+                pd.testing.assert_frame_equal(got_m.events.to_pandas(), ref_m_df, check_exact=True)
+                np.testing.assert_array_equal(got_m.clim.values, ref_m_clim)
+
+    # Non-reversed permuted station mask matches unsharded detect bit-exact
+    perm_mask = xr.DataArray(
+        np.array([True, False, True, True], dtype=bool),
+        dims=("station",),
+        coords={"station": ["S3", "S1", "Station_Four", "Station_Two"]},
+    )
+    with mx.detect(da_str, event="both", baseline=base, mask=perm_mask) as ref_pm:
+        ref_pm_df = ref_pm.events.to_pandas()
+    pm_base = tmp_path / "perm_st.parquet"
+    pm_shards = []
+    for i in range(2):
+        with mx.detect(da_str, event="both", baseline=base, mask=perm_mask, out=pm_base, shard=f"{i}/2") as r_pm:
+            pm_shards.append(r_pm.out_path)
+    merged_pm = merge_shards(pm_shards, tmp_path / "perm_st_merged.parquet")
+    with mx.open(merged_pm) as got_pm:
+        pd.testing.assert_frame_equal(got_pm.events.to_pandas(), ref_pm_df, check_exact=True)
 
     # 4. Sparse Slurm job array rejected explicitly
     _clear_hpc_env(monkeypatch)
@@ -1302,3 +1325,145 @@ def test_zarr_string_coords_reversed_lat_mask_and_cli_slurm_guards(
     with pytest.raises(SystemExit) as exc2:
         run_cli_main([str(dummy_cfg), "--init-zarr", "--shards", "4", "--shard", "0/4"])
     assert exc2.value.code == 2
+
+
+def test_round2_review_regressions_clim_hijack_cftime_zarr_region_parquet_meta_and_csv_fanin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify round-2 review fixes: companion Parquet metadata refresh, cross-dir clim_out safety,
+    cftime/datetime.date zarr_region, strict zarr_region init/var-set guards, bounded 4D outer copy,
+    and bounded-fanin multi-pass csv_entries merge."""
+    import cftime
+
+    from marine_extremes import sharding as sharding_mod
+
+    da = _make_test_grid(n_lat=4, n_lon=4, seed=1201)
+
+    # 1. _ZarrRegionWriter preserves post-loop crossed_threshold_steps & timing_breakdown in companion Parquet
+    ext_cross = mx.ExternalClimatology(
+        seas=xr.DataArray(np.full((4, 4, 366), 18.0), dims=("lat", "lon", "doy"), coords={"lat": da.lat, "lon": da.lon, "doy": np.arange(1, 367)}),
+        thresh_high=xr.DataArray(np.full((4, 4, 366), 17.0), dims=("lat", "lon", "doy"), coords={"lat": da.lat, "lon": da.lon, "doy": np.arange(1, 367)}),
+        thresh_low=xr.DataArray(np.full((4, 4, 366), 19.0), dims=("lat", "lon", "doy"), coords={"lat": da.lat, "lon": da.lon, "doy": np.arange(1, 367)}),
+    )
+    z_cross = init_zarr_output(da, tmp_path / "z_cross.zarr", shard_count=2, event="both", baseline=ext_cross)
+    ev_cross_paths = []
+    for i in range(2):
+        with pytest.warns(UserWarning, match="thresh_high < thresh_low"):
+            with mx.detect(da, event="both", baseline=ext_cross, out=z_cross, shard=f"{i}/2", zarr_region=True) as rc:
+                ev_cross_paths.append(Path(rc.metadata["zarr_region_events_path"]))
+                expected_c = rc.metadata["crossed_threshold_steps"]
+        with mx.open(ev_cross_paths[-1]) as r_disk:
+            assert r_disk.metadata["crossed_threshold_steps"] == expected_c > 0
+            assert "timing_breakdown" in r_disk.metadata
+    merged_cross = merge_shards(ev_cross_paths, tmp_path / "z_cross_ev.parquet")
+    with mx.open(merged_cross) as r_mc:
+        assert r_mc.metadata["crossed_threshold_steps"] > 0
+
+    # 2. Cross-directory relative clim_out resolves shard's own dir first & rejects mismatched clim hash
+    exp1 = tmp_path / "exp1"
+    exp2 = tmp_path / "exp2"
+    exp1.mkdir()
+    exp2.mkdir()
+    b1 = mx.FixedBaseline("2000-01-01", "2002-12-31")
+    b2 = mx.FixedBaseline("2001-01-01", "2004-12-31")
+    monkeypatch.chdir(exp1)
+    for i in range(2):
+        with mx.detect(da, event="high", baseline=b1, out=Path("ev.parquet"), clim_out=Path("clim.nc"), shard=f"{i}/2"):
+            pass
+    monkeypatch.chdir(exp2)
+    for i in range(2):
+        with mx.detect(da, event="high", baseline=b2, out=Path("ev.parquet"), clim_out=Path("clim.nc"), shard=f"{i}/2"):
+            pass
+    with mx.detect(da, event="high", baseline=b1) as ref_b1:
+        ref_b1_clim = ref_b1.clim.values.copy()
+    # Merge exp1 from cwd=exp2 with delete_shards=True: must merge exp1's clim and NEVER touch exp2's clim shards
+    merge_shards(
+        str(exp1 / "ev.shard_*_of_0002.parquet"),
+        exp1 / "merged.parquet",
+        clim_out=exp1 / "merged_clim.nc",
+        delete_shards=True,
+    )
+    assert len(list(exp2.glob("clim.shard_*_of_0002.nc"))) == 2
+    with xr.open_dataset(exp1 / "merged_clim.nc") as ds_c1:
+        np.testing.assert_array_equal(ds_c1["seas"].values, ref_b1_clim)
+
+    # Mismatched clim_out hash (if sibling missing and CWD has unrelated experiment's clim) must be rejected
+    exp3 = tmp_path / "exp3"
+    exp3.mkdir()
+    monkeypatch.chdir(exp3)
+    for i in range(2):
+        with mx.detect(da, event="high", baseline=b1, out=Path("ev.parquet"), clim_out=Path("clim.nc"), shard=f"{i}/2"):
+            pass
+    for cp in exp3.glob("clim.shard_*_of_0002.nc"):
+        cp.unlink()
+    monkeypatch.chdir(exp2)
+    with pytest.raises(ValueError, match="Companion clim_out shards do not match primary shards"):
+        merge_shards(
+            str(exp3 / "ev.shard_*_of_0002.parquet"),
+            exp3 / "bad_merged.parquet",
+            clim_out=exp3 / "bad_clim.nc",
+            delete_shards=True,
+        )
+    assert len(list(exp2.glob("clim.shard_*_of_0002.nc"))) == 2
+
+    # 3. CMIP6 cftime DatetimeGregorian zarr_region roundtrip + strict init/var-set guards
+    cf_times = np.array(
+        [cftime.DatetimeGregorian(t.year, t.month, t.day) for t in pd.date_range("2000-01-01", "2002-12-31", freq="D")],
+        dtype=object,
+    )
+    da_cf = xr.DataArray(
+        da.values[: len(cf_times)],
+        dims=("time", "lat", "lon"),
+        coords={"time": cf_times, "lat": da.lat.values, "lon": da.lon.values},
+        name="sst",
+    )
+    b_cf = mx.FixedBaseline("2000-01-01", "2001-12-31")
+    z_cf = init_zarr_output(da_cf, tmp_path / "z_cftime.zarr", shard_count=2, event="both", baseline=b_cf)
+    # Extra-variable guard: store initialized for event="both" rejects shard with event="high"
+    with pytest.raises(ValueError, match="grid variable"):
+        mx.detect(da_cf, event="high", baseline=b_cf, out=z_cf, shard="0/2", zarr_region=True)
+    for i in range(2):
+        with mx.detect(da_cf, event="both", baseline=b_cf, out=z_cf, shard=f"{i}/2", zarr_region=True):
+            pass
+    with mx.detect(da_cf, event="both", baseline=b_cf) as ref_cf, mx.open(z_cf) as got_cf:
+        np.testing.assert_array_equal(got_cf.clim.values, ref_cf.clim.values)
+        np.testing.assert_array_equal(got_cf.daily_category_ts.values, ref_cf.daily_category_ts.values)
+
+    # Non-initialized single-process Zarr store must be rejected by zarr_region=True
+    z_single = tmp_path / "single.zarr"
+    with mx.detect(da, event="high", baseline=b1, out=z_single):
+        pass
+    with pytest.raises(ValueError, match="not initialized for zarr_region"):
+        mx.detect(da, event="high", baseline=b1, out=z_single, shard="0/2", zarr_region=True)
+
+    # 4. Bounded outer-aligned 4D copy (_MERGE_SLAB_BYTES tiny forces inner spatial sub-tiling)
+    da_4d = xr.concat([da, da + 0.5], dim=xr.DataArray([0.0, 10.0], dims="depth", name="depth")).transpose(
+        "time", "depth", "lat", "lon"
+    )
+    with mx.detect(da_4d, event="high", baseline=b1) as ref_4d:
+        ref_4d_clim = ref_4d.clim.values.copy()
+        ref_4d_int = ref_4d.intensity_ts.values.copy()
+    nc4_base = tmp_path / "m4d.nc"
+    shards_4d = []
+    for i in range(2):
+        with mx.detect(da_4d, event="high", baseline=b1, out=nc4_base, shard=f"{i}/2") as r4:
+            shards_4d.append(r4.out_path)
+    monkeypatch.setattr(sharding_mod, "_MERGE_SLAB_BYTES", 16 * 1024)
+    merged_4d = merge_shards(shards_4d, tmp_path / "m4d_merged.nc")
+    with mx.open(merged_4d) as got_4d:
+        np.testing.assert_array_equal(got_4d.clim.values, ref_4d_clim)
+        np.testing.assert_array_equal(got_4d.intensity_ts.values, ref_4d_int)
+
+    # 5. Multi-pass bounded-fanin csv_entries merge (5 shards with fanin=2) matches single-process byte-exact
+    da5 = _make_test_grid(n_lat=5, n_lon=4, seed=1205)
+    ref_ce5 = tmp_path / "ref_ce5.csv"
+    with mx.detect(da5, event="both", baseline=b1, out=ref_ce5, out_format="csv_entries"):
+        pass
+    ce5_base = tmp_path / "sh_ce5.csv"
+    ce5_shards = []
+    for i in range(5):
+        with mx.detect(da5, event="both", baseline=b1, out=ce5_base, out_format="csv_entries", shard=f"{i}/5") as r_ce:
+            ce5_shards.append(r_ce.out_path)
+    monkeypatch.setattr(sharding_mod, "_CSV_MERGE_MAX_FANIN", 2)
+    merged_ce5 = merge_shards(ce5_shards, tmp_path / "merged_ce5.csv")
+    assert merged_ce5.read_bytes() == ref_ce5.read_bytes()

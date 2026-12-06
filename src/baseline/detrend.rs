@@ -432,4 +432,39 @@ mod tests {
         assert!((c_fwl[1] - 0.05).abs() < 1e-12);
         assert!((c_raw[1] - 0.05).abs() > 0.05);
     }
+
+    #[test]
+    fn test_detrend_scratch_reuse_across_orders_and_edge_cases() {
+        let n = 60;
+        let doys_rep: Vec<u16> = (0..n).map(|t| ((t % 12) + 1) as u16).collect();
+        let doys_unique: Vec<u16> = (1..=n as u16).collect();
+        let mask_all = vec![1u8; n];
+        let mut mask_one = vec![0u8; n];
+        mask_one[5] = 1;
+
+        let quad_vals: Vec<f64> = (0..n)
+            .map(|t| 12.0 + 0.03 * (t as f64) + 2e-4 * (t as f64) * (t as f64) + 3.0 * ((t % 12) as f64))
+            .collect();
+        let lin_vals: Vec<f64> = (0..n).map(|t| 20.0 - 0.02 * (t as f64)).collect();
+
+        let mut scratch = DetrendScratch::new(n, 60);
+        let cases: [(&[f64], &[u8], DetrendOrder, Option<&[u16]>, usize); 5] = [
+            (&quad_vals, &mask_all, DetrendOrder::Quadratic, Some(&doys_rep), 12),
+            (&lin_vals, &mask_all, DetrendOrder::Linear, Some(&doys_unique), 60),
+            (&quad_vals, &mask_one, DetrendOrder::Quadratic, Some(&doys_rep), 12),
+            (&lin_vals, &mask_all, DetrendOrder::None, None, 0),
+            (&quad_vals, &mask_all, DetrendOrder::Quadratic, None, 0),
+        ];
+        for (vals, mask, order, doys, ylen) in cases {
+            let coeffs = detrend_pixel_into(vals, mask, order, doys, ylen, false, &mut scratch);
+            let (ref_out, ref_coeffs) = detrend_pixel(vals, mask, order, doys, ylen);
+            assert_eq!(scratch.out.len(), ref_out.len());
+            for (a, b) in scratch.out.iter().zip(ref_out.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in coeffs.iter().zip(ref_coeffs.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
 }
