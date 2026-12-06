@@ -50,7 +50,7 @@ from marine_extremes.io.tabular import (
     _ParquetAdapter,
     _TabularWriter,
 )
-from marine_extremes.io.zarr import _ZarrAdapter, _ZarrWriter
+from marine_extremes.io.zarr import _ZarrAdapter, _ZarrRegionWriter, _ZarrWriter
 
 _FORMAT_ADAPTERS: dict[OutFormat, Any] = {
     "netcdf": _NetCDFAdapter(),
@@ -119,6 +119,7 @@ __all__ = [
     "_ParquetAdapter",
     "_TabularWriter",
     "_ZarrAdapter",
+    "_ZarrRegionWriter",
     "_ZarrWriter",
     "_cleanup_path",
     "_compute_bounded_chunks",

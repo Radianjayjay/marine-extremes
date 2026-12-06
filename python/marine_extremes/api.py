@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sys
@@ -39,13 +40,31 @@ from marine_extremes.io import (
     create_result_sink,
     resolve_out_format,
 )
-from marine_extremes.masking import LazyMask, get_lazy_mask_spec, normalize_mask, slice_mask_for_region
+from marine_extremes.masking import (
+    LazyMask,
+    attach_lazy_mask_spec,
+    get_lazy_mask_spec,
+    normalize_mask,
+    slice_mask_for_region,
+)
 from marine_extremes.result import DetectResult
-from marine_extremes.runtime import parse_memory_limit, resolve_spool_root
+from marine_extremes.runtime import configure_runtime_threads, parse_memory_limit, resolve_spool_root
+from marine_extremes.sharding import (
+    ShardBounds,
+    ShardSpec,
+    compute_shard_config_hash,
+    compute_shard_spatial_bounds,
+    parse_shard,
+    shard_metadata_dict,
+    shard_output_path,
+    validate_zarr_region_store,
+    zarr_region_events_path,
+)
 from marine_extremes.spool import SpoolHandle, TileSpoolStore, check_spool_disk_space
 from marine_extremes.streaming import (
     detect_compressed_fullframe_netcdf,
     estimate_max_tile_pixels,
+    iter_shard_tiles,
     iter_spatial_tiles,
     open_data_input,
     preread_time_batched,
@@ -238,6 +257,97 @@ def _apply_region(opened: Any, region: dict[str, list[float]], mask: Any) -> Any
     return mask
 
 
+def _slice_mask_outer(
+    mask: Any,
+    outer_dim: str,
+    outer_sl: slice,
+    opened_da_dims: tuple[str, ...],
+    opened_da_shape: tuple[int, ...],
+    spatial_shape: tuple[int, ...],
+    time_dim: str,
+) -> Any:
+    """Slice ``mask`` along ``outer_dim`` by integer ``slice(outer_start, outer_end)`` for outer-aligned sharding."""
+    if mask is None:
+        return None
+    expected_outer = spatial_shape[0]
+    if isinstance(mask, LazyMask):
+        if outer_dim in mask.sizes and int(mask.sizes[outer_dim]) != expected_outer:
+            raise ValueError(
+                f"Mask dim '{outer_dim}' has length {mask.sizes[outer_dim]}, expected {expected_outer}."
+            )
+        return mask.isel({outer_dim: outer_sl})
+    if isinstance(mask, xr.DataArray):
+        if outer_dim in mask.dims and int(mask.sizes[outer_dim]) != expected_outer:
+            raise ValueError(
+                f"Mask DataArray dim '{outer_dim}' has length {mask.sizes[outer_dim]}, expected {expected_outer}."
+            )
+        spec = get_lazy_mask_spec(mask)
+        if spec is not None and outer_dim in spec.sizes and int(spec.sizes[outer_dim]) != expected_outer:
+            raise ValueError(
+                f"Mask dim '{outer_dim}' has length {spec.sizes[outer_dim]}, expected {expected_outer}."
+            )
+        out_m = mask.isel({outer_dim: outer_sl}) if outer_dim in mask.dims else mask
+        if spec is not None:
+            attach_lazy_mask_spec(out_m, spec.isel({outer_dim: outer_sl}))
+        return out_m
+    arr = np.asarray(mask)
+    n_time = opened_da_shape[opened_da_dims.index(time_dim)]
+    if arr.shape == opened_da_shape:
+        ax = opened_da_dims.index(outer_dim)
+        return arr[tuple(outer_sl if i == ax else slice(None) for i in range(arr.ndim))]
+    if arr.shape == spatial_shape:
+        return arr[outer_sl]
+    if arr.shape == (n_time, *spatial_shape):
+        return arr[:, outer_sl, ...]
+    if arr.shape == (*spatial_shape, n_time):
+        return arr[outer_sl, ...]
+    return mask
+
+
+def _apply_shard_outer_slice(
+    opened: Any,
+    bounds: ShardBounds,
+    mask: Any,
+) -> tuple[Any, tuple[str, slice]]:
+    """Slice ``opened`` and optional ``mask`` in place along the outermost spatial dimension."""
+    assert bounds.is_outer_aligned and bounds.outer_start is not None and bounds.outer_end is not None
+    outer_dim = opened.spatial_dims[0]
+    outer_sl = slice(bounds.outer_start, bounds.outer_end)
+    da_dims = tuple(str(d) for d in opened.da.dims)
+    da_shape = tuple(int(s) for s in opened.da.shape)
+    sp_shape = tuple(opened.spatial_shape)
+    mask = _slice_mask_outer(mask, outer_dim, outer_sl, da_dims, da_shape, sp_shape, opened.time_dim)
+    opened.da = opened.da.isel({outer_dim: outer_sl})
+    opened.spatial_shape = tuple(int(opened.da.sizes[d]) for d in opened.spatial_dims)
+    opened.spatial_coords = {
+        d: np.asarray(opened.da.coords[d].values)
+        if d in opened.da.coords and opened.da.coords[d].dims == (d,)
+        else np.arange(opened.da.sizes[d], dtype=np.int64)
+        for d in opened.spatial_dims
+    }
+    return mask, (outer_dim, outer_sl)
+
+
+def _baseline_hash_descriptor(base: BaselineSpec) -> Any:
+    """Return a shard-invariant hash descriptor for ``base`` (independent of per-shard SpoolHandle sizes)."""
+    if isinstance(base, (FixedBaseline, MovingBaseline)) and isinstance(base.clim_data, SpoolHandle):
+        sp = base.clim_data
+        full_sh = sp.shard_bounds.full_spatial_shape if sp.shard_bounds is not None else sp.spatial_shape
+        spool_desc = ("SpoolHandle", list(full_sh), list(sp.spatial_dims), str(sp.tile_dtype))
+        if isinstance(base, FixedBaseline):
+            return ("FixedBaseline", base.start, base.end, spool_desc, base.clim_time, base.clim_var)
+        return (
+            "MovingBaseline",
+            base.window_years,
+            base.center,
+            base.boundary,
+            spool_desc,
+            base.clim_time,
+            base.clim_var,
+        )
+    return repr(base)
+
+
 def open_spool(
     data: Any,
     *,
@@ -252,6 +362,7 @@ def open_spool(
     memory_limit: str | int = "auto",
     spool_dir: str | Path | None = None,
     progress: bool = False,
+    shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> SpoolHandle:
     """Read and mask ``data`` once into a reusable on-disk transpose spool for multi-baseline runs.
 
@@ -261,6 +372,8 @@ def open_spool(
     """
     if isinstance(data, SpoolHandle):
         raise TypeError("data is already a SpoolHandle.")
+    configure_runtime_threads()
+    shard_spec = parse_shard(shard)
     source_paths = _collect_source_paths(data)
     if mask is not None:
         source_paths.extend(_collect_source_paths(mask))
@@ -272,6 +385,13 @@ def open_spool(
     try:
         if region is not None:
             mask = _apply_region(opened, region, mask)
+        shard_bounds: ShardBounds | None = None
+        full_spatial_coords: dict[str, np.ndarray] | None = None
+        if shard_spec is not None:
+            full_spatial_coords = {k: np.asarray(v) for k, v in opened.spatial_coords.items()}
+            shard_bounds = compute_shard_spatial_bounds(opened.spatial_shape, shard_spec)
+            if shard_bounds.is_outer_aligned:
+                mask, _ = _apply_shard_outer_slice(opened, shard_bounds, mask)
         opened.mask = normalize_mask(
             mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
         )
@@ -346,6 +466,8 @@ def open_spool(
             n_bytes=arr_mem_bytes,
             preread_sec=preread_sec,
             source_paths=source_paths,
+            shard_bounds=shard_bounds,
+            full_spatial_coords=full_spatial_coords,
         )
         spool = None
         return handle
@@ -382,8 +504,11 @@ def compute_climatology(
     calendar: str | None = None,
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
     memory_limit: str | int = "auto",
+    shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> xr.Dataset:
     """Compute seasonal climatology and upper/lower thresholds without running event detection."""
+    configure_runtime_threads()
+    shard_spec = parse_shard(shard)
     base = normalize_baseline(baseline)
     if isinstance(base, (FixedThreshold, ExternalClimatology)):
         raise TypeError("compute_climatology requires FixedBaseline, DetrendedBaseline, or MovingBaseline.")
@@ -422,12 +547,32 @@ def compute_climatology(
             raise ValueError(
                 "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
             )
+        shard_bounds: ShardBounds | None = None
+        flat_range: tuple[int, int] | None = None
+        spool_src = base.clim_data if (isinstance(base, (FixedBaseline, MovingBaseline)) and base.clim_data is not None) else data
+        if isinstance(spool_src, SpoolHandle) and spool_src.shard_bounds is not None:
+            if shard_spec is not None and shard_spec != spool_src.shard_bounds.shard:
+                raise ValueError(
+                    f"SpoolHandle was opened for shard {spool_src.shard_bounds.shard}, "
+                    f"cannot run with conflicting shard {shard_spec}."
+                )
+            shard_bounds = spool_src.shard_bounds
+            if not shard_bounds.is_outer_aligned:
+                flat_range = (shard_bounds.flat_start, shard_bounds.flat_end)
+        elif shard_spec is not None:
+            shard_bounds = compute_shard_spatial_bounds(
+                opened.spatial_shape, shard_spec, allow_outer_split=(opened.spool is None)
+            )
+            if shard_bounds.is_outer_aligned:
+                mask, _ = _apply_shard_outer_slice(opened, shard_bounds, mask)
+            else:
+                flat_range = (shard_bounds.flat_start, shard_bounds.flat_end)
         opened.mask = normalize_mask(
             mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
         )
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
-        return run_climatology_only(
+        ds_out = run_climatology_only(
             base,
             opened,
             tile_dtype=tile_dtype,
@@ -443,7 +588,31 @@ def compute_climatology(
             return_valid_count=bool(return_valid_count),
             freq=freq,
             mem_bytes=mem_bytes,
+            flat_range=flat_range,
         )
+        if shard_bounds is not None:
+            cfg_hash = compute_shard_config_hash(
+                {
+                    "baseline": _baseline_hash_descriptor(base),
+                    "compat": repr(prof),
+                    "calendar": cal.calendar,
+                    "freq": freq,
+                    "threshold_method": tm,
+                    "p_hi": p_hi,
+                    "p_lo": p_lo,
+                    "window_half_width": w_half,
+                    "smooth_width": sm_w,
+                    "min_valid_fraction": float(min_valid_fraction),
+                    "min_valid_count": int(min_valid_count),
+                    "return_valid_count": bool(return_valid_count),
+                    "spatial_dims": list(opened.spatial_dims),
+                    "full_spatial_shape": list(shard_bounds.full_spatial_shape),
+                }
+            )
+            for mk, mv in shard_metadata_dict(shard_bounds, opened.spatial_dims, cfg_hash).items():
+                if mv is not None:
+                    ds_out.attrs[mk] = mv if isinstance(mv, (str, int, float, bool)) else json.dumps(mv)
+        return ds_out
     finally:
         opened.close()
 
@@ -495,9 +664,23 @@ def detect(
     progress: bool = False,
     io_strategy: Literal["auto", "tile", "preread", "transpose_spool"] = "auto",
     spool_dir: str | Path | None = None,
+    shard: str | tuple[int, int] | ShardSpec | None = None,
+    zarr_region: bool = False,
 ) -> DetectResult:
     """Detect marine heatwaves, marine cold spells, or general marine extremes across 1D-4D data."""
     t_total_start = time_mod.perf_counter()
+    configure_runtime_threads()
+    shard_spec = parse_shard(shard)
+    if isinstance(data, SpoolHandle) and data.shard_bounds is not None:
+        if shard_spec is None:
+            shard_spec = data.shard_bounds.shard
+        elif shard_spec != data.shard_bounds.shard:
+            raise ValueError(
+                f"SpoolHandle was opened for shard {data.shard_bounds.shard}, "
+                f"cannot run detect() with conflicting shard {shard_spec}."
+            )
+    if zarr_region and shard_spec is None:
+        raise ValueError("zarr_region=True requires shard=... (e.g. shard='auto' or shard='0/16').")
     ev_mode = _normalize_event_mode(event)
     base = normalize_baseline(baseline)
     prof = resolve_compat(compat)
@@ -529,19 +712,27 @@ def detect(
         elif isinstance(base, ExternalClimatology):
             for ext_src in (base.seas, base.thresh_high, base.thresh_low):
                 input_paths.extend(_collect_source_paths(ext_src))
-        if out_path is not None and out_format is None:
+        if out_path is not None and out_format is None and not (shard_spec is not None and not zarr_region):
             validate_output_path(out_path, input_paths)
     resolved_fmt = resolve_out_format(out_path, out_format=out_format, mat_layout=mat_layout) if out_path is not None else None
+    if zarr_region:
+        if out_path is None or resolved_fmt != "zarr":
+            raise ValueError("zarr_region=True requires a .zarr output path (out='...zarr').")
     if out_path is not None:
         assert resolved_fmt is not None
         out_path = align_out_suffix(out_path, resolved_fmt, out_format)
-        if out_format is not None:
+        if shard_spec is not None and not zarr_region:
+            out_path = shard_output_path(out_path, shard_spec)
+            validate_output_path(out_path, input_paths)
+        elif out_format is not None:
             validate_output_path(out_path, input_paths)
     if clim_out_path is not None:
         if clim_out_path.suffix.lower() not in (".nc", ".nc4", ".cdf", ".zarr"):
             raise ValueError(
                 f"clim_out must end with .nc, .nc4, .cdf, or .zarr, got '{clim_out_path}'."
             )
+        if shard_spec is not None:
+            clim_out_path = shard_output_path(clim_out_path, shard_spec)
         validate_output_path(clim_out_path, input_paths)
         if out_path is not None:
             c_res, o_res = clim_out_path.resolve(), out_path.resolve()
@@ -594,6 +785,37 @@ def detect(
                 )
         if region is not None:
             mask = _apply_region(opened, region, mask)
+
+        shard_bounds: ShardBounds | None = None
+        shard_outer_slice: tuple[str, slice] | None = None
+        full_spatial_coords: dict[str, np.ndarray] = {k: np.asarray(v) for k, v in opened.spatial_coords.items()}
+        full_spatial_shape: tuple[int, ...] = tuple(opened.spatial_shape)
+        shard_flat_filter: tuple[int, int] | None = None
+        if isinstance(data, SpoolHandle) and data.shard_bounds is not None:
+            shard_bounds = data.shard_bounds
+            full_spatial_shape = shard_bounds.full_spatial_shape
+            if data.full_spatial_coords is not None:
+                full_spatial_coords = {k: np.asarray(v) for k, v in data.full_spatial_coords.items()}
+            if shard_bounds.is_outer_aligned and shard_bounds.outer_start is not None and shard_bounds.outer_end is not None:
+                shard_outer_slice = (opened.spatial_dims[0], slice(shard_bounds.outer_start, shard_bounds.outer_end))
+            else:
+                shard_flat_filter = (shard_bounds.flat_start, shard_bounds.flat_end)
+        elif shard_spec is not None:
+            shard_bounds = compute_shard_spatial_bounds(
+                opened.spatial_shape, shard_spec, allow_outer_split=(opened.spool is None)
+            )
+            if shard_bounds.is_outer_aligned:
+                mask, shard_outer_slice = _apply_shard_outer_slice(opened, shard_bounds, mask)
+            else:
+                shard_flat_filter = (shard_bounds.flat_start, shard_bounds.flat_end)
+
+        if zarr_region:
+            assert shard_bounds is not None
+            if not shard_bounds.is_outer_aligned or shard_bounds.outer_start is None:
+                raise ValueError(
+                    "zarr_region=True requires outer-dimension aligned sharding (outer spatial dimension >= shard count)."
+                )
+
         opened.mask = normalize_mask(
             mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
         )
@@ -647,6 +869,9 @@ def detect(
             writes_grids=writes_grids,
             eff_return_n_valid=eff_return_n_valid,
             has_clim_out=clim_out_path is not None,
+            shard_outer_slice=shard_outer_slice,
+            full_spatial_shape=full_spatial_shape,
+            shard_bounds=shard_bounds,
         )
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
@@ -672,8 +897,18 @@ def detect(
             "extra_curves_count": prepared.extra_curves_count,
             "n_input_time": prepared.n_input_eff,
         }
+
+        def _build_tiles(cap: int) -> list[Any]:
+            if shard_flat_filter is not None:
+                return list(
+                    iter_shard_tiles(
+                        opened.spatial_dims, opened.spatial_shape, cap, shard_flat_filter[0], shard_flat_filter[1]
+                    )
+                )
+            return list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, cap))
+
         max_tile = estimate_max_tile_pixels(mem_bytes, prepared.n_clim_eff, int(cal_det.years.size), **budget_kw)
-        tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
+        tiles = _build_tiles(max_tile)
 
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
         n_time_full = int(opened.da.sizes[opened.time_dim])
@@ -689,7 +924,7 @@ def detect(
             if progress:
                 print(msg, file=sys.stderr, flush=True)
 
-        if opened.spool is not None:
+        if opened.spool is not None or not tiles:
             pass
         elif io_strategy == "preread":
             if opened.spatial_dims:
@@ -709,7 +944,7 @@ def detect(
                     int(cal_det.years.size),
                     **budget_kw,
                 )
-                tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
+                tiles = _build_tiles(max_tile)
         elif io_strategy == "transpose_spool":
             spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, arr_mem_bytes)
             ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
@@ -739,7 +974,7 @@ def detect(
                     int(cal_det.years.size),
                     **budget_kw,
                 )
-                tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile))
+                tiles = _build_tiles(max_tile)
             elif len(tiles) >= 4 and detect_compressed_fullframe_netcdf(opened.da, opened.time_dim):
                 spool_root: Path | None = None
                 is_net = False
@@ -814,8 +1049,69 @@ def detect(
         if clim_out_path is not None:
             metadata["clim_out"] = str(clim_out_path)
 
+        shard_meta: dict[str, Any] = {}
+        if shard_bounds is not None:
+            cfg_hash = compute_shard_config_hash(
+                {
+                    "variable": metadata["variable"],
+                    "event": ev_mode,
+                    "baseline": _baseline_hash_descriptor(base),
+                    "compat": repr(prof),
+                    "calendar": cal_full.calendar,
+                    "freq": freq,
+                    "threshold_method": tm,
+                    "pctile_high": p_hi,
+                    "pctile_low": p_lo,
+                    "std_high": std_high if tm == "std" else None,
+                    "std_low": std_low if tm == "std" else None,
+                    "window_half_width": w_half,
+                    "smooth_width": sm_w,
+                    "min_duration": min_dur,
+                    "max_gap": mgap,
+                    "max_pad_length": int(max_pad_length),
+                    "min_valid_fraction": float(min_valid_fraction),
+                    "min_valid_count": int(min_valid_count),
+                    "lower_bound": lower_bound,
+                    "bound_policy": bound_policy,
+                    "working_dtype": str(tile_dtype),
+                    "clim_dtype": str(clim_out_dtype),
+                    "intensity_dtype": str(int_out_dtype),
+                    "events_dtype": str(ev_out_dtype),
+                    "return_clim": bool(return_clim),
+                    "return_valid_count": bool(return_valid_count),
+                    "return_intensity_ts": bool(return_intensity_ts),
+                    "return_daily_category_ts": bool(return_daily_category_ts),
+                    "return_event_category_ts": bool(return_event_category_ts),
+                    "spatial_dims": list(opened.spatial_dims),
+                    "full_spatial_shape": list(full_spatial_shape),
+                    "det_time_len": int(cal_det.raw_time.shape[0]),
+                    "det_time_start": str(cal_det.raw_time[0]) if cal_det.raw_time.size else None,
+                    "det_time_end": str(cal_det.raw_time[-1]) if cal_det.raw_time.size else None,
+                    "out_format": resolved_fmt,
+                }
+            )
+            shard_meta = shard_metadata_dict(shard_bounds, opened.spatial_dims, cfg_hash)
+            metadata.update(shard_meta)
+
         primary_write_clim = return_clim and writes_grids and prepared.produces_clim
         primary_write_nv = bool(return_valid_count) and writes_grids and prepared.produces_clim
+        event_pixel_base = (
+            int(shard_bounds.flat_start)
+            if (shard_bounds is not None and shard_outer_slice is not None)
+            else 0
+        )
+        zarr_ev_path: Path | None = None
+        if zarr_region:
+            assert out_path is not None and shard_bounds is not None
+            zarr_ev_path = zarr_region_events_path(out_path, shard_bounds.shard)
+            validate_output_path(zarr_ev_path, input_paths)
+            if clim_out_path is not None:
+                c_res, e_res = clim_out_path.resolve(), zarr_ev_path.resolve()
+                if c_res == e_res or c_res in e_res.parents or e_res in c_res.parents:
+                    raise ValueError(
+                        f"clim_out '{clim_out_path}' must not overlap zarr_region events path '{zarr_ev_path}'."
+                    )
+            metadata["zarr_region_events_path"] = str(zarr_ev_path)
         spec = OutputSpec(
             spatial_dims=opened.spatial_dims,
             spatial_shape=opened.spatial_shape,
@@ -839,10 +1135,27 @@ def detect(
             write_events=True,
             events_dtype=ev_out_dtype,
             attrs=metadata,
+            event_pixel_base=event_pixel_base,
+            event_spatial_shape=full_spatial_shape if shard_outer_slice is not None else None,
+            event_spatial_coords=full_spatial_coords if shard_outer_slice is not None else None,
+            zarr_region_outer_start=(
+                int(shard_bounds.outer_start)
+                if (zarr_region and shard_bounds is not None and shard_bounds.outer_start is not None)
+                else None
+            ),
+            zarr_region_events_path=zarr_ev_path,
         )
+        if zarr_region:
+            assert out_path is not None and shard_bounds is not None
+            full_n0 = shard_bounds.full_spatial_shape[0]
+            expected_var_specs = [
+                (name, (full_n0, *sh[1:]) if sh else (), dt)
+                for name, _, sh, dt, _ in spec.grid_var_specs()
+            ]
+            validate_zarr_region_store(out_path, shard_bounds, opened.spatial_dims, expected_var_specs)
         sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
         if clim_out_path is not None:
-            clim_attrs = {
+            clim_attrs: dict[str, Any] = {
                 "variable": metadata["variable"],
                 "units": metadata["units"],
                 "baseline": metadata["baseline"],
@@ -853,6 +1166,8 @@ def detect(
                 "min_valid_fraction": metadata["min_valid_fraction"],
                 "min_valid_count": metadata["min_valid_count"],
             }
+            if shard_meta:
+                clim_attrs.update(shard_meta)
             clim_writer = ClimSideWriter(
                 clim_out_path,
                 spatial_dims=opened.spatial_dims,

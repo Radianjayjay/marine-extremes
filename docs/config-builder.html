@@ -1812,6 +1812,20 @@
                 </div>
               </div>
             </div>
+            <div class="field">
+              <div class="row2">
+                <div>
+                  <label class="f-label" for="shard"><span class="zh">HPC 空间分片（可选）</span><span class="en">HPC spatial shard (optional)</span> <span class="f-key">shard</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="shard" aria-label="Help: shard">?</button></label>
+                  <p class="f-help"><span class="zh">单机全量留空；HPC 作业数组填 auto（自动识别 Slurm/PBS/MPI）或 0/16，也可用 CLI 传 --shard auto。</span><span class="en">Leave blank on a single machine; enter auto (Slurm/PBS/MPI array) or 0/16 for multi-node sharding, or pass --shard auto on the CLI.</span></p>
+                  <input type="text" id="shard" placeholder="auto / 0/16" />
+                </div>
+                <div>
+                  <label class="f-label" for="zarr_region"><span class="zh">Zarr 并发区域直写</span><span class="en">Zarr concurrent region write</span> <span class="f-key">zarr_region</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="zarr_region" aria-label="Help: zarr_region">?</button></label>
+                  <p class="f-help"><span class="zh">配合 --init-zarr --shards N 预建的 .zarr 与 shard 使用，各节点直写独立分块零合并。</span><span class="en">Pair with shard and a store pre-created by --init-zarr --shards N so nodes write disjoint chunks with zero merge.</span></p>
+                  <label class="switch"><input type="checkbox" id="zarr_region" /><span class="switch-text"><span><span class="zh">启用并发区域写</span><span class="en">Enable region write</span></span><span class="f-key">zarr_region</span></span></label>
+                </div>
+              </div>
+            </div>
           </div>
         </details>
 
@@ -1916,8 +1930,10 @@
           <pre id="yaml"></pre>
           <div class="warns" id="warns" role="status" aria-live="polite"></div>
           <div class="run-hint">
-            <span class="en">After uploading config.yaml to your server, run:</span><span class="zh">将配置文件上传到服务器后运行：</span><br />
-            <code>marine-extremes-run config.yaml</code>
+            <span class="en">Single machine:</span><span class="zh">单机运行：</span><br />
+            <code>marine-extremes-run config.yaml</code><br />
+            <span class="en" style="display:inline-block;margin-top:8px;">HPC job array (Slurm/PBS):</span><span class="zh" style="display:inline-block;margin-top:8px;">HPC 作业数组（Slurm / PBS）：</span><br />
+            <code>marine-extremes-run config.yaml --shard auto</code>
           </div>
         </div>
       </div>
@@ -2241,7 +2257,7 @@
                     </tr>
                   </thead>
                   <tbody data-ref-param="memory_limit">
-                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">memory_limit</span></div><div class="param-meta"><span class="param-name"><span class="en">Memory budget</span><span class="zh">内存预算</span></span><button type="button" class="ref-jump" data-focus-field="memory_limit"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Uses 80% of free RAM on Linux (cgroup-aware) or 80% of total RAM on macOS and Windows.</span><span class="zh">Linux 下按可用内存的 80% 算（会识别容器 cgroup 限额），macOS 和 Windows 按总内存的 80% 算。</span></td></tr>
+                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">memory_limit</span></div><div class="param-meta"><span class="param-name"><span class="en">Memory budget</span><span class="zh">内存预算</span></span><button type="button" class="ref-jump" data-focus-field="memory_limit"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Uses 80% of free RAM on Linux (cgroup-, Slurm-, and PBS-aware) or 80% of total RAM on macOS and Windows.</span><span class="zh">Linux 下按可用内存的 80% 算（自动感知 cgroup、Slurm 与 PBS 内存配额），macOS 和 Windows 按总内存的 80% 算。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">"4GB" / "8GiB"</span></td><td><span class="en">Manual cap for shared nodes where you want to leave memory for other jobs.</span><span class="zh">多人共用的计算节点上，手动设个上限更稳妥。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">"10GB"+</span></td><td><span class="en">Reads the input in one sequential pass when the array fits inside 50% of the budget (about 10 GB for a 4 GB file).</span><span class="zh">原数组小于预算的 50% 时会整份顺序预读（约 4 GB 的 1° 全球数据设 10GB 以上就能触发）。</span></td></tr>
                   </tbody>
@@ -2267,7 +2283,16 @@
                     <tr><td class="col-val"><span class="opt-val">tile</span></td><td><span class="en">Reads each spatial tile directly from the input files.</span><span class="zh">每个空间瓦片直接从输入文件读取。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="spool_dir">
-                    <tr><td class="col-param"><div class="param-head"><span class="param-key">spool_dir</span></div><div class="param-meta"><span class="param-name"><span class="en">Spool directory</span><span class="zh">转置临时目录</span></span><button type="button" class="ref-jump" data-focus-field="spool_dir"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">/scratch/tmp</span></td><td><span class="en">Directory for temporary transpose_spool files; when empty, prefers local temp ($TMPDIR / /tmp) with sufficient space and falls back to out's parent folder.</span><span class="zh">transpose_spool 临时目录；留空时优先选择空间充足的本地临时目录（$TMPDIR 或 /tmp），不足时回退到 out 所在目录。</span></td></tr>
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">spool_dir</span></div><div class="param-meta"><span class="param-name"><span class="en">Spool directory</span><span class="zh">转置临时目录</span></span><button type="button" class="ref-jump" data-focus-field="spool_dir"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">/scratch/tmp</span></td><td><span class="en">Directory for temporary transpose_spool files; when empty, prefers HPC node-local scratch ($SLURM_TMPDIR, $PBS_JOBFS, $LOCAL_SCRATCH) then local $TMPDIR / /tmp with sufficient space, falling back to out's parent folder.</span><span class="zh">transpose_spool 临时目录；留空时优先选 HPC 本地高速盘（$SLURM_TMPDIR、$PBS_JOBFS、$LOCAL_SCRATCH）与本地 $TMPDIR / /tmp，空间不足时回退到 out 所在目录。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="shard">
+                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">shard</span></div><div class="param-meta"><span class="param-name"><span class="en">HPC spatial shard</span><span class="zh">HPC 空间分片</span></span><button type="button" class="ref-jump" data-focus-field="shard"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">empty</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Runs the full spatial grid on a single machine (Rayon multi-core shared memory).</span><span class="zh">单机全量网格运行（Rayon 多核共享内存并行）。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">auto</span></td><td><span class="en">Zero-communication sharding for Slurm (SLURM_ARRAY_TASK_ID), PBS (PBS_ARRAY_INDEX + MX_SHARD_COUNT), or MPI rank/size. Writes stem.shard_XXXX_of_YYYY.ext; merge afterwards with marine-extremes-merge.</span><span class="zh">零通信空间分片，自动识别 Slurm / PBS 作业数组或 MPI rank/size；输出自动带 .shard_XXXX_of_YYYY 后缀，跑完用 marine-extremes-merge 无损合并。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">"0/16"</span></td><td><span class="en">Explicit zero-based shard index/count (0 &lt;= index &lt; count); can also be passed at launch via marine-extremes-run config.yaml --shard 0/16.</span><span class="zh">显式指定 0 起始的 index/count 分片编号（0 &lt;= index &lt; count）；也支持运行时通过 --shard 0/16 覆盖。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="zarr_region">
+                    <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">zarr_region</span></div><div class="param-meta"><span class="param-name"><span class="en">Zarr region write</span><span class="zh">Zarr 并发区域写</span></span><button type="button" class="ref-jump" data-focus-field="zarr_region"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">false</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Each shard writes its own suffixed output file, combined afterwards with marine-extremes-merge.</span><span class="zh">各分片各自写出带编号后缀的文件，结束后用 marine-extremes-merge 合并。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">true</span></td><td><span class="en">Writes gridded outputs directly into disjoint shard-aligned chunks of a .zarr store pre-initialized by marine-extremes-run config.yaml --init-zarr --shards N (zero grid merge; events write companion per-shard Parquets).</span><span class="zh">直接向 --init-zarr --shards N 预创建的分片对齐 .zarr 并发写入各自格点区域（格点零合并；事件另写轻量化分片 Parquet）。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="return_valid_count">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">return_valid_count</span></div><div class="param-meta"><span class="param-name"><span class="en">Valid sample count</span><span class="zh">有效样本数</span></span><button type="button" class="ref-jump" data-focus-field="return_valid_count"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">false</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Omits n_valid counts.</span><span class="zh">不输出 n_valid 计数。</span></td></tr>
@@ -2788,6 +2813,28 @@ function buildConfig() {
   if (checked("progress")) cfg.progress = true;
   if (val("io_strategy") && val("io_strategy") !== "auto") cfg.io_strategy = val("io_strategy");
   if (val("spool_dir")) cfg.spool_dir = val("spool_dir");
+  const shardRaw = val("shard");
+  if (shardRaw) {
+    if (/^auto$/i.test(shardRaw)) {
+      cfg.shard = "auto";
+    } else {
+      const sm = /^(\d+)\s*\/\s*(\d+)$/.exec(shardRaw);
+      if (sm && Number(sm[2]) >= 1 && Number(sm[1]) < Number(sm[2])) {
+        cfg.shard = Number(sm[1]) + "/" + Number(sm[2]);
+      } else {
+        warns.push(["shard 必须是 auto 或 0 起始的 index/count（如 0/16，且 0 <= index < count）。", "shard must be 'auto' or zero-based 'index/count' (e.g. '0/16' with 0 <= index < count)."]);
+      }
+    }
+  }
+  if (checked("zarr_region")) {
+    cfg.zarr_region = true;
+    if (!cfg.shard) {
+      warns.push(["启用 zarr_region 需要同时设置 shard（如 auto 或 0/16）。", "zarr_region requires shard to be set (e.g. 'auto' or '0/16')."]);
+    }
+    if (outFmt !== "zarr") {
+      warns.push(["zarr_region 仅支持 .zarr 输出（请将 out 设为 .zarr 或 out_format 设为 zarr）。", "zarr_region requires a .zarr output path (or out_format: zarr)."]);
+    }
+  }
 
   const sq = val("squeeze_singleton");
   if (sq && sq !== "false") cfg.squeeze_singleton = sq === "true" ? true : sq;
@@ -2833,7 +2880,7 @@ function emitYaml(cfg) {
     if (Array.isArray(v)) return "[" + v.map(scalar).join(", ") + "]";
     return yScalar(v);
   };
-  const order = ["data", "var", "out", "out_format", "mat_layout", "clim_out", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "io_strategy", "spool_dir", "working_dtype", "clim_dtype", "intensity_dtype", "events_dtype", "return_clim", "return_valid_count", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "progress", "squeeze_singleton", "time_dim", "align_time", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
+  const order = ["data", "var", "out", "out_format", "mat_layout", "clim_out", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "io_strategy", "spool_dir", "shard", "zarr_region", "working_dtype", "clim_dtype", "intensity_dtype", "events_dtype", "return_clim", "return_valid_count", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "progress", "squeeze_singleton", "time_dim", "align_time", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
   L.push("# Generated by marine-extremes config builder");
   L.push("# Run: marine-extremes-run config.yaml");
   for (const k of order) {

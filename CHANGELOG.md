@@ -2,6 +2,22 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [Unreleased]
+
+Major architecture, Rust I/O hotpath, and standalone + HPC dual-mode update preparing for `v0.2.0` (0-ULP / 0-event parity with `v0.1.18`):
+
+### Added
+- **HPC scheduler & host auto-awareness (`runtime.py`, `src/lib.rs`)**: `resolve_spool_root` prioritizes node-local high-speed scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`, then `$TMPDIR`/`/tmp`); `memory_limit="auto"` respects Slurm (`$SLURM_MEM_PER_NODE`, `$SLURM_MEM_PER_CPU`) and PBS (`$PBS_RESC_MEM`) quotas alongside cgroups and `MemAvailable`; `configure_runtime_threads` / `_core.configure_threads` caps Rayon threads to `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU affinity unless `RAYON_NUM_THREADS` is set.
+- **Zero-communication spatial sharding (`sharding.py`, `api.py`, `config.py`, `baselines.py`)**: Added 0-based `shard` (`"auto"`, `"i/N"`, `(i, N)`, `ShardSpec`) across `detect()`, `compute_climatology()`, `open_spool()`, `run_from_config()`, `mcp_server`, and `marine-extremes-run config.yaml --shard auto` (auto-detecting Slurm job arrays, PBS job arrays, and MPI ranks). Outputs are auto-tagged `stem.shard_XXXX_of_YYYY.ext` with embedded `shard_config_hash` and pixel bounds.
+- **Lossless shard merging (`mx.merge_shards`, `marine-extremes-merge`)**: Streaming merge for Parquet (O(1)-RAM row-group copy + CSR offset stitching + O(1) summary merge), NetCDF (full grids, `/events`, and companion `clim_out`), Zarr, Feather, and CSV with strict completeness, config-hash, schema, and coordinate validation plus optional `delete_shards=True`.
+- **Zarr zero-merge concurrent region writes (`mx.init_zarr_output`, `--init-zarr --shards N`, `--zarr-region`)**: Pre-initializes a full-grid `.zarr` store whose outer chunk size divides every shard width (GCD-aligned) so concurrent HPC array jobs write disjoint chunks without lock contention, paired with lightweight per-shard Parquet event outputs.
+- **Rust spool & in-place masking kernels (`src/spool_io.rs`, `src/array_ops.rs`, `src/py_plans.rs`)**: Added background double-buffered Rust `SpoolWriter` with Linux `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction, fused streaming `read_spool_strip_into`, Rayon single-pass in-place `apply_mask_inplace` / `aux_any_valid`, and inline Rust tile summary accumulation inside `pack_events`.
+- **Engineering guardrails**: Added `ruff` linting config, `cargo clippy --lib -- -D warnings` CI gate, `CONTRIBUTING.md`, `.pre-commit-config.yaml`, and domain-organized test suite (`tests/test_hpc_sharding.py`, `tests/test_runtime_spool.py`, `tests/test_io_grid.py`, `tests/test_io_matlab.py`, `tests/test_io_tabular.py`).
+
+### Changed
+- **Modular codebase layout**: Split monolithic `io_formats.py` into `python/marine_extremes/io/` (`common.py`, `sinks.py`, `netcdf.py`, `zarr.py`, `matlab.py`, `tabular.py`, `npz.py`), split `streaming.py` into `runtime.py` + `spool.py` + `streaming.py`, split Rust `src/lib.rs` and `src/baseline.rs` into `src/array_ops.rs`, `src/py_plans.rs`, `src/spool_io.rs`, and `src/baseline/{mod,window,fixed,detrend,moving,smooth}.rs`, removed unused `docs/assets/`, and moved benchmarks into `benchmarks/`.
+- **Feather `event_type` canonical parity (`io/tabular.py`)**: `_FeatherAdapter.open` now restores flattened string `event_type` columns back into the canonical `Categorical(['low', 'high'])` dictionary array matching Parquet, CSV, NetCDF, Zarr, MAT, NPZ, and in-memory catalogs.
+
 ## [0.1.18] - 2026-12-05
 
 Major throughput release targeting large high-resolution grids and moving baselines: eliminates tile-prep copies and double spool transposes, adds local preallocation and sequential strip caching, and accelerates consecutive `MovingBaseline` windows with L1-resident incremental quantile merging.

@@ -14,7 +14,7 @@ import xarray as xr
 
 from marine_extremes import _core
 from marine_extremes.cf import resolve_time_dim
-from marine_extremes.runtime import parse_memory_limit
+from marine_extremes.runtime import configure_runtime_threads, parse_memory_limit
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
@@ -986,6 +986,7 @@ class LazyMask:
                 aux_arr, aux_axis = _prepare_aux_for_rust(
                     vals, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
                 )
+                configure_runtime_threads()
                 has_any = _core.aux_any_valid(
                     aux_arr,
                     aux_min=self._aux_min,
@@ -1052,6 +1053,7 @@ class LazyMask:
         val_max = self._data_valid_range[1] if (use_data and self._data_valid_range is not None) else None
         excl_ranges = [self._data_ex_range] if (use_data and self._data_ex_range is not None) else None
         excl_vals = [float(v) for v in self._data_ex_vals] if (use_data and self._data_ex_vals is not None) else None
+        configure_runtime_threads()
         _core.apply_mask_inplace(
             target_2d,
             aux_arr,

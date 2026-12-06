@@ -28,6 +28,7 @@ from marine_extremes.io.common import (
     grid_var_attrs,
 )
 from marine_extremes.io.tabular import _CsvAdapter, _CsvEntriesWriter, _TabularWriter
+from marine_extremes.io.zarr import _ZarrRegionWriter
 from marine_extremes.result import DetectResult
 from marine_extremes.streaming import SpatialTile
 
@@ -115,10 +116,16 @@ class _BaseResultSink:
         self.spec = spec
         self._offsets = np.zeros(spec.total_pixels + 1, dtype=np.int64)
         self._running_events = 0
+        self._last_flat_end = 0
         self._empty_schema: pa.Schema | None = None
         self._summary_acc = EventSummaryAccumulator()
 
+    def _finalize_offsets(self) -> None:
+        if self._last_flat_end < self.spec.total_pixels:
+            self._offsets[self._last_flat_end + 1 :] = self._running_events
+
     def _build_summary(self) -> dict[str, Any]:
+        self._finalize_offsets()
         return self._summary_acc.finalize(self._offsets, self.spec.spatial_dims, self.spec.spatial_shape)
 
     def record_tile(
@@ -142,6 +149,7 @@ class _BaseResultSink:
     ) -> None:
         if active_local.size == 0:
             self._offsets[tile.flat_start : tile.flat_end + 1] = self._running_events
+            self._last_flat_end = max(self._last_flat_end, tile.flat_end)
             self._on_empty_tile(tile)
             return
 
@@ -149,6 +157,7 @@ class _BaseResultSink:
         tile_offsets = raw_events["grid_offsets"]
         self._offsets[tile.flat_start : tile.flat_end + 1] = tile_offsets + self._running_events
         self._running_events += int(tile_offsets[-1])
+        self._last_flat_end = max(self._last_flat_end, tile.flat_end)
         if tile_summary is not None:
             self._summary_acc.update_from_rust_summary(
                 tile_summary,
@@ -159,13 +168,15 @@ class _BaseResultSink:
         else:
             self._summary_acc.update_raw(raw_events, cal_det, float_dtype=self.spec.events_dtype)
 
+        ev_shape = self.spec.event_spatial_shape if self.spec.event_spatial_shape is not None else self.spec.spatial_shape
+        ev_coords = self.spec.event_spatial_coords if self.spec.event_spatial_coords is not None else self.spec.spatial_coords
         tile_tbl = build_arrow_table_from_core(
             raw_events,
             cal_det,
             self.spec.spatial_dims,
-            self.spec.spatial_shape,
-            self.spec.spatial_coords,
-            pixel_offset_base=tile.flat_start,
+            ev_shape,
+            ev_coords,
+            pixel_offset_base=self.spec.event_pixel_base + tile.flat_start,
             float_dtype=self.spec.events_dtype,
         )
         if self._empty_schema is None:
@@ -189,11 +200,13 @@ class _BaseResultSink:
     def _resolve_empty_schema(self, cal_det: CalendarInfo) -> pa.Schema:
         if self._empty_schema is not None:
             return self._empty_schema
+        ev_shape = self.spec.event_spatial_shape if self.spec.event_spatial_shape is not None else self.spec.spatial_shape
+        ev_coords = self.spec.event_spatial_coords if self.spec.event_spatial_coords is not None else self.spec.spatial_coords
         return empty_event_table(
             cal_det,
             self.spec.spatial_dims,
-            self.spec.spatial_shape,
-            self.spec.spatial_coords,
+            ev_shape,
+            ev_coords,
             float_dtype=self.spec.events_dtype,
         ).schema
 
@@ -367,8 +380,9 @@ class FileResultSink(_BaseResultSink):
         schema = self._resolve_empty_schema(cal_det)
         cached_summary = self._build_summary()
         canonical_tbl: pa.Table | None = None
+        is_zarr_region = isinstance(self._writer, _ZarrRegionWriter)
         try:
-            if isinstance(self._writer, _TabularWriter) and self.fmt == "parquet":
+            if (isinstance(self._writer, _TabularWriter) and self.fmt == "parquet") or is_zarr_region:
                 self._writer.finalize(schema, self._offsets, summary=cached_summary)
             else:
                 self._writer.finalize(schema, self._offsets)
@@ -376,6 +390,20 @@ class FileResultSink(_BaseResultSink):
                 canonical_tbl = self._writer.canonical_table
         finally:
             self.close()
+        if is_zarr_region:
+            res = DetectResult.open(self.path, events_in_memory=False)
+            try:
+                if self.spec.zarr_region_events_path is not None and self.spec.zarr_region_events_path.exists():
+                    ev_res = DetectResult.open(self.spec.zarr_region_events_path, events_in_memory=False)
+                    res.events = ev_res.events
+                    res._closers.extend(ev_res._closers)
+                res.metadata = dict(self.spec.attrs)
+                if res.events is not None and res.events._cached_summary is None:
+                    res.events._cached_summary = cached_summary
+                return res
+            except BaseException:
+                res.close()
+                raise
         if self.fmt == "csv_entries":
             cal = self.spec.attrs.get("calendar")
             dres = self.spec.attrs.get("date_resolution")

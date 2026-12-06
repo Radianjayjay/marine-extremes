@@ -20,9 +20,10 @@
 
 ## 主要功能
 
-- **Rust 并行核心：** 基于 Rayon 释放 Python GIL（`py.detach()`），在 Rust 内直接零拷贝索引有效海洋格点并自动跳过全 NaN 陆地像元；`working_dtype="auto"` 默认用 `float32` 瓦片读入、内核按 `f64` 累加，在保持精度的同时把内存占用降到约一半。
+- **Rust 并行核心：** 基于 Rayon 释放 Python GIL（`py.detach()`），在 Rust 内直接零拷贝索引有效海洋格点、自动跳过全 NaN 陆地像元，以 Rayon 单遍原地掩膜（`apply_mask_inplace`）和 Rust 内联瓦片汇总累计替代额外 Python 扫描；`working_dtype="auto"` 默认用 `float32` 瓦片读入、内核按 `f64` 累加，在保持精度的同时把内存占用降到约一半。在集群或容器环境下，未设置 `RAYON_NUM_THREADS` 时线程池自动按 `$SLURM_CPUS_PER_TASK`、`$PBS_NP`、`$NCPUS` 或 CPU 亲和度限额封顶。
 - **高值低值单遍检出：** 设 `event="both"` 时气候态只算一遍，单次扫描即可同时输出海温（MHW / MCS）、盐度、`pCO2`、pH 或溶解氧的上尾和下尾事件。
-- **有界流式计算、本地优先转置暂存与区域裁剪：** 直接读取按年拆分的 NetCDF 或 Zarr（如 `sst.day.mean.*.nc`）。原数组小于 `memory_limit` 的 50% 时自动按时间分批单遍预读（支持时变掩膜）；内存装不下且检测到压缩全帧 NetCDF 时，在磁盘空间充足的前提下自动启用 `io_strategy="transpose_spool"`（`spool_dir=None` 默认优先本地 `$TMPDIR`/`/tmp`，落在 NFS/Lustre 等网络盘时会提示告警），直接按时间优先写盘并结合 Rust 分块转置与顺序条带缓存，避免反复串行解压。同一数据源要跑多套基线（如 `FixedBaseline` 加 `MovingBaseline`）时，用 `with mx.open_spool(..., progress=True) as sp:` 只需解压落盘一次（单条带上限 `1 GiB`），供多次 `mx.detect()` 与 `mx.compute_climatology()` 复用。指定 `region` 时在读块前先裁剪 1D 空间框，自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev` 别名，处理 `0-360°` 与 `-180-180°` 经度换算及跨 `180°`/`0°` 经线，并同步预裁剪配套掩膜。
+- **有界流式计算、本地优先 Rust 转置暂存与区域裁剪：** 直接读取按年拆分的 NetCDF 或 Zarr（如 `sst.day.mean.*.nc`）。`memory_limit="auto"` 同时感知 Slurm（`$SLURM_MEM_PER_NODE`、`$SLURM_MEM_PER_CPU`）、PBS（`$PBS_RESC_MEM`）、cgroup 与 `MemAvailable`；原数组小于预算的 50% 时自动按时间分批单遍预读（支持时变掩膜）；内存装不下且检测到压缩全帧 NetCDF 时，在磁盘空间充足的前提下自动启用 `io_strategy="transpose_spool"`。`spool_dir=None` 优先选用本地节点高速暂存盘（`$SLURM_TMPDIR`、`$PBS_JOBFS`、`$JOBFS`、`$LOCAL_SCRATCH`、`$LSCRATCH`），再回退 `$TMPDIR`/`/tmp`（落在 NFS/Lustre 等网络盘时会提示告警）；底层由 Rust 后台双缓冲写入器配合 Linux `posix_fadvise(DONTNEED)` 驱逐页缓存，并以融合流式读转置（`read_spool_strip_into`）避免反复串行解压。同一数据源要跑多套基线（如 `FixedBaseline` 加 `MovingBaseline`）时，用 `with mx.open_spool(..., progress=True) as sp:` 只需解压落盘一次（单条带上限 `1 GiB`），供多次 `mx.detect()` 与 `mx.compute_climatology()` 复用。指定 `region` 时在读块前先裁剪 1D 空间框，自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev` 别名，处理 `0-360°` 与 `-180-180°` 经度换算及跨 `180°`/`0°` 经线，并同步预裁剪配套掩膜。
+- **单机与 HPC 集群双模原生空间分片：** 支持零通信空间分片（`shard="auto" | "i/N" | (i, N)`，0 起始），覆盖 `mx.detect()`、`mx.compute_climatology()`、`mx.open_spool()`、`mx.run_from_config()` 以及 `marine-extremes-run config.yaml --shard auto`（自动识别 Slurm 作业数组、PBS 作业数组与 MPI rank/size；输出自动追加 `stem.shard_0000_of_0016.ext` 后缀）。完成后通过 `mx.merge_shards(...)` 或 `marine-extremes-merge "events.shard_*_of_0016.parquet" -o events.parquet [--clim-out clim.nc] [--delete-shards]` 无损合片（Parquet 采用 O(1) 内存行组流式拼接、CSR 偏移重接与 O(1) 页脚汇总归并，同样支持 NetCDF、Zarr、Feather 和 CSV，并自动校验完整性、配置哈希与空间连续性）。若目标为 Zarr 格点，可先用 `mx.init_zarr_output(..., shard_count=N)` 或 `marine-extremes-run config.yaml --init-zarr --shards N` 按分片宽度最大公约数严格对齐块边界，再并发执行 `--shard auto --zarr-region` 零合并直写各自空间区域，无任何分块锁冲突（事件表写入配套分片 Parquet）。
 - **多格式单文件输出、`clim_out`、紧凑 Parquet 与 O(1) 汇总：** 按 `out=...` 后缀输出单个 `.nc`、`.mat`（无 2 GB 上限的 v7.3 HDF5，可选结构体或兼容 `m_mhw1.0` 的 `detectc` 元胞布局）、`.zarr`、`.npz`、`.parquet`（浮点指标列采用 `zstd` + `BYTE_STREAM_SPLIT` 编码、按 `262,144` 行合并行组、可选 `events_dtype="float32"`，并在页脚缓存事件汇总元数据使 `res.summary()` 与重开文件后瞬时返回）、`.feather` 或 `.csv` 文件；另支持 `out_format="csv_entries"` 与 `res.events.to_entries()`，按时间排序导出 `YYYYMMDD-YYYYMMDD` 和 `5°N, 170°W` 条目表。传入 `clim_out="clim.nc"`（或 `.zarr`）及可选 `return_valid_count=True`，可在写表格文件的同一遍顺带流式落盘气候态与 `n_valid`；传入 `progress=True` 向 `stderr` 输出分块进度与 ETA，结构化耗时拆解（含 `prep_sec`）始终保存在 `result.metadata["timing_breakdown"]`。
 - **O(1) 单格点检索与汇总：** 事件表按展平格点有序存储，`.nc`、`.mat`、`.zarr`、`.npz` 和 `.parquet` 内嵌 `int64` CSR 偏移（`grid_offsets`）；`res.events.sel(...)` 可直接从磁盘读取单个格点，`count_map()` 无需扫表即可生成空间计数图。
 - **五类气候态基线：** 提供 `FixedBaseline`（支持外部 `clim_data` 跨情景对照）、`DetrendedBaseline`（线性或二次 OLS 去趋势，默认 `deseasonalize=True` 联合去季节循环）、`MovingBaseline`（多年滑窗，边缘可选 `clamp`/`shrink`，相邻年份采用增量分位数归并加速）、`FixedThreshold` 和 `ExternalClimatology`。
@@ -220,7 +221,7 @@ pip install "marine-extremes[io,mcp]"
 
 ## 输入、参数与输出参考
 
-`mx.detect()`、`mx.compute_climatology()` 和 `mx.open_spool()` 支持单个 NetCDF、多文件通配符、Zarr、`xarray`、`pandas.Series` 和 `numpy.ndarray` 输入以及公历/CMIP6 `cftime` 多日历；支持五类基线（`FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology`）、分位数或标准差阈值（`threshold_method="percentile" | "std"`）、带别名匹配与跨经线绕回的 1D `region` 裁剪、五套跨工具 `compat` 预设、`mx.build_mask(...)` 惰性掩膜（可选 `align_time="date"`）、单遍副输出 `clim_out` 与 `return_valid_count`、`events_dtype`，以及 `.nc`、`.mat`（v7.3 / `detectc`）、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv` 和 `csv_entries` 输出。
+`mx.detect()`、`mx.compute_climatology()` 和 `mx.open_spool()` 支持单个 NetCDF、多文件通配符、Zarr、`xarray`、`pandas.Series` 和 `numpy.ndarray` 输入以及公历/CMIP6 `cftime` 多日历；支持五类基线（`FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology`）、分位数或标准差阈值（`threshold_method="percentile" | "std"`）、带别名匹配与跨经线绕回的 1D `region` 裁剪、五套跨工具 `compat` 预设、`mx.build_mask(...)` 惰性掩膜（可选 `align_time="date"`）、单遍副输出 `clim_out` 与 `return_valid_count`、`events_dtype`、`.nc`/`.mat`（v7.3 / `detectc`）/`.zarr`/`.npz`/`.parquet`/`.feather`/`.csv`/`csv_entries` 输出，以及原生 HPC 空间分片（`marine-extremes-run --shard auto`、`marine-extremes-merge` 与 Zarr `--init-zarr --shards N` / `--zarr-region`）。
 
 完整的输入形式、参数可选项与输出字段说明都在 [docs/reference.zh-CN.md](docs/reference.zh-CN.md) 里：
 
@@ -228,6 +229,7 @@ pip install "marine-extremes[io,mcp]"
 - [全部检测参数与 `mx.build_mask` 掩膜示例](docs/reference.zh-CN.md#检测参数说明)
 - [基线类型](docs/reference.zh-CN.md#基线类型) 与 [跨工具兼容预设](docs/reference.zh-CN.md#跨工具兼容预设)
 - [输出格式、格点变量与事件表字段说明](docs/reference.zh-CN.md#输出格式)
+- [单机与 HPC 集群分片](docs/reference.zh-CN.md#单机与-hpc-集群分片)（Slurm、PBS、`marine-extremes-merge` 与 Zarr 零合并并发写入）
 
 想一边改配置一边查阅这些说明，可以直接打开带内置参数参考弹窗（支持分节浏览、全文搜索和表单项跳转）的 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，或者翻阅根目录带双语注释的 [config.yaml](config.yaml)。
 
@@ -243,29 +245,33 @@ marine-extremes/
 ├── README.md                         # 英文文档（默认）
 ├── README.zh-CN.md                   # 简体中文文档
 ├── src/                              # Rust 并行计算核心
-│   ├── lib.rs                        # 编译态 PyO3 执行计划（FixedPlan、MovingPlan、CurvesPlan）与 f64/f32 分发
+│   ├── lib.rs                        # PyO3 模块入口与 Rayon 线程池限额配置
+│   ├── py_plans.rs                   # 编译态 PyO3 执行计划（FixedPlan、MovingPlan、CurvesPlan）与内联瓦片汇总
+│   ├── array_ops.rs                  # 零拷贝有效行扫描、缓存分块转置与 Rayon 原地掩膜（apply_mask_inplace）
+│   ├── spool_io.rs                   # 后台双缓冲 SpoolWriter（posix_fadvise）与融合流式读转置（read_spool_strip_into）
+│   ├── baseline/                     # OLS 去趋势、WindowPlan、MovingSchedule 与循环平滑子模块
 │   ├── compat.rs                     # 跨工具数值兼容枚举与内核参数
 │   ├── quantile.rs                   # Type-7 与 Type-5（Hazen）分位数实现
-│   ├── baseline.rs                   # OLS 去趋势、WindowPlan、MovingSchedule 与循环平滑
 │   └── detect.rs                     # 短缺测插值、阈值扫描、传递合并间隙、事件指标与分级
 ├── python/marine_extremes/           # Python 编排与单文件持久化层
-│   ├── __init__.py                   # 公共导出接口（detect、compute_climatology、open_spool、build_mask、LazyMask、open、各类基线）
+│   ├── __init__.py                   # 公共导出接口（detect、compute_climatology、open_spool、merge_shards、init_zarr_output、build_mask、open、各类基线）
 │   ├── api.py                        # 高层入口（detect、compute_climatology、open_spool）
 │   ├── baselines.py                  # 基线规格定义与 PreparedBaseline 执行适配器
 │   ├── calendar.py                   # 公历/cftime 统一编码、时段切片与日期/CF 时间编解码
 │   ├── catalog.py                    # 规范 EventSchema、EventStore 抽象与 CSR 索引 EventCatalog
 │   ├── cf.py                         # 内置轻量 CF 解析与可选 cf-xarray 支持
 │   ├── compat.py                     # 跨工具数值兼容预设
-│   ├── config.py                     # YAML/JSON 配置加载器与 marine-extremes-run 命令行
+│   ├── config.py                     # YAML/JSON 配置加载器与 marine-extremes-run 命令行（--shard、--init-zarr、--zarr-region）
 │   ├── io/                           # 单文件持久化子包（OutputSpec、ResultSink、ClimSideWriter 与各格式适配器）
 │   ├── masking.py                    # 显式惰性布尔掩膜构造器（build_mask、align_time="date"）与输入掩膜校验适配
 │   ├── mcp_server.py                 # 可选本地 stdio MCP 服务（5 个 AI 工具接口）
 │   ├── result.py                     # DetectResult 结果容器（save、to_mat、open、to_dataset）
-│   ├── runtime.py                    # 内存预算解析、挂载点/文件系统探测与 spool 目录选择
+│   ├── runtime.py                    # 调度器/cgroup 内存预算、Rayon CPU 配额封顶、挂载点探测与本地高速暂存选择
+│   ├── sharding.py                   # 零通信空间分片、marine-extremes-merge 无损合片命令行与 Zarr 并发区域初始化
 │   ├── spool.py                      # 临时分块二进制 spool（TileSpoolStore）与可复用 SpoolHandle
 │   └── streaming.py                  # 多文件通配符懒加载、单维压缩、区域切片与内存分块
 ├── skills/marine-extremes/SKILL.md   # Agent Skill（Claude Code / Codex / Cursor 等）
-├── tests/                            # 按领域组织的测试套件（检测、基线、日历、掩膜、I/O、CF、MCP、压测）
+├── tests/                            # 按领域组织的测试套件（检测、基线、日历、掩膜、I/O、分片、暂存、CF、MCP、压测）
 ├── examples/
 │   └── quickstart.py                 # 无需外部数据的快速入门脚本
 ├── benchmarks/

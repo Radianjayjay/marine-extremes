@@ -2,13 +2,14 @@
 
 **English** | [简体中文](reference.zh-CN.md) | [Back to README](../README.md)
 
-Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.build_mask()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
+Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.build_mask()`, `mx.merge_shards()`, `mx.init_zarr_output()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
 
 - [Supported inputs](#supported-inputs)
 - [Detection parameters](#detection-parameters)
 - [Baselines](#baselines)
 - [Cross-tool compatibility profiles](#cross-tool-compatibility-profiles)
 - [Output formats](#output-formats)
+- [Standalone and HPC cluster sharding](#standalone-and-hpc-cluster-sharding)
 
 ## Supported inputs
 
@@ -28,7 +29,7 @@ Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`
 
 ## Detection parameters
 
-`mx.detect(data, **kwargs)` accepts the arguments below. `mx.compute_climatology(...)` accepts the subset covering input selection, `baseline`, threshold rules (`threshold_method`, percentiles, or `std_high`/`std_low`), smoothing, `mask`, `compat`, `calendar`, `working_dtype`, and `memory_limit`, and returns an `xr.Dataset` without detecting events.
+`mx.detect(data, **kwargs)` accepts the arguments below. `mx.compute_climatology(...)` accepts the subset covering input selection, `baseline`, threshold rules (`threshold_method`, percentiles, or `std_high`/`std_low`), smoothing, `mask`, `compat`, `calendar`, `working_dtype`, `memory_limit`, and `shard`, and returns an `xr.Dataset` without detecting events (`mx.open_spool(...)` also accepts `shard`).
 
 ### Input, time, and dimension options
 
@@ -108,13 +109,15 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `intensity_dtype` | `"float64"` | Storage dtype for `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts`: `"float64"` or `"float32"` (halves intensity array RAM and file size). |
 | `events_dtype` | `"float64"` | Storage dtype for floating-point event metric columns (`int_max`, `int_mean`, `int_cum`, rates, `p_*`): `"float64"` or `"float32"` (~40–50% smaller Parquet and faster downstream scans). |
 | `align_time` | `"exact"` | Mask/auxiliary coordinate alignment mode: `"exact"` (default, strict) or `"date"` (auto-aligns `time`-like dim names such as `valid_time` vs `time`, matches 12:00 vs 00:00 by calendar date, and tolerates `float32`/`float64` spatial coordinate rounding while still rejecting calendar date shifts). |
-| `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, cgroup-aware), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. |
+| `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, floored at 512 MiB; respects Linux `MemAvailable`, cgroups, Slurm `$SLURM_MEM_PER_NODE` / `$SLURM_MEM_PER_CPU`, and PBS `$PBS_RESC_MEM`), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. Rayon's thread pool also auto-caps to `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU affinity unless `RAYON_NUM_THREADS` is set. |
 | `io_strategy` | `"auto"` | File-backed read strategy: `"auto"` picks single-pass time-batched RAM pre-read when `<= 50%` of `memory_limit` (including with time-varying masks), falls back to `"transpose_spool"` for compressed full-frame NetCDF files (`>= 4` tiles) when free disk space is `>= 1.15x` uncompressed size, or `"tile"` otherwise. Pass `"tile"`, `"preread"`, or `"transpose_spool"` to force a strategy. |
-| `spool_dir` | `None` | Directory for temporary uncompressed spool strips under `io_strategy="transpose_spool"` (or `"auto"` fallback). Uses direct time-major writes, local-FS `posix_fallocate` preallocation, cache-blocked Rust transpose, and single-strip sequential cursor caching. When `None`, prefers the system temp directory (`$TMPDIR`/`/tmp`) if it is local and has `>= 1.15x` free space, falling back to `out`'s parent directory (with a warning if on a network mount such as NFS/Lustre); cleaned up automatically on completion or error. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), wrap the input once with `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` and pass `sp` to multiple `mx.detect()` / `mx.compute_climatology()` calls. |
+| `spool_dir` | `None` | Directory for temporary uncompressed spool strips under `io_strategy="transpose_spool"` (or `"auto"` fallback). Uses a Rust background double-buffered writer with local-FS `posix_fallocate` preallocation and Linux `posix_fadvise(DONTNEED)` page-cache eviction, plus fused streaming read+transpose (`read_spool_strip_into`) and sequential strip caching. When `None`, prefers local node scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`) if local and having `>= 1.15x` free space, then local `$TMPDIR`/`/tmp`, falling back to `out`'s parent directory (with a warning if on a network mount such as NFS/Lustre/GPFS); cleaned up automatically on completion or error. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), wrap the input once with `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` and pass `sp` to multiple `mx.detect()` / `mx.compute_climatology()` calls. |
 | `out` | `None` | Destination path for single-target output (`.nc`, `.mat`, `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`). `None` keeps results in memory as a `DetectResult`. |
 | `out_format` | `None` | Overrides the `out` extension (if `out` ends in a conflicting known extension, the filename is rewritten to match): `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), `"csv"`, or `"csv_entries"` (`"entries"`). |
 | `mat_layout` | `"v73"` | Layout for `.mat` files; both write v7.3 HDF5 with no 2 GB limit. `"v73"` streams grids alongside an `events` struct and CSR `grid_offsets` for O(1) lazy slicing; `"detectc"` buffers an `m_mhw1.0`-style `MHW` cell layout. |
 | `clim_out` | `None` | Optional lightweight `.nc`/`.zarr` climatology side output (`seas`, `thresh_high`, `thresh_low`, optional `n_valid`, optional `trend_*`) streamed in the same pass even when `out` is tabular (`.parquet`/`.csv`/`.feather`) or in-memory. Schema matches `mx.compute_climatology()` and `ExternalClimatology.from_dataset()`. |
+| `shard` | `None` | Zero-based spatial shard specification (`"auto"`, `"i/N"`, `(i, N)`, or `mx.ShardSpec(i, N)` with `0 <= i < N`), also accepted by `compute_climatology()`, `open_spool()`, `run_from_config()`, and `marine-extremes-run --shard`. `"auto"` detects Slurm job arrays (`SLURM_ARRAY_TASK_ID`), PBS arrays (`PBS_ARRAY_INDEX`/`PBS_ARRAYID` + `PBS_ARRAY_RANGE` or `MX_SHARD_COUNT`), and MPI rank/size (`OMPI_COMM_WORLD_RANK`/`SIZE`, `PMI_RANK`/`SIZE`). Auto-suffixes `out` (and `clim_out`) as `stem.shard_0000_of_0016.ext` unless `zarr_region=True`. |
+| `zarr_region` | `False` | Concurrent zero-merge Zarr region writes. Requires `shard=...` and a `.zarr` store pre-initialized via `mx.init_zarr_output(..., shard_count=N)` or `marine-extremes-run config.yaml --init-zarr --shards N` (aligning chunk boundaries to the shard GCD so shards never share chunks). Gridded variables write directly into exclusive regions; events write to companion per-shard Parquet `stem.shard_0000_of_0016.parquet`. |
 | `progress` | `False` | Print throttled per-tile progress and ETA to `stderr` (also logged to `logging.getLogger("marine_extremes")`). Structured timing (`io_strategy`, `n_tiles`, `preread_sec`, `io_sec`, `prep_sec`, `compute_sec`, `write_sec`, `total_sec`) is always stored in the returned `result.metadata["timing_breakdown"]` (on-disk metadata reflects pre-finalize tile timing; `.feather` records it in memory only). |
 
 ## Baselines
@@ -196,3 +199,112 @@ Every format writes `res.events` with the same schema (on-disk spatial columns a
 | `p_moderate`, `p_strong`, `p_severe`, `p_extreme` | `float64` | Fraction (`0.0` to `1.0`) of event steps falling in each severity category. |
 | `truncated_start`, `truncated_end` | `bool` | `True` when the event reaches step `0` or the final step of `detect_period`. |
 | `near_lower_bound` | `bool` | `True` when `lower_bound` is set and any event step has value or threshold within `0.05` of `lower_bound`, or `abs(thresh - clim) <= 1e-6`. |
+
+## Standalone and HPC cluster sharding
+
+Each `marine-extremes` process parallelizes across cores on one node with Rayon shared-memory threading, while multi-node cluster scaling uses native **zero-communication spatial sharding** (no MPI collective communication).
+
+### Automatic host and scheduler awareness
+
+With defaults (`memory_limit="auto"`, `spool_dir=None`), `marine-extremes` adapts automatically to standalone workstations, containers, and HPC batch nodes:
+
+- **Memory budget (`memory_limit="auto"`):** Uses 80% of available RAM (floored at 512 MiB), taking the minimum of `/proc/meminfo` `MemAvailable`, Linux cgroup limits, Slurm (`$SLURM_MEM_PER_NODE`, `$SLURM_MEM_PER_CPU * cpus`), and PBS (`$PBS_RESC_MEM`).
+- **Node-local spool scratch (`spool_dir=None`):** Prefers local node scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`) when on a local filesystem with `>= 1.15x` free space, then `$TMPDIR`/`/tmp`, and finally `out`'s parent directory (warning if it sits on NFS/Lustre/GPFS).
+- **Rayon CPU quota capping:** Automatically caps the global Rayon thread pool to `$SLURM_CPUS_PER_TASK`, `$PBS_NP`, `$NCPUS`, or Linux CPU affinity (`sched_getaffinity`) so tasks never oversubscribe shared nodes; set `RAYON_NUM_THREADS=<N>` to override explicitly.
+
+### Workflow A: Sharded outputs + lossless merge (`marine-extremes-merge`)
+
+Run the same `config.yaml` across an array of independent shards with `--shard auto` (or explicit 0-based `--shard 0/16`):
+
+```bash
+# Run one shard (auto-detects Slurm arrays, PBS arrays, or MPI rank/size)
+marine-extremes-run config.yaml --shard auto
+
+# Losslessly merge all completed shards into one output file (supports Parquet, NetCDF, Zarr, Feather, CSV)
+marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" \
+  -o outputs/events.parquet \
+  --clim-out outputs/clim.nc \
+  --delete-shards
+```
+
+Equivalent Python API:
+
+```python
+import marine_extremes as mx
+
+# Inside each worker (also works on mx.compute_climatology, mx.open_spool, mx.run_from_config)
+mx.detect("data/oisst.nc", var="sst", event="both", shard="auto", out="outputs/events.parquet", clim_out="outputs/clim.nc")
+
+# After all shards finish
+mx.merge_shards(
+    "outputs/events.shard_*_of_0016.parquet",
+    "outputs/events.parquet",
+    clim_out="outputs/clim.nc",
+    delete_shards=True,
+)
+```
+
+`merge_shards` / `marine-extremes-merge` validates shard completeness (no missing or duplicate indices), matching `shard_config_hash`, grid coordinates, and contiguous spatial coverage before atomically writing the merged target (and optionally deleting shard files only after atomic replacement). For `.parquet`, merging streams row groups in O(1) RAM, stitches CSR `grid_offsets`, and merges cached footer summaries in O(1).
+
+### Workflow B: Zarr zero-merge concurrent region writes
+
+When `out` is a `.zarr` store, pre-initialize the full grid once so chunk boundaries along the outer spatial axis align strictly to the GCD of all shard widths (guaranteeing zero chunk sharing and zero lock contention across concurrent nodes):
+
+```bash
+# 1. Pre-initialize once on login/head node (or mx.init_zarr_output(..., shard_count=16))
+marine-extremes-run config.yaml --init-zarr --shards 16
+
+# 2. Launch concurrent shards writing directly into their exclusive Zarr regions
+marine-extremes-run config.yaml --shard auto --zarr-region
+
+# 3. Optional: merge the companion per-shard event Parquet files (stem.shard_0000_of_0016.parquet)
+marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst_events.parquet --delete-shards
+```
+
+### Copy-ready Slurm and PBS job scripts
+
+**Slurm (`sbatch --array=0-15`)**
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=mx-detect
+#SBATCH --array=0-15
+#SBATCH --nodes=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=32G
+#SBATCH --time=02:00:00
+#SBATCH --output=logs/mx_%A_%a.log
+
+set -euo pipefail
+# Rayon threads, memory_limit="auto", and $SLURM_TMPDIR spool are detected automatically.
+marine-extremes-run config.yaml --shard auto
+# For Zarr zero-merge (after running --init-zarr --shards 16 once):
+# marine-extremes-run config.yaml --shard auto --zarr-region
+```
+
+After submission (`JOBID=$(sbatch --parsable run_slurm.sh)`), chain the lossless merge:
+
+```bash
+sbatch --dependency=afterok:${JOBID} --cpus-per-task=4 --mem=8G --time=00:30:00 \
+  --wrap='marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" -o outputs/events.parquet --clim-out outputs/clim.nc --delete-shards'
+```
+
+**PBS (`qsub -J 1-16`)**
+
+```bash
+#!/bin/bash
+#PBS -N mx-detect
+#PBS -J 1-16
+#PBS -l select=1:ncpus=16:mem=32gb:jobfs=40gb
+#PBS -l walltime=02:00:00
+#PBS -j oe
+
+set -euo pipefail
+cd "$PBS_O_WORKDIR"
+# PBS array indices are 1-based; --shard auto converts them to 0-based.
+# Export MX_SHARD_COUNT so auto-detection works even if PBS_ARRAY_RANGE is not exported.
+export MX_SHARD_COUNT=16
+marine-extremes-run config.yaml --shard auto
+```
+
+*(Running under `mpirun` / `srun` with `OMPI_COMM_WORLD_RANK`/`SIZE` or `PMI_RANK`/`SIZE` also works with `--shard auto`, mapping each rank to an independent zero-communication spatial shard.)*

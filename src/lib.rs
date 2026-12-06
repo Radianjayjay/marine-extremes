@@ -16,9 +16,23 @@ use detect::CATEGORY_MISSING;
 use py_plans::{CurvesPlan, FixedPlan, MovingPlan};
 use spool_io::{read_spool_strip_into, SpoolWriter};
 
+#[pyfunction]
+fn configure_threads(num_threads: usize) -> PyResult<bool> {
+    if num_threads == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "num_threads must be >= 1",
+        ));
+    }
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .build_global()
+        .is_ok())
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CATEGORY_MISSING", CATEGORY_MISSING)?;
+    m.add_function(wrap_pyfunction!(configure_threads, m)?)?;
     m.add_function(wrap_pyfunction!(find_active_rows, m)?)?;
     m.add_function(wrap_pyfunction!(transpose_into, m)?)?;
     m.add_function(wrap_pyfunction!(apply_mask_inplace, m)?)?;

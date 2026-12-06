@@ -14,6 +14,7 @@ from marine_extremes.compat import CompatProfile, resolve_compat
 from marine_extremes.config import run_from_config
 from marine_extremes.masking import LazyMask, build_mask
 from marine_extremes.result import DetectResult
+from marine_extremes.sharding import ShardBounds, ShardSpec, init_zarr_output, merge_shards, parse_shard
 from marine_extremes.spool import SpoolHandle
 
 # Top-level convenience alias for reopening any self-contained marine-extremes output.
@@ -34,12 +35,17 @@ __all__ = [
     "FixedThreshold",
     "LazyMask",
     "MovingBaseline",
+    "ShardBounds",
+    "ShardSpec",
     "SpoolHandle",
     "build_mask",
     "compute_climatology",
     "detect",
+    "init_zarr_output",
+    "merge_shards",
     "open",
     "open_spool",
+    "parse_shard",
     "resolve_compat",
     "run_from_config",
 ]

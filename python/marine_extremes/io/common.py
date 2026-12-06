@@ -192,6 +192,11 @@ class OutputSpec:
     write_events: bool = True
     events_dtype: np.dtype = field(default_factory=lambda: np.dtype(np.float64))
     attrs: dict[str, Any] = field(default_factory=dict)
+    event_pixel_base: int = 0
+    event_spatial_shape: tuple[int, ...] | None = None
+    event_spatial_coords: dict[str, np.ndarray] | None = None
+    zarr_region_outer_start: int | None = None
+    zarr_region_events_path: Path | None = None
 
     @property
     def total_pixels(self) -> int:

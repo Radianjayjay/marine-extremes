@@ -420,9 +420,17 @@ memory_limit: auto
 # 文件型输入的 I/O 策略：auto（自动）| tile（逐块直读）| preread（内存单遍预读）| transpose_spool（时间优先落盘转置与顺序缓存，避免重复解压）
 # io_strategy: auto
 
-# Optional directory for temporary transpose_spool files (when null, prefers local $TMPDIR / /tmp with >= 1.15x free space, else out parent dir)
-# 可选：transpose_spool 临时转置目录（留空时优先选空间充足的本地 $TMPDIR 或 /tmp，不足时回退 out 所在目录）
+# Optional directory for temporary transpose_spool files (when null, prefers HPC local scratch $SLURM_TMPDIR/$PBS_JOBFS/$LOCAL_SCRATCH, then $TMPDIR / /tmp with >= 1.15x free space, else out parent dir)
+# 可选：transpose_spool 临时转置目录（留空时优先选空间充足的 HPC 本地高速盘 $SLURM_TMPDIR/$PBS_JOBFS/$LOCAL_SCRATCH 或本地 $TMPDIR//tmp，不足时回退 out 所在目录）
 # spool_dir: null
+
+# HPC spatial sharding: null (single machine), "auto" (Slurm/PBS/MPI job array), or "index/count" (0-based, e.g. "0/16")
+# HPC 空间分片：null（单机全量）、"auto"（自动识别 Slurm/PBS/MPI 作业数组）或 "index/count"（0 起始，如 "0/16"）
+# shard: null
+
+# Zarr zero-merge concurrent region write mode (requires shard + pre-initialized .zarr via --init-zarr --shards N)
+# Zarr 零合并并发区域写入模式（需配合 shard 与 --init-zarr --shards N 预初始化的 .zarr 容器）
+# zarr_region: false
 
 
 # ===== 6. Advanced =====

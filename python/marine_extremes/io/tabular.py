@@ -26,6 +26,8 @@ from marine_extremes.catalog import (
     DiskEventStore,
     EventCatalog,
     MemoryEventStore,
+    encode_event_type_codes,
+    event_type_to_arrow_dict,
     format_event_entries,
 )
 from marine_extremes.io.common import (
@@ -260,6 +262,8 @@ class _ParquetAdapter:
                 grid_offsets = None
         if grid_offsets is None:
             pix = pq.read_table(path, columns=["pixel_idx"]).column("pixel_idx").to_numpy(zero_copy_only=False)
+            if metadata.get("shard_outer_start") is not None and metadata.get("shard_flat_start"):
+                pix = pix - int(metadata["shard_flat_start"])
             grid_offsets = _offsets_from_pixel_idx(pix, n_pixels)
 
         cached_summary: dict[str, Any] | None = None
@@ -339,6 +343,12 @@ class _FeatherAdapter:
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         tbl = pa_feather.read_table(path)
+        if "event_type" in tbl.column_names:
+            ev_idx = tbl.schema.get_field_index("event_type")
+            ev_fld = tbl.schema.field(ev_idx)
+            if pa.types.is_string(ev_fld.type) or pa.types.is_large_string(ev_fld.type):
+                ev_dict = event_type_to_arrow_dict(encode_event_type_codes(tbl.column(ev_idx)))
+                tbl = tbl.set_column(ev_idx, "event_type", ev_dict)
         schema_meta = tbl.schema.metadata or {}
         blob = json.loads(schema_meta[b"marine_extremes_meta"].decode("utf-8")) if b"marine_extremes_meta" in schema_meta else {}
         metadata = blob.get("metadata", {})
@@ -349,6 +359,8 @@ class _FeatherAdapter:
         n_pixels = int(math.prod(spatial_shape)) if spatial_shape else 1
         if "pixel_idx" in tbl.column_names:
             pix = tbl.column("pixel_idx").to_numpy(zero_copy_only=False)
+            if metadata.get("shard_outer_start") is not None and metadata.get("shard_flat_start"):
+                pix = pix - int(metadata["shard_flat_start"])
         elif spatial_dims and tbl.num_rows > 0 and all(f"{d}_idx" in tbl.column_names for d in spatial_dims):
             idx_tuple = tuple(tbl.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.int64) for d in spatial_dims)
             pix = np.ravel_multi_index(idx_tuple, spatial_shape).astype(np.int64)

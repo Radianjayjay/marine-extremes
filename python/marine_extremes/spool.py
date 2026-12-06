@@ -295,6 +295,8 @@ class SpoolHandle:
         n_bytes: int,
         preread_sec: float,
         source_paths: Sequence[Path] = (),
+        shard_bounds: Any | None = None,
+        full_spatial_coords: dict[str, np.ndarray] | None = None,
     ) -> None:
         self.da = da_meta
         self.time_dim = time_dim
@@ -306,6 +308,10 @@ class SpoolHandle:
         self.n_bytes = int(n_bytes)
         self.preread_sec = float(preread_sec)
         self.source_paths: tuple[Path, ...] = tuple(Path(p) for p in source_paths)
+        self.shard_bounds: Any | None = shard_bounds
+        self.full_spatial_coords: dict[str, np.ndarray] | None = (
+            {k: np.asarray(v) for k, v in full_spatial_coords.items()} if full_spatial_coords is not None else None
+        )
         self._finalizer = weakref.finalize(self, spool.close)
 
     @property

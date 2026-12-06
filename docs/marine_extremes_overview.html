@@ -1248,7 +1248,7 @@
         <article class="bento-card">
           <span class="bento-num">02</span>
           <h3><span class="en">Stream straight through</span><span class="zh" aria-hidden="true">一行命令流式计算</span></h3>
-          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. It skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code> with zero-copy Rust row indexing, crops 1D <code>region</code> boxes and <code>LazyMask</code> masks upfront, auto-spools compressed full-frame NetCDF files onto local temp with cached strip reads (or shares one <code>mx.open_spool()</code> across baselines), streams <code>clim_out</code> + <code>n_valid</code> in the same pass, and caches Parquet summaries for O(1) <code>res.summary()</code>.</span><span class="zh" aria-hidden="true">运行 <code>marine-extremes-run config.yaml</code>。Rust 内核零拷贝索引有效格点并在 <code>0 ms</code> 内跳过 <code>22,558</code> 个纯 NaN 陆地像元，提前裁剪 1D <code>region</code> 与 <code>LazyMask</code>，压缩全帧 NetCDF 自动按时间优先落本地盘并带条带读取缓存（多基线可用 <code>mx.open_spool()</code> 共享单次解压），同遍写出 <code>clim_out</code> 与 <code>n_valid</code>，并在 Parquet 页脚缓存汇总实现 <code>res.summary()</code> 瞬时返回。</span></p>
+          <p><span class="en">Run <code>marine-extremes-run config.yaml</code>. Rust skips <code>22,558</code> all-NaN land pixels in <code>0 ms</code> with zero-copy row indexing, runs Rayon in-place masking (<code>apply_mask_inplace</code>) and inline tile summaries, crops 1D <code>region</code> and <code>LazyMask</code> upfront, auto-spools compressed NetCDF via a background double-buffered writer with Linux <code>posix_fadvise(DONTNEED)</code> and fused read+transpose onto node scratch (<code>$SLURM_TMPDIR</code>/<code>$PBS_JOBFS</code> then <code>$TMPDIR</code>), and auto-caps RAM and Rayon threads to Slurm/PBS/cgroup quotas.</span><span class="zh" aria-hidden="true">运行 <code>marine-extremes-run config.yaml</code>。Rust 内核零拷贝索引有效格点、<code>0 ms</code> 跳过 <code>22,558</code> 个纯 NaN 陆地像元，以 Rayon 原地掩膜（<code>apply_mask_inplace</code>）与内联瓦片汇总减少扫描，提前裁剪 1D <code>region</code> 与 <code>LazyMask</code>；压缩 NetCDF 由后台双缓冲写入器配合 Linux <code>posix_fadvise(DONTNEED)</code> 与融合读转置自动落节点高速盘（优先 <code>$SLURM_TMPDIR</code>/<code>$PBS_JOBFS</code>，再 <code>$TMPDIR</code>），内存预算与 Rayon 线程数自动遵循 Slurm/PBS/cgroup 配额。</span></p>
         </article>
         <article class="bento-card">
           <span class="bento-num">03</span>
@@ -1300,6 +1300,11 @@
           </div>
         </div>
       </div>
+
+      <p class="sec-note">
+        <span class="en">Scaling across an HPC cluster? Run the same <code>config.yaml</code> as a Slurm (<code>sbatch --array=0-15</code>), PBS (<code>qsub -J 1-16</code>), or MPI zero-communication shard array with <code>marine-extremes-run config.yaml --shard auto</code>, then reassemble shards losslessly with <code>marine-extremes-merge</code> (O(1)-RAM Parquet streaming + CSR + O(1) summary merge; also NetCDF, Zarr, Feather, and CSV) — or pre-initialize Zarr once with <code>--init-zarr --shards N</code> and write concurrently via <code>--shard auto --zarr-region</code> with zero grid merge.</span>
+        <span class="zh" aria-hidden="true">超大网格需要多节点集群加速？直接用同一份 <code>config.yaml</code> 提交 Slurm（<code>sbatch --array=0-15</code>）、PBS（<code>qsub -J 1-16</code>）或 MPI 零通信空间分片作业：各节点执行 <code>marine-extremes-run config.yaml --shard auto</code>，完成后用 <code>marine-extremes-merge</code> 无损合片（Parquet 支持 O(1) 内存行组流式拼接、CSR 重接与页脚汇总归并，同样支持 NetCDF、Zarr、Feather、CSV）；Zarr 格点还可先用 <code>--init-zarr --shards N</code> 对齐块边界，再通过 <code>--shard auto --zarr-region</code> 并发直写、免合并。</span>
+      </p>
     </div>
   </section>
 
@@ -1515,7 +1520,7 @@
           <div class="spec-row">
             <span class="spec-row__name">Zarr</span>
             <span class="spec-row__badge">.zarr</span>
-            <p class="spec-row__desc"><span class="en">A single zstd-compressed store built for lazy Dask slices and cloud object storage.</span><span class="zh" aria-hidden="true">zstd 压缩分块的单存储目录，配合 Dask 切片和对象存储读取最顺手。</span></p>
+            <p class="spec-row__desc"><span class="en">A single zstd-compressed store built for lazy Dask slices and cloud object storage; supports zero-merge concurrent HPC region writes via <code>--init-zarr --shards N</code> and <code>--shard auto --zarr-region</code> (chunk boundaries aligned to shard GCD, zero lock contention, companion per-shard event Parquet).</span><span class="zh" aria-hidden="true">zstd 压缩分块的单存储目录，配合 Dask 切片与对象存储最顺手；支持经 <code>--init-zarr --shards N</code> 与 <code>--shard auto --zarr-region</code> 实现零合并并发区域写入（块边界按分片宽度最大公约数对齐、无锁冲突，事件表写入配套分片 Parquet）。</span></p>
           </div>
           <div class="spec-row">
             <span class="spec-row__name">NumPy</span>
@@ -1525,7 +1530,7 @@
           <div class="spec-row">
             <span class="spec-row__name">Parquet / Feather</span>
             <span class="spec-row__badge">.parquet .feather</span>
-            <p class="spec-row__desc"><span class="en">Columnar event tables with zstd + BYTE_STREAM_SPLIT float compression, 262k-row groups, optional <code>events_dtype="float32"</code>, and embedded CSR offsets for Pandas, Polars, DuckDB, and R; pair with <code>clim_out</code> to save climatology in the same scan.</span><span class="zh" aria-hidden="true">列式事件表，浮点指标列采用 zstd 与 BYTE_STREAM_SPLIT 编码、按 262,144 行合并行组，可选 <code>events_dtype="float32"</code>，并内嵌 CSR 索引供 Pandas、Polars、DuckDB 和 R 直查；可搭配 <code>clim_out</code> 同遍写出气候态。</span></p>
+            <p class="spec-row__desc"><span class="en">Columnar event tables with zstd + BYTE_STREAM_SPLIT float compression, 262k-row groups, optional <code>events_dtype="float32"</code>, embedded CSR offsets and O(1) cached footer summaries, plus O(1)-RAM lossless shard merging via <code>marine-extremes-merge</code>; pair with <code>clim_out</code> to save climatology in the same scan.</span><span class="zh" aria-hidden="true">列式事件表，浮点指标列采用 zstd 与 BYTE_STREAM_SPLIT 编码、按 262,144 行合并行组，可选 <code>events_dtype="float32"</code>，内嵌 CSR 索引与 O(1) 页脚汇总并支持 <code>marine-extremes-merge</code> O(1) 内存无损合片；可搭配 <code>clim_out</code> 同遍写出气候态。</span></p>
           </div>
           <div class="spec-row">
             <span class="spec-row__name">CSV / CSV entries</span>

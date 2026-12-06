@@ -34,11 +34,124 @@ _NETWORK_FS_TYPES: frozenset[str] = frozenset({
 
 _FALLOCATE_SAFE_FS: frozenset[str] = frozenset({"ext4", "xfs", "btrfs", "tmpfs", "f2fs"})
 
+_SCHEDULER_SCRATCH_VARS: tuple[str, ...] = (
+    "SLURM_TMPDIR",
+    "PBS_JOBFS",
+    "JOBFS",
+    "LOCAL_SCRATCH",
+    "LSCRATCH",
+)
+
+
+def _parse_scheduler_mem(raw: str | None, *, default_unit: str) -> int | None:
+    """Parse a scheduler memory limit string (Slurm/PBS) into bytes, or None if unset/invalid."""
+    if not raw:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    m = _MEM_RE.match(s)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = (m.group(2) or default_unit).lower()
+    mult = _MEM_UNITS.get(unit)
+    if mult is None:
+        return None
+    val = int(num * mult)
+    return val if val > 0 else None
+
+
+def _parse_leading_positive_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = re.match(r"^\s*(\d+)", raw)
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val > 0 else None
+
+
+def _scheduler_memory_bytes() -> int | None:
+    """Return the active Slurm/PBS memory allocation limit in bytes, or None if unset."""
+    limits: list[int] = []
+
+    raw_slurm_node = os.environ.get("SLURM_MEM_PER_NODE", "").strip()
+    if raw_slurm_node == "0":
+        # Slurm sets SLURM_MEM_PER_NODE=0 to mean "all memory on node"; do not fall back to SLURM_MEM_PER_CPU.
+        pass
+    else:
+        slurm_node = _parse_scheduler_mem(raw_slurm_node, default_unit="m")
+        if slurm_node is not None:
+            limits.append(slurm_node)
+        else:
+            slurm_cpu = _parse_scheduler_mem(os.environ.get("SLURM_MEM_PER_CPU"), default_unit="m")
+            if slurm_cpu is not None:
+                cpus = _parse_leading_positive_int(os.environ.get("SLURM_CPUS_PER_TASK"))
+                if cpus is None:
+                    multi_task = any(
+                        (_parse_leading_positive_int(os.environ.get(v)) or 0) > 1
+                        for v in (
+                            "SLURM_NTASKS_PER_NODE",
+                            "SLURM_STEP_NUM_TASKS",
+                            "OMPI_COMM_WORLD_LOCAL_SIZE",
+                            "PMI_LOCAL_SIZE",
+                        )
+                    )
+                    cpus = (
+                        1
+                        if multi_task
+                        else (_parse_leading_positive_int(os.environ.get("SLURM_CPUS_ON_NODE")) or 1)
+                    )
+                limits.append(slurm_cpu * cpus)
+
+    pbs_mem = _parse_scheduler_mem(os.environ.get("PBS_RESC_MEM"), default_unit="")
+    if pbs_mem is not None:
+        limits.append(pbs_mem)
+
+    return min(limits) if limits else None
+
+
+def resolve_thread_count() -> int | None:
+    """Return an explicit scheduler/affinity CPU quota cap, or None to defer to Rayon defaults.
+
+    If ``RAYON_NUM_THREADS`` is set, returns ``None`` so Rayon honors the user's setting.
+    """
+    if os.environ.get("RAYON_NUM_THREADS", "").strip():
+        return None
+    aff: int | None = None
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            a = len(os.sched_getaffinity(0))
+            if a > 0:
+                aff = a
+        except OSError:
+            aff = None
+    # Prefer per-node/per-chunk NCPUS over total-job PBS_NP on multi-node PBS allocations.
+    for var in ("SLURM_CPUS_PER_TASK", "NCPUS", "PBS_NP"):
+        val = _parse_leading_positive_int(os.environ.get(var))
+        if val is not None:
+            return min(val, aff) if aff is not None else val
+    total = os.cpu_count() or 0
+    if aff is not None and 0 < aff < total:
+        return aff
+    return None
+
+
+def configure_runtime_threads() -> int | None:
+    """Lazily cap Rayon's global thread pool to scheduler/affinity CPU quota (safe & idempotent)."""
+    n = resolve_thread_count()
+    if n is not None and n > 0:
+        from marine_extremes import _core
+
+        _core.configure_threads(n)
+    return n
+
 
 def parse_memory_limit(memory_limit: str | int | float) -> int:
     """Parse a memory budget (``'auto'``, ``'4GB'``, ``'512MB'``, or integer bytes).
 
-    ``'auto'`` uses 80% of currently available RAM (cgroup-aware on Linux),
+    ``'auto'`` uses 80% of currently available RAM (cgroup- and Slurm/PBS-aware on Linux),
     floored at 512 MiB so tiny containers still make progress. On non-Linux
     hosts without ``/proc/meminfo`` it falls back to 80% of total physical
     RAM (4 GiB when total RAM cannot be queried).
@@ -90,6 +203,9 @@ def _auto_memory_bytes() -> int:
                     available = cap
         except (OSError, ValueError):
             continue
+    sched_cap = _scheduler_memory_bytes()
+    if sched_cap is not None and 0 < sched_cap < available:
+        available = sched_cap
     return max(int(available * 0.8), 512 * 1024**2)
 
 
@@ -178,11 +294,27 @@ def resolve_spool_root(
     out_path: Path | None,
     expected_bytes: int,
 ) -> tuple[Path, bool, str | None]:
-    """Choose the fastest spool directory with sufficient space, preferring local temp over network mounts."""
+    """Choose the fastest spool directory with sufficient space, preferring HPC local scratch then local temp."""
     if spool_dir is not None:
         p = Path(spool_dir)
         is_net, fs = is_network_filesystem(p)
         return p, is_net, fs
+
+    for env_var in _SCHEDULER_SCRATCH_VARS:
+        raw = os.environ.get(env_var, "").strip()
+        if not raw:
+            continue
+        cand = Path(raw)
+        try:
+            if not cand.is_dir() or not os.access(cand, os.W_OK):
+                continue
+        except OSError:
+            continue
+        cand_net, cand_fs = is_network_filesystem(cand)
+        if cand_net:
+            continue
+        if _safe_spool_space_ok(cand, expected_bytes):
+            return cand, False, cand_fs
 
     tmp: Path | None
     try:

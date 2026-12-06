@@ -424,7 +424,12 @@ def _parse_mask(
     return built
 
 
-def run_from_config(path: str | Path) -> DetectResult:
+def run_from_config(
+    path: str | Path,
+    *,
+    shard: Any = None,
+    zarr_region: bool | None = None,
+) -> DetectResult:
     """Run detection from a YAML or JSON configuration file."""
     cfg = _load_config(path)
     if "data" not in cfg or cfg["data"] is None:
@@ -441,6 +446,10 @@ def run_from_config(path: str | Path) -> DetectResult:
         for k, v in cfg.items()
         if k not in ("data", "var", "out", "baseline", "mask")
     }
+    if shard is not None:
+        detect_kwargs["shard"] = shard
+    if zarr_region is not None:
+        detect_kwargs["zarr_region"] = bool(zarr_region)
     if "detect_period" in detect_kwargs:
         detect_kwargs["detect_period"] = _as_optional_pair(
             detect_kwargs["detect_period"], "detect_period"
@@ -505,13 +514,92 @@ def run_from_config(path: str | Path) -> DetectResult:
                 pass
 
 
-def main() -> None:
-    import sys
+def init_zarr_from_config(path: str | Path, *, shard_count: int) -> Path:
+    """Pre-initialize the target ``.zarr`` output defined in a config file for concurrent shard writes."""
+    from marine_extremes.sharding import init_zarr_output
 
-    if len(sys.argv) < 2:
-        print("Usage: marine-extremes-run <config.yaml>")
-        sys.exit(1)
-    with run_from_config(sys.argv[1]) as result:
+    cfg = _load_config(path)
+    if "data" not in cfg or cfg["data"] is None:
+        raise ValueError("Config must specify 'data'.")
+    if "out" not in cfg or cfg["out"] is None:
+        raise ValueError("Config must specify 'out' (a .zarr path) for --init-zarr.")
+
+    out_path = Path(cfg["out"])
+    out_fmt = cfg.get("out_format")
+    if out_fmt is not None:
+        resolved_fmt = resolve_out_format(out_path, out_format=out_fmt, mat_layout=cfg.get("mat_layout", "v73"))
+        if resolved_fmt != "zarr":
+            raise ValueError(f"--init-zarr requires a zarr output format, got out_format={out_fmt!r}.")
+        out_path = align_out_suffix(out_path, resolved_fmt, out_fmt)
+
+    baseline = _parse_baseline(cfg.get("baseline"))
+    detect_period = _as_optional_pair(cfg.get("detect_period"), "detect_period")
+    return init_zarr_output(
+        cfg["data"],
+        out_path,
+        shard_count=shard_count,
+        var=cfg.get("var"),
+        time=cfg.get("time"),
+        time_dim=cfg.get("time_dim", "auto"),
+        squeeze_singleton=cfg.get("squeeze_singleton", False),
+        event=cfg.get("event", "high"),
+        baseline=baseline,
+        detect_period=detect_period,
+        freq=cfg.get("freq", "daily"),
+        region=cfg.get("region"),
+        calendar=cfg.get("calendar"),
+        return_clim=cfg.get("return_clim", True),
+        return_valid_count=cfg.get("return_valid_count", False),
+        return_intensity_ts=cfg.get("return_intensity_ts", True),
+        return_daily_category_ts=cfg.get("return_daily_category_ts", True),
+        return_event_category_ts=cfg.get("return_event_category_ts", False),
+        clim_dtype=cfg.get("clim_dtype", "float64"),
+        intensity_dtype=cfg.get("intensity_dtype", "float64"),
+        events_dtype=cfg.get("events_dtype", "float64"),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="marine-extremes-run",
+        description="Run marine-extremes detection from a YAML/JSON config file.",
+    )
+    parser.add_argument("config", help="Path to config.yaml or config.json.")
+    parser.add_argument(
+        "--shard",
+        default=None,
+        help="Spatial shard spec ('auto' for Slurm/PBS/MPI job arrays, or 'index/count' like '0/16').",
+    )
+    parser.add_argument(
+        "--zarr-region",
+        action="store_true",
+        help="Write this shard directly into its exclusive region of a pre-initialized .zarr store.",
+    )
+    parser.add_argument(
+        "--init-zarr",
+        action="store_true",
+        help="Pre-initialize the target .zarr store aligned to --shards N and exit.",
+    )
+    parser.add_argument(
+        "--shards",
+        type=int,
+        default=None,
+        help="Total shard count N (required with --init-zarr).",
+    )
+    args = parser.parse_args(argv)
+    if args.init_zarr:
+        if args.shards is None or args.shards < 1:
+            parser.error("--init-zarr requires --shards N (with N >= 1).")
+        dest = init_zarr_from_config(args.config, shard_count=args.shards)
+        print(f"Initialized Zarr store ({args.shards} shards) -> {dest}")
+        return
+    with run_from_config(
+        args.config,
+        shard=args.shard,
+        zarr_region=True if args.zarr_region else None,
+    ) as result:
         dest = result.out_path if result.out_path is not None else "in-memory"
         n_events = len(result.events) if result.events is not None else 0
         print(f"Done: {n_events} events -> {dest}")

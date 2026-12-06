@@ -514,6 +514,9 @@ const results = {
     "m-aux-exval": "Infinity",
     "m-aux-nan": "true",
   }),
+  shardAutoZarr: runScenario({ out: "outputs/res.zarr", shard: "auto", zarr_region: true }),
+  shardExplicit: runScenario({ out: "outputs/res.parquet", shard: "0/16" }),
+  shardBadAndZarrWarn: runScenario({ out: "outputs/res.nc", shard: "16/16", zarr_region: true }),
 };
 process.stdout.write(JSON.stringify(results));
 """
@@ -588,6 +591,20 @@ process.stdout.write(JSON.stringify(results));
     assert any("aux_na_value" in w[1] for w in res["auxMaskNoRule"]["warns"])
     assert len(res["auxMaskBad"]["warns"]) >= 2
     assert "NaN" not in res["auxMaskBad"]["yamlText"] and "Infinity" not in res["auxMaskBad"]["yamlText"]
+
+    # 8. HPC shard and zarr_region controls serialize cleanly and warn on invalid shard / non-zarr output.
+    parsed_sz = yaml.safe_load(res["shardAutoZarr"]["yamlText"])
+    assert not res["shardAutoZarr"]["warns"]
+    assert parsed_sz["shard"] == "auto" and parsed_sz["zarr_region"] is True
+
+    parsed_se = yaml.safe_load(res["shardExplicit"]["yamlText"])
+    assert not res["shardExplicit"]["warns"]
+    assert parsed_se["shard"] == "0/16" and "zarr_region" not in parsed_se
+
+    assert any("shard" in w[1].lower() for w in res["shardBadAndZarrWarn"]["warns"])
+    assert any("zarr_region" in w[1] for w in res["shardBadAndZarrWarn"]["warns"])
+    parsed_sbad = yaml.safe_load(res["shardBadAndZarrWarn"]["yamlText"])
+    assert "shard" not in parsed_sbad and parsed_sbad["zarr_region"] is True
 
 
 def test_out_format_rewrites_conflicting_extension(sample_nc, tmp_path):
@@ -1010,3 +1027,49 @@ def test_run_from_config_region_preslices_aux_mask_including_wrap(tmp_path, monk
         # lat=60,70 at lon=350 (2 events) + lat=60 at lon=0 (1 event); lat=70 at lon=0 is ice-masked
         assert len(df) == 3
         assert not ((df["lat"] == 70.0) & (df["lon"] == 0.0)).any()
+
+
+def test_run_from_config_shard_and_init_zarr_validation(sample_nc, tmp_path):
+    """Config YAML shard/zarr_region, CLI overrides, and init_zarr_from_config guardrails."""
+    from marine_extremes.config import init_zarr_from_config
+    from marine_extremes.config import main as run_cli_main
+
+    path, _ = sample_nc
+    out_pq = tmp_path / "cfg_sharded.parquet"
+    cfg_path = tmp_path / "cfg_shard.yaml"
+    cfg_path.write_text(
+        yaml.dump(
+            {
+                "data": str(path),
+                "var": "sst",
+                "out": str(out_pq),
+                "event": "high",
+                "baseline": {"kind": "fixed"},
+                "shard": "0/2",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # YAML shard=0/2 runs shard 0, while explicit shard="1/2" overrides YAML
+    with run_from_config(cfg_path) as r0:
+        assert r0.metadata["shard_index"] == 0 and r0.metadata["shard_count"] == 2
+        assert r0.out_path == tmp_path / "cfg_sharded.shard_0000_of_0002.parquet"
+    with run_from_config(cfg_path, shard="1/2") as r1:
+        assert r1.metadata["shard_index"] == 1 and r1.metadata["shard_count"] == 2
+        assert r1.out_path == tmp_path / "cfg_sharded.shard_0001_of_0002.parquet"
+
+    # init_zarr_from_config rejects non-.zarr output and missing out
+    with pytest.raises(ValueError, match="\\.zarr"):
+        init_zarr_from_config(cfg_path, shard_count=2)
+
+    cfg_no_out = tmp_path / "cfg_no_out.yaml"
+    cfg_no_out.write_text(yaml.dump({"data": str(path), "var": "sst"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="must specify 'out'"):
+        init_zarr_from_config(cfg_no_out, shard_count=2)
+
+    # CLI --init-zarr without valid --shards fails cleanly
+    with pytest.raises(SystemExit):
+        run_cli_main([str(cfg_path), "--init-zarr"])
+    with pytest.raises(SystemExit):
+        run_cli_main([str(cfg_path), "--init-zarr", "--shards", "0"])

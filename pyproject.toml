@@ -74,6 +74,7 @@ dev = ["pytest>=7.4", "maturin>=1.7", "ruff>=0.8"]
 [project.scripts]
 marine-extremes-mcp = "marine_extremes.mcp_server:main"
 marine-extremes-run = "marine_extremes.config:main"
+marine-extremes-merge = "marine_extremes.sharding:main_merge"
 
 [tool.maturin]
 python-source = "python"

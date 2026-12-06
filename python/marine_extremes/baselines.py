@@ -20,6 +20,7 @@ from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
     estimate_max_tile_pixels,
+    iter_shard_tiles,
     iter_spatial_tiles,
     load_tile_as_pixels_x_time,
     open_data_input,
@@ -176,6 +177,9 @@ class RunContext:
     writes_grids: bool
     eff_return_n_valid: bool = False
     has_clim_out: bool = False
+    shard_outer_slice: tuple[str, slice] | None = None
+    full_spatial_shape: tuple[int, ...] | None = None
+    shard_bounds: Any = None
 
 
 def _validate_percentiles(
@@ -200,6 +204,34 @@ def _validate_percentiles(
         raise ValueError(f"event='both' requires pctile_low < pctile_high (got {p_lo} >= {p_hi}).")
 
 
+def _slice_outer_array(
+    obj: Any,
+    shard_outer_slice: tuple[str, slice] | None,
+    *,
+    expected_outer_len: int | None = None,
+) -> Any:
+    """Slice an external DataArray or array-like along the shard's outer spatial dimension after size check."""
+    if shard_outer_slice is None or obj is None or np.ndim(obj) == 0:
+        return obj
+    outer_dim, outer_sl = shard_outer_slice
+    if isinstance(obj, xr.DataArray):
+        if outer_dim in obj.dims:
+            if expected_outer_len is not None and int(obj.sizes[outer_dim]) != expected_outer_len:
+                raise ValueError(
+                    f"External array dim '{outer_dim}' has length {obj.sizes[outer_dim]}, expected {expected_outer_len}."
+                )
+            return obj.isel({outer_dim: outer_sl})
+        return obj
+    arr = np.asarray(obj)
+    if arr.ndim >= 1:
+        if expected_outer_len is not None and arr.shape[0] != expected_outer_len:
+            raise ValueError(
+                f"External array outer dimension length {arr.shape[0]} does not match expected {expected_outer_len}."
+            )
+        return arr[outer_sl]
+    return obj
+
+
 def _open_and_validate_clim_source(
     clim_data: Any,
     clim_var: str | None,
@@ -207,6 +239,31 @@ def _open_and_validate_clim_source(
     ctx: RunContext,
 ) -> tuple[OpenedInput, CalendarInfo]:
     """Open external climatology input and verify spatial grid and calendar compatibility."""
+    from marine_extremes.spool import SpoolHandle
+
+    if isinstance(clim_data, SpoolHandle):
+        if ctx.shard_bounds is not None:
+            if clim_data.shard_bounds is not None:
+                if (
+                    clim_data.shard_bounds.shard != ctx.shard_bounds.shard
+                    or clim_data.shard_bounds.full_spatial_shape != ctx.shard_bounds.full_spatial_shape
+                ):
+                    raise ValueError(
+                        f"clim_data SpoolHandle shard {clim_data.shard_bounds.shard} "
+                        f"(grid {clim_data.shard_bounds.full_spatial_shape}) does not match "
+                        f"detect() shard {ctx.shard_bounds.shard} (grid {ctx.shard_bounds.full_spatial_shape})."
+                    )
+            elif ctx.shard_outer_slice is not None:
+                raise ValueError(
+                    "Cannot pair an unsharded clim_data SpoolHandle with outer-sliced sharded data; "
+                    f"open clim_data with mx.open_spool(..., shard='{ctx.shard_bounds.shard}')."
+                )
+        elif clim_data.shard_bounds is not None:
+            raise ValueError(
+                f"clim_data SpoolHandle was opened for shard {clim_data.shard_bounds.shard}, "
+                "cannot pair with unsharded detect()."
+            )
+
     ext = open_data_input(
         clim_data,
         var=clim_var or ctx.var,
@@ -215,6 +272,27 @@ def _open_and_validate_clim_source(
         squeeze_singleton=ctx.squeeze_singleton,
     )
     try:
+        if ctx.shard_outer_slice is not None and ext.spool is None:
+            outer_dim, outer_sl = ctx.shard_outer_slice
+            expected_full = ctx.full_spatial_shape
+            if expected_full is not None and (
+                ext.spatial_dims != ctx.opened.spatial_dims or ext.spatial_shape != expected_full
+            ):
+                raise ValueError(
+                    f"External clim_data spatial grid {dict(zip(ext.spatial_dims, ext.spatial_shape, strict=False))} "
+                    f"does not match data grid {dict(zip(ctx.opened.spatial_dims, expected_full, strict=False))}."
+                )
+            if outer_dim in ext.da.dims:
+                ext.da = ext.da.isel({outer_dim: outer_sl})
+                ext.spatial_shape = tuple(int(ext.da.sizes[d]) for d in ext.spatial_dims)
+                ext.spatial_coords = {
+                    d: (
+                        np.asarray(ext.da.coords[d].values)
+                        if d in ext.da.coords and ext.da.coords[d].dims == (d,)
+                        else np.arange(ext.da.sizes[d], dtype=np.int64)
+                    )
+                    for d in ext.spatial_dims
+                }
         cal_c = encode_time_axis(ext.da.coords[ext.time_dim], freq=ctx.freq, calendar=ctx.calendar)
         if ext.spatial_dims != ctx.opened.spatial_dims or ext.spatial_shape != ctx.opened.spatial_shape:
             raise ValueError(
@@ -986,9 +1064,13 @@ class _PreparedFixedThreshold(PreparedBaseline):
                 f"FixedThreshold with event='both' requires threshold_high >= threshold_low "
                 f"(got {base.threshold_high} < {base.threshold_low})."
             )
-        for spec_val in (base.climatology, base.threshold_high, base.threshold_low):
+        exp_outer = ctx.full_spatial_shape[0] if (ctx.full_spatial_shape and ctx.shard_outer_slice is not None) else None
+        clim_val = _slice_outer_array(base.climatology, ctx.shard_outer_slice, expected_outer_len=exp_outer)
+        hi_val = _slice_outer_array(base.threshold_high, ctx.shard_outer_slice, expected_outer_len=exp_outer)
+        lo_val = _slice_outer_array(base.threshold_low, ctx.shard_outer_slice, expected_outer_len=exp_outer)
+        for spec_val in (clim_val, hi_val, lo_val):
             _validate_fixed_threshold_spec(spec_val, ctx.opened.spatial_dims, ctx.opened.spatial_shape)
-        self._base = base
+        self._base = FixedThreshold(threshold_high=hi_val, threshold_low=lo_val, climatology=clim_val)
         self.n_input_eff = int(ctx.cal_det.years.size)
         self._plan = _core.CurvesPlan(
             ctx.ev_mode,
@@ -1064,6 +1146,11 @@ class _PreparedExternalClimatology(PreparedBaseline):
             self._closers.extend(c2)
             self._lo, c3 = _open_external_clim_array(base.thresh_low, ("thresh_low",))
             self._closers.extend(c3)
+            if ctx.shard_outer_slice is not None:
+                exp_outer = ctx.full_spatial_shape[0] if ctx.full_spatial_shape else None
+                self._seas = _slice_outer_array(self._seas, ctx.shard_outer_slice, expected_outer_len=exp_outer)
+                self._hi = _slice_outer_array(self._hi, ctx.shard_outer_slice, expected_outer_len=exp_outer)
+                self._lo = _slice_outer_array(self._lo, ctx.shard_outer_slice, expected_outer_len=exp_outer)
 
             ref = self._seas if self._seas is not None else (self._hi if self._hi is not None else self._lo)
             self._doy_idx: np.ndarray | None = None
@@ -1253,6 +1340,7 @@ def run_climatology_only(
     return_valid_count: bool = False,
     freq: Literal["daily", "monthly"],
     mem_bytes: int,
+    flat_range: tuple[int, int] | None = None,
 ) -> xr.Dataset:
     """Compute climatology and upper/lower thresholds using the compiled Rust plans."""
     feb29 = effective_feb29_mode(cal, prof.feb29_mode)
@@ -1298,7 +1386,12 @@ def run_climatology_only(
         hi_out = np.full_like(seas_out, np.nan)
         lo_out = np.full_like(seas_out, np.nan)
         nv_out = np.zeros((total_pixels, uy.size, cal.year_len), dtype=np.int32) if return_valid_count else None
-        for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
+        tile_iter = (
+            iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, max_tile, flat_range[0], flat_range[1])
+            if flat_range is not None
+            else iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile)
+        )
+        for tile in tile_iter:
             tile_vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, dtype=tile_dtype, mask=opened.mask, spool=opened.spool)
             active_local = _find_active_rows(tile_vals)
             if active_local.size == 0:
@@ -1376,7 +1469,12 @@ def run_climatology_only(
     nv_out = np.zeros((total_pixels, cal.year_len), dtype=np.int32) if return_valid_count else None
     trend_out = np.full((total_pixels, 3), np.nan, dtype=np.float64) if is_detrended else None
 
-    for tile in iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile):
+    tile_iter = (
+        iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, max_tile, flat_range[0], flat_range[1])
+        if flat_range is not None
+        else iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile)
+    )
+    for tile in tile_iter:
         t_slice = None if is_detrended else clim_slice
         vals = load_tile_as_pixels_x_time(opened.da, tile, opened.time_dim, t_slice, dtype=tile_dtype, mask=opened.mask, spool=opened.spool)
         active_local = _find_active_rows(vals)

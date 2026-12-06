@@ -255,7 +255,7 @@ def detect_extremes(
     lower_bound: Annotated[float | None, _Field(description="Physical lower limit in data units (e.g., -1.8 degC / 271.35 K seawater freezing point, 0.0 for salinity, pCO2, or O2; omit for pH unless a domain cutoff applies).")] = None,
     bound_policy: Annotated[Literal["flag", "mask", "floor"], _Field(description="Handling when values reach `lower_bound`: 'flag', 'mask', or 'floor'.")] = "flag",
     compat: Annotated[Literal["standard", "m_mhw", "m_mhw_python", "oliver", "heatwaveR"], _Field(description="Cross-tool numerical convention preset.")] = "standard",
-    memory_limit: Annotated[str, _Field(description="Memory budget ('auto' = 80% of available RAM; or e.g. '4GB', '8GB'; '10GB' enables single-pass pre-read on ~4 GB inputs).")] = "auto",
+    memory_limit: Annotated[str, _Field(description="Memory budget ('auto' = 80% of available RAM, cgroup/Slurm/PBS-aware; or e.g. '4GB', '8GB'; '10GB' enables single-pass pre-read on ~4 GB inputs).")] = "auto",
     working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Working tile precision passed to Rust ('auto' uses compact float32 tiles when applicable).")] = "auto",
     clim_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for clim/thresh grids ('float32' halves 4D MovingBaseline size; prefer .zarr for fastest 4D writes).")] = "float64",
     intensity_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for Hobday intensity anomaly grids (intensity_ts, intensity_high_ts, intensity_low_ts).")] = "float64",
@@ -264,8 +264,10 @@ def detect_extremes(
     out_format: Annotated[Literal["netcdf", "mat", "mat_detectc", "zarr", "npz", "parquet", "feather", "csv", "csv_entries"] | None, _Field(description="Optional explicit output format override (for example 'csv_entries' for chronological 'YYYYMMDD-YYYYMMDD' and '5°N, 170°W' rows).")] = None,
     clim_out: Annotated[str | None, _Field(description="Optional lightweight .nc/.zarr climatology side output (seas, thresh_high, thresh_low, optional n_valid/trend) written in the same pass.")] = None,
     return_valid_count: Annotated[bool, _Field(description="Include per-DOY finite sample count n_valid (int32) in gridded outputs and clim_out.")] = False,
-    io_strategy: Annotated[Literal["auto", "tile", "preread", "transpose_spool"], _Field(description="I/O strategy for file-backed inputs: 'auto', 'tile', 'preread', or 'transpose_spool' (time-major spool with cache-blocked Rust transpose and sequential strip caching).")] = "auto",
-    spool_dir: Annotated[str | None, _Field(description="Optional directory for temporary uncompressed spool strips under io_strategy='transpose_spool' (or 'auto' fallback). When omitted, prefers local $TMPDIR or /tmp with >=1.15x free space and native preallocation over network mounts.")] = None,
+    io_strategy: Annotated[Literal["auto", "tile", "preread", "transpose_spool"], _Field(description="I/O strategy for file-backed inputs: 'auto', 'tile', 'preread', or 'transpose_spool' (Rust background double-buffered time-major spool with fused streaming transpose).")] = "auto",
+    spool_dir: Annotated[str | None, _Field(description="Optional directory for temporary uncompressed spool strips under io_strategy='transpose_spool' (or 'auto' fallback). When omitted, prefers HPC node-local scratch ($SLURM_TMPDIR, $PBS_JOBFS, $LOCAL_SCRATCH) then local $TMPDIR or /tmp with >=1.15x free space over network mounts.")] = None,
+    shard: Annotated[str | None, _Field(description="Optional 0-based spatial shard spec ('auto' for Slurm/PBS/MPI job arrays, or 'index/count' like '0/16'); outputs are auto-suffixed '.shard_XXXX_of_YYYY.ext' for lossless merging via `marine-extremes-merge`.")] = None,
+    zarr_region: Annotated[bool, _Field(description="Write this shard directly into its exclusive region of a .zarr store pre-initialized by `mx.init_zarr_output` / `marine-extremes-run --init-zarr --shards N` (requires `shard`).")] = False,
     region: Annotated[dict[str, list[float]] | None, _Field(description="Optional 1D spatial subset mapping dim -> [min, max] (lon as [west, east]), e.g. {'lat': [-35, -25], 'lon': [145, 160]}. Matches lat/latitude, lon/longitude, and depth/lev aliases, converts 0-360/-180-180 longitudes, and wraps across 180 or 0 degrees.")] = None,
     sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
 ) -> dict[str, Any]:
@@ -297,7 +299,7 @@ def detect_extremes(
                     events_dtype=events_dtype,
                     memory_limit=memory_limit, out=out, out_format=out_format, mat_layout=mat_layout,
                     clim_out=clim_out, io_strategy=io_strategy, spool_dir=spool_dir,
-                    region=region,
+                    shard=shard, zarr_region=zarr_region, region=region,
                 )
 
             k = min(int(sample_limit), 50, len(res.events) if res.events is not None else 0)
@@ -346,6 +348,8 @@ def _filter_events_df(
 
 def run_config(
     config_path: Annotated[str, _Field(description="Path to a marine-extremes config.yaml (or .json) holding every detect() setting. Template with bilingual comments: https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml")],
+    shard: Annotated[str | None, _Field(description="Optional shard override ('auto' or 'index/count', e.g. '0/16') overriding the config file.")] = None,
+    zarr_region: Annotated[bool | None, _Field(description="Optional zarr_region override for concurrent writes into a pre-initialized .zarr store.")] = None,
     sample_limit: Annotated[int, _Field(description="Maximum sample event rows returned in response (0..50).")] = 10,
 ) -> dict[str, Any]:
     """Run detection from one config file (same settings as the marine-extremes-run CLI) and return a compact summary."""
@@ -354,7 +358,7 @@ def run_config(
     with _MCP_IO_LOCK:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", UserWarning)
-            res = mx.run_from_config(config_path)
+            res = mx.run_from_config(config_path, shard=shard, zarr_region=zarr_region)
         try:
             k = min(int(sample_limit), 50, len(res.events) if res.events is not None else 0)
             chunk0 = next(res.events.iter_chunks(chunk_rows=k), None) if (res.events is not None and k > 0) else None
@@ -536,7 +540,8 @@ def create_mcp_server() -> Any:
             "When the user has no explicit parameters, do NOT open, inspect, or search for the data file first. Ask one "
             "question about how and where the job runs: whether the agent runs it here via `run_config` or prepares "
             "config.yaml plus paste-ready commands, and whether it runs on this node or through PBS (`qsub`) / Slurm (`sbatch`) "
-            "(submit the job instead of running large grids on a login node). Then send the hosted config-builder page "
+            "(submit the job instead of running large grids on a login node; for multi-node arrays use native "
+            "`marine-extremes-run config.yaml --shard auto` + `marine-extremes-merge`, or `--init-zarr --shards N` + `--zarr-region`). Then send the hosted config-builder page "
             "immediately (https://radianjayjay.github.io/marine-extremes/docs/config-builder.html); for offline or local "
             "use, copy docs/config-builder.html "
             "(https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/config-builder.html) and pre-fill "

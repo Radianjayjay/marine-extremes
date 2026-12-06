@@ -471,6 +471,66 @@ def iter_spatial_tiles(
             flat_cursor += n_pix
 
 
+def iter_shard_tiles(
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[int, ...],
+    max_tile_pixels: int,
+    flat_start: int,
+    flat_end: int,
+) -> Iterator[SpatialTile]:
+    """Yield contiguous rectangular tiles covering exactly ``[flat_start, flat_end)`` in row-major order."""
+    if flat_start >= flat_end:
+        return
+    if not spatial_dims:
+        if flat_start == 0 and flat_end == 1:
+            yield SpatialTile(isel_dict={}, flat_start=0, flat_end=1, tile_shape=())
+        return
+    total_pixels = int(math.prod(spatial_shape))
+    if flat_start == 0 and flat_end == total_pixels:
+        yield from iter_spatial_tiles(spatial_dims, spatial_shape, max_tile_pixels)
+        return
+
+    max_tile_pixels = max(1, int(max_tile_pixels))
+    ndim = len(spatial_shape)
+    strides = [1] * ndim
+    for a in range(ndim - 2, -1, -1):
+        strides[a] = strides[a + 1] * spatial_shape[a + 1]
+
+    cur = int(flat_start)
+    end = int(flat_end)
+    while cur < end:
+        coords = list(np.unravel_index(cur, spatial_shape))
+        rem = end - cur
+        split_axis = ndim - 1
+        for a in range(ndim):
+            if all(coords[j] == 0 for j in range(a + 1, ndim)) and strides[a] <= rem and strides[a] <= max_tile_pixels:
+                split_axis = a
+                break
+        max_steps = min(
+            spatial_shape[split_axis] - coords[split_axis],
+            rem // strides[split_axis],
+            max(1, max_tile_pixels // strides[split_axis]),
+        )
+        isel_dict: dict[str, slice] = {}
+        tile_shape_list: list[int] = []
+        for a in range(split_axis):
+            isel_dict[spatial_dims[a]] = slice(coords[a], coords[a] + 1)
+            tile_shape_list.append(1)
+        isel_dict[spatial_dims[split_axis]] = slice(coords[split_axis], coords[split_axis] + max_steps)
+        tile_shape_list.append(max_steps)
+        for a in range(split_axis + 1, ndim):
+            isel_dict[spatial_dims[a]] = slice(0, spatial_shape[a])
+            tile_shape_list.append(spatial_shape[a])
+        n_pix = max_steps * strides[split_axis]
+        yield SpatialTile(
+            isel_dict=isel_dict,
+            flat_start=cur,
+            flat_end=cur + n_pix,
+            tile_shape=tuple(tile_shape_list),
+        )
+        cur += n_pix
+
+
 def resolve_working_dtype(da: xr.DataArray, working_dtype: str = "auto") -> np.dtype:
     """Choose compact float32 tile buffers for float32/packed-int16 inputs, or float64 otherwise."""
     if working_dtype == "float32":

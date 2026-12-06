@@ -20,9 +20,10 @@
 
 ## What it does
 
-- **Rust parallel core (Rayon):** Releases the Python GIL (`py.detach()`), indexes active ocean rows in Rust without compaction copies, skips all-NaN land pixels automatically, and defaults to compact `float32` input tiles (`working_dtype="auto"`) with internal `f64` accumulation, roughly halving memory use without losing precision.
+- **Rust parallel core (Rayon):** Releases the Python GIL (`py.detach()`), indexes active ocean rows in Rust without compaction copies, skips all-NaN land pixels automatically, applies Rayon single-pass in-place masking (`apply_mask_inplace`), accumulates tile summaries inline inside Rust, and defaults to compact `float32` input tiles (`working_dtype="auto"`) with internal `f64` accumulation, roughly halving memory use without losing precision. Under HPC schedulers or containers, the Rayon thread pool automatically caps to `$SLURM_CPUS_PER_TASK`, `$PBS_NP`, `$NCPUS`, or Linux CPU affinity unless `RAYON_NUM_THREADS` is set.
 - **High and low events in one pass:** With `event="both"`, climatology is computed once and both tails are scanned together across temperature (MHW / MCS), salinity, `pCO2`, pH, and dissolved oxygen.
-- **Bounded-memory streaming, local-first transpose spool, and regional slicing:** Multi-file NetCDF or Zarr globs (such as `sst.day.mean.*.nc`) run tile by tile under `memory_limit`, switch to a single-pass time-batched RAM pre-read when the array fits inside 50% of that budget (including with time-varying masks), or auto-spool compressed full-frame NetCDF files (`io_strategy="transpose_spool"`, preferring local `$TMPDIR`/`/tmp` over network mounts unless `spool_dir` is set) using direct time-major writes, cache-blocked Rust transpose, and sequential strip caching to avoid repeated serial decompression. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), `with mx.open_spool(..., progress=True) as sp:` spools once (up to `1 GiB` strips) and serves every `mx.detect()` / `mx.compute_climatology()` call. `region` crops 1D spatial boxes before reading tiles, matching `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev` aliases, converting `0-360°` and `-180-180°` longitudes, wrapping across `180°` or `0°`, and pre-slicing matching masks.
+- **Bounded-memory streaming, local-first Rust transpose spool, and regional slicing:** Multi-file NetCDF or Zarr globs (such as `sst.day.mean.*.nc`) run tile by tile under `memory_limit` (`"auto"` respects Slurm `$SLURM_MEM_PER_NODE`/`$SLURM_MEM_PER_CPU`, PBS `$PBS_RESC_MEM`, cgroups, and `MemAvailable`), switch to a single-pass time-batched RAM pre-read when the array fits inside 50% of that budget (including with time-varying masks), or auto-spool compressed full-frame NetCDF files (`io_strategy="transpose_spool"`). With `spool_dir=None`, spooling automatically prefers local node scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`) before `$TMPDIR`/`/tmp`, using a Rust background double-buffered writer with Linux `posix_fadvise(DONTNEED)` page-cache eviction and fused streaming read+transpose (`read_spool_strip_into`) to avoid repeated serial decompression. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), `with mx.open_spool(..., progress=True) as sp:` spools once (up to `1 GiB` strips) and serves every `mx.detect()` / `mx.compute_climatology()` call. `region` crops 1D spatial boxes before reading tiles, matching `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev` aliases, converting `0-360°` and `-180-180°` longitudes, wrapping across `180°` or `0°`, and pre-slicing matching masks.
+- **Standalone & HPC dual-mode spatial sharding:** Scale large grids across cluster nodes with zero-communication spatial sharding (`shard="auto" | "i/N" | (i, N)`, 0-based) across `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.run_from_config()`, and `marine-extremes-run config.yaml --shard auto` (auto-detecting Slurm arrays, PBS arrays, and MPI rank/size; outputs auto-suffix as `stem.shard_0000_of_0016.ext`). Reassemble shards losslessly with `mx.merge_shards(...)` or `marine-extremes-merge "events.shard_*_of_0016.parquet" -o events.parquet [--clim-out clim.nc] [--delete-shards]` (O(1)-RAM Parquet row-group streaming + CSR + O(1) summary merge; also supports NetCDF, Zarr, Feather, and CSV with completeness, config-hash, and spatial-continuity checks). For Zarr grids with zero merge step, pre-initialize once via `mx.init_zarr_output(..., shard_count=N)` or `marine-extremes-run config.yaml --init-zarr --shards N` (strictly aligning chunk boundaries to the shard GCD) and run concurrent `--shard auto --zarr-region` tasks with zero chunk lock contention (events write to companion per-shard Parquet files).
 - **Single-file output, `clim_out`, compact Parquet, and O(1) summaries:** Passing `out=...` writes one target in `.nc`, `.mat` (HDF5 v7.3 without the 2 GB cap, either struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet` (`zstd` + `BYTE_STREAM_SPLIT` on float metrics, `262,144`-row coalesced row groups, optional `events_dtype="float32"`, plus cached footer summary metadata for instant `res.summary()`), `.feather`, or `.csv` (plus `out_format="csv_entries"` / `res.events.to_entries()` for chronological `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` rows). Pass `clim_out="clim.nc"` (or `.zarr`) with optional `return_valid_count=True` to stream lightweight climatology + `n_valid` in the same pass alongside tabular outputs, and `progress=True` for stderr tile ETA (structured `result.metadata["timing_breakdown"]` including `prep_sec` is always recorded).
 - **Fast point lookup and summary stats:** `.nc`, `.mat`, `.zarr`, `.npz`, and `.parquet` outputs store events sorted by grid cell alongside `int64` CSR `grid_offsets`, so `res.events.sel(...)` and `isel(...)` read one cell from disk in O(1) and `count_map()` needs no table scan.
 - **Five baseline models:** `FixedBaseline` (including external `clim_data`), `DetrendedBaseline` (linear or quadratic OLS detrending, jointly deseasonalized by default via `deseasonalize=True`), `MovingBaseline` (sliding multi-year window with `clamp` or `shrink` edges and incremental quantile merging across consecutive years), `FixedThreshold`, and `ExternalClimatology`.
@@ -220,7 +221,7 @@ Want to tweak parameters later? Edit `config.yaml` and run the same command agai
 
 ## Inputs, parameters, and outputs
 
-`mx.detect()`, `mx.compute_climatology()`, and `mx.open_spool()` accept NetCDF files, multi-file globs, Zarr stores, `xarray` objects, `pandas.Series`, and `numpy.ndarray` across Gregorian and CMIP6 `cftime` calendars. They support five baseline models (`FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, `ExternalClimatology`), percentile or standard-deviation thresholds (`threshold_method="percentile" | "std"`), 1D `region` cropping with alias matching and longitude wraparound, five cross-tool `compat` presets, opt-in lazy masking via `mx.build_mask(...)` (with optional `align_time="date"`), single-pass `clim_out` + `return_valid_count`, `events_dtype`, and single-target output across `.nc`, `.mat` (v7.3 / `detectc`), `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`, and `csv_entries`.
+`mx.detect()`, `mx.compute_climatology()`, and `mx.open_spool()` accept NetCDF files, multi-file globs, Zarr stores, `xarray` objects, `pandas.Series`, and `numpy.ndarray` across Gregorian and CMIP6 `cftime` calendars. They support five baseline models (`FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, `ExternalClimatology`), percentile or standard-deviation thresholds (`threshold_method="percentile" | "std"`), 1D `region` cropping with alias matching and longitude wraparound, five cross-tool `compat` presets, opt-in lazy masking via `mx.build_mask(...)` (with optional `align_time="date"`), single-pass `clim_out` + `return_valid_count`, `events_dtype`, single-target output across `.nc`, `.mat` (v7.3 / `detectc`), `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`, and `csv_entries`, plus native HPC spatial sharding (`marine-extremes-run --shard auto`, `marine-extremes-merge`, and Zarr `--init-zarr --shards N` / `--zarr-region`).
 
 Full tables and schema definitions live in [docs/reference.md](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md):
 
@@ -228,6 +229,7 @@ Full tables and schema definitions live in [docs/reference.md](https://github.co
 - [Detection parameters and `mx.build_mask`](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#detection-parameters)
 - [Baselines](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#baselines) and [cross-tool compatibility profiles](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#cross-tool-compatibility-profiles)
 - [Output formats, gridded variables, and event catalog columns](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#output-formats)
+- [Standalone and HPC cluster sharding](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#standalone-and-hpc-cluster-sharding) (Slurm, PBS, `marine-extremes-merge`, and Zarr concurrent region writes)
 
 You can also open those exact tables inside the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) reference modal (with section tabs, full-text search, and field jump links) or edit the commented [config.yaml](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) template.
 
@@ -243,29 +245,33 @@ marine-extremes/
 ├── README.md                         # English documentation (default)
 ├── README.zh-CN.md                   # Simplified Chinese documentation
 ├── src/                              # Rust parallel core
-│   ├── lib.rs                        # Compiled stateful PyO3 plans (FixedPlan, MovingPlan, CurvesPlan) & f64/f32 dispatch
+│   ├── lib.rs                        # PyO3 module entry point & Rayon thread configuration
+│   ├── py_plans.rs                   # Compiled stateful PyO3 plans (FixedPlan, MovingPlan, CurvesPlan) & inline tile summaries
+│   ├── array_ops.rs                  # Zero-copy active-row scanning, cache-blocked transpose & Rayon apply_mask_inplace
+│   ├── spool_io.rs                   # Background double-buffered SpoolWriter (posix_fadvise) & fused read_spool_strip_into
+│   ├── baseline/                     # OLS detrending, WindowPlan, MovingSchedule & circular smoothing modules
 │   ├── compat.rs                     # Compatibility enums & kernel options
 │   ├── quantile.rs                   # Type-7 & Type-5 (Hazen) quantiles
-│   ├── baseline.rs                   # OLS detrending, WindowPlan, MovingSchedule, circular smoothing
 │   └── detect.rs                     # Padding, threshold scan, transitive gap merge, metrics & categories
 ├── python/marine_extremes/           # Python orchestration & persistence modules
-│   ├── __init__.py                   # Public exports (detect, compute_climatology, open_spool, build_mask, LazyMask, open, baselines)
+│   ├── __init__.py                   # Public exports (detect, compute_climatology, open_spool, merge_shards, init_zarr_output, build_mask, open, baselines)
 │   ├── api.py                        # Public entry points (detect, compute_climatology, open_spool)
 │   ├── baselines.py                  # Baseline specifications & PreparedBaseline adapters
 │   ├── calendar.py                   # Unified Gregorian/cftime encoding, period slicing & date/CF-time codecs
 │   ├── catalog.py                    # Canonical EventSchema, EventStore seam & CSR grid-indexed EventCatalog
 │   ├── cf.py                         # Built-in lightweight CF resolver & optional cf-xarray support
 │   ├── compat.py                     # Cross-tool compatibility presets
-│   ├── config.py                     # YAML/JSON config loader & marine-extremes-run CLI
+│   ├── config.py                     # YAML/JSON config loader & marine-extremes-run CLI (--shard, --init-zarr, --zarr-region)
 │   ├── io/                           # Single-file persistence subpackage (OutputSpec, ResultSink, ClimSideWriter & format adapters)
 │   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask, align_time="date") & input mask normalization
 │   ├── mcp_server.py                 # Optional stdio MCP server (5 tools for AI clients)
 │   ├── result.py                     # DetectResult container (save, to_mat, open, to_dataset)
-│   ├── runtime.py                    # Memory budget parsing, mount/filesystem probing & spool root selection
+│   ├── runtime.py                    # Scheduler/cgroup memory budget, Rayon CPU quota capping, mount probing & local scratch selection
+│   ├── sharding.py                   # Zero-communication spatial sharding, marine-extremes-merge CLI & Zarr concurrent region init
 │   ├── spool.py                      # Temporary per-tile binary spool (TileSpoolStore) & reusable SpoolHandle
 │   └── streaming.py                  # Multi-file glob reader, singleton squeeze, region slicing & memory tiling
 ├── skills/marine-extremes/SKILL.md   # Agent Skill guide for Claude Code / Codex / Cursor / etc.
-├── tests/                            # Domain-organized test suite (detect, baselines, calendars, masking, I/O, CF, MCP, stress)
+├── tests/                            # Domain-organized test suite (detect, baselines, calendars, masking, I/O, sharding, spool, CF, MCP, stress)
 ├── examples/
 │   └── quickstart.py                 # Standalone runnable quickstart
 ├── benchmarks/

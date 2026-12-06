@@ -195,8 +195,86 @@ def _read_zarr_events_group(
     return pa.table(cols)
 
 
+class _ZarrRegionWriter:
+    """Lock-free concurrent region writer targeting a pre-initialized shard-aligned Zarr store."""
+
+    writes_grids: bool = True
+
+    def __init__(self, path: Path, spec: OutputSpec) -> None:
+        import zarr
+
+        from marine_extremes.io.tabular import _TabularWriter
+
+        if spec.zarr_region_outer_start is None or not spec.spatial_dims:
+            raise ValueError("_ZarrRegionWriter requires zarr_region_outer_start and non-empty spatial_dims.")
+        self.path = path
+        self.spec = spec
+        self._outer_start = int(spec.zarr_region_outer_start)
+        self._outer_dim = spec.spatial_dims[0]
+        self._group: Any = zarr.open_group(str(path), mode="r+")
+        self._ev_writer: _TabularWriter | None = (
+            _TabularWriter(spec.zarr_region_events_path, "parquet", spec)
+            if (spec.write_events and spec.zarr_region_events_path is not None)
+            else None
+        )
+
+    def _shifted_index(self, tile: SpatialTile, extra_ndims: int) -> tuple[slice, ...]:
+        parts: list[slice] = []
+        for d in self.spec.spatial_dims:
+            sl = tile.isel_dict[d]
+            if d == self._outer_dim:
+                parts.append(slice(sl.start + self._outer_start, sl.stop + self._outer_start))
+            else:
+                parts.append(sl)
+        parts.extend([slice(None)] * extra_ndims)
+        return tuple(parts)
+
+    def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
+        arr = self._group[name]
+        arr[self._shifted_index(tile, extra_ndims)] = data
+
+    def write_empty_tile(self, tile: SpatialTile) -> None:
+        if not self.spec.has_ts:
+            return
+        n_det = int(self.spec.det_time.shape[0])
+        for name, enabled in (
+            ("daily_category_ts", self.spec.write_daily_category_ts),
+            ("event_category_ts", self.spec.write_event_category_ts),
+        ):
+            if enabled:
+                miss = np.full((*tile.tile_shape, n_det), CATEGORY_MISSING, dtype=np.int8)
+                self.write_grid_tile(name, tile, miss, 1)
+
+    def write_events_table(self, tbl: pa.Table) -> None:
+        if self._ev_writer is not None:
+            self._ev_writer.write_events_table(tbl)
+
+    def finalize(
+        self,
+        empty_schema: pa.Schema | None,
+        grid_offsets: np.ndarray | None,
+        *,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        if self._ev_writer is not None:
+            self._ev_writer.finalize(empty_schema, grid_offsets, summary=summary)
+            self._ev_writer = None
+        self._group = None
+
+    def close(self) -> None:
+        if self._ev_writer is not None:
+            try:
+                self._ev_writer.close()
+            except Exception:
+                pass
+            self._ev_writer = None
+        self._group = None
+
+
 class _ZarrAdapter:
-    def create_writer(self, path: Path, spec: OutputSpec) -> _ZarrWriter:
+    def create_writer(self, path: Path, spec: OutputSpec) -> _ZarrWriter | _ZarrRegionWriter:
+        if spec.zarr_region_outer_start is not None:
+            return _ZarrRegionWriter(path, spec)
         return _ZarrWriter(path, spec)
 
     def _read_events(
