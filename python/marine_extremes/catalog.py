@@ -367,49 +367,6 @@ class EventSummaryAccumulator:
         self.dur_sum: int = 0
         self.max_abs_int: float | None = None
 
-    def update_raw(
-        self,
-        raw_events: dict[str, np.ndarray],
-        cal_det: CalendarInfo,
-        *,
-        float_dtype: np.dtype | type = np.float64,
-    ) -> None:
-        codes = raw_events["event_type"]
-        n = int(codes.size)
-        if n == 0:
-            return
-        self.n_events += n
-        n_high = int(np.count_nonzero(codes > 0))
-        n_low = n - n_high
-        if n_high > 0:
-            self.by_type["high"] += n_high
-        if n_low > 0:
-            self.by_type["low"] += n_low
-
-        vals, cnts = np.unique(raw_events["category_max"], return_counts=True)
-        self.by_cat.update({int(k): int(v) for k, v in zip(vals.tolist(), cnts.tolist(), strict=False)})
-
-        yrs = cal_det.years[raw_events["index_start"]]
-        y_vals, y_cnts = np.unique(yrs, return_counts=True)
-        self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist(), strict=False)})
-
-        durs = raw_events["duration"]
-        d_min = int(np.min(durs))
-        d_max = int(np.max(durs))
-        self.dur_min = d_min if self.dur_min is None else min(self.dur_min, d_min)
-        self.dur_max = d_max if self.dur_max is None else max(self.dur_max, d_max)
-        self.dur_sum += int(np.sum(durs, dtype=np.int64))
-
-        imax = raw_events["int_max"]
-        f_dt = np.dtype(float_dtype)
-        if f_dt != np.float64:
-            imax = imax.astype(f_dt, copy=False)
-        abs_vals = np.abs(imax.astype(np.float64, copy=False))
-        fin = abs_vals[np.isfinite(abs_vals)]
-        if fin.size > 0:
-            abs_i = float(np.max(fin))
-            self.max_abs_int = abs_i if self.max_abs_int is None else max(self.max_abs_int, abs_i)
-
     def update_from_rust_summary(
         self,
         tile_summary: dict[str, Any],
@@ -818,6 +775,7 @@ class EventCatalog:
         *,
         fmt: str | None = None,
         mat_layout: str = "v73",
+        metadata: dict[str, Any] | None = None,
     ) -> Path:
         """Save this event catalog as ONE single self-contained file."""
         from marine_extremes.io import OutputSpec, align_out_suffix, open_file_writer, resolve_out_format
@@ -826,11 +784,12 @@ class EventCatalog:
         out_path = Path(path)
         out_fmt = resolve_out_format(out_path, out_format=fmt, mat_layout=mat_layout)
         out_path = align_out_suffix(out_path, out_fmt, fmt)
-        attrs: dict[str, Any] = {"out_format": out_fmt}
+        attrs: dict[str, Any] = dict(metadata) if metadata else {}
+        attrs["out_format"] = out_fmt
         if self._store.calendar:
-            attrs["calendar"] = self._store.calendar
+            attrs.setdefault("calendar", self._store.calendar)
         if self._store.date_resolution:
-            attrs["date_resolution"] = self._store.date_resolution
+            attrs.setdefault("date_resolution", self._store.date_resolution)
         spec = OutputSpec.for_events_only(
             self.spatial_dims,
             self.spatial_shape,

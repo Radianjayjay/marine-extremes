@@ -158,15 +158,13 @@ class _BaseResultSink:
         self._offsets[tile.flat_start : tile.flat_end + 1] = tile_offsets + self._running_events
         self._running_events += int(tile_offsets[-1])
         self._last_flat_end = max(self._last_flat_end, tile.flat_end)
-        if tile_summary is not None:
-            self._summary_acc.update_from_rust_summary(
-                tile_summary,
-                raw_events=raw_events,
-                cal_det=cal_det,
-                float_dtype=self.spec.events_dtype,
-            )
-        else:
-            self._summary_acc.update_raw(raw_events, cal_det, float_dtype=self.spec.events_dtype)
+        assert tile_summary is not None
+        self._summary_acc.update_from_rust_summary(
+            tile_summary,
+            raw_events=raw_events,
+            cal_det=cal_det,
+            float_dtype=self.spec.events_dtype,
+        )
 
         ev_shape = self.spec.event_spatial_shape if self.spec.event_spatial_shape is not None else self.spec.spatial_shape
         ev_coords = self.spec.event_spatial_coords if self.spec.event_spatial_coords is not None else self.spec.spatial_coords

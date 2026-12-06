@@ -23,10 +23,17 @@ fn configure_threads(num_threads: usize) -> PyResult<bool> {
             "num_threads must be >= 1",
         ));
     }
-    Ok(rayon::ThreadPoolBuilder::new()
+    match rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
         .build_global()
-        .is_ok())
+    {
+        Ok(()) => Ok(true),
+        // rayon-core sets Error::source only for OS thread-spawn IOError, never for already-initialized.
+        Err(e) if std::error::Error::source(&e).is_some() => {
+            Err(pyo3::exceptions::PyOSError::new_err(e.to_string()))
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 #[pymodule]

@@ -7,12 +7,12 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use numpy::PyUntypedArrayMethods;
+use numpy::{PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::array_ops::{FloatArray2, FloatArray2Mut};
+use crate::array_ops::{as_c_slice_2d, as_c_slice_2d_mut, FloatArray2, FloatArray2Mut};
 
 /// Evict strip page cache every 128 MiB per open strip on Linux to prevent dirty-page cliffs.
 const FADVISE_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
@@ -27,9 +27,9 @@ fn fallocate_file(file: &File, len: u64) {
     }
     if let Ok(len_off) = libc::off_t::try_from(len) {
         use std::os::unix::io::AsRawFd;
-        // Best-effort: silently ignore EOPNOTSUPP / EINVAL / etc.
+        // FALLOC_FL_KEEP_SIZE fails fast on unsupported FS (no zero-fill stall) and keeps true st_size.
         unsafe {
-            let _ = libc::posix_fallocate(file.as_raw_fd(), 0, len_off);
+            let _ = libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, len_off);
         }
     }
 }
@@ -96,8 +96,8 @@ fn write_batch_to_strips(
                     && st.written_bytes.saturating_sub(st.advised_bytes) >= FADVISE_CHUNK_BYTES
                 {
                     st.writer.flush()?;
-                    let chunk = st.written_bytes - st.advised_bytes;
-                    fadvise_dontneed(st.writer.get_ref(), st.advised_bytes, chunk);
+                    // Re-advise from 0 so previously written-back clean chunks are actually evicted.
+                    fadvise_dontneed(st.writer.get_ref(), 0, st.written_bytes);
                     st.advised_bytes = st.written_bytes;
                 }
             }
@@ -126,9 +126,8 @@ fn flush_and_advise_strips(mode: &mut WriterMode, advise_dontneed: bool) -> io::
     if let WriterMode::KeepOpen(strips) = mode {
         for st in strips.iter_mut() {
             st.writer.flush()?;
-            if advise_dontneed && st.written_bytes > st.advised_bytes {
-                let rem = st.written_bytes - st.advised_bytes;
-                fadvise_dontneed(st.writer.get_ref(), st.advised_bytes, rem);
+            if advise_dontneed && st.written_bytes > 0 {
+                fadvise_dontneed(st.writer.get_ref(), 0, st.written_bytes);
                 st.advised_bytes = st.written_bytes;
             }
         }
@@ -244,7 +243,7 @@ impl SpoolWriter {
                 max_col_end = e;
             }
         }
-        let eff_buf = buf_bytes.max(4096);
+        let eff_buf = buf_bytes.clamp(4096, 64 * 1024 * 1024);
 
         let mode = if keep_open {
             let mut open_strips = Vec::with_capacity(strip_paths.len());
@@ -276,7 +275,8 @@ impl SpoolWriter {
             }
         };
 
-        let (tx, rx) = mpsc::sync_channel::<BatchPayload>(1);
+        // Zero-capacity rendezvous channel enforces true 2-buffer double-buffering (1 writing, 1 staging).
+        let (tx, rx) = mpsc::sync_channel::<BatchPayload>(0);
         let buf_pool = Arc::new(Mutex::new(Vec::with_capacity(2)));
         let err_slot = Arc::new(Mutex::new(None));
         let handle = spawn_writer_thread(
@@ -318,6 +318,17 @@ impl SpoolWriter {
                     }
                 }
             }
+        }
+        if let Some(ref msg) = first_err {
+            if let Ok(mut g) = self.err_slot.lock() {
+                if g.is_none() {
+                    *g = Some(msg.clone());
+                }
+            }
+        }
+        if let Ok(mut p) = self.buf_pool.lock() {
+            p.clear();
+            p.shrink_to_fit();
         }
         match first_err {
             Some(msg) => Err(msg),
@@ -443,36 +454,20 @@ impl SpoolWriter {
     }
 
     fn submit_batch<'py>(&mut self, py: Python<'py>, batch_t_px: FloatArray2<'py>) -> PyResult<()> {
-        let (raw_slice, n_t, n_pixels, elem_size): (&[u8], usize, usize, usize) = match &batch_t_px
-        {
-            FloatArray2::F32(a) => {
-                if !a.is_c_contiguous() {
-                    return Err(PyValueError::new_err("batch_t_px must be C-contiguous"));
-                }
-                let sh = a.shape();
-                let sl = a
-                    .as_slice()
-                    .map_err(|_| PyValueError::new_err("batch_t_px must be C-contiguous"))?;
-                // SAFETY: f32 slice has no padding and valid byte representation for its full length.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(sl.as_ptr() as *const u8, std::mem::size_of_val(sl))
-                };
-                (bytes, sh[0], sh[1], 4)
-            }
-            FloatArray2::F64(a) => {
-                if !a.is_c_contiguous() {
-                    return Err(PyValueError::new_err("batch_t_px must be C-contiguous"));
-                }
-                let sh = a.shape();
-                let sl = a
-                    .as_slice()
-                    .map_err(|_| PyValueError::new_err("batch_t_px must be C-contiguous"))?;
-                // SAFETY: f64 slice has no padding and valid byte representation for its full length.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(sl.as_ptr() as *const u8, std::mem::size_of_val(sl))
-                };
-                (bytes, sh[0], sh[1], 8)
-            }
+        fn borrow_raw<'a, T: numpy::Element>(
+            a: &'a PyReadonlyArray2<'_, T>,
+        ) -> PyResult<(&'a [u8], usize, usize, usize)> {
+            let sl = as_c_slice_2d(a, "batch_t_px")?;
+            let sh = a.shape();
+            // SAFETY: f32/f64 slices have no padding and valid native-endian byte representations.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(sl.as_ptr() as *const u8, std::mem::size_of_val(sl))
+            };
+            Ok((bytes, sh[0], sh[1], std::mem::size_of::<T>()))
+        }
+        let (raw_slice, n_t, n_pixels, elem_size) = match &batch_t_px {
+            FloatArray2::F32(a) => borrow_raw(a)?,
+            FloatArray2::F64(a) => borrow_raw(a)?,
         };
         if elem_size != self.itemsize {
             return Err(PyValueError::new_err(format!(
@@ -480,14 +475,21 @@ impl SpoolWriter {
                 self.itemsize
             )));
         }
-        // Release GIL while copying into recycled buffer and blocking on bounded channel backpressure.
+        // Release GIL while copying into recycled buffer and blocking on rendezvous backpressure.
         py.detach(|| self.submit_raw_bytes(raw_slice, n_t, n_pixels))
             .map_err(Into::into)
     }
 
     fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
-        let res = py.detach(|| self.join_and_check_error());
-        res.map_err(PyOSError::new_err)
+        py.detach(|| self.join_and_check_error())
+            .map_err(PyOSError::new_err)?;
+        if self.submitted_time != self.total_time {
+            return Err(PyValueError::new_err(format!(
+                "SpoolWriter finished with {} of {} time steps submitted",
+                self.submitted_time, self.total_time
+            )));
+        }
+        Ok(())
     }
 
     fn close(&mut self, py: Python<'_>) {
@@ -672,57 +674,63 @@ pub(crate) fn read_spool_strip_into<'py>(
     t_start: usize,
     t_stop: usize,
 ) -> PyResult<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn read_py_typed<T: SpoolFloat + numpy::Element>(
+        py: Python<'_>,
+        path: &str,
+        n_time: usize,
+        strip_width: usize,
+        d: &mut PyReadwriteArray2<'_, T>,
+        dst_row_offset: usize,
+        col_start: usize,
+        col_end: usize,
+        t_start: usize,
+        t_stop: usize,
+    ) -> PyResult<()> {
+        let (dst_rows, dst_cols) = (d.shape()[0], d.shape()[1]);
+        let d_sl = as_c_slice_2d_mut(d, "dst")?;
+        py.detach(|| {
+            read_strip_into_slice(
+                path,
+                n_time,
+                strip_width,
+                d_sl,
+                dst_rows,
+                dst_cols,
+                dst_row_offset,
+                col_start,
+                col_end,
+                t_start,
+                t_stop,
+            )
+        })
+        .map_err(Into::into)
+    }
     match &mut dst {
-        FloatArray2Mut::F32(d) => {
-            if !d.is_c_contiguous() {
-                return Err(PyValueError::new_err("dst must be C-contiguous"));
-            }
-            let (dst_rows, dst_cols) = (d.shape()[0], d.shape()[1]);
-            let d_sl = d
-                .as_slice_mut()
-                .map_err(|_| PyValueError::new_err("dst must be contiguous"))?;
-            py.detach(|| {
-                read_strip_into_slice(
-                    path,
-                    n_time,
-                    strip_width,
-                    d_sl,
-                    dst_rows,
-                    dst_cols,
-                    dst_row_offset,
-                    col_start,
-                    col_end,
-                    t_start,
-                    t_stop,
-                )
-            })
-            .map_err(Into::into)
-        }
-        FloatArray2Mut::F64(d) => {
-            if !d.is_c_contiguous() {
-                return Err(PyValueError::new_err("dst must be C-contiguous"));
-            }
-            let (dst_rows, dst_cols) = (d.shape()[0], d.shape()[1]);
-            let d_sl = d
-                .as_slice_mut()
-                .map_err(|_| PyValueError::new_err("dst must be contiguous"))?;
-            py.detach(|| {
-                read_strip_into_slice(
-                    path,
-                    n_time,
-                    strip_width,
-                    d_sl,
-                    dst_rows,
-                    dst_cols,
-                    dst_row_offset,
-                    col_start,
-                    col_end,
-                    t_start,
-                    t_stop,
-                )
-            })
-            .map_err(Into::into)
-        }
+        FloatArray2Mut::F32(d) => read_py_typed(
+            py,
+            path,
+            n_time,
+            strip_width,
+            d,
+            dst_row_offset,
+            col_start,
+            col_end,
+            t_start,
+            t_stop,
+        ),
+        FloatArray2Mut::F64(d) => read_py_typed(
+            py,
+            path,
+            n_time,
+            strip_width,
+            d,
+            dst_row_offset,
+            col_start,
+            col_end,
+            t_start,
+            t_stop,
+        ),
     }
 }
 
@@ -884,6 +892,80 @@ mod tests {
         // After Drop, writer thread has exited and flushed/closed file cleanly
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.len(), (2 * 8 * 8) as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spool_multi_chunk_reader_and_truncated_writer_guards() {
+        let dir = temp_dir("multichunk");
+        let n_time = 600usize; // > MAX_READ_CHUNK_T (512) with partial final chunk
+        let n_pixels = 20usize;
+        let path = dir.join("strip_0.bin").to_string_lossy().into_owned();
+        let src: Vec<f64> = (0..n_time * n_pixels)
+            .map(|i| (i as f64) * 0.5 - 10.0)
+            .collect();
+
+        // Huge buf_bytes is clamped instead of panicking in BufWriter::with_capacity
+        let mut w = SpoolWriter::open_internal(
+            vec![path.clone()],
+            vec![(0, n_pixels)],
+            n_time,
+            8,
+            true,
+            true,
+            true,
+            usize::MAX,
+        )
+        .unwrap();
+        for t0 in (0..n_time).step_by(97) {
+            let t1 = (t0 + 97).min(n_time);
+            let sub = &src[t0 * n_pixels..t1 * n_pixels];
+            let raw = unsafe {
+                std::slice::from_raw_parts(sub.as_ptr() as *const u8, std::mem::size_of_val(sub))
+            };
+            w.submit_raw_bytes(raw, t1 - t0, n_pixels).unwrap();
+        }
+        w.join_and_check_error().unwrap();
+        assert_eq!(w.submitted_time, n_time);
+        assert!(w.buf_pool.lock().unwrap().is_empty());
+
+        let (t_start, t_stop) = (17usize, 591usize); // 574 steps -> 2 chunks (512 + 62)
+        let n_t = t_stop - t_start;
+        let mut dst = vec![-1.0f64; 15 * n_t];
+        read_strip_into_slice(&path, n_time, n_pixels, &mut dst, 15, n_t, 3, 4, 15, t_start, t_stop)
+            .unwrap();
+        for r in 0..11 {
+            for dt in 0..n_t {
+                assert_eq!(
+                    dst[(3 + r) * n_t + dt],
+                    src[(t_start + dt) * n_pixels + (4 + r)]
+                );
+            }
+        }
+
+        // Preallocated strip with only partial timesteps written must keep true st_size < full
+        let trunc_path = dir.join("trunc.bin").to_string_lossy().into_owned();
+        let mut wt = SpoolWriter::open_internal(
+            vec![trunc_path.clone()],
+            vec![(0, 4)],
+            10,
+            8,
+            true,
+            false,
+            true,
+            4096,
+        )
+        .unwrap();
+        let part = vec![2.0f64; 3 * 4];
+        let raw = unsafe {
+            std::slice::from_raw_parts(part.as_ptr() as *const u8, std::mem::size_of_val(part.as_slice()))
+        };
+        wt.submit_raw_bytes(raw, 3, 4).unwrap();
+        wt.join_and_check_error().unwrap();
+        assert_eq!(wt.submitted_time, 3);
+        let mut small = vec![0.0f64; 4 * 10];
+        assert!(read_strip_into_slice(&trunc_path, 10, 4, &mut small, 4, 10, 0, 0, 4, 0, 10).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

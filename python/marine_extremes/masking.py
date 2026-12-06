@@ -877,6 +877,73 @@ class LazyMask:
             return (a[None, :] & b) if time_first else (a[:, None] & b)
         return (a & b[None, :]) if time_first else (a & b[:, None])
 
+    def _slice_for_tile(
+        self,
+        arr: xr.DataArray,
+        tile: SpatialTile,
+        spatial_dims: tuple[str, ...],
+        time_dim: str,
+        time_slice: slice | np.ndarray | None,
+        *,
+        time_first: bool,
+    ) -> tuple[np.ndarray, list[str], bool]:
+        if time_first:
+            return slice_da_to_tile(arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
+        return self._slice_component_to_tile(arr, tile, spatial_dims, time_dim, time_slice)
+
+    def _eval_mask_arr_tile(
+        self,
+        tile: SpatialTile,
+        spatial_dims: tuple[str, ...],
+        time_dim: str,
+        time_slice: slice | np.ndarray | None,
+        n_time: int,
+        *,
+        time_first: bool,
+    ) -> np.ndarray | None:
+        if self._mask_arr is None:
+            return None
+        vals, sp_present, has_time = self._slice_for_tile(
+            self._mask_arr, tile, spatial_dims, time_dim, time_slice, time_first=time_first
+        )
+        m_bool = np.asarray(vals, dtype=bool)
+        if self._invert_mask:
+            m_bool = ~m_bool
+        return broadcast_tile_bool(m_bool, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first)
+
+    def _eval_aux_numpy_tile(
+        self,
+        vals: np.ndarray,
+        sp_present: list[str],
+        has_time: bool,
+        spatial_dims: tuple[str, ...],
+        tile: SpatialTile,
+        n_time: int,
+        *,
+        time_first: bool,
+    ) -> np.ndarray:
+        assert self._aux_nan_as_valid is not None
+        keep_aux = _eval_aux_keep(
+            vals,
+            lo_a=self._aux_min,
+            hi_a=self._aux_max,
+            inc_lo=self._inc_lo,
+            inc_hi=self._inc_hi,
+            na_vals=self._aux_na_vals,
+            ex_vals=self._aux_ex_vals,
+            aux_nan_as_valid=self._aux_nan_as_valid,
+            tol=self._tol,
+        )
+        return broadcast_tile_bool(
+            np.asarray(keep_aux, dtype=bool),
+            sp_present,
+            has_time,
+            spatial_dims,
+            tile,
+            n_time,
+            time_first=time_first,
+        )
+
     def eval_tile_non_data(
         self,
         tile: SpatialTile,
@@ -894,49 +961,16 @@ class LazyMask:
         rules are configured. Short-circuits before reading ``aux`` if a static boolean ``mask``
         already excludes every pixel in the tile.
         """
-        acc: np.ndarray | None = None
-        if self._mask_arr is not None:
-            vals, sp_present, has_time = (
-                slice_da_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
-                if time_first
-                else self._slice_component_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice)
-            )
-            m_bool = np.asarray(vals, dtype=bool)
-            if self._invert_mask:
-                m_bool = ~m_bool
-            flat_m = broadcast_tile_bool(
-                m_bool, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
-            )
-            acc = self._combine_flat_masks(acc, flat_m, time_first=time_first)
-            if not np.any(acc):
-                return acc
+        acc = self._eval_mask_arr_tile(tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first)
+        if acc is not None and not np.any(acc):
+            return acc
 
         if self._aux_arr is not None:
-            vals, sp_present, has_time = (
-                slice_da_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
-                if time_first
-                else self._slice_component_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice)
+            vals, sp_present, has_time = self._slice_for_tile(
+                self._aux_arr, tile, spatial_dims, time_dim, time_slice, time_first=time_first
             )
-            assert self._aux_nan_as_valid is not None
-            keep_aux = _eval_aux_keep(
-                vals,
-                lo_a=self._aux_min,
-                hi_a=self._aux_max,
-                inc_lo=self._inc_lo,
-                inc_hi=self._inc_hi,
-                na_vals=self._aux_na_vals,
-                ex_vals=self._aux_ex_vals,
-                aux_nan_as_valid=self._aux_nan_as_valid,
-                tol=self._tol,
-            )
-            flat_a = broadcast_tile_bool(
-                np.asarray(keep_aux, dtype=bool),
-                sp_present,
-                has_time,
-                spatial_dims,
-                tile,
-                n_time,
-                time_first=time_first,
+            flat_a = self._eval_aux_numpy_tile(
+                vals, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
             )
             acc = self._combine_flat_masks(acc, flat_a, time_first=time_first)
         return acc
@@ -957,29 +991,14 @@ class LazyMask:
         Returns ``(all_excluded, m_flat, aux_prepared)`` where ``aux_prepared`` is ``(aux_arr, aux_axis)``
         ready for ``_core.apply_mask_inplace`` when ``aux`` has a Rust-supported dtype.
         """
-        acc: np.ndarray | None = None
-        if self._mask_arr is not None:
-            vals, sp_present, has_time = (
-                slice_da_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
-                if time_first
-                else self._slice_component_to_tile(self._mask_arr, tile, spatial_dims, time_dim, time_slice)
-            )
-            m_bool = np.asarray(vals, dtype=bool)
-            if self._invert_mask:
-                m_bool = ~m_bool
-            flat_m = broadcast_tile_bool(
-                m_bool, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
-            )
-            acc = self._combine_flat_masks(acc, flat_m, time_first=time_first)
-            if not np.any(acc):
-                return True, None, None
+        acc = self._eval_mask_arr_tile(tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first)
+        if acc is not None and not np.any(acc):
+            return True, None, None
 
         aux_prepared: tuple[np.ndarray, int | None] | None = None
         if self._aux_arr is not None:
-            vals, sp_present, has_time = (
-                slice_da_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice, time_first=True)
-                if time_first
-                else self._slice_component_to_tile(self._aux_arr, tile, spatial_dims, time_dim, time_slice)
+            vals, sp_present, has_time = self._slice_for_tile(
+                self._aux_arr, tile, spatial_dims, time_dim, time_slice, time_first=time_first
             )
             assert self._aux_nan_as_valid is not None
             if allow_rust_aux and np.dtype(vals.dtype) in _RUST_AUX_DTYPES:
@@ -1002,25 +1021,8 @@ class LazyMask:
                     return True, None, None
                 aux_prepared = (aux_arr, aux_axis)
             else:
-                keep_aux = _eval_aux_keep(
-                    vals,
-                    lo_a=self._aux_min,
-                    hi_a=self._aux_max,
-                    inc_lo=self._inc_lo,
-                    inc_hi=self._inc_hi,
-                    na_vals=self._aux_na_vals,
-                    ex_vals=self._aux_ex_vals,
-                    aux_nan_as_valid=self._aux_nan_as_valid,
-                    tol=self._tol,
-                )
-                flat_a = broadcast_tile_bool(
-                    np.asarray(keep_aux, dtype=bool),
-                    sp_present,
-                    has_time,
-                    spatial_dims,
-                    tile,
-                    n_time,
-                    time_first=time_first,
+                flat_a = self._eval_aux_numpy_tile(
+                    vals, sp_present, has_time, spatial_dims, tile, n_time, time_first=time_first
                 )
                 acc = self._combine_flat_masks(acc, flat_a, time_first=time_first)
                 if not np.any(acc):

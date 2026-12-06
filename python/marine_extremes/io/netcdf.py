@@ -38,6 +38,20 @@ from marine_extremes.io.common import (
 from marine_extremes.streaming import SpatialTile
 
 
+def _set_nc_attrs(ds: Any, attrs: dict[str, Any], *, skip_existing: bool = False) -> None:
+    """Write metadata attributes onto a NetCDF4 Dataset, converting bool/complex values safely."""
+    existing = set(ds.ncattrs()) if skip_existing else ()
+    for k, v in attrs.items():
+        if v is None or k in existing:
+            continue
+        ds.setncattr(
+            k,
+            int(v)
+            if isinstance(v, bool)
+            else (v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)),
+        )
+
+
 def _write_nc_spatial_coords(
     ds: Any,
     spatial_dims: tuple[str, ...],
@@ -84,16 +98,8 @@ class _NetCDFWriter:
         ds = nc4.Dataset(str(self._tmp_path), mode="w", format="NETCDF4")
         self._ds = ds
         try:
-            for k, v in spec.attrs.items():
-                if v is not None:
-                    ds.setncattr(
-                        k,
-                        int(v)
-                        if isinstance(v, bool)
-                        else (v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)),
-                    )
-            for k, v in _common_meta_attrs(spec, "netcdf", include_coords=False).items():
-                ds.setncattr(k, int(v) if isinstance(v, bool) else v)
+            _set_nc_attrs(ds, spec.attrs)
+            _set_nc_attrs(ds, _common_meta_attrs(spec, "netcdf", include_coords=False))
 
             self._str_coord_max_bytes = _write_nc_spatial_coords(
                 ds, spec.spatial_dims, spec.spatial_shape, spec.spatial_coords
@@ -222,14 +228,7 @@ class _NetCDFWriter:
                 self._ev_grp.createDimension("grid_offsets", int(grid_offsets.shape[0]))
                 self._ev_grp.createVariable("grid_offsets", "i8", ("grid_offsets",), zlib=True, complevel=1)[:] = grid_offsets
         self._ds.setncattr("marine_extremes_metadata_json", json.dumps(self.spec.attrs, default=str))
-        for k, v in self.spec.attrs.items():
-            if v is not None and k not in self._ds.ncattrs():
-                self._ds.setncattr(
-                    k,
-                    int(v)
-                    if isinstance(v, bool)
-                    else (v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)),
-                )
+        _set_nc_attrs(self._ds, self.spec.attrs, skip_existing=True)
         self._ds.close()
         self._ds = None
         self._ev_grp = None

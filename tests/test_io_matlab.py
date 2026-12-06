@@ -12,6 +12,7 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
+from conftest import make_grid_da as _make_grid_da
 from marine_extremes import DetrendedBaseline, FixedBaseline
 
 MATLAB_BIN = Path("/usr/local/MATLAB/R2025b/bin/matlab")
@@ -59,27 +60,6 @@ def _make_io_grid(
         attrs={"units": "degC"},
     )
 
-
-def _make_grid_da(
-    start: str = "2000-01-01",
-    end: str = "2004-12-31",
-    shape: tuple[int, int] = (2, 3),
-    seed: int = 11,
-) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range(start, end, freq="D")
-    nt = dates.size
-    doy = dates.dayofyear.to_numpy()
-    data = 18.0 + 3.0 * np.sin(2.0 * np.pi * doy / 365.25)[:, None, None] + rng.normal(0.0, 0.4, (nt, *shape))
-    # Inject strong heatwave in June 2003
-    s0 = int(np.where(dates == pd.Timestamp("2003-06-05"))[0][0])
-    data[s0 : s0 + 12, :, :] += 5.0
-    return xr.DataArray(
-        data,
-        dims=("time", "lat", "lon"),
-        coords={"time": dates, "lat": [10.0 + i for i in range(shape[0])], "lon": [120.0 + j for j in range(shape[1])]},
-        name="sst",
-    )
 
 
 def test_detectc_writes_v73_hdf5_and_reopens(tmp_path: Path):

@@ -17,8 +17,8 @@ use rayon::prelude::*;
 use crate::array_ops::{as_c_slice_2d, FloatArray2};
 use crate::baseline::{
     build_moving_schedule, build_window_plan, compute_moving_pixel_climatologies,
-    compute_pixel_climatology_into, detrend_pixel, ClimatologyScratch, MovingSchedule,
-    MovingScratch, WindowPlan,
+    compute_pixel_climatology_into, detrend_pixel_into, ClimatologyScratch, DetrendScratch,
+    MovingSchedule, MovingScratch, WindowPlan,
 };
 use crate::compat::{
     BoundPolicy, CompatConfig, DetrendOrder, EventMode, Feb29Mode, MovingBoundary, SmoothNanPolicy,
@@ -257,7 +257,6 @@ struct TileSummary {
     dur_sum: i64,
     max_abs_intensity: Option<f64>,
     max_abs_intensity_f32: Option<f64>,
-    pixels_with_events: i64,
 }
 
 enum YearCounter {
@@ -347,7 +346,6 @@ fn summary_to_pydict<'py>(py: Python<'py>, s: TileSummary) -> PyResult<Bound<'py
     d.set_item("dur_sum", s.dur_sum)?;
     d.set_item("max_abs_intensity", s.max_abs_intensity)?;
     d.set_item("max_abs_intensity_f32", s.max_abs_intensity_f32)?;
-    d.set_item("pixels_with_events", s.pixels_with_events)?;
     Ok(d)
 }
 
@@ -380,15 +378,11 @@ macro_rules! define_packed_events {
             let mut dur_sum = 0i64;
             let mut max_abs_f64: Option<f64> = None;
             let mut max_abs_f32: Option<f64> = None;
-            let mut pixels_with_events = 0i64;
 
             for g in 0..total_grid_pixels {
                 pe.grid_offsets[g] = count;
                 if cur < active_pixel_indices.len() && active_pixel_indices[cur] as usize == g {
                     let evs = &per_pixel_events[cur];
-                    if !evs.is_empty() {
-                        pixels_with_events += 1;
-                    }
                     for ev in evs {
                         $(pe.$field.push(ev.$field);)*
                         if ev.event_type > 0 {
@@ -443,7 +437,6 @@ macro_rules! define_packed_events {
                 dur_sum,
                 max_abs_intensity: max_abs_f64,
                 max_abs_intensity_f32: max_abs_f32,
-                pixels_with_events,
             };
             (pe, summary)
         }
@@ -1288,20 +1281,23 @@ impl FixedPlan {
                         || {
                             (
                                 ClimatologyScratch::new(yl),
+                                DetrendScratch::new(mat.ncols(), yl),
                                 Vec::<f64>::with_capacity(mat.ncols()),
                             )
                         },
-                        |(clim_sc, row_buf), (p, ((((so, ho), lo), to), nvo))| {
-                            let (det_full, coeffs) = detrend_pixel(
+                        |(clim_sc, det_sc, row_buf), (p, ((((so, ho), lo), to), nvo))| {
+                            let coeffs = detrend_pixel_into(
                                 mat.row_f64(p, row_buf),
                                 &self.fit_mask,
                                 self.detrend_order,
                                 det_doys_opt,
                                 yl,
+                                true,
+                                det_sc,
                             );
                             to.copy_from_slice(&coeffs);
                             compute_pixel_climatology_into(
-                                &det_full[c0..c1],
+                                &det_sc.out[c0..c1],
                                 &self.plan,
                                 self.pctile_high,
                                 self.pctile_low,
@@ -1546,6 +1542,7 @@ impl FixedPlan {
                 || {
                     (
                         ClimatologyScratch::new(yl),
+                        DetrendScratch::new(n_full, yl),
                         Vec::with_capacity(n_det),
                         Vec::with_capacity(n_det),
                         Vec::with_capacity(n_det),
@@ -1553,25 +1550,27 @@ impl FixedPlan {
                         Vec::with_capacity(n_full),
                     )
                 },
-                |(clim_sc, st, ht, lt, pad, fbuf), p, mut outs, diag| {
+                |(clim_sc, det_sc, st, ht, lt, pad, fbuf), p, mut outs, diag| {
                     let r = if indexed_rows {
                         active_idx[p] as usize
                     } else {
                         p
                     };
-                    let (det_full, coeffs) = detrend_pixel(
+                    let coeffs = detrend_pixel_into(
                         f_mat.row_f64(r, fbuf),
                         &self.fit_mask,
                         self.detrend_order,
                         det_doys_opt,
                         yl,
+                        true,
+                        det_sc,
                     );
                     if let Some(tr) = outs.trend.take() {
                         tr.copy_from_slice(&coeffs);
                     }
                     self.run_clim_and_detect_pixel(
-                        &det_full[c0..c1],
-                        &det_full[d0..d1],
+                        &det_sc.out[c0..c1],
+                        &det_sc.out[d0..d1],
                         active_idx[p],
                         outs,
                         diag,
@@ -2355,7 +2354,6 @@ mod tests {
         assert_eq!(summary.dur_sum, 21);
         assert_eq!(summary.max_abs_intensity, Some(4.5));
         assert_eq!(summary.max_abs_intensity_f32, Some(4.5));
-        assert_eq!(summary.pixels_with_events, 2);
 
         // Empty tile
         let (pe_empty, sum_empty) = pack_events(vec![], 4, &[], Some(&det_years));
@@ -2364,7 +2362,18 @@ mod tests {
         assert_eq!(sum_empty.dur_min, None);
         assert_eq!(sum_empty.dur_max, None);
         assert_eq!(sum_empty.max_abs_intensity, None);
-        assert_eq!(sum_empty.pixels_with_events, 0);
         assert_eq!(sum_empty.start_year_counts, Some(vec![]));
+
+        // Sparse YearCounter (span > 4096) + f64 vs f32 peak difference, f32 overflow (1e40), and NaN
+        let sparse_years = vec![100, 5000, 9999];
+        let per_sparse = vec![vec![
+            mk_event(0, 1, 0, 5, 3.123456789, 2),
+            mk_event(0, 1, 1, 6, 1e40, 4), // finite in f64, +inf in f32
+            mk_event(0, -1, 2, 7, f64::NAN, 1),
+        ]];
+        let (_, s_sp) = pack_events(per_sparse, 1, &[0], Some(&sparse_years));
+        assert_eq!(s_sp.start_year_counts, Some(vec![(100, 1), (5000, 1), (9999, 1)]));
+        assert_eq!(s_sp.max_abs_intensity, Some(1e40));
+        assert_eq!(s_sp.max_abs_intensity_f32, Some((3.123456789f64 as f32) as f64));
     }
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -125,17 +126,7 @@ class _ZarrWriter:
             arr[:] = data
 
     def write_empty_tile(self, tile: SpatialTile) -> None:
-        # to_zarr(compute=False) uses Zarr's default 0 fill_value for int8; write CATEGORY_MISSING explicitly.
-        if not self.spec.has_ts:
-            return
-        n_det = int(self.spec.det_time.shape[0])
-        for name, enabled in (
-            ("daily_category_ts", self.spec.write_daily_category_ts),
-            ("event_category_ts", self.spec.write_event_category_ts),
-        ):
-            if enabled:
-                miss = np.full((*tile.tile_shape, n_det), CATEGORY_MISSING, dtype=np.int8)
-                self.write_grid_tile(name, tile, miss, 1)
+        _write_zarr_empty_tile(self, tile)
 
     def write_events_table(self, tbl: pa.Table) -> None:
         if self._schema is None:
@@ -195,6 +186,20 @@ def _read_zarr_events_group(
     return pa.table(cols)
 
 
+def _write_zarr_empty_tile(writer: _ZarrWriter | _ZarrRegionWriter, tile: SpatialTile) -> None:
+    # to_zarr(compute=False) uses Zarr's default 0 fill_value for int8; write CATEGORY_MISSING explicitly.
+    if not writer.spec.has_ts:
+        return
+    n_det = int(writer.spec.det_time.shape[0])
+    for name, enabled in (
+        ("daily_category_ts", writer.spec.write_daily_category_ts),
+        ("event_category_ts", writer.spec.write_event_category_ts),
+    ):
+        if enabled:
+            miss = np.full((*tile.tile_shape, n_det), CATEGORY_MISSING, dtype=np.int8)
+            writer.write_grid_tile(name, tile, miss, 1)
+
+
 class _ZarrRegionWriter:
     """Lock-free concurrent region writer targeting a pre-initialized shard-aligned Zarr store."""
 
@@ -212,8 +217,9 @@ class _ZarrRegionWriter:
         self._outer_start = int(spec.zarr_region_outer_start)
         self._outer_dim = spec.spatial_dims[0]
         self._group: Any = zarr.open_group(str(path), mode="r+")
+        ev_spec = dataclasses.replace(spec, attrs={**spec.attrs, "out_format": "parquet"})
         self._ev_writer: _TabularWriter | None = (
-            _TabularWriter(spec.zarr_region_events_path, "parquet", spec)
+            _TabularWriter(spec.zarr_region_events_path, "parquet", ev_spec)
             if (spec.write_events and spec.zarr_region_events_path is not None)
             else None
         )
@@ -234,16 +240,7 @@ class _ZarrRegionWriter:
         arr[self._shifted_index(tile, extra_ndims)] = data
 
     def write_empty_tile(self, tile: SpatialTile) -> None:
-        if not self.spec.has_ts:
-            return
-        n_det = int(self.spec.det_time.shape[0])
-        for name, enabled in (
-            ("daily_category_ts", self.spec.write_daily_category_ts),
-            ("event_category_ts", self.spec.write_event_category_ts),
-        ):
-            if enabled:
-                miss = np.full((*tile.tile_shape, n_det), CATEGORY_MISSING, dtype=np.int8)
-                self.write_grid_tile(name, tile, miss, 1)
+        _write_zarr_empty_tile(self, tile)
 
     def write_events_table(self, tbl: pa.Table) -> None:
         if self._ev_writer is not None:

@@ -26,8 +26,6 @@ from marine_extremes.catalog import (
     DiskEventStore,
     EventCatalog,
     MemoryEventStore,
-    encode_event_type_codes,
-    event_type_to_arrow_dict,
     format_event_entries,
 )
 from marine_extremes.io.common import (
@@ -347,8 +345,18 @@ class _FeatherAdapter:
             ev_idx = tbl.schema.get_field_index("event_type")
             ev_fld = tbl.schema.field(ev_idx)
             if pa.types.is_string(ev_fld.type) or pa.types.is_large_string(ev_fld.type):
-                ev_dict = event_type_to_arrow_dict(encode_event_type_codes(tbl.column(ev_idx)))
-                tbl = tbl.set_column(ev_idx, "event_type", ev_dict)
+                import pyarrow.compute as pc
+
+                col = tbl.column(ev_idx)
+                is_high = pc.equal(col, "high")
+                is_low = pc.equal(col, "low")
+                valid_or_null = pc.or_kleene(pc.is_null(col), pc.or_kleene(is_high, is_low))
+                if pc.all(valid_or_null).as_py() is not False:
+                    indices = pc.if_else(is_high, pa.scalar(1, type=pa.int8()), pa.scalar(0, type=pa.int8()))
+                    ev_dict = pa.DictionaryArray.from_arrays(
+                        indices.combine_chunks(), pa.array(["low", "high"], type=pa.string())
+                    )
+                    tbl = tbl.set_column(ev_idx, "event_type", ev_dict)
         schema_meta = tbl.schema.metadata or {}
         blob = json.loads(schema_meta[b"marine_extremes_meta"].decode("utf-8")) if b"marine_extremes_meta" in schema_meta else {}
         metadata = blob.get("metadata", {})

@@ -52,6 +52,7 @@ from marine_extremes.runtime import configure_runtime_threads, parse_memory_limi
 from marine_extremes.sharding import (
     ShardBounds,
     ShardSpec,
+    _paths_overlap,
     compute_shard_config_hash,
     compute_shard_spatial_bounds,
     parse_shard,
@@ -257,6 +258,34 @@ def _apply_region(opened: Any, region: dict[str, list[float]], mask: Any) -> Any
     return mask
 
 
+def _coords_match_1d(a: np.ndarray, b: np.ndarray) -> bool:
+    if a.shape != b.shape:
+        return False
+    if np.issubdtype(a.dtype, np.floating) and np.issubdtype(b.dtype, np.floating):
+        return bool(np.allclose(a, b, rtol=1e-6, atol=1e-5, equal_nan=True))
+    return bool(np.array_equal(a, b))
+
+
+def _resolve_outer_slice_for_da(
+    arr: xr.DataArray,
+    outer_dim: str,
+    outer_sl: slice,
+    ref_coord: np.ndarray | None,
+) -> slice:
+    """Return ``outer_sl``, flipping to the complementary end slice if ``arr`` reverses ``ref_coord``."""
+    if ref_coord is None or outer_dim not in arr.coords or arr.coords[outer_dim].dims != (outer_dim,):
+        return outer_sl
+    m_coord = np.asarray(arr.coords[outer_dim].values)
+    if m_coord.shape != ref_coord.shape or m_coord.size <= 1:
+        return outer_sl
+    if _coords_match_1d(m_coord, ref_coord):
+        return outer_sl
+    if _coords_match_1d(m_coord[::-1], ref_coord):
+        n = int(ref_coord.size)
+        return slice(n - int(outer_sl.stop), n - int(outer_sl.start))
+    return outer_sl
+
+
 def _slice_mask_outer(
     mask: Any,
     outer_dim: str,
@@ -265,17 +294,24 @@ def _slice_mask_outer(
     opened_da_shape: tuple[int, ...],
     spatial_shape: tuple[int, ...],
     time_dim: str,
+    ref_coord: np.ndarray | None = None,
 ) -> Any:
     """Slice ``mask`` along ``outer_dim`` by integer ``slice(outer_start, outer_end)`` for outer-aligned sharding."""
     if mask is None:
         return None
     expected_outer = spatial_shape[0]
+
+    def _slice_da(arr: xr.DataArray) -> xr.DataArray:
+        if outer_dim not in arr.dims:
+            return arr
+        return arr.isel({outer_dim: _resolve_outer_slice_for_da(arr, outer_dim, outer_sl, ref_coord)})
+
     if isinstance(mask, LazyMask):
         if outer_dim in mask.sizes and int(mask.sizes[outer_dim]) != expected_outer:
             raise ValueError(
                 f"Mask dim '{outer_dim}' has length {mask.sizes[outer_dim]}, expected {expected_outer}."
             )
-        return mask.isel({outer_dim: outer_sl})
+        return mask._apply_op(_slice_da)
     if isinstance(mask, xr.DataArray):
         if outer_dim in mask.dims and int(mask.sizes[outer_dim]) != expected_outer:
             raise ValueError(
@@ -286,9 +322,9 @@ def _slice_mask_outer(
             raise ValueError(
                 f"Mask dim '{outer_dim}' has length {spec.sizes[outer_dim]}, expected {expected_outer}."
             )
-        out_m = mask.isel({outer_dim: outer_sl}) if outer_dim in mask.dims else mask
+        out_m = _slice_da(mask)
         if spec is not None:
-            attach_lazy_mask_spec(out_m, spec.isel({outer_dim: outer_sl}))
+            attach_lazy_mask_spec(out_m, spec._apply_op(_slice_da))
         return out_m
     arr = np.asarray(mask)
     n_time = opened_da_shape[opened_da_dims.index(time_dim)]
@@ -316,7 +352,12 @@ def _apply_shard_outer_slice(
     da_dims = tuple(str(d) for d in opened.da.dims)
     da_shape = tuple(int(s) for s in opened.da.shape)
     sp_shape = tuple(opened.spatial_shape)
-    mask = _slice_mask_outer(mask, outer_dim, outer_sl, da_dims, da_shape, sp_shape, opened.time_dim)
+    ref_coord = (
+        np.asarray(opened.da.coords[outer_dim].values)
+        if outer_dim in opened.da.coords and opened.da.coords[outer_dim].dims == (outer_dim,)
+        else None
+    )
+    mask = _slice_mask_outer(mask, outer_dim, outer_sl, da_dims, da_shape, sp_shape, opened.time_dim, ref_coord)
     opened.da = opened.da.isel({outer_dim: outer_sl})
     opened.spatial_shape = tuple(int(opened.da.sizes[d]) for d in opened.spatial_dims)
     opened.spatial_coords = {
@@ -398,7 +439,9 @@ def open_spool(
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         n_time_full = int(opened.da.sizes[opened.time_dim])
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
-        arr_mem_bytes = total_pixels * n_time_full * tile_dtype.itemsize
+        is_flat_shard = shard_bounds is not None and not shard_bounds.is_outer_aligned
+        spooled_pixels = shard_bounds.n_pixels if is_flat_shard else total_pixels
+        arr_mem_bytes = spooled_pixels * n_time_full * tile_dtype.itemsize
 
         spool_root, is_net, fs_type = resolve_spool_root(spool_dir, None, arr_mem_bytes)
         ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
@@ -423,7 +466,20 @@ def open_spool(
         # Balance fewer sequential extents on HDD/NFS against bounded per-strip read RAM.
         strip_bytes_cap = min(_OPEN_SPOOL_STRIP_MAX_BYTES, max(64 * 1024**2, mem_bytes // 12))
         strip_cap = max(1, strip_bytes_cap // max(1, n_time_full * tile_dtype.itemsize))
-        tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, min(max_tile, strip_cap)))
+        tile_cap = min(max_tile, strip_cap)
+        if is_flat_shard:
+            assert shard_bounds is not None
+            tiles = list(
+                iter_shard_tiles(
+                    opened.spatial_dims,
+                    opened.spatial_shape,
+                    tile_cap,
+                    shard_bounds.flat_start,
+                    shard_bounds.flat_end,
+                )
+            )
+        else:
+            tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, tile_cap))
 
         def _emit_spool(msg: str) -> None:
             _logger.info(msg)
@@ -734,12 +790,10 @@ def detect(
         if shard_spec is not None:
             clim_out_path = shard_output_path(clim_out_path, shard_spec)
         validate_output_path(clim_out_path, input_paths)
-        if out_path is not None:
-            c_res, o_res = clim_out_path.resolve(), out_path.resolve()
-            if c_res == o_res or c_res in o_res.parents or o_res in c_res.parents:
-                raise ValueError(
-                    f"clim_out '{clim_out_path}' must not overlap primary output path '{out_path}'."
-                )
+        if out_path is not None and _paths_overlap(clim_out_path, out_path):
+            raise ValueError(
+                f"clim_out '{clim_out_path}' must not overlap primary output path '{out_path}'."
+            )
     writes_grids = (resolved_fmt in GRID_CAPABLE_FORMATS) if resolved_fmt is not None else True
 
     w_half, sm_w, min_dur, mgap = _resolve_freq_defaults(
@@ -913,6 +967,7 @@ def detect(
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
         n_time_full = int(opened.da.sizes[opened.time_dim])
         arr_mem_bytes = total_pixels * n_time_full * tile_dtype.itemsize
+        spool_bytes = sum(t.n_pixels for t in tiles) * n_time_full * tile_dtype.itemsize
         pre_read_bytes = 0
         preread_sec = 0.0
         active_io_strategy: Literal["tile", "preread", "transpose_spool"] = (
@@ -946,8 +1001,8 @@ def detect(
                 )
                 tiles = _build_tiles(max_tile)
         elif io_strategy == "transpose_spool":
-            spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, arr_mem_bytes)
-            ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
+            spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, spool_bytes)
+            ok, req_b, free_b = check_spool_disk_space(spool_root, spool_bytes)
             if not ok:
                 raise OSError(
                     f"Insufficient free disk space in '{spool_root}' for io_strategy='transpose_spool': "
@@ -980,8 +1035,8 @@ def detect(
                 is_net = False
                 fs_type: str | None = None
                 try:
-                    spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, arr_mem_bytes)
-                    ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
+                    spool_root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, spool_bytes)
+                    ok, req_b, free_b = check_spool_disk_space(spool_root, spool_bytes)
                 except OSError as exc:
                     loc = f"'{spool_root}'" if spool_root is not None else "spool directory"
                     warnings.warn(
@@ -1105,12 +1160,10 @@ def detect(
             assert out_path is not None and shard_bounds is not None
             zarr_ev_path = zarr_region_events_path(out_path, shard_bounds.shard)
             validate_output_path(zarr_ev_path, input_paths)
-            if clim_out_path is not None:
-                c_res, e_res = clim_out_path.resolve(), zarr_ev_path.resolve()
-                if c_res == e_res or c_res in e_res.parents or e_res in c_res.parents:
-                    raise ValueError(
-                        f"clim_out '{clim_out_path}' must not overlap zarr_region events path '{zarr_ev_path}'."
-                    )
+            if clim_out_path is not None and _paths_overlap(clim_out_path, zarr_ev_path):
+                raise ValueError(
+                    f"clim_out '{clim_out_path}' must not overlap zarr_region events path '{zarr_ev_path}'."
+                )
             metadata["zarr_region_events_path"] = str(zarr_ev_path)
         spec = OutputSpec(
             spatial_dims=opened.spatial_dims,
@@ -1152,7 +1205,16 @@ def detect(
                 (name, (full_n0, *sh[1:]) if sh else (), dt)
                 for name, _, sh, dt, _ in spec.grid_var_specs()
             ]
-            validate_zarr_region_store(out_path, shard_bounds, opened.spatial_dims, expected_var_specs)
+            validate_zarr_region_store(
+                out_path,
+                shard_bounds,
+                opened.spatial_dims,
+                expected_var_specs,
+                spatial_coords=opened.spatial_coords,
+                time_dim=opened.time_dim,
+                det_time=cal_det.raw_time,
+                moving_years=prepared.moving_years,
+            )
         sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
         if clim_out_path is not None:
             clim_attrs: dict[str, Any] = {

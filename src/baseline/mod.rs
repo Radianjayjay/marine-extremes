@@ -6,7 +6,7 @@ mod moving;
 mod smooth;
 mod window;
 
-pub use detrend::detrend_pixel;
+pub use detrend::{detrend_pixel_into, DetrendScratch};
 pub use fixed::compute_pixel_climatology_into;
 pub use moving::{
     build_moving_schedule, compute_moving_pixel_climatologies, MovingSchedule, MovingScratch,

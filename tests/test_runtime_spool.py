@@ -11,79 +11,11 @@ import xarray as xr
 import yaml
 
 import marine_extremes as mx
+from conftest import make_grid as _make_grid
+from conftest import make_sst_sic_grid as _make_sst_sic_grid
 from marine_extremes import api as api_mod
 from marine_extremes import runtime as runtime_mod
 from marine_extremes.streaming import SpatialTile
-
-
-def _make_sst_sic_grid(
-    *,
-    start: str = "2001-01-01",
-    end: str = "2006-12-31",
-    n_lat: int = 8,
-    n_lon: int = 6,
-    seed: int = 2026,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    times = pd.date_range(start, end, freq="D")
-    nt = len(times)
-    doy = times.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    rng = np.random.default_rng(seed)
-    sst = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 0.6, size=(nt, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, nt)[:, None, None]
-    ).astype(np.float32)
-    # Inject MHW and MCS bursts + one invalid spike
-    sst[120:132, min(2, n_lat - 1), min(2, n_lon - 1)] += 5.5
-    sst[300:312, min(3, n_lat - 1), min(4, n_lon - 1)] -= 5.0
-    sst[400:410, min(4, n_lat - 1), min(1, n_lon - 1)] = 95.0
-    # Make rows 0..1 pure land (NaN) so empty tiles are exercised
-    sst[:, 0 : min(2, n_lat - 1), :] = np.nan
-
-    # Raw uint8 sea-ice (255 = open ocean no-data, 25 = sea ice on last row and seasonal on penultimate row)
-    sic = np.full((nt, n_lat, n_lon), 255, dtype=np.uint8)
-    if n_lat >= 4:
-        sic[:, n_lat - 1, :] = 25
-        winter = (doy < 60) | (doy > 320)
-        sic[winter, n_lat - 2, :] = 20
-
-    coords = {
-        "time": times,
-        "lat": np.linspace(10.0, 45.0, n_lat),
-        "lon": np.linspace(140.0, 165.0, n_lon),
-    }
-    sst_da = xr.DataArray(sst, dims=("time", "lat", "lon"), coords=coords, name="sst", attrs={"units": "degC"})
-    sic_da = xr.DataArray(sic, dims=("time", "lat", "lon"), coords=coords, name="sic")
-    return sst_da, sic_da
-
-
-def _make_grid(n_years: int = 5, n_lat: int = 6, n_lon: int = 8, seed: int = 42) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range("2001-01-01", f"{2000 + n_years}-12-31", freq="D")
-    n_t = len(dates)
-    doy = dates.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 15.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    vals = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 1.2, size=(n_t, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, n_t)[:, None, None]
-    ).astype(np.float32)
-    # Inject clear MHW and MCS spells and one all-NaN land pixel.
-    vals[180:195, 1, 2] += 6.0
-    vals[520:535, 1, 2] -= 6.0
-    vals[:, 0, 0] = np.nan
-    return xr.DataArray(
-        vals,
-        dims=("time", "lat", "lon"),
-        coords={
-            "time": dates,
-            "lat": np.linspace(-10.0, 10.0, n_lat, dtype=np.float32),
-            "lon": np.linspace(120.0, 140.0, n_lon, dtype=np.float32),
-        },
-        name="sst",
-        attrs={"units": "Celsius"},
-    )
 
 
 def test_memory_limit_auto():
@@ -791,3 +723,67 @@ def test_rust_spool_writer_and_reader_direct(tmp_path: Path, dtype: type, keep_o
     del w_drop
     gc.collect()
     assert Path(drop_p).stat().st_size == 3 * 4 * itemsize
+
+
+def test_slurm_mem_per_node_local_tasks_and_pbs_np_cpu_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SLURM_MEM_PER_NODE divides by per-node local tasks (not job-wide), and PBS_NP caps at os.cpu_count()."""
+    for v in (
+        "SLURM_MEM_PER_NODE",
+        "SLURM_MEM_PER_CPU",
+        "SLURM_CPUS_PER_TASK",
+        "SLURM_CPUS_ON_NODE",
+        "SLURM_NTASKS_PER_NODE",
+        "SLURM_TASKS_PER_NODE",
+        "SLURM_STEP_NUM_TASKS",
+        "OMPI_COMM_WORLD_LOCAL_SIZE",
+        "PMI_LOCAL_SIZE",
+        "PBS_RESC_MEM",
+        "RAYON_NUM_THREADS",
+        "NCPUS",
+        "PBS_NP",
+    ):
+        monkeypatch.delenv(v, raising=False)
+
+    monkeypatch.setenv("SLURM_MEM_PER_NODE", "32768")  # 32 GiB
+    monkeypatch.setenv("SLURM_STEP_NUM_TASKS", "64")  # job-wide: must NOT divide per-node RAM
+    assert runtime_mod._scheduler_memory_bytes() == 32768 * 1024**2
+
+    monkeypatch.setenv("SLURM_TASKS_PER_NODE", "4(x2)")
+    assert runtime_mod._scheduler_memory_bytes() == (32768 * 1024**2) // 4
+
+    monkeypatch.setenv("OMPI_COMM_WORLD_LOCAL_SIZE", "8")
+    assert runtime_mod._scheduler_memory_bytes() == (32768 * 1024**2) // 8
+
+    # PBS_NP capped by os.cpu_count() when sched_getaffinity is unavailable
+    monkeypatch.delattr(runtime_mod.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(runtime_mod.os, "cpu_count", lambda: 16)
+    monkeypatch.setenv("PBS_NP", "128")
+    assert runtime_mod.resolve_thread_count() == 16
+
+
+def test_spool_bounded_strip_cache_streams_oversized_strip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Oversized spool strips stream sub-columns via Rust without caching the full strip in RAM."""
+    from marine_extremes import spool as spool_mod
+    from marine_extremes.spool import TileSpoolStore
+    from marine_extremes.streaming import open_data_input
+
+    da = _make_grid(n_years=2, n_lat=2, n_lon=4, seed=77)
+    opened = open_data_input(da)
+    full_tile = SpatialTile(isel_dict={"lat": slice(0, 2), "lon": slice(0, 4)}, tile_shape=(2, 4), flat_start=0, flat_end=8)
+    store = TileSpoolStore(opened, [full_tile], np.dtype(np.float32), 64 * 1024**2, tmp_path / "sp")
+    try:
+        monkeypatch.setattr(spool_mod, "_MAX_CACHED_STRIP_BYTES", 1)
+        sub1 = SpatialTile(isel_dict={"lat": slice(0, 1), "lon": slice(0, 3)}, tile_shape=(1, 3), flat_start=0, flat_end=3)
+        sub2 = SpatialTile(isel_dict={"lat": slice(0, 2), "lon": slice(0, 4)}, tile_shape=(2, 4), flat_start=3, flat_end=8)
+        arr1 = store.read_tile(sub1, slice(5, 50), dtype=np.float32)
+        assert store._cached_strip is None
+        arr2 = store.read_tile(sub2, slice(5, 50), dtype=np.float32)
+        assert store._cached_strip is None
+        ref = da.values[5:50].reshape(45, 8).T
+        np.testing.assert_array_equal(arr1, ref[0:3])
+        np.testing.assert_array_equal(arr2, ref[3:8])
+    finally:
+        store.close()
+        opened.close()

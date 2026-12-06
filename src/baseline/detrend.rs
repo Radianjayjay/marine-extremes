@@ -2,6 +2,72 @@
 
 use crate::compat::DetrendOrder;
 
+/// Reusable per-worker buffers for `detrend_pixel_into` (eliminates per-pixel heap allocations).
+#[derive(Debug, Default)]
+pub struct DetrendScratch {
+    pub out: Vec<f64>,
+    d_cnt: Vec<usize>,
+    d_m1: Vec<f64>,
+    d_m2: Vec<f64>,
+    d_my: Vec<f64>,
+}
+
+impl DetrendScratch {
+    pub fn new(n: usize, year_len: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(n),
+            d_cnt: Vec::with_capacity(year_len),
+            d_m1: Vec::with_capacity(year_len),
+            d_m2: Vec::with_capacity(year_len),
+            d_my: Vec::with_capacity(year_len),
+        }
+    }
+
+    fn reset_doy_bufs(&mut self, year_len: usize, need_m2: bool) {
+        self.d_cnt.clear();
+        self.d_cnt.resize(year_len, 0);
+        self.d_m1.clear();
+        self.d_m1.resize(year_len, 0.0);
+        self.d_my.clear();
+        self.d_my.resize(year_len, 0.0);
+        if need_m2 {
+            self.d_m2.clear();
+            self.d_m2.resize(year_len, 0.0);
+        }
+    }
+}
+
+/// Detrend a single pixel's 1D time series into `scratch.out` without per-pixel heap allocations.
+///
+/// When `doys_prevalidated` is `true`, trusts that `doys` has already been verified against `1..=year_len`.
+pub fn detrend_pixel_into(
+    values: &[f64],
+    fit_mask: &[u8],
+    order: DetrendOrder,
+    doys: Option<&[u16]>,
+    year_len: usize,
+    doys_prevalidated: bool,
+    scratch: &mut DetrendScratch,
+) -> [f64; 3] {
+    let n = values.len();
+    let valid_doys = doys.filter(|d| {
+        year_len > 0
+            && d.len() == n
+            && (doys_prevalidated || d.iter().all(|&v| v >= 1 && (v as usize) <= year_len))
+    });
+    match order {
+        DetrendOrder::None => {
+            scratch.out.clear();
+            scratch.out.extend_from_slice(values);
+            [0.0, 0.0, 0.0]
+        }
+        DetrendOrder::Linear => detrend_linear_into(values, fit_mask, n, valid_doys, year_len, scratch),
+        DetrendOrder::Quadratic => {
+            detrend_quadratic_into(values, fit_mask, n, valid_doys, year_len, scratch)
+        }
+    }
+}
+
 /// Detrend a single pixel's 1D time series using OLS (linear or quadratic), ignoring NaNs.
 ///
 /// When `doys` is `Some` and `year_len > 0`, applies Frisch-Waugh-Lovell (FWL) within-DOY
@@ -15,6 +81,7 @@ use crate::compat::DetrendOrder;
 ///
 /// Returns `(detrended_series, coeffs)` where `coeffs = [c0, c1_per_step, c2_per_step2]`
 /// in centered-step units (`dt = t - t_ref`).
+#[cfg(test)]
 pub fn detrend_pixel(
     values: &[f64],
     fit_mask: &[u8],
@@ -22,25 +89,20 @@ pub fn detrend_pixel(
     doys: Option<&[u16]>,
     year_len: usize,
 ) -> (Vec<f64>, [f64; 3]) {
-    let n = values.len();
-    let valid_doys = doys.filter(|d| {
-        year_len > 0 && d.len() == n && d.iter().all(|&v| v >= 1 && (v as usize) <= year_len)
-    });
-    match order {
-        DetrendOrder::None => (values.to_vec(), [0.0, 0.0, 0.0]),
-        DetrendOrder::Linear => detrend_linear(values, fit_mask, n, valid_doys, year_len),
-        DetrendOrder::Quadratic => detrend_quadratic(values, fit_mask, n, valid_doys, year_len),
-    }
+    let mut scratch = DetrendScratch::new(values.len(), year_len);
+    let coeffs = detrend_pixel_into(values, fit_mask, order, doys, year_len, false, &mut scratch);
+    (scratch.out, coeffs)
 }
 
 /// Fit linear OLS trend on valid `fit_mask` points (optionally FWL-deseasonalized) and subtract centered slope.
-fn detrend_linear(
+fn detrend_linear_into(
     values: &[f64],
     fit_mask: &[u8],
     n: usize,
     doys: Option<&[u16]>,
     year_len: usize,
-) -> (Vec<f64>, [f64; 3]) {
+    scratch: &mut DetrendScratch,
+) -> [f64; 3] {
     let mut count = 0usize;
     let mut sum_t = 0.0f64;
     let mut sum_y = 0.0f64;
@@ -52,7 +114,9 @@ fn detrend_linear(
         }
     }
     if count < 2 {
-        return (vec![f64::NAN; n], [f64::NAN, f64::NAN, 0.0]);
+        scratch.out.clear();
+        scratch.out.resize(n, f64::NAN);
+        return [f64::NAN, f64::NAN, 0.0];
     }
     let nf = count as f64;
     let mean_t = sum_t / nf;
@@ -61,35 +125,33 @@ fn detrend_linear(
     let mut s_tt = 0.0f64;
     let mut s_ty = 0.0f64;
     if let Some(d_arr) = doys.filter(|_| year_len > 0) {
-        let mut d_cnt = vec![0usize; year_len];
-        let mut d_mt = vec![0.0f64; year_len];
-        let mut d_my = vec![0.0f64; year_len];
+        scratch.reset_doy_bufs(year_len, false);
         for t in 0..n {
             if fit_mask[t] != 0 && values[t].is_finite() {
                 let d = (d_arr[t] as usize) - 1;
-                d_cnt[d] += 1;
-                d_mt[d] += t as f64 - mean_t;
-                d_my[d] += values[t] - mean_y;
+                scratch.d_cnt[d] += 1;
+                scratch.d_m1[d] += t as f64 - mean_t;
+                scratch.d_my[d] += values[t] - mean_y;
             }
         }
         for d in 0..year_len {
-            if d_cnt[d] > 0 {
-                let inv = 1.0 / (d_cnt[d] as f64);
-                d_mt[d] *= inv;
-                d_my[d] *= inv;
+            if scratch.d_cnt[d] > 0 {
+                let inv = 1.0 / (scratch.d_cnt[d] as f64);
+                scratch.d_m1[d] *= inv;
+                scratch.d_my[d] *= inv;
             }
         }
         for t in 0..n {
             if fit_mask[t] != 0 && values[t].is_finite() {
                 let d = (d_arr[t] as usize) - 1;
-                let rt = (t as f64 - mean_t) - d_mt[d];
-                let ry = (values[t] - mean_y) - d_my[d];
+                let rt = (t as f64 - mean_t) - scratch.d_m1[d];
+                let ry = (values[t] - mean_y) - scratch.d_my[d];
                 s_tt += rt * rt;
                 s_ty += rt * ry;
             }
         }
         if s_tt <= 1e-18 {
-            return detrend_linear(values, fit_mask, n, None, 0);
+            return detrend_linear_into(values, fit_mask, n, None, 0, scratch);
         }
     } else {
         for t in 0..n {
@@ -101,30 +163,34 @@ fn detrend_linear(
             }
         }
         if s_tt <= 1e-18 {
-            return (values.to_vec(), [mean_y, 0.0, 0.0]);
+            scratch.out.clear();
+            scratch.out.extend_from_slice(values);
+            return [mean_y, 0.0, 0.0];
         }
     }
 
     let slope = s_ty / s_tt;
-    let mut out = vec![f64::NAN; n];
+    scratch.out.clear();
+    scratch.out.resize(n, f64::NAN);
     for t in 0..n {
         let v = values[t];
         if v.is_finite() {
             // Subtract slope * (t - mean_t) so mean over fit_mask stays equal to mean_y.
-            out[t] = v - slope * (t as f64 - mean_t);
+            scratch.out[t] = v - slope * (t as f64 - mean_t);
         }
     }
-    (out, [mean_y, slope, 0.0])
+    [mean_y, slope, 0.0]
 }
 
 /// Fit quadratic OLS trend in normalized coordinates (optionally FWL-deseasonalized, falling back to linear if rank-deficient).
-fn detrend_quadratic(
+fn detrend_quadratic_into(
     values: &[f64],
     fit_mask: &[u8],
     n: usize,
     doys: Option<&[u16]>,
     year_len: usize,
-) -> (Vec<f64>, [f64; 3]) {
+    scratch: &mut DetrendScratch,
+) -> [f64; 3] {
     let mut count = 0usize;
     let mut sum_t = 0.0f64;
     let mut sum_y = 0.0f64;
@@ -145,7 +211,7 @@ fn detrend_quadratic(
         }
     }
     if count < 3 {
-        return detrend_linear(values, fit_mask, n, doys, year_len);
+        return detrend_linear_into(values, fit_mask, n, doys, year_len, scratch);
     }
     let nf = count as f64;
     let mean_t = sum_t / nf;
@@ -153,29 +219,26 @@ fn detrend_quadratic(
     let scale = ((t_max - t_min) * 0.5).max(1.0);
 
     if let Some(d_arr) = doys.filter(|_| year_len > 0) {
-        let mut d_cnt = vec![0usize; year_len];
-        let mut d_mu = vec![0.0f64; year_len];
-        let mut d_mw = vec![0.0f64; year_len];
-        let mut d_my = vec![0.0f64; year_len];
+        scratch.reset_doy_bufs(year_len, true);
         let mut sum_u2 = 0.0f64;
         for t in 0..n {
             if fit_mask[t] != 0 && values[t].is_finite() {
                 let d = (d_arr[t] as usize) - 1;
                 let u = (t as f64 - mean_t) / scale;
                 let w = u * u;
-                d_cnt[d] += 1;
-                d_mu[d] += u;
-                d_mw[d] += w;
-                d_my[d] += values[t] - mean_y;
+                scratch.d_cnt[d] += 1;
+                scratch.d_m1[d] += u;
+                scratch.d_m2[d] += w;
+                scratch.d_my[d] += values[t] - mean_y;
                 sum_u2 += w;
             }
         }
         for d in 0..year_len {
-            if d_cnt[d] > 0 {
-                let inv = 1.0 / (d_cnt[d] as f64);
-                d_mu[d] *= inv;
-                d_mw[d] *= inv;
-                d_my[d] *= inv;
+            if scratch.d_cnt[d] > 0 {
+                let inv = 1.0 / (scratch.d_cnt[d] as f64);
+                scratch.d_m1[d] *= inv;
+                scratch.d_m2[d] *= inv;
+                scratch.d_my[d] *= inv;
             }
         }
         let (mut suu, mut suw, mut sww, mut suy, mut swy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -183,9 +246,9 @@ fn detrend_quadratic(
             if fit_mask[t] != 0 && values[t].is_finite() {
                 let d = (d_arr[t] as usize) - 1;
                 let u = (t as f64 - mean_t) / scale;
-                let ru = u - d_mu[d];
-                let rw = u * u - d_mw[d];
-                let ry = (values[t] - mean_y) - d_my[d];
+                let ru = u - scratch.d_m1[d];
+                let rw = u * u - scratch.d_m2[d];
+                let ry = (values[t] - mean_y) - scratch.d_my[d];
                 suu += ru * ru;
                 suw += ru * rw;
                 sww += rw * rw;
@@ -194,29 +257,30 @@ fn detrend_quadratic(
             }
         }
         if suu <= 1e-18 {
-            return detrend_quadratic(values, fit_mask, n, None, 0);
+            return detrend_quadratic_into(values, fit_mask, n, None, 0, scratch);
         }
         let denom = suu * sww;
         let det = denom - suw * suw;
         if !det.is_finite() || denom <= 1e-18 || det <= 1e-12 * denom {
-            return detrend_linear(values, fit_mask, n, doys, year_len);
+            return detrend_linear_into(values, fit_mask, n, doys, year_len, scratch);
         }
         let a1 = (sww * suy - suw * swy) / det;
         let a2 = (suu * swy - suw * suy) / det;
         if !(a1.is_finite() && a2.is_finite()) {
-            return detrend_linear(values, fit_mask, n, doys, year_len);
+            return detrend_linear_into(values, fit_mask, n, doys, year_len, scratch);
         }
         let mean_u2 = sum_u2 / nf;
         let a0 = mean_y - a2 * mean_u2;
-        let mut out = vec![f64::NAN; n];
+        scratch.out.clear();
+        scratch.out.resize(n, f64::NAN);
         for t in 0..n {
             let v = values[t];
             if v.is_finite() {
                 let u = (t as f64 - mean_t) / scale;
-                out[t] = v - (a1 * u + a2 * (u * u - mean_u2));
+                scratch.out[t] = v - (a1 * u + a2 * (u * u - mean_u2));
             }
         }
-        return (out, [a0, a1 / scale, a2 / (scale * scale)]);
+        return [a0, a1 / scale, a2 / (scale * scale)];
     }
 
     // Build normalized 3x3 normal equations for u = (t - mean_t) / scale:
@@ -250,22 +314,23 @@ fn detrend_quadratic(
         [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]],
         [sy0, sy1, sy2],
     ) else {
-        return detrend_linear(values, fit_mask, n, None, 0);
+        return detrend_linear_into(values, fit_mask, n, None, 0, scratch);
     };
 
     // Mean of fitted polynomial over valid fit_mask equals sy0 / s0 by OLS normal equations.
     let trend_ref = sy0 / s0;
 
-    let mut out = vec![f64::NAN; n];
+    scratch.out.clear();
+    scratch.out.resize(n, f64::NAN);
     for t in 0..n {
         let v = values[t];
         if v.is_finite() {
             let u = (t as f64 - mean_t) / scale;
             let trend_val = a0 + a1 * u + a2 * u * u;
-            out[t] = v - (trend_val - trend_ref);
+            scratch.out[t] = v - (trend_val - trend_ref);
         }
     }
-    (out, [a0, a1 / scale, a2 / (scale * scale)])
+    [a0, a1 / scale, a2 / (scale * scale)]
 }
 
 /// Solve 3x3 linear system A x = b with partial pivoting.

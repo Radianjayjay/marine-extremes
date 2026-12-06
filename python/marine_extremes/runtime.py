@@ -72,6 +72,20 @@ def _parse_leading_positive_int(raw: str | None) -> int | None:
     return val if val > 0 else None
 
 
+def _local_tasks_per_node() -> int:
+    """Return the per-node local task count for shared-node MPI/srun allocations (default 1)."""
+    for var in (
+        "OMPI_COMM_WORLD_LOCAL_SIZE",
+        "PMI_LOCAL_SIZE",
+        "SLURM_NTASKS_PER_NODE",
+        "SLURM_TASKS_PER_NODE",
+    ):
+        val = _parse_leading_positive_int(os.environ.get(var))
+        if val is not None:
+            return val
+    return 1
+
+
 def _scheduler_memory_bytes() -> int | None:
     """Return the active Slurm/PBS memory allocation limit in bytes, or None if unset."""
     limits: list[int] = []
@@ -83,20 +97,14 @@ def _scheduler_memory_bytes() -> int | None:
     else:
         slurm_node = _parse_scheduler_mem(raw_slurm_node, default_unit="m")
         if slurm_node is not None:
-            limits.append(slurm_node)
+            limits.append(max(1, slurm_node // _local_tasks_per_node()))
         else:
             slurm_cpu = _parse_scheduler_mem(os.environ.get("SLURM_MEM_PER_CPU"), default_unit="m")
             if slurm_cpu is not None:
                 cpus = _parse_leading_positive_int(os.environ.get("SLURM_CPUS_PER_TASK"))
                 if cpus is None:
-                    multi_task = any(
-                        (_parse_leading_positive_int(os.environ.get(v)) or 0) > 1
-                        for v in (
-                            "SLURM_NTASKS_PER_NODE",
-                            "SLURM_STEP_NUM_TASKS",
-                            "OMPI_COMM_WORLD_LOCAL_SIZE",
-                            "PMI_LOCAL_SIZE",
-                        )
+                    multi_task = _local_tasks_per_node() > 1 or (
+                        (_parse_leading_positive_int(os.environ.get("SLURM_STEP_NUM_TASKS")) or 0) > 1
                     )
                     cpus = (
                         1
@@ -110,6 +118,10 @@ def _scheduler_memory_bytes() -> int | None:
         limits.append(pbs_mem)
 
     return min(limits) if limits else None
+
+
+_THREADS_CONFIGURED: bool = False
+_CONFIGURED_THREADS: int | None = None
 
 
 def resolve_thread_count() -> int | None:
@@ -127,12 +139,13 @@ def resolve_thread_count() -> int | None:
                 aff = a
         except OSError:
             aff = None
+    total = os.cpu_count() or 0
+    cap = aff if aff is not None else (total if total > 0 else None)
     # Prefer per-node/per-chunk NCPUS over total-job PBS_NP on multi-node PBS allocations.
     for var in ("SLURM_CPUS_PER_TASK", "NCPUS", "PBS_NP"):
         val = _parse_leading_positive_int(os.environ.get(var))
         if val is not None:
-            return min(val, aff) if aff is not None else val
-    total = os.cpu_count() or 0
+            return min(val, cap) if cap is not None else val
     if aff is not None and 0 < aff < total:
         return aff
     return None
@@ -140,11 +153,16 @@ def resolve_thread_count() -> int | None:
 
 def configure_runtime_threads() -> int | None:
     """Lazily cap Rayon's global thread pool to scheduler/affinity CPU quota (safe & idempotent)."""
+    global _THREADS_CONFIGURED, _CONFIGURED_THREADS
+    if _THREADS_CONFIGURED:
+        return _CONFIGURED_THREADS
     n = resolve_thread_count()
     if n is not None and n > 0:
         from marine_extremes import _core
 
         _core.configure_threads(n)
+    _CONFIGURED_THREADS = n
+    _THREADS_CONFIGURED = True
     return n
 
 

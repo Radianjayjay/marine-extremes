@@ -11,98 +11,9 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-
-
-def _make_grid_da(
-    start: str = "2000-01-01",
-    end: str = "2004-12-31",
-    shape: tuple[int, int] = (2, 3),
-    seed: int = 11,
-) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range(start, end, freq="D")
-    nt = dates.size
-    doy = dates.dayofyear.to_numpy()
-    data = 18.0 + 3.0 * np.sin(2.0 * np.pi * doy / 365.25)[:, None, None] + rng.normal(0.0, 0.4, (nt, *shape))
-    # Inject strong heatwave in June 2003
-    s0 = int(np.where(dates == pd.Timestamp("2003-06-05"))[0][0])
-    data[s0 : s0 + 12, :, :] += 5.0
-    return xr.DataArray(
-        data,
-        dims=("time", "lat", "lon"),
-        coords={"time": dates, "lat": [10.0 + i for i in range(shape[0])], "lon": [120.0 + j for j in range(shape[1])]},
-        name="sst",
-    )
-
-
-def _make_sst_sic_grid(
-    *,
-    start: str = "2001-01-01",
-    end: str = "2006-12-31",
-    n_lat: int = 8,
-    n_lon: int = 6,
-    seed: int = 2026,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    times = pd.date_range(start, end, freq="D")
-    nt = len(times)
-    doy = times.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    rng = np.random.default_rng(seed)
-    sst = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 0.6, size=(nt, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, nt)[:, None, None]
-    ).astype(np.float32)
-    # Inject MHW and MCS bursts + one invalid spike
-    sst[120:132, min(2, n_lat - 1), min(2, n_lon - 1)] += 5.5
-    sst[300:312, min(3, n_lat - 1), min(4, n_lon - 1)] -= 5.0
-    sst[400:410, min(4, n_lat - 1), min(1, n_lon - 1)] = 95.0
-    # Make rows 0..1 pure land (NaN) so empty tiles are exercised
-    sst[:, 0 : min(2, n_lat - 1), :] = np.nan
-
-    # Raw uint8 sea-ice (255 = open ocean no-data, 25 = sea ice on last row and seasonal on penultimate row)
-    sic = np.full((nt, n_lat, n_lon), 255, dtype=np.uint8)
-    if n_lat >= 4:
-        sic[:, n_lat - 1, :] = 25
-        winter = (doy < 60) | (doy > 320)
-        sic[winter, n_lat - 2, :] = 20
-
-    coords = {
-        "time": times,
-        "lat": np.linspace(10.0, 45.0, n_lat),
-        "lon": np.linspace(140.0, 165.0, n_lon),
-    }
-    sst_da = xr.DataArray(sst, dims=("time", "lat", "lon"), coords=coords, name="sst", attrs={"units": "degC"})
-    sic_da = xr.DataArray(sic, dims=("time", "lat", "lon"), coords=coords, name="sic")
-    return sst_da, sic_da
-
-
-def _make_grid(n_years: int = 5, n_lat: int = 6, n_lon: int = 8, seed: int = 42) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range("2001-01-01", f"{2000 + n_years}-12-31", freq="D")
-    n_t = len(dates)
-    doy = dates.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 15.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    vals = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 1.2, size=(n_t, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, n_t)[:, None, None]
-    ).astype(np.float32)
-    # Inject clear MHW and MCS spells and one all-NaN land pixel.
-    vals[180:195, 1, 2] += 6.0
-    vals[520:535, 1, 2] -= 6.0
-    vals[:, 0, 0] = np.nan
-    return xr.DataArray(
-        vals,
-        dims=("time", "lat", "lon"),
-        coords={
-            "time": dates,
-            "lat": np.linspace(-10.0, 10.0, n_lat, dtype=np.float32),
-            "lon": np.linspace(120.0, 140.0, n_lon, dtype=np.float32),
-        },
-        name="sst",
-        attrs={"units": "Celsius"},
-    )
+from conftest import make_grid as _make_grid
+from conftest import make_grid_da as _make_grid_da
+from conftest import make_sst_sic_grid as _make_sst_sic_grid
 
 
 def test_b7_csv_nan_coords_string_coords_and_shuffled(tmp_path: Path):
@@ -322,11 +233,24 @@ def test_rust_inline_tile_summary_exact_parity_across_plans_and_empty(
     from marine_extremes.catalog import EventSummaryAccumulator
 
     da = _make_grid(n_years=5, n_lat=4, n_lon=4, seed=99)
+    ext_doy = mx.compute_climatology(da, baseline=mx.FixedBaseline(start="2001-01-01", end="2003-12-31"))
+    ext_mov = mx.compute_climatology(da, baseline=mx.MovingBaseline(window_years=3, center=True, boundary="clamp"))
+    t_idx = da["time"].dt.dayofyear - 1
+    ext_time = xr.Dataset(
+        {
+            "seas": ext_doy["seas"].isel(doy=t_idx).drop_vars("doy"),
+            "thresh_high": ext_doy["thresh_high"].isel(doy=t_idx).drop_vars("doy"),
+            "thresh_low": ext_doy["thresh_low"].isel(doy=t_idx).drop_vars("doy"),
+        }
+    )
     baselines = [
         mx.FixedBaseline(start="2001-01-01", end="2003-12-31"),
         mx.DetrendedBaseline("linear", start="2001-01-01", end="2003-12-31"),
         mx.MovingBaseline(window_years=3, center=True, boundary="clamp"),
         mx.FixedThreshold(threshold_high=20.0, threshold_low=10.0, climatology=15.0),
+        mx.ExternalClimatology.from_dataset(ext_doy),
+        mx.ExternalClimatology.from_dataset(ext_mov),
+        mx.ExternalClimatology.from_dataset(ext_time),
     ]
     for bl in baselines:
         with mx.detect(da, event=event_mode, baseline=bl, events_dtype=events_dtype) as res:
@@ -357,3 +281,45 @@ def test_rust_inline_tile_summary_exact_parity_across_plans_and_empty(
         assert s_e["by_start_year"] == {}
         assert s_e["duration"] == {"min": None, "mean": None, "max": None}
         assert s_e["max_abs_intensity"] is None
+
+
+def test_detect_result_save_preserves_sharded_metadata_feather_and_parquet(tmp_path: Path) -> None:
+    """DetectResult.save() to tabular formats preserves shard metadata so reopening keeps all events."""
+    da = _make_grid(n_years=4, n_lat=6, n_lon=4, seed=105).copy()
+    da.values[180:195, 4, 1] += 6.0
+    da.values[520:535, 5, 2] -= 6.0
+    with mx.detect(da, event="both", shard=(1, 2)) as res:
+        assert res.events is not None and len(res.events) > 0
+        expected_n = len(res.events)
+        assert res.metadata["shard_flat_start"] > 0
+
+        for ext in ("feather", "parquet"):
+            p = res.save(tmp_path / f"shard1.{ext}")
+            with mx.open(p) as reopened:
+                assert reopened.events is not None
+                assert len(reopened.events) == expected_n
+                assert reopened.metadata["shard_flat_start"] == res.metadata["shard_flat_start"]
+                assert reopened.metadata["shard_outer_start"] == res.metadata["shard_outer_start"]
+                assert reopened.metadata["shard_config_hash"] == res.metadata["shard_config_hash"]
+
+
+def test_feather_open_preserves_null_and_noncanonical_event_type(tmp_path: Path) -> None:
+    """Opening Feather with null or non-canonical event_type strings never coerces them into 'low'."""
+    import pyarrow as pa
+    import pyarrow.feather as pa_feather
+
+    p_null = tmp_path / "null_ev.feather"
+    tbl_null = pa.table({"pixel_idx": pa.array([0, 0, 0], type=pa.int64()), "event_type": pa.array(["high", "low", None])})
+    pa_feather.write_feather(tbl_null, p_null)
+    with mx.open(p_null) as r_null:
+        assert r_null.events is not None
+        vals = r_null.events.to_arrow().column("event_type").to_pylist()
+        assert vals == ["high", "low", None]
+
+    p_custom = tmp_path / "custom_ev.feather"
+    tbl_custom = pa.table({"pixel_idx": pa.array([0, 0], type=pa.int64()), "event_type": pa.array(["mhw", "high"])})
+    pa_feather.write_feather(tbl_custom, p_custom)
+    with mx.open(p_custom) as r_custom:
+        assert r_custom.events is not None
+        vals = r_custom.events.to_arrow().column("event_type").to_pylist()
+        assert vals == ["mhw", "high"]

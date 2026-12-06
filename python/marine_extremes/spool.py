@@ -31,6 +31,9 @@ __all__ = [
     "check_spool_disk_space",
 ]
 
+# Cap cached sub-tile strip memory so large pre-built strips stream via Rust instead of spiking RSS.
+_MAX_CACHED_STRIP_BYTES = 256 * 1024 * 1024
+
 
 class TileSpoolStore:
     """Temporary uncompressed per-tile binary spool written once in sequential time batches."""
@@ -54,40 +57,40 @@ class TileSpoolStore:
         self._cached_strip: tuple[Path, tuple[int, int, int] | None, np.ndarray] | None = None
         spool_root.mkdir(parents=True, exist_ok=True)
         self._dir: Path | None = Path(tempfile.mkdtemp(prefix=".mx_spool_", dir=str(spool_root)))
-
-        total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
-        full_tile = _full_spatial_tile(opened)
-        batch_budget = min(2 * 1024**3, max(8 * 1024**2, int(mem_bytes * 0.25)))
-        batch_steps = _compute_time_batch_steps(
-            total_pixels,
-            self._n_time,
-            np.dtype(opened.da.dtype).itemsize,
-            self._dtype.itemsize,
-            batch_budget,
-            time_first=True,
-        )
-
-        keep_open = len(tiles) <= runtime._max_open_spool_handles()
-        # Gate posix_fallocate & posix_fadvise on local filesystems with native fallocate(2) to avoid NFS/FUSE stalls.
-        can_fallocate = hasattr(os, "posix_fallocate") and (
-            runtime.filesystem_type_for_path(spool_root) in _FALLOCATE_SAFE_FS
-        )
-        # Bound aggregate write buffers across open strip handles to <= mem_bytes / 16 (64 KiB..4 MiB each).
-        buf_bytes = min(4 * 1024**2, max(64 * 1024, (mem_bytes // 16) // max(1, len(tiles))))
-        strip_paths: list[str] = []
-        strip_bounds: list[tuple[int, int]] = []
-        for idx, tile in enumerate(tiles):
-            p = self._dir / f"tile_{idx:05d}.bin"
-            self._tile_paths[tile.flat_start] = (p, tile.n_pixels)
-            self._strips.append((tile.flat_start, tile.flat_end, p))
-            strip_paths.append(str(p))
-            strip_bounds.append((tile.flat_start, tile.flat_end))
-
-        total_bytes = total_pixels * self._n_time * self._dtype.itemsize
-        t_start = time_mod.perf_counter()
-        last_log = t_start
         writer: Any = None
         try:
+            total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
+            spooled_pixels = sum(t.n_pixels for t in tiles)
+            full_tile = _full_spatial_tile(opened)
+            batch_budget = min(2 * 1024**3, max(8 * 1024**2, int(mem_bytes * 0.25)))
+            batch_steps = _compute_time_batch_steps(
+                total_pixels,
+                self._n_time,
+                np.dtype(opened.da.dtype).itemsize,
+                self._dtype.itemsize,
+                batch_budget,
+                time_first=True,
+            )
+
+            keep_open = len(tiles) <= runtime._max_open_spool_handles()
+            # Gate fallocate(2) & posix_fadvise on local filesystems with native fallocate to avoid NFS/FUSE stalls.
+            can_fallocate = hasattr(os, "posix_fallocate") and (
+                runtime.filesystem_type_for_path(spool_root) in _FALLOCATE_SAFE_FS
+            )
+            # Bound aggregate write buffers across open strip handles to <= mem_bytes / 16 (64 KiB..4 MiB each).
+            buf_bytes = min(4 * 1024**2, max(64 * 1024, (mem_bytes // 16) // max(1, len(tiles))))
+            strip_paths: list[str] = []
+            strip_bounds: list[tuple[int, int]] = []
+            for idx, tile in enumerate(tiles):
+                p = self._dir / f"tile_{idx:05d}.bin"
+                self._tile_paths[tile.flat_start] = (p, tile.n_pixels)
+                self._strips.append((tile.flat_start, tile.flat_end, p))
+                strip_paths.append(str(p))
+                strip_bounds.append((tile.flat_start, tile.flat_end))
+
+            total_bytes = spooled_pixels * self._n_time * self._dtype.itemsize
+            t_start = time_mod.perf_counter()
+            last_log = t_start
             writer = _core.SpoolWriter(
                 strip_paths,
                 strip_bounds,
@@ -109,7 +112,7 @@ class TileSpoolStore:
                     now = time_mod.perf_counter()
                     if t0 == 0 or t1 == self._n_time or (now - last_log) >= 5.0:
                         elapsed = max(now - t_start, 1e-6)
-                        written_b = total_pixels * t1 * self._dtype.itemsize
+                        written_b = spooled_pixels * t1 * self._dtype.itemsize
                         frac = t1 / max(1, self._n_time)
                         eta = (elapsed / frac) * (1.0 - frac) if t1 < self._n_time else 0.0
                         progress_cb(
@@ -123,13 +126,15 @@ class TileSpoolStore:
             writer = None
         except BaseException:
             # Deterministically join the writer thread and close all strip fds before rmtree (Windows lock safety).
-            if writer is not None:
-                try:
-                    writer.close()
-                except Exception:
-                    pass
-                writer = None
-            self.close()
+            try:
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+                    writer = None
+            finally:
+                self.close()
             raise
 
     def _time_slice_len(self, time_slice: slice | np.ndarray | None) -> int:
@@ -216,23 +221,29 @@ class TileSpoolStore:
             hi = min(tile.flat_end, s_end)
             if lo != covered:
                 raise KeyError(f"Spool gap covering [{tile.flat_start}, {tile.flat_end}) at pixel {covered}")
+            strip_width = s_end - s_start
+            strip_bytes = strip_width * n_t * self._dtype.itemsize
             is_cached = (
                 slice_key is not False
                 and self._cached_strip is not None
                 and self._cached_strip[0] == path
                 and self._cached_strip[1] == slice_key
             )
-            if not is_cached and lo == s_start and hi == s_end and use_rust and t_bounds is not None:
+            if (
+                not is_cached
+                and use_rust
+                and t_bounds is not None
+                and ((lo == s_start and hi == s_end) or strip_bytes > _MAX_CACHED_STRIP_BYTES)
+            ):
                 self._cached_strip = None
-                strip_width = s_end - s_start
                 _core.read_spool_strip_into(
                     str(path),
                     self._n_time,
                     strip_width,
                     out,
                     lo - tile.flat_start,
-                    0,
-                    strip_width,
+                    lo - s_start,
+                    hi - s_start,
                     t_bounds[0],
                     t_bounds[1],
                 )
@@ -243,12 +254,12 @@ class TileSpoolStore:
                 strip = self._cached_strip[2]
             else:
                 self._cached_strip = None
-                strip = self._read_strip(path, s_end - s_start, time_slice)
+                strip = self._read_strip(path, strip_width, time_slice)
             if use_rust and strip.flags.c_contiguous:
                 _core.transpose_into(strip, out, lo - tile.flat_start, lo - s_start, hi - s_start)
             else:
                 out[lo - tile.flat_start : hi - tile.flat_start, :] = strip[:, lo - s_start : hi - s_start].T
-            if slice_key is not False and hi < s_end:
+            if slice_key is not False and hi < s_end and strip.nbytes <= _MAX_CACHED_STRIP_BYTES:
                 self._cached_strip = (path, slice_key, strip)
             else:
                 self._cached_strip = None

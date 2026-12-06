@@ -10,6 +10,7 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
+from conftest import make_grid as _make_grid
 
 
 def _synthetic_grid(
@@ -47,55 +48,6 @@ def _synthetic_grid(
         coords = {"time": dates, **{d: np.arange(n) for d, n in zip(dims[1:], shape, strict=False)}}
     return xr.DataArray(data.reshape((nt, *shape)), dims=dims, coords=coords, name="sst")
 
-
-def _make_grid_da(
-    start: str = "2000-01-01",
-    end: str = "2004-12-31",
-    shape: tuple[int, int] = (2, 3),
-    seed: int = 11,
-) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range(start, end, freq="D")
-    nt = dates.size
-    doy = dates.dayofyear.to_numpy()
-    data = 18.0 + 3.0 * np.sin(2.0 * np.pi * doy / 365.25)[:, None, None] + rng.normal(0.0, 0.4, (nt, *shape))
-    # Inject strong heatwave in June 2003
-    s0 = int(np.where(dates == pd.Timestamp("2003-06-05"))[0][0])
-    data[s0 : s0 + 12, :, :] += 5.0
-    return xr.DataArray(
-        data,
-        dims=("time", "lat", "lon"),
-        coords={"time": dates, "lat": [10.0 + i for i in range(shape[0])], "lon": [120.0 + j for j in range(shape[1])]},
-        name="sst",
-    )
-
-
-def _make_grid(n_years: int = 5, n_lat: int = 6, n_lon: int = 8, seed: int = 42) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range("2001-01-01", f"{2000 + n_years}-12-31", freq="D")
-    n_t = len(dates)
-    doy = dates.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 15.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    vals = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 1.2, size=(n_t, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, n_t)[:, None, None]
-    ).astype(np.float32)
-    # Inject clear MHW and MCS spells and one all-NaN land pixel.
-    vals[180:195, 1, 2] += 6.0
-    vals[520:535, 1, 2] -= 6.0
-    vals[:, 0, 0] = np.nan
-    return xr.DataArray(
-        vals,
-        dims=("time", "lat", "lon"),
-        coords={
-            "time": dates,
-            "lat": np.linspace(-10.0, 10.0, n_lat, dtype=np.float32),
-            "lon": np.linspace(120.0, 140.0, n_lon, dtype=np.float32),
-        },
-        name="sst",
-        attrs={"units": "Celsius"},
-    )
 
 
 @pytest.mark.parametrize("window_years", [11, 31])

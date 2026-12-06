@@ -39,6 +39,18 @@ pub(crate) fn as_c_slice_2d<'a, T: numpy::Element>(
         .map_err(|_| PyValueError::new_err(format!("{name} must be C-contiguous")))
 }
 
+/// Borrow a mutable 2D NumPy buffer only if strictly C-contiguous.
+pub(crate) fn as_c_slice_2d_mut<'a, T: numpy::Element>(
+    arr: &'a mut PyReadwriteArray2<'_, T>,
+    name: &str,
+) -> PyResult<&'a mut [T]> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    arr.as_slice_mut()
+        .map_err(|_| PyValueError::new_err(format!("{name} must be C-contiguous")))
+}
+
 impl<'py> FloatArray2<'py> {
     pub(crate) fn as_matrix(&'py self, name: &str) -> PyResult<FloatMatrix<'py>> {
         match self {
@@ -751,6 +763,19 @@ fn compile_int_val_ranges<I: MaskInt>(vals: Option<&[f64]>, tol: f64) -> Vec<(I,
     let max_f = I::MAX_I64 as f64;
     let mut out = Vec::with_capacity(vs.len());
     for &v in vs {
+        // Exact i64 path for integer sentinels avoids f64 ULP rounding at large i32 values (e.g. 2e9 ± (1-1e-10)).
+        if v.fract() == 0.0 && v >= min_f && v <= max_f {
+            let vi = v as i64;
+            let step = if tol >= i64::MAX as f64 {
+                i64::MAX
+            } else {
+                tol.floor() as i64
+            };
+            let lo_i = I::from_clamped_i64(vi.saturating_sub(step).clamp(I::MIN_I64, I::MAX_I64));
+            let hi_i = I::from_clamped_i64(vi.saturating_add(step).clamp(I::MIN_I64, I::MAX_I64));
+            out.push((lo_i, hi_i));
+            continue;
+        }
         let lo_f = v - tol;
         let hi_f = v + tol;
         let lo_c = if !lo_f.is_finite() && lo_f < 0.0 {
@@ -995,21 +1020,37 @@ fn apply_with_aux<F: MaskFloat, A: Copy + Sync, K: Fn(A) -> bool + Sync>(
                 });
         }
         AuxBroadcast::Col => {
-            data.par_chunks_mut(ncols).for_each(|row| {
-                if primary.is_noop {
-                    for (v, &a) in row.iter_mut().zip(aux.iter()) {
-                        if !aux_keep(a) {
-                            *v = F::NAN_VAL;
+            if data.len() > ncols {
+                // Precompute per-column keep flags once instead of repeating predicates for every row.
+                let col_keep: Vec<bool> = aux.iter().map(|&a| aux_keep(a)).collect();
+                data.par_chunks_mut(ncols).for_each(|row| {
+                    if primary.is_noop {
+                        for (v, &keep) in row.iter_mut().zip(col_keep.iter()) {
+                            if !keep {
+                                *v = F::NAN_VAL;
+                            }
+                        }
+                    } else {
+                        for (v, &keep) in row.iter_mut().zip(col_keep.iter()) {
+                            if !keep || !primary.keep(*v) {
+                                *v = F::NAN_VAL;
+                            }
                         }
                     }
-                } else {
-                    for (v, &a) in row.iter_mut().zip(aux.iter()) {
-                        if !aux_keep(a) || !primary.keep(*v) {
-                            *v = F::NAN_VAL;
-                        }
+                });
+            } else if primary.is_noop {
+                for (v, &a) in data.iter_mut().zip(aux.iter()) {
+                    if !aux_keep(a) {
+                        *v = F::NAN_VAL;
                     }
                 }
-            });
+            } else {
+                for (v, &a) in data.iter_mut().zip(aux.iter()) {
+                    if !aux_keep(a) || !primary.keep(*v) {
+                        *v = F::NAN_VAL;
+                    }
+                }
+            }
         }
         AuxBroadcast::Scalar => {
             if !aux_keep(aux[0]) {
@@ -1022,105 +1063,114 @@ fn apply_with_aux<F: MaskFloat, A: Copy + Sync, K: Fn(A) -> bool + Sync>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct AuxParams<'a> {
+    min: Option<f64>,
+    max: Option<f64>,
+    inc_min: bool,
+    inc_max: bool,
+    na_vals: Option<&'a [f64]>,
+    excl_vals: Option<&'a [f64]>,
+    nan_as_valid: bool,
+    tol: f64,
+}
+
+macro_rules! dispatch_aux_slice {
+    ($slice:expr, $p:expr, |$s:ident, $r:ident| $body:expr) => {
+        match $slice {
+            AuxSlice::F64($s) => {
+                let $r = FloatAuxRules::<f64>::compile(
+                    $p.min, $p.max, $p.inc_min, $p.inc_max, $p.na_vals, $p.excl_vals,
+                    $p.nan_as_valid, $p.tol,
+                );
+                $body
+            }
+            AuxSlice::F32($s) => {
+                let $r = FloatAuxRules::<f32>::compile(
+                    $p.min, $p.max, $p.inc_min, $p.inc_max, $p.na_vals, $p.excl_vals,
+                    $p.nan_as_valid, $p.tol,
+                );
+                $body
+            }
+            AuxSlice::U8($s) => {
+                let $r = IntAuxRules::<u8>::compile(
+                    $p.min, $p.max, $p.inc_min, $p.inc_max, $p.na_vals, $p.excl_vals,
+                    $p.nan_as_valid, $p.tol,
+                );
+                $body
+            }
+            AuxSlice::I16($s) => {
+                let $r = IntAuxRules::<i16>::compile(
+                    $p.min, $p.max, $p.inc_min, $p.inc_max, $p.na_vals, $p.excl_vals,
+                    $p.nan_as_valid, $p.tol,
+                );
+                $body
+            }
+            AuxSlice::I32($s) => {
+                let $r = IntAuxRules::<i32>::compile(
+                    $p.min, $p.max, $p.inc_min, $p.inc_max, $p.na_vals, $p.excl_vals,
+                    $p.nan_as_valid, $p.tol,
+                );
+                $body
+            }
+            AuxSlice::Bool($s) => {
+                let $r = BoolAuxRules::compile(
+                    $p.min, $p.max, $p.inc_min, $p.inc_max, $p.na_vals, $p.excl_vals,
+                    $p.nan_as_valid, $p.tol,
+                );
+                $body
+            }
+        }
+    };
+}
+
 fn apply_mask_typed<F: MaskFloat>(
     data: &mut [F],
     ncols: usize,
     primary: &PrimaryRules<F>,
     aux_info: Option<(AuxSlice<'_>, AuxBroadcast)>,
-    aux_min: Option<f64>,
-    aux_max: Option<f64>,
-    aux_inc_min: bool,
-    aux_inc_max: bool,
-    aux_na_vals: Option<&[f64]>,
-    aux_excl_vals: Option<&[f64]>,
-    aux_nan_as_valid: bool,
-    aux_tol: f64,
+    p: &AuxParams<'_>,
 ) {
     let Some((aux_slice, bc)) = aux_info else {
         apply_primary_only(data, ncols, primary);
         return;
     };
-    match aux_slice {
-        AuxSlice::F64(s) => {
-            let rules = FloatAuxRules::<f64>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals,
-                aux_excl_vals,
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            apply_with_aux(data, ncols, primary, s, bc, |a| rules.keep(a));
-        }
-        AuxSlice::F32(s) => {
-            let rules = FloatAuxRules::<f32>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals,
-                aux_excl_vals,
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            apply_with_aux(data, ncols, primary, s, bc, |a| rules.keep(a));
-        }
-        AuxSlice::U8(s) => {
-            let rules = IntAuxRules::<u8>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals,
-                aux_excl_vals,
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            apply_with_aux(data, ncols, primary, s, bc, |a| rules.keep(a));
-        }
-        AuxSlice::I16(s) => {
-            let rules = IntAuxRules::<i16>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals,
-                aux_excl_vals,
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            apply_with_aux(data, ncols, primary, s, bc, |a| rules.keep(a));
-        }
-        AuxSlice::I32(s) => {
-            let rules = IntAuxRules::<i32>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals,
-                aux_excl_vals,
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            apply_with_aux(data, ncols, primary, s, bc, |a| rules.keep(a));
-        }
-        AuxSlice::Bool(s) => {
-            let rules = BoolAuxRules::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals,
-                aux_excl_vals,
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            apply_with_aux(data, ncols, primary, s, bc, |a| rules.keep(a));
-        }
-    }
+    dispatch_aux_slice!(aux_slice, p, |s, rules| {
+        apply_with_aux(data, ncols, primary, s, bc, |a| rules.keep(a));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_mask_py_typed<'py, F: MaskFloat + numpy::Element>(
+    py: Python<'py>,
+    d: &mut PyReadwriteArray2<'py, F>,
+    aux: Option<&AuxArray<'py>>,
+    aux_axis: Option<usize>,
+    valid_min: Option<f64>,
+    valid_max: Option<f64>,
+    valid_inc_min: bool,
+    valid_inc_max: bool,
+    excl_ranges: Option<&[(Option<f64>, Option<f64>)]>,
+    excl_vals: Option<&[f64]>,
+    excl_tol: f64,
+    aux_params: &AuxParams<'_>,
+) -> PyResult<()> {
+    let (nrows, ncols) = (d.shape()[0], d.shape()[1]);
+    let primary = PrimaryRules::<F>::compile(
+        valid_min,
+        valid_max,
+        valid_inc_min,
+        valid_inc_max,
+        excl_ranges,
+        excl_vals,
+        excl_tol,
+    )?;
+    let aux_info = match aux {
+        Some(a) => Some(a.as_slice_with_broadcast(nrows, ncols, aux_axis)?),
+        None => None,
+    };
+    let d_sl = as_c_slice_2d_mut(d, "data")?;
+    py.detach(|| apply_mask_typed(d_sl, ncols, &primary, aux_info, aux_params));
+    Ok(())
 }
 
 /// Rayon-parallel single-pass in-place masking kernel writing `NaN` into `data` with zero
@@ -1176,86 +1226,45 @@ pub(crate) fn apply_mask_inplace<'py>(
         aux_excl_vals.as_deref(),
         aux_tol,
     )?;
-
+    let aux_params = AuxParams {
+        min: aux_min,
+        max: aux_max,
+        inc_min: aux_inc_min,
+        inc_max: aux_inc_max,
+        na_vals: aux_na_vals.as_deref(),
+        excl_vals: aux_excl_vals.as_deref(),
+        nan_as_valid: aux_nan_as_valid,
+        tol: aux_tol,
+    };
     match &mut data {
-        FloatArray2Mut::F32(d) => {
-            if !d.is_c_contiguous() {
-                return Err(PyValueError::new_err("data must be C-contiguous"));
-            }
-            let (nrows, ncols) = (d.shape()[0], d.shape()[1]);
-            let primary = PrimaryRules::<f32>::compile(
-                valid_min,
-                valid_max,
-                valid_inc_min,
-                valid_inc_max,
-                excl_ranges.as_deref(),
-                excl_vals.as_deref(),
-                excl_tol,
-            )?;
-            let aux_info = match &aux {
-                Some(a) => Some(a.as_slice_with_broadcast(nrows, ncols, aux_axis)?),
-                None => None,
-            };
-            let d_sl = d
-                .as_slice_mut()
-                .map_err(|_| PyValueError::new_err("data must be contiguous"))?;
-            py.detach(|| {
-                apply_mask_typed(
-                    d_sl,
-                    ncols,
-                    &primary,
-                    aux_info,
-                    aux_min,
-                    aux_max,
-                    aux_inc_min,
-                    aux_inc_max,
-                    aux_na_vals.as_deref(),
-                    aux_excl_vals.as_deref(),
-                    aux_nan_as_valid,
-                    aux_tol,
-                );
-            });
-            Ok(())
-        }
-        FloatArray2Mut::F64(d) => {
-            if !d.is_c_contiguous() {
-                return Err(PyValueError::new_err("data must be C-contiguous"));
-            }
-            let (nrows, ncols) = (d.shape()[0], d.shape()[1]);
-            let primary = PrimaryRules::<f64>::compile(
-                valid_min,
-                valid_max,
-                valid_inc_min,
-                valid_inc_max,
-                excl_ranges.as_deref(),
-                excl_vals.as_deref(),
-                excl_tol,
-            )?;
-            let aux_info = match &aux {
-                Some(a) => Some(a.as_slice_with_broadcast(nrows, ncols, aux_axis)?),
-                None => None,
-            };
-            let d_sl = d
-                .as_slice_mut()
-                .map_err(|_| PyValueError::new_err("data must be contiguous"))?;
-            py.detach(|| {
-                apply_mask_typed(
-                    d_sl,
-                    ncols,
-                    &primary,
-                    aux_info,
-                    aux_min,
-                    aux_max,
-                    aux_inc_min,
-                    aux_inc_max,
-                    aux_na_vals.as_deref(),
-                    aux_excl_vals.as_deref(),
-                    aux_nan_as_valid,
-                    aux_tol,
-                );
-            });
-            Ok(())
-        }
+        FloatArray2Mut::F32(d) => apply_mask_py_typed(
+            py,
+            d,
+            aux.as_ref(),
+            aux_axis,
+            valid_min,
+            valid_max,
+            valid_inc_min,
+            valid_inc_max,
+            excl_ranges.as_deref(),
+            excl_vals.as_deref(),
+            excl_tol,
+            &aux_params,
+        ),
+        FloatArray2Mut::F64(d) => apply_mask_py_typed(
+            py,
+            d,
+            aux.as_ref(),
+            aux_axis,
+            valid_min,
+            valid_max,
+            valid_inc_min,
+            valid_inc_max,
+            excl_ranges.as_deref(),
+            excl_vals.as_deref(),
+            excl_tol,
+            &aux_params,
+        ),
     }
 }
 
@@ -1294,86 +1303,21 @@ pub(crate) fn aux_any_valid<'py>(
         aux_excl_vals.as_deref(),
         aux_tol,
     )?;
+    let aux_params = AuxParams {
+        min: aux_min,
+        max: aux_max,
+        inc_min: aux_inc_min,
+        inc_max: aux_inc_max,
+        na_vals: aux_na_vals.as_deref(),
+        excl_vals: aux_excl_vals.as_deref(),
+        nan_as_valid: aux_nan_as_valid,
+        tol: aux_tol,
+    };
     let slice = aux.as_flat_slice()?;
-    let any = py.detach(|| match slice {
-        AuxSlice::F64(s) => {
-            let r = FloatAuxRules::<f64>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals.as_deref(),
-                aux_excl_vals.as_deref(),
-                aux_nan_as_valid,
-                aux_tol,
-            );
+    let any = py.detach(|| {
+        dispatch_aux_slice!(slice, aux_params, |s, r| {
             s.first().is_some_and(|&v| r.keep(v)) || s.par_iter().any(|&v| r.keep(v))
-        }
-        AuxSlice::F32(s) => {
-            let r = FloatAuxRules::<f32>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals.as_deref(),
-                aux_excl_vals.as_deref(),
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            s.first().is_some_and(|&v| r.keep(v)) || s.par_iter().any(|&v| r.keep(v))
-        }
-        AuxSlice::U8(s) => {
-            let r = IntAuxRules::<u8>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals.as_deref(),
-                aux_excl_vals.as_deref(),
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            s.first().is_some_and(|&v| r.keep(v)) || s.par_iter().any(|&v| r.keep(v))
-        }
-        AuxSlice::I16(s) => {
-            let r = IntAuxRules::<i16>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals.as_deref(),
-                aux_excl_vals.as_deref(),
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            s.first().is_some_and(|&v| r.keep(v)) || s.par_iter().any(|&v| r.keep(v))
-        }
-        AuxSlice::I32(s) => {
-            let r = IntAuxRules::<i32>::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals.as_deref(),
-                aux_excl_vals.as_deref(),
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            s.first().is_some_and(|&v| r.keep(v)) || s.par_iter().any(|&v| r.keep(v))
-        }
-        AuxSlice::Bool(s) => {
-            let r = BoolAuxRules::compile(
-                aux_min,
-                aux_max,
-                aux_inc_min,
-                aux_inc_max,
-                aux_na_vals.as_deref(),
-                aux_excl_vals.as_deref(),
-                aux_nan_as_valid,
-                aux_tol,
-            );
-            s.first().is_some_and(|&v| r.keep(v)) || s.par_iter().any(|&v| r.keep(v))
-        }
+        })
     });
     Ok(any)
 }
@@ -1491,5 +1435,49 @@ mod tests {
         assert_eq!(data2[3], 4.0);
         assert!(data2[4].is_nan());
         assert_eq!(data2[5], 6.0);
+
+        // Scalar broadcast + empty-array guards
+        let mut data3 = vec![1.0, 2.0, 3.0, 4.0];
+        apply_with_aux(&mut data3, 2, &primary, &[false], AuxBroadcast::Scalar, |b| b);
+        assert!(data3.iter().all(|v| v.is_nan()));
+        let mut empty: Vec<f64> = Vec::new();
+        apply_with_aux(&mut empty, 3, &primary, &[true, false, true], AuxBroadcast::Col, |b| b);
+        apply_with_aux(&mut empty, 0, &primary, &[], AuxBroadcast::Col, |b| b);
+    }
+
+    #[test]
+    fn large_i32_sentinel_bool_numeric_and_empty_interval_edge_cases() {
+        // Large i32 sentinel with tol = 1.0 - 1e-10 must NOT mask neighbors (matches NumPy v ± floor(tol))
+        let rules_i32 = IntAuxRules::<i32>::compile(
+            None,
+            None,
+            true,
+            true,
+            None,
+            Some(&[2_000_000_000.0]),
+            false,
+            1.0 - 1e-10,
+        );
+        assert!(rules_i32.keep(1_999_999_999));
+        assert!(!rules_i32.keep(2_000_000_000));
+        assert!(rules_i32.keep(2_000_000_001));
+
+        // Empty integer interval (10 < v < 10) rejects everything unless marked na with nan_as_valid
+        let rules_empty = IntAuxRules::<u8>::compile(Some(10.0), Some(10.0), false, false, Some(&[255.0]), None, true, 0.0);
+        assert!(!rules_empty.keep(10));
+        assert!(rules_empty.keep(255));
+
+        // BoolAuxRules numeric mode (aux_max=0 keeps False=0, excludes True=1)
+        let bool_num = BoolAuxRules::compile(None, Some(0.0), true, true, None, None, false, 0.0);
+        assert!(bool_num.keep(false));
+        assert!(!bool_num.keep(true));
+
+        // Open-ended excl_ranges (<= 0.0 and >= 100.0)
+        let pr = PrimaryRules::<f64>::compile(None, None, true, true, Some(&[(None, Some(0.0)), (Some(100.0), None)]), None, 0.0).unwrap();
+        assert!(!pr.keep(-1.0));
+        assert!(!pr.keep(0.0));
+        assert!(pr.keep(50.0));
+        assert!(!pr.keep(100.0));
+        assert!(!pr.keep(150.0));
     }
 }

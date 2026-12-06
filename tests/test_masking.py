@@ -11,6 +11,7 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
+from conftest import make_sst_sic_grid as _make_sst_sic_grid
 
 
 def _make_synthetic_grid(n_years: int = 8, n_lat: int = 2, n_lon: int = 3) -> xr.DataArray:
@@ -745,47 +746,6 @@ def test_lazy_mask_adversarial_review_regressions(tmp_path: Path) -> None:
         assert float(r_at.events.to_pandas()["lat"].iloc[0]) == 20.0
 
 
-def _make_sst_sic_grid(
-    *,
-    start: str = "2001-01-01",
-    end: str = "2006-12-31",
-    n_lat: int = 8,
-    n_lon: int = 6,
-    seed: int = 2026,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    times = pd.date_range(start, end, freq="D")
-    nt = len(times)
-    doy = times.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    rng = np.random.default_rng(seed)
-    sst = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 0.6, size=(nt, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, nt)[:, None, None]
-    ).astype(np.float32)
-    # Inject MHW and MCS bursts + one invalid spike
-    sst[120:132, min(2, n_lat - 1), min(2, n_lon - 1)] += 5.5
-    sst[300:312, min(3, n_lat - 1), min(4, n_lon - 1)] -= 5.0
-    sst[400:410, min(4, n_lat - 1), min(1, n_lon - 1)] = 95.0
-    # Make rows 0..1 pure land (NaN) so empty tiles are exercised
-    sst[:, 0 : min(2, n_lat - 1), :] = np.nan
-
-    # Raw uint8 sea-ice (255 = open ocean no-data, 25 = sea ice on last row and seasonal on penultimate row)
-    sic = np.full((nt, n_lat, n_lon), 255, dtype=np.uint8)
-    if n_lat >= 4:
-        sic[:, n_lat - 1, :] = 25
-        winter = (doy < 60) | (doy > 320)
-        sic[winter, n_lat - 2, :] = 20
-
-    coords = {
-        "time": times,
-        "lat": np.linspace(10.0, 45.0, n_lat),
-        "lon": np.linspace(140.0, 165.0, n_lon),
-    }
-    sst_da = xr.DataArray(sst, dims=("time", "lat", "lon"), coords=coords, name="sst", attrs={"units": "degC"})
-    sic_da = xr.DataArray(sic, dims=("time", "lat", "lon"), coords=coords, name="sic")
-    return sst_da, sic_da
-
 
 
 def test_align_time_date_dim_rename_tod_and_float32_coords(tmp_path: Path) -> None:
@@ -1028,3 +988,38 @@ def test_rust_apply_mask_inplace_bit_exact_vs_numpy(data_dtype: type, aux_dtype:
                 else:
                     ref_1d[:, ~keep_1d] = np.nan
                 np.testing.assert_array_equal(got_1d, ref_1d)
+
+
+def test_rust_bool_aux_numeric_rules_and_mixed_dtype_reuse_primary_data() -> None:
+    """Verify BoolAuxRules numeric mode and float32->float64 reuse_primary_data masking parity."""
+    from marine_extremes import _core
+    from marine_extremes.streaming import SpatialTile, _load_tile_2d
+
+    data = np.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=np.float64)
+    aux_b = np.array([[True, False, True], [False, True, False]], dtype=np.bool_)
+    got = data.copy()
+    _core.apply_mask_inplace(got, aux_b, aux_min=0.5, aux_inc_min=True)
+    ref = data.copy()
+    ref[~aux_b] = np.nan
+    np.testing.assert_array_equal(got, ref)
+    assert _core.aux_any_valid(aux_b, aux_min=0.5, aux_excl_vals=[1.0]) is False
+
+    # Mixed dtype: float32 DataArray loaded into float64 with reuse_primary_data=True
+    vals = np.array([[[15.0, 99.0], [-1.8, 22.0]], [[18.0, 25.0], [10.5, 20.0]]], dtype=np.float32)
+    da = xr.DataArray(vals, dims=("time", "lat", "lon"))
+    mask = mx.build_mask(data=da, valid_range=(-9.0, 60.0), exclude_value=[-1.8], exclude_range=(10.0, 11.0))
+    tile = SpatialTile(
+        isel_dict={"lat": slice(0, 2), "lon": slice(0, 2)},
+        tile_shape=(2, 2),
+        flat_start=0,
+        flat_end=4,
+    )
+    loaded = _load_tile_2d(da, tile, "time", None, np.dtype(np.float64), mask, time_first=False)
+    # Primary data rules must evaluate on native float32 before widening to float64 (float32(-1.8) != float64(-1.8)).
+    assert np.isnan(loaded[2, 0])
+    expected_f32 = vals.copy()
+    expected_f32[expected_f32 > 60.0] = np.nan
+    expected_f32[expected_f32 == np.float32(-1.8)] = np.nan
+    expected_f32[(expected_f32 >= 10.0) & (expected_f32 <= 11.0)] = np.nan
+    expected = expected_f32.astype(np.float64).transpose(1, 2, 0).reshape(4, 2)
+    np.testing.assert_array_equal(loaded, expected)

@@ -124,7 +124,7 @@ class DetectResult:
         if fmt in TABULAR_ONLY_FORMATS:
             if self.events is None:
                 raise ValueError(f"Cannot save format '{fmt}' because DetectResult.events is None.")
-            return self.events.save(out_file, fmt=fmt, mat_layout=mat_layout)
+            return self.events.save(out_file, fmt=fmt, mat_layout=mat_layout, metadata=self.metadata)
 
         spec, grid_sources = OutputSpec.from_result(self, fmt)
         same_target = self.out_path is not None and out_file.resolve() == self.out_path.resolve()

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import glob as glob_mod
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -14,7 +16,7 @@ import shutil
 import sys
 import warnings
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -44,9 +46,9 @@ from marine_extremes.io.common import (
     grid_var_attrs,
     resolve_out_format,
 )
-from marine_extremes.io.netcdf import _write_nc_spatial_coords
+from marine_extremes.io.netcdf import _set_nc_attrs, _write_nc_spatial_coords
 from marine_extremes.io.tabular import _PARQUET_ROW_GROUP_ROWS, _parquet_writer_kwargs
-from marine_extremes.streaming import open_data_input, validate_output_path
+from marine_extremes.streaming import iter_shard_tiles, open_data_input, validate_output_path
 
 SHARD_META_KEYS: frozenset[str] = frozenset(
     {
@@ -60,6 +62,7 @@ SHARD_META_KEYS: frozenset[str] = frozenset(
         "shard_spatial_shape",
         "shard_spatial_dims",
         "shard_config_hash",
+        "zarr_region_events_path",
     }
 )
 
@@ -138,15 +141,28 @@ def detect_scheduler_shard() -> ShardSpec:
             )
         index = offset // task_step
         count_raw = env.get("SLURM_ARRAY_TASK_COUNT", "").strip()
+        max_raw = env.get("SLURM_ARRAY_TASK_MAX", "").strip()
         if count_raw:
             count = int(count_raw)
+            if max_raw:
+                task_max = int(max_raw)
+                if task_max < task_min or (task_max - task_min) % task_step != 0 or ((task_max - task_min) // task_step) + 1 != count:
+                    raise ValueError(
+                        f"Non-contiguous/sparse Slurm job array detected "
+                        f"(min={task_min}, max={task_max}, step={task_step}, count={count}); "
+                        "use a contiguous --array range or explicit --shard index/count."
+                    )
         else:
-            max_raw = env.get("SLURM_ARRAY_TASK_MAX", "").strip()
             if not max_raw:
                 raise ValueError(
                     "SLURM_ARRAY_TASK_ID is set, but neither SLURM_ARRAY_TASK_COUNT nor SLURM_ARRAY_TASK_MAX is set."
                 )
             task_max = int(max_raw)
+            if task_max < task_min or (task_max - task_min) % task_step != 0:
+                raise ValueError(
+                    f"SLURM_ARRAY_TASK_MAX={task_max} is inconsistent with "
+                    f"SLURM_ARRAY_TASK_MIN={task_min}, SLURM_ARRAY_TASK_STEP={task_step}."
+                )
             count = ((task_max - task_min) // task_step) + 1
         return ShardSpec(index=index, count=count)
 
@@ -359,6 +375,40 @@ def _shard_aligned_zarr_chunks(
     return tuple(base)
 
 
+def _create_zarr_grid_shell(
+    tmp_path: Path,
+    var_items: Sequence[tuple[str, tuple[str, ...], tuple[int, ...], np.dtype, Any, dict[str, Any]]],
+    coords: dict[str, Any],
+    safe_attrs: dict[str, Any],
+    *,
+    outer_gcd: int | None = None,
+    precreate_chunk_dirs: bool = False,
+) -> None:
+    """Create a metadata-only Zarr v3 store shell via ``to_zarr(..., compute=False)``."""
+    import dask.array as da_mod
+
+    data_vars: dict[str, xr.DataArray] = {}
+    for name, dims, shape, dt, fill, vattrs in var_items:
+        if not shape:
+            chunks: tuple[int, ...] = ()
+        elif outer_gcd is not None:
+            chunks = _shard_aligned_zarr_chunks(shape, dt.itemsize, outer_gcd)
+        else:
+            chunks = _compute_bounded_chunks(shape, dt.itemsize)
+        data_vars[name] = xr.DataArray(
+            da_mod.full(shape, fill, chunks=chunks, dtype=dt),
+            dims=dims,
+            name=name,
+            attrs=vattrs,
+        )
+    xr.Dataset(data_vars, coords=coords, attrs=safe_attrs).to_zarr(
+        tmp_path, compute=False, mode="w", consolidated=False
+    )
+    if precreate_chunk_dirs:
+        for name in data_vars:
+            (tmp_path / name / "c").mkdir(parents=True, exist_ok=True)
+
+
 def init_zarr_output(
     data: Any,
     out: str | Path,
@@ -388,8 +438,6 @@ def init_zarr_output(
     Each shard launched with ``detect(..., out=out, shard=..., zarr_region=True)`` writes directly into
     its exclusive spatial region without chunk sharing or post-merge copying.
     """
-    import dask.array as da_mod
-
     from marine_extremes.api import (
         _apply_region,
         _collect_source_paths,
@@ -493,6 +541,11 @@ def init_zarr_output(
             events_dtype=ev_out_dtype,
             attrs=metadata,
         )
+        if not spec.has_grids:
+            raise ValueError(
+                "init_zarr_output requires at least one grid output variable "
+                "(enable return_clim, return_intensity_ts, return_daily_category_ts, return_event_category_ts, or DetrendedBaseline)."
+            )
 
         # Compute GCD of all shard outer-dimension widths so NO two shards ever share a Zarr chunk file.
         all_bounds = [
@@ -531,19 +584,19 @@ def init_zarr_output(
             coords[spec.time_dim] = coerce_time_for_zarr(spec.det_time)
 
         units_str = str(spec.attrs.get("units", "")).strip()
-        data_vars: dict[str, xr.DataArray] = {}
-        for name, dims, shape, dt, fill in spec.grid_var_specs():
-            chunks = _shard_aligned_zarr_chunks(shape, dt.itemsize, outer_gcd) if shape else ()
-            data_vars[name] = xr.DataArray(
-                da_mod.full(shape, fill, chunks=chunks, dtype=dt),
-                dims=dims,
-                name=name,
-                attrs=grid_var_attrs(name, units_str),
-            )
+        var_items = [
+            (name, dims, shape, dt, fill, grid_var_attrs(name, units_str))
+            for name, dims, shape, dt, fill in spec.grid_var_specs()
+        ]
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        xr.Dataset(data_vars, coords=coords, attrs=safe_attrs).to_zarr(
-            tmp_path, compute=False, mode="w", consolidated=False
+        _create_zarr_grid_shell(
+            tmp_path,
+            var_items,
+            coords,
+            safe_attrs,
+            outer_gcd=outer_gcd,
+            precreate_chunk_dirs=True,
         )
         _replace_directory(tmp_path, out_path)
         return out_path
@@ -554,13 +607,32 @@ def init_zarr_output(
         opened.close()
 
 
+def _time_coords_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    if a.shape != b.shape:
+        return False
+    if np.issubdtype(a.dtype, np.datetime64) and np.issubdtype(b.dtype, np.datetime64):
+        for unit in ("datetime64[ns]", "datetime64[us]", "datetime64[s]"):
+            try:
+                return bool(np.array_equal(a.astype(unit), b.astype(unit)))
+            except Exception:
+                continue
+    if a.dtype == object or b.dtype == object:
+        return [str(x) for x in a.tolist()] == [str(x) for x in b.tolist()]
+    return _coords_equal(a, b)
+
+
 def validate_zarr_region_store(
     zarr_path: Path,
     bounds: ShardBounds,
     spatial_dims: tuple[str, ...],
     expected_var_specs: Sequence[tuple[str, tuple[int, ...], np.dtype]],
+    *,
+    spatial_coords: dict[str, np.ndarray] | None = None,
+    time_dim: str | None = None,
+    det_time: np.ndarray | None = None,
+    moving_years: np.ndarray | None = None,
 ) -> None:
-    """Verify a pre-initialized ``.zarr`` store matches shard grid shape, variable shapes/dtypes, and chunk alignment."""
+    """Verify a pre-initialized ``.zarr`` store matches shard grid shape, coords, variable shapes/dtypes, and chunk alignment."""
     import zarr
 
     if not zarr_path.exists() or not zarr_path.is_dir():
@@ -572,6 +644,8 @@ def validate_zarr_region_store(
         raise ValueError(
             "zarr_region=True requires outer-dimension aligned sharding (outer spatial dimension >= shard count)."
         )
+    if not expected_var_specs:
+        raise ValueError("zarr_region=True requires at least one grid output variable to write.")
     root = zarr.open_group(str(zarr_path), mode="r")
     store_dims = tuple(json.loads(root.attrs.get("marine_extremes_spatial_dims", "[]")))
     store_shape = tuple(json.loads(root.attrs.get("marine_extremes_spatial_shape", "[]")))
@@ -605,6 +679,40 @@ def validate_zarr_region_store(
                 f"{bounds.shard} row range [{bounds.outer_start}, {bounds.outer_end}); "
                 "re-initialize with mx.init_zarr_output(..., shard_count=...)."
             )
+    if spatial_coords is not None:
+        saved_coords = (
+            _deserialize_spatial_coords(json.loads(root.attrs["marine_extremes_spatial_coords_json"]))
+            if "marine_extremes_spatial_coords_json" in root.attrs
+            else {}
+        )
+        for idx_d, d in enumerate(spatial_dims):
+            if d not in spatial_coords:
+                continue
+            if d in root:
+                store_c = np.asarray(root[d][:])
+            elif d in saved_coords:
+                store_c = np.asarray(saved_coords[d])
+            else:
+                continue
+            exp_slice = store_c[bounds.outer_start : bounds.outer_end] if idx_d == 0 else store_c
+            if not _coords_equal(exp_slice, np.asarray(spatial_coords[d])):
+                raise ValueError(
+                    f"Initialized Zarr store coordinate '{d}' does not match shard coordinate values "
+                    "(check region= or input dataset)."
+                )
+    if moving_years is not None and "year" in root:
+        store_yrs = np.asarray(root["year"][:], dtype=np.int32)
+        if not _coords_equal(store_yrs, np.asarray(moving_years, dtype=np.int32)):
+            raise ValueError(
+                "Initialized Zarr store moving baseline 'year' coordinate does not match detect_period years."
+            )
+    if time_dim is not None and det_time is not None and time_dim in root:
+        with xr.open_zarr(zarr_path, consolidated=False) as ds_check:
+            store_time = np.asarray(ds_check[time_dim].values)
+        if not _time_coords_equal(store_time, np.asarray(det_time)):
+            raise ValueError(
+                f"Initialized Zarr store '{time_dim}' coordinate values do not match detect_period."
+            )
 
 
 # ============================================================================
@@ -633,32 +741,20 @@ class _ShardInfo:
 
 
 def _resolve_shard_inputs(inputs: str | Path | Sequence[str | Path]) -> list[Path]:
-    if isinstance(inputs, (str, Path)):
-        s = str(inputs)
+    items = [inputs] if isinstance(inputs, (str, Path)) else list(inputs)
+    paths: list[Path] = []
+    for item in items:
+        s = str(item)
         if any(ch in s for ch in ("*", "?", "[")):
             matched = sorted(glob_mod.glob(s))
             if not matched:
                 raise FileNotFoundError(f"No shard files matched glob pattern: {s!r}")
-            paths = [Path(m) for m in matched]
+            paths.extend(Path(m) for m in matched)
         else:
             p = Path(s)
             if not p.exists():
                 raise FileNotFoundError(f"Shard path does not exist: {p}")
-            paths = [p]
-    else:
-        paths = []
-        for item in inputs:
-            s = str(item)
-            if any(ch in s for ch in ("*", "?", "[")):
-                matched = sorted(glob_mod.glob(s))
-                if not matched:
-                    raise FileNotFoundError(f"No shard files matched glob pattern: {s!r}")
-                paths.extend(Path(m) for m in matched)
-            else:
-                p = Path(s)
-                if not p.exists():
-                    raise FileNotFoundError(f"Shard path does not exist: {p}")
-                paths.append(p)
+            paths.append(p)
     if not paths:
         raise ValueError("merge_shards requires at least one shard input path.")
     return paths
@@ -714,11 +810,112 @@ def _extract_shard_info_from_meta(
 
 
 def _coords_equal(a: np.ndarray, b: np.ndarray) -> bool:
-    if a.shape != b.shape or a.dtype != b.dtype:
+    if a.shape != b.shape:
         return False
-    if is_str_dtype(a.dtype):
+    if is_str_dtype(a.dtype) and is_str_dtype(b.dtype):
         return to_str_list(a.tolist()) == to_str_list(b.tolist())
+    if a.dtype != b.dtype:
+        return False
     return bool(np.array_equal(a, b, equal_nan=True) if np.issubdtype(a.dtype, np.floating) else np.array_equal(a, b))
+
+
+def _shard_info_from_arrow_blob(
+    path: Path,
+    raw_meta: bytes,
+    *,
+    summary: dict[str, Any] | None = None,
+) -> _ShardInfo:
+    blob = json.loads(raw_meta.decode("utf-8"))
+    return _extract_shard_info_from_meta(
+        path,
+        blob.get("metadata", {}),
+        shard_spatial_dims=tuple(blob.get("spatial_dims", [])),
+        shard_spatial_shape=tuple(int(x) for x in blob.get("spatial_shape", [])),
+        spatial_coords=_deserialize_spatial_coords(blob.get("spatial_coords", {})),
+        summary=summary,
+    )
+
+
+def _extract_shard_csr_slice(
+    shard_off_raw: np.ndarray,
+    inf: _ShardInfo,
+    total_pixels: int,
+    expected_rows: int,
+    fmt_label: str,
+) -> np.ndarray:
+    shard_n_pix = inf.flat_end - inf.flat_start
+    if shard_off_raw.size == shard_n_pix + 1:
+        sub_off = shard_off_raw
+    elif shard_off_raw.size == total_pixels + 1:
+        sub_off = shard_off_raw[inf.flat_start : inf.flat_end + 1] - shard_off_raw[inf.flat_start]
+    else:
+        raise ValueError(f"Invalid CSR grid_offsets length in {fmt_label} shard '{inf.path}'.")
+    if int(sub_off[-1]) != expected_rows:
+        raise ValueError(
+            f"CSR count ({int(sub_off[-1])}) != event count ({expected_rows}) in {fmt_label} shard '{inf.path}'."
+        )
+    return sub_off
+
+
+def _validate_grid_shard_schemas(
+    paths: list[Path],
+    is_detect_flags: list[bool],
+    var_sigs: list[dict[str, Any]],
+    has_events_list: list[bool],
+    non_sp_coords_list: list[dict[str, np.ndarray]],
+    fmt_label: str,
+) -> None:
+    if len(set(is_detect_flags)) != 1:
+        raise ValueError(f"Cannot merge mixed detect() {fmt_label} and clim_out {fmt_label} files.")
+    for i in range(1, len(paths)):
+        if var_sigs[i] != var_sigs[0]:
+            raise ValueError(f"{fmt_label} variable schema mismatch between '{paths[0]}' and '{paths[i]}'.")
+        if has_events_list[i] != has_events_list[0]:
+            raise ValueError(f"Inconsistent /events group presence between '{paths[0]}' and '{paths[i]}'.")
+        if set(non_sp_coords_list[i]) != set(non_sp_coords_list[0]):
+            raise ValueError(f"Non-spatial coordinate mismatch between '{paths[0]}' and '{paths[i]}'.")
+        for ck in non_sp_coords_list[0]:
+            if not _coords_equal(non_sp_coords_list[0][ck], non_sp_coords_list[i][ck]):
+                raise ValueError(f"Coordinate '{ck}' mismatch between '{paths[0]}' and '{paths[i]}'.")
+
+
+def _copy_grid_var_shard(
+    sv: Any,
+    dv: Any,
+    inf: _ShardInfo,
+    spatial_dims: tuple[str, ...],
+    full_spatial_shape: tuple[int, ...],
+    is_outer: bool,
+) -> None:
+    """Copy a single shard's spatial contribution for one NetCDF or Zarr grid variable with bounded RAM."""
+    if getattr(sv, "ndim", 0) == 0:
+        if inf.flat_start == 0 and inf.flat_end == 1:
+            if hasattr(dv, "assignValue"):
+                dv.assignValue(sv[()])
+            else:
+                dv[()] = sv[()]
+        return
+    if is_outer:
+        assert inf.outer_start is not None and inf.outer_end is not None
+        n_rows = inf.outer_end - inf.outer_start
+        row_step = max(1, min(n_rows, 64))
+        for r0 in range(0, n_rows, row_step):
+            r1 = min(n_rows, r0 + row_step)
+            dv[inf.outer_start + r0 : inf.outer_start + r1, ...] = sv[r0:r1, ...]
+        return
+    if not spatial_dims:
+        if inf.flat_start == 0 and inf.flat_end == 1:
+            dv[:] = sv[:]
+        return
+    # Flat-split shard: decompose [flat_start, flat_end) into disjoint hyper-rectangular tiles
+    # so only this shard's pixels are read and written (never loading full sv[:] or dv[:]).
+    extra_shape = tuple(int(s) for s in sv.shape[len(spatial_dims) :])
+    elem_per_pix = max(1, int(math.prod(extra_shape))) if extra_shape else 1
+    itemsize = max(1, int(np.dtype(sv.dtype).itemsize))
+    max_tile_pix = max(1, (64 * 1024 * 1024) // (elem_per_pix * itemsize))
+    for tile in iter_shard_tiles(spatial_dims, full_spatial_shape, max_tile_pix, inf.flat_start, inf.flat_end):
+        idx = tuple(tile.isel_dict[d] for d in spatial_dims) + (slice(None),) * len(extra_shape)
+        dv[idx] = sv[idx]
 
 
 def _validate_and_order_shards(infos: list[_ShardInfo]) -> tuple[list[_ShardInfo], dict[str, np.ndarray]]:
@@ -905,7 +1102,8 @@ def _merge_parquet_shards(
     out_path: Path,
     *,
     clim_out_path: Path | None = None,
-) -> list[_ShardInfo]:
+    on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
+) -> tuple[list[_ShardInfo], Path]:
     infos: list[_ShardInfo] = []
     schemas: dict[Path, pa.Schema] = {}
     for p in paths:
@@ -915,23 +1113,9 @@ def _merge_parquet_shards(
         raw_meta = file_meta.get(b"marine_extremes_meta") or schema_meta.get(b"marine_extremes_meta")
         if not raw_meta:
             raise ValueError(f"Parquet file '{p}' is missing marine_extremes_meta footer.")
-        blob = json.loads(raw_meta.decode("utf-8"))
-        meta = blob.get("metadata", {})
-        sp_dims = tuple(blob.get("spatial_dims", []))
-        sp_shape = tuple(int(x) for x in blob.get("spatial_shape", []))
-        sp_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
         raw_sum = file_meta.get(b"marine_extremes_summary")
         summary = json.loads(raw_sum.decode("utf-8")) if raw_sum else None
-        infos.append(
-            _extract_shard_info_from_meta(
-                p,
-                meta,
-                shard_spatial_dims=sp_dims,
-                shard_spatial_shape=sp_shape,
-                spatial_coords=sp_coords,
-                summary=summary,
-            )
-        )
+        infos.append(_shard_info_from_arrow_blob(p, raw_meta, summary=summary))
         schemas[p] = pf.schema_arrow.remove_metadata()
 
     ordered, full_coords = _validate_and_order_shards(infos)
@@ -942,6 +1126,8 @@ def _merge_parquet_shards(
             raise ValueError(
                 f"Parquet Arrow schema mismatch between shard 0 ('{ref.path}') and shard {inf.index} ('{inf.path}')."
             )
+    if on_ordered is not None:
+        on_ordered(ordered)
 
     merged_meta = _merge_metadata_dicts(ordered, clim_out_path=clim_out_path)
     base_meta = {
@@ -984,20 +1170,14 @@ def _merge_parquet_shards(
             raw_csr = file_meta.get(b"marine_extremes_csr")
             if raw_csr is not None:
                 full_shard_off = _decode_csr_counts(raw_csr.decode("ascii"), max_bytes=(shard_n_grid + 1) * 16)
-                if full_shard_off.size == shard_n_pix + 1:
-                    sub_off = full_shard_off
-                elif full_shard_off.size == ref.total_pixels + 1:
-                    sub_off = full_shard_off[inf.flat_start : inf.flat_end + 1] - full_shard_off[inf.flat_start]
-                else:
-                    raise ValueError(f"Invalid CSR grid_offsets length in shard '{inf.path}'.")
+                sub_off = _extract_shard_csr_slice(full_shard_off, inf, ref.total_pixels, n_rows, "Parquet")
             else:
                 pix = pq.read_table(inf.path, columns=["pixel_idx"]).column("pixel_idx").to_numpy(zero_copy_only=False)
                 counts = np.bincount((pix - inf.flat_start).astype(np.int64, copy=False), minlength=shard_n_pix)
                 sub_off = np.zeros(shard_n_pix + 1, dtype=np.int64)
                 np.cumsum(counts[:shard_n_pix], out=sub_off[1:])
-
-            if int(sub_off[-1]) != n_rows:
-                raise ValueError(f"CSR event count ({int(sub_off[-1])}) != row count ({n_rows}) in '{inf.path}'.")
+                if int(sub_off[-1]) != n_rows:
+                    raise ValueError(f"CSR event count ({int(sub_off[-1])}) != row count ({n_rows}) in '{inf.path}'.")
             merged_offsets[inf.flat_start : inf.flat_end + 1] = sub_off + running_events
             running_events += n_rows
 
@@ -1021,8 +1201,7 @@ def _merge_parquet_shards(
         writer.add_key_value_metadata(kv_meta)
         writer.close()
         writer = None
-        os.replace(tmp_path, out_path)
-        return ordered
+        return ordered, tmp_path
     except BaseException:
         if writer is not None:
             try:
@@ -1067,7 +1246,8 @@ def _merge_netcdf_shards(
     out_path: Path,
     *,
     clim_out_path: Path | None = None,
-) -> list[_ShardInfo]:
+    on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
+) -> tuple[list[_ShardInfo], Path]:
     import netCDF4 as nc4
 
     infos: list[_ShardInfo] = []
@@ -1075,6 +1255,7 @@ def _merge_netcdf_shards(
     non_sp_coords_list: list[dict[str, np.ndarray]] = []
     has_events_list: list[bool] = []
     is_detect_flags: list[bool] = []
+    ev_str_max: dict[str, int] = {}
 
     for p in paths:
         with nc4.Dataset(str(p), "r") as nc:
@@ -1098,51 +1279,32 @@ def _merge_netcdf_shards(
                 )
             )
             sp_set = set(sp_dims)
-            coord_names = sp_set | {"doy", "year", "time"}
             time_dim = str(getattr(nc, "marine_extremes_time_dim", "time"))
-            coord_names.add(time_dim)
-            vsig: dict[str, tuple[tuple[str, ...], str]] = {}
-            for vname, v in nc.variables.items():
-                if vname not in coord_names:
-                    vsig[vname] = (tuple(v.dimensions), str(v.dtype))
-            var_sigs.append(vsig)
-            nsc: dict[str, np.ndarray] = {}
-            for c in ("doy", "year", time_dim):
-                if c in nc.variables and c not in sp_set:
-                    nsc[c] = np.asarray(nc.variables[c][:])
-            non_sp_coords_list.append(nsc)
-            has_events_list.append("events" in nc.groups)
+            coord_names = sp_set | {"doy", "year", "time", time_dim}
+            var_sigs.append(
+                {vname: (tuple(v.dimensions), str(v.dtype)) for vname, v in nc.variables.items() if vname not in coord_names}
+            )
+            non_sp_coords_list.append(
+                {c: np.asarray(nc.variables[c][:]) for c in ("doy", "year", time_dim) if c in nc.variables and c not in sp_set}
+            )
+            has_ev = "events" in nc.groups
+            has_events_list.append(has_ev)
+            if has_ev:
+                grp = nc.groups["events"]
+                for vname, v in grp.variables.items():
+                    if vname != "grid_offsets" and v.dtype == np.dtype("S1") and v.ndim == 2:
+                        ev_str_max[vname] = max(ev_str_max.get(vname, 1), int(v.shape[1]))
 
-    if len(set(is_detect_flags)) != 1:
-        raise ValueError("Cannot merge mixed detect() NetCDF and clim_out NetCDF files.")
+    _validate_grid_shard_schemas(paths, is_detect_flags, var_sigs, has_events_list, non_sp_coords_list, "NetCDF")
     is_detect = is_detect_flags[0]
 
-    for i in range(1, len(paths)):
-        if var_sigs[i] != var_sigs[0]:
-            raise ValueError(f"NetCDF variable schema mismatch between '{paths[0]}' and '{paths[i]}'.")
-        if has_events_list[i] != has_events_list[0]:
-            raise ValueError(f"Inconsistent /events group presence between '{paths[0]}' and '{paths[i]}'.")
-        if set(non_sp_coords_list[i]) != set(non_sp_coords_list[0]):
-            raise ValueError(f"Non-spatial coordinate mismatch between '{paths[0]}' and '{paths[i]}'.")
-        for ck in non_sp_coords_list[0]:
-            if not _coords_equal(non_sp_coords_list[0][ck], non_sp_coords_list[i][ck]):
-                raise ValueError(f"Coordinate '{ck}' mismatch between '{paths[0]}' and '{paths[i]}'.")
-
     ordered, full_coords = _validate_and_order_shards(infos)
+    if on_ordered is not None:
+        on_ordered(ordered)
     ref = ordered[0]
     merged_meta = _merge_metadata_dicts(ordered, clim_out_path=clim_out_path)
     is_outer = ref.outer_start is not None and bool(ref.spatial_dims)
     has_events = has_events_list[0]
-
-    # Collect max string widths across all shards for /events S1 variables
-    ev_str_max: dict[str, int] = {}
-    if has_events:
-        for inf in ordered:
-            with nc4.Dataset(str(inf.path), "r") as src:
-                grp = src.groups["events"]
-                for vname, v in grp.variables.items():
-                    if vname != "grid_offsets" and v.dtype == np.dtype("S1") and v.ndim == 2:
-                        ev_str_max[vname] = max(ev_str_max.get(vname, 1), int(v.shape[1]))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = _staging_path(out_path, object())
@@ -1150,14 +1312,7 @@ def _merge_netcdf_shards(
     try:
         with nc4.Dataset(str(ref.path), "r") as src0:
             dst = nc4.Dataset(str(tmp_path), mode="w", format="NETCDF4")
-            for k, v in merged_meta.items():
-                if v is not None:
-                    dst.setncattr(
-                        k,
-                        int(v)
-                        if isinstance(v, bool)
-                        else (v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)),
-                    )
+            _set_nc_attrs(dst, merged_meta)
             if is_detect:
                 dst.setncattr("marine_extremes_format", "netcdf")
                 dst.setncattr("marine_extremes_metadata_json", json.dumps(merged_meta, default=str))
@@ -1239,46 +1394,24 @@ def _merge_netcdf_shards(
         merged_offsets = np.zeros(ref.total_pixels + 1, dtype=np.int64)
         ev_cursor = 0
         ev_chunk = 262144
-        n_sp_dims = len(ref.spatial_dims)
 
         for inf in ordered:
             with nc4.Dataset(str(inf.path), "r") as src:
                 for vname in grid_vars:
-                    sv = src.variables[vname]
-                    dv = dst.variables[vname]
-                    if is_outer:
-                        assert inf.outer_start is not None and inf.outer_end is not None
-                        n_rows = inf.outer_end - inf.outer_start
-                        # Copy in bounded outer-row slabs to keep RAM bounded on large grids
-                        row_step = max(1, min(n_rows, 64))
-                        for r0 in range(0, n_rows, row_step):
-                            r1 = min(n_rows, r0 + row_step)
-                            dv[inf.outer_start + r0 : inf.outer_start + r1, ...] = sv[r0:r1, ...]
-                    else:
-                        if n_sp_dims == 0:
-                            if inf.flat_start == 0 and inf.flat_end == 1:
-                                dv[:] = sv[:]
-                        else:
-                            arr_s = np.asarray(sv[:])
-                            extra_shape = arr_s.shape[n_sp_dims:]
-                            flat_s = arr_s.reshape((ref.total_pixels, *extra_shape))
-                            cur_d = np.asarray(dv[:]).reshape((ref.total_pixels, *extra_shape))
-                            cur_d[inf.flat_start : inf.flat_end] = flat_s[inf.flat_start : inf.flat_end]
-                            dv[:] = cur_d.reshape(dv.shape)
+                    _copy_grid_var_shard(
+                        src.variables[vname],
+                        dst.variables[vname],
+                        inf,
+                        ref.spatial_dims,
+                        ref.full_spatial_shape,
+                        is_outer,
+                    )
 
                 if has_events and dst_ev_grp is not None:
                     src_ev = src.groups["events"]
                     shard_off_raw = np.asarray(src_ev.variables["grid_offsets"][:], dtype=np.int64)
-                    shard_n_pix = inf.flat_end - inf.flat_start
-                    if shard_off_raw.size == shard_n_pix + 1:
-                        sub_off = shard_off_raw
-                    elif shard_off_raw.size == ref.total_pixels + 1:
-                        sub_off = shard_off_raw[inf.flat_start : inf.flat_end + 1] - shard_off_raw[inf.flat_start]
-                    else:
-                        raise ValueError(f"Invalid grid_offsets length in NetCDF shard '{inf.path}'.")
                     n_ev = int(src_ev.dimensions["event"].size)
-                    if int(sub_off[-1]) != n_ev:
-                        raise ValueError(f"CSR count ({int(sub_off[-1])}) != event count ({n_ev}) in '{inf.path}'.")
+                    sub_off = _extract_shard_csr_slice(shard_off_raw, inf, ref.total_pixels, n_ev, "NetCDF")
                     merged_offsets[inf.flat_start : inf.flat_end + 1] = sub_off + ev_cursor
                     if n_ev > 0:
                         for c0 in range(0, n_ev, ev_chunk):
@@ -1309,8 +1442,7 @@ def _merge_netcdf_shards(
 
         dst.close()
         dst = None
-        os.replace(tmp_path, out_path)
-        return ordered
+        return ordered, tmp_path
     except BaseException:
         if dst is not None:
             try:
@@ -1326,7 +1458,8 @@ def _merge_feather_shards(
     out_path: Path,
     *,
     clim_out_path: Path | None = None,
-) -> list[_ShardInfo]:
+    on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
+) -> tuple[list[_ShardInfo], Path]:
     infos: list[_ShardInfo] = []
     schemas: dict[Path, pa.Schema] = {}
     raw_metas: dict[Path, dict[bytes, bytes]] = {}
@@ -1338,16 +1471,7 @@ def _merge_feather_shards(
             raw_meta = schema_meta.get(b"marine_extremes_meta")
             if not raw_meta:
                 raise ValueError(f"Feather file '{p}' is missing marine_extremes_meta schema metadata.")
-            blob = json.loads(raw_meta.decode("utf-8"))
-            meta = blob.get("metadata", {})
-            sp_dims = tuple(blob.get("spatial_dims", []))
-            sp_shape = tuple(int(x) for x in blob.get("spatial_shape", []))
-            sp_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
-            infos.append(
-                _extract_shard_info_from_meta(
-                    p, meta, shard_spatial_dims=sp_dims, shard_spatial_shape=sp_shape, spatial_coords=sp_coords
-                )
-            )
+            infos.append(_shard_info_from_arrow_blob(p, raw_meta))
             schemas[p] = reader.schema.remove_metadata()
 
     ordered, full_coords = _validate_and_order_shards(infos)
@@ -1356,6 +1480,8 @@ def _merge_feather_shards(
     for inf in ordered[1:]:
         if schemas[inf.path] != ref_schema:
             raise ValueError(f"Feather schema mismatch between shard 0 and shard {inf.index}.")
+    if on_ordered is not None:
+        on_ordered(ordered)
 
     merged_meta = _merge_metadata_dicts(ordered, clim_out_path=clim_out_path)
     base_meta = {
@@ -1387,8 +1513,7 @@ def _merge_feather_shards(
         writer = None
         sink.close()
         sink = None
-        os.replace(tmp_path, out_path)
-        return ordered
+        return ordered, tmp_path
     except BaseException:
         for obj in (writer, sink):
             if obj is not None:
@@ -1400,7 +1525,7 @@ def _merge_feather_shards(
         raise
 
 
-def _merge_csv_shards(paths: list[Path], out_path: Path) -> list[Path]:
+def _merge_csv_shards(paths: list[Path], out_path: Path) -> tuple[list[Path], Path]:
     parsed: list[tuple[int, int, Path]] = []
     for p in paths:
         m = _SHARD_FILENAME_RE.search(p.name)
@@ -1424,43 +1549,51 @@ def _merge_csv_shards(paths: list[Path], out_path: Path) -> list[Path]:
         raise ValueError(f"Missing CSV shard(s) {missing} out of {expected_count}.")
     ordered_paths = [by_idx[i] for i in range(expected_count)]
 
+    # Validate identical headers across all shards before writing anything.
+    header: str | None = None
+    for i, p in enumerate(ordered_paths):
+        with open(p, encoding="utf-8", newline="") as src:
+            first = src.readline()
+            if header is None:
+                header = first
+            elif first != header:
+                raise ValueError(f"CSV header mismatch between shard 0 and shard {i} ('{p}').")
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = _staging_path(out_path, object())
     try:
-        header: str | None = None
-        with open(tmp_path, "w", encoding="utf-8", newline="") as dst:
-            for i, p in enumerate(ordered_paths):
-                with open(p, encoding="utf-8", newline="") as src:
-                    first = src.readline()
-                    if header is None:
-                        header = first
-                        dst.write(first)
-                    elif first != header:
-                        raise ValueError(f"CSV header mismatch between shard 0 and shard {i} ('{p}').")
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-        os.replace(tmp_path, out_path)
+        is_entries = False
+        hdr_row: list[str] = []
         if header is not None and header.startswith("event_type,period,"):
-            # csv_entries shards must preserve single-process chronological (date_start, date_end, pixel) order.
-            tmp_sort = _staging_path(out_path, object())
-            try:
-                with open(out_path, encoding="utf-8", newline="") as src:
-                    reader = csv.reader(src)
-                    hdr_row = next(reader)
-                    if "date_start" in hdr_row and "date_end" in hdr_row:
-                        i_s = hdr_row.index("date_start")
-                        i_e = hdr_row.index("date_end")
-                        rows = list(reader)
-                        rows.sort(key=lambda r: (int(r[i_s]), int(r[i_e])))
-                        lt = "\r\n" if header.endswith("\r\n") else "\n"
-                        with open(tmp_sort, "w", encoding="utf-8", newline="") as dst:
-                            w = csv.writer(dst, lineterminator=lt)
-                            w.writerow(hdr_row)
-                            w.writerows(rows)
-                        os.replace(tmp_sort, out_path)
-            except BaseException:
-                _cleanup_path(tmp_sort)
-                raise
-        return ordered_paths
+            hdr_row = next(csv.reader([header]), [])
+            is_entries = "date_start" in hdr_row and "date_end" in hdr_row
+
+        if is_entries and header is not None:
+            # Each csv_entries shard is already sorted by (date_start, date_end, pixel_idx);
+            # stream k-way merge directly into tmp_path in O(K) memory for a single atomic commit.
+            i_s = hdr_row.index("date_start")
+            i_e = hdr_row.index("date_end")
+            lt = "\r\n" if header.endswith("\r\n") else "\n"
+            with contextlib.ExitStack() as stack:
+                readers = []
+                for p in ordered_paths:
+                    fh = stack.enter_context(open(p, encoding="utf-8", newline=""))
+                    fh.readline()
+                    readers.append(csv.reader(fh))
+                with open(tmp_path, "w", encoding="utf-8", newline="") as dst:
+                    w = csv.writer(dst, lineterminator=lt)
+                    w.writerow(hdr_row)
+                    for row in heapq.merge(*readers, key=lambda r: (int(r[i_s]), int(r[i_e]))):
+                        w.writerow(row)
+        else:
+            with open(tmp_path, "w", encoding="utf-8", newline="") as dst:
+                if header is not None:
+                    dst.write(header)
+                for p in ordered_paths:
+                    with open(p, encoding="utf-8", newline="") as src:
+                        src.readline()
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+        return ordered_paths, tmp_path
     except BaseException:
         _cleanup_path(tmp_path)
         raise
@@ -1471,8 +1604,8 @@ def _merge_zarr_shards(
     out_path: Path,
     *,
     clim_out_path: Path | None = None,
-) -> list[_ShardInfo]:
-    import dask.array as da_mod
+    on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
+) -> tuple[list[_ShardInfo], Path]:
     import zarr
 
     infos: list[_ShardInfo] = []
@@ -1485,8 +1618,7 @@ def _merge_zarr_shards(
     for p in paths:
         root = zarr.open_group(str(p), mode="r")
         meta_json = root.attrs.get("marine_extremes_metadata_json")
-        is_det = bool(meta_json)
-        is_detect_flags.append(is_det)
+        is_detect_flags.append(bool(meta_json))
         meta = json.loads(meta_json) if meta_json else dict(root.attrs)
         if "marine_extremes_spatial_dims" in root.attrs:
             sp_dims = tuple(json.loads(root.attrs["marine_extremes_spatial_dims"]))
@@ -1520,27 +1652,16 @@ def _merge_zarr_shards(
                 vsig[k] = (extra_sh, str(arr.dtype))
         var_sigs.append(vsig)
         has_grids_list.append(any(v in root for v in ALL_GRID_VAR_NAMES) or bool(vsig))
-        nsc: dict[str, np.ndarray] = {}
-        for c in ("doy", "year", time_dim):
-            if c in root and c not in sp_set:
-                nsc[c] = np.asarray(root[c][:])
-        non_sp_coords_list.append(nsc)
+        non_sp_coords_list.append(
+            {c: np.asarray(root[c][:]) for c in ("doy", "year", time_dim) if c in root and c not in sp_set}
+        )
         has_events_list.append("events" in root and "grid_offsets" in root["events"])
 
-    if len(set(is_detect_flags)) != 1:
-        raise ValueError("Cannot merge mixed detect() Zarr and clim_out Zarr stores.")
-    for i in range(1, len(paths)):
-        if var_sigs[i] != var_sigs[0]:
-            raise ValueError(f"Zarr variable schema mismatch between '{paths[0]}' and '{paths[i]}'.")
-        if has_events_list[i] != has_events_list[0]:
-            raise ValueError(f"Inconsistent /events group presence between '{paths[0]}' and '{paths[i]}'.")
-        if set(non_sp_coords_list[i]) != set(non_sp_coords_list[0]):
-            raise ValueError(f"Non-spatial coordinate mismatch between '{paths[0]}' and '{paths[i]}'.")
-        for ck in non_sp_coords_list[0]:
-            if not _coords_equal(non_sp_coords_list[0][ck], non_sp_coords_list[i][ck]):
-                raise ValueError(f"Coordinate '{ck}' mismatch between '{paths[0]}' and '{paths[i]}'.")
+    _validate_grid_shard_schemas(paths, is_detect_flags, var_sigs, has_events_list, non_sp_coords_list, "Zarr")
 
     ordered, full_coords = _validate_and_order_shards(infos)
+    if on_ordered is not None:
+        on_ordered(ordered)
     ref = ordered[0]
     merged_meta = _merge_metadata_dicts(ordered, clim_out_path=clim_out_path)
     is_outer = ref.outer_start is not None and bool(ref.spatial_dims)
@@ -1577,7 +1698,7 @@ def _merge_zarr_shards(
                     if str(cname) not in coords:
                         coords[str(cname)] = cda.values
                 grid_vars = list(ds0.data_vars)
-                data_vars: dict[str, xr.DataArray] = {}
+                var_items = []
                 for vname in grid_vars:
                     v = ds0[vname]
                     dims = tuple(str(d) for d in v.dims)
@@ -1591,16 +1712,8 @@ def _merge_zarr_shards(
                         if dt == np.dtype(np.int8)
                         else (np.int32(0) if dt == np.dtype(np.int32) else np.nan)
                     )
-                    chunks = _compute_bounded_chunks(shape, dt.itemsize) if shape else ()
-                    data_vars[vname] = xr.DataArray(
-                        da_mod.full(shape, fill, chunks=chunks, dtype=dt),
-                        dims=dims,
-                        name=vname,
-                        attrs=dict(v.attrs),
-                    )
-                xr.Dataset(data_vars, coords=coords, attrs=safe_attrs).to_zarr(
-                    tmp_path, compute=False, mode="w", consolidated=False
-                )
+                    var_items.append((vname, dims, shape, dt, fill, dict(v.attrs)))
+                _create_zarr_grid_shell(tmp_path, var_items, coords, safe_attrs)
             dst_root = zarr.open_group(str(tmp_path), mode="r+")
         else:
             dst_root = zarr.open_group(str(tmp_path), mode="w")
@@ -1620,44 +1733,22 @@ def _merge_zarr_shards(
         merged_offsets = np.zeros(ref.total_pixels + 1, dtype=np.int64)
         ev_cursor = 0
         ev_chunk = 262144
-        n_sp = len(ref.spatial_dims)
         for inf in ordered:
             sr = zarr.open_group(str(inf.path), mode="r")
             for vname in grid_vars:
-                sv = sr[vname]
-                dv = dst_root[vname]
-                if sv.ndim == 0:
-                    if inf.flat_start == 0 and inf.flat_end == 1:
-                        dv[()] = sv[()]
-                elif is_outer:
-                    assert inf.outer_start is not None and inf.outer_end is not None
-                    n_rows = inf.outer_end - inf.outer_start
-                    row_step = max(1, min(n_rows, 64))
-                    for r0 in range(0, n_rows, row_step):
-                        r1 = min(n_rows, r0 + row_step)
-                        dv[inf.outer_start + r0 : inf.outer_start + r1, ...] = sv[r0:r1, ...]
-                elif n_sp == 0:
-                    if inf.flat_start == 0 and inf.flat_end == 1:
-                        dv[:] = sv[:]
-                else:
-                    arr_s = np.asarray(sv[:])
-                    extra = arr_s.shape[n_sp:]
-                    cur_d = np.asarray(dv[:]).reshape((ref.total_pixels, *extra))
-                    cur_d[inf.flat_start : inf.flat_end] = arr_s.reshape((ref.total_pixels, *extra))[inf.flat_start : inf.flat_end]
-                    dv[:] = cur_d.reshape(dv.shape)
+                _copy_grid_var_shard(
+                    sr[vname],
+                    dst_root[vname],
+                    inf,
+                    ref.spatial_dims,
+                    ref.full_spatial_shape,
+                    is_outer,
+                )
             if has_events and dst_ev is not None:
                 s_ev = sr["events"]
                 s_off = np.asarray(s_ev["grid_offsets"][:], dtype=np.int64)
-                shard_n_pix = inf.flat_end - inf.flat_start
-                if s_off.size == shard_n_pix + 1:
-                    sub_off = s_off
-                elif s_off.size == ref.total_pixels + 1:
-                    sub_off = s_off[inf.flat_start : inf.flat_end + 1] - s_off[inf.flat_start]
-                else:
-                    raise ValueError(f"Invalid grid_offsets length in Zarr shard '{inf.path}'.")
                 n_ev = int(s_ev[ev_cols[0]].shape[0]) if ev_cols else 0
-                if int(sub_off[-1]) != n_ev:
-                    raise ValueError(f"CSR count ({int(sub_off[-1])}) != event count ({n_ev}) in Zarr shard '{inf.path}'.")
+                sub_off = _extract_shard_csr_slice(s_off, inf, ref.total_pixels, n_ev, "Zarr")
                 merged_offsets[inf.flat_start : inf.flat_end + 1] = sub_off + ev_cursor
                 if n_ev > 0:
                     for c0 in range(0, n_ev, ev_chunk):
@@ -1669,53 +1760,60 @@ def _merge_zarr_shards(
         if has_events and dst_ev is not None:
             dst_ev.create_array("grid_offsets", data=merged_offsets)
 
-        _replace_directory(tmp_path, out_path)
-        return ordered
+        return ordered, tmp_path
     except BaseException:
         _cleanup_path(tmp_path)
         raise
 
 
-def _read_shard_clim_out_paths(paths: list[Path], fmt: str) -> list[Path]:
-    """Pre-read companion clim_out paths from shard metadata before writing merged outputs."""
-    out_paths: list[Path] = []
-    if fmt == "parquet":
-        for p in paths:
-            pf = pq.ParquetFile(p)
-            raw = (pf.metadata.metadata or {}).get(b"marine_extremes_meta") or (pf.schema_arrow.metadata or {}).get(b"marine_extremes_meta")
-            meta = json.loads(raw.decode("utf-8")).get("metadata", {}) if raw else {}
-            if meta.get("clim_out"):
-                out_paths.append(Path(str(meta["clim_out"])))
-    elif fmt == "netcdf":
-        import netCDF4 as nc4
-
-        for p in paths:
-            with nc4.Dataset(str(p), "r") as nc:
-                meta, _ = _read_nc_shard_meta(nc)
-                if meta.get("clim_out"):
-                    out_paths.append(Path(str(meta["clim_out"])))
-    elif fmt == "feather":
-        for p in paths:
-            with pa.OSFile(str(p), "rb") as src_f:
-                raw = (pa_ipc.open_file(src_f).schema.metadata or {}).get(b"marine_extremes_meta")
-                meta = json.loads(raw.decode("utf-8")).get("metadata", {}) if raw else {}
-                if meta.get("clim_out"):
-                    out_paths.append(Path(str(meta["clim_out"])))
-    elif fmt == "zarr":
-        import zarr
-
-        for p in paths:
-            root = zarr.open_group(str(p), mode="r")
-            mj = root.attrs.get("marine_extremes_metadata_json")
-            meta = json.loads(mj) if mj else dict(root.attrs)
-            if meta.get("clim_out"):
-                out_paths.append(Path(str(meta["clim_out"])))
-    return out_paths
+def _resolve_clim_shard_path(inf: _ShardInfo) -> Path | None:
+    """Resolve companion clim_out path, falling back to sibling lookup for relative paths across cwds."""
+    if not inf.clim_out:
+        return None
+    p = Path(inf.clim_out)
+    if p.exists():
+        return p
+    if not p.is_absolute():
+        sibling = inf.path.parent / p.name
+        if sibling.exists():
+            return sibling
+    return p
 
 
 def _paths_overlap(a: Path, b: Path) -> bool:
     ra, rb = a.resolve(), b.resolve()
     return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _stage_merge(
+    paths: list[Path],
+    out_path: Path,
+    fmt: str,
+    *,
+    clim_out_path: Path | None = None,
+    on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
+) -> tuple[list[_ShardInfo], list[Path], Path]:
+    if fmt == "parquet":
+        ordered_infos, tmp = _merge_parquet_shards(paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered)
+        return ordered_infos, [inf.path for inf in ordered_infos], tmp
+    if fmt == "netcdf":
+        ordered_infos, tmp = _merge_netcdf_shards(paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered)
+        return ordered_infos, [inf.path for inf in ordered_infos], tmp
+    if fmt == "feather":
+        ordered_infos, tmp = _merge_feather_shards(paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered)
+        return ordered_infos, [inf.path for inf in ordered_infos], tmp
+    if fmt == "csv":
+        ordered_paths, tmp = _merge_csv_shards(paths, out_path)
+        return [], ordered_paths, tmp
+    ordered_infos, tmp = _merge_zarr_shards(paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered)
+    return ordered_infos, [inf.path for inf in ordered_infos], tmp
+
+
+def _commit_staged(tmp_path: Path, dst_path: Path, fmt: str) -> None:
+    if fmt == "zarr":
+        _replace_directory(tmp_path, dst_path)
+    else:
+        os.replace(tmp_path, dst_path)
 
 
 def merge_shards(
@@ -1754,59 +1852,73 @@ def merge_shards(
                 f"Output path '{out_path}' implies format '{out_fmt}', which does not match shard format '{fmt}'."
             )
 
-    # Upfront clim_out validation before writing out_path so failure never leaves clobbered/dangling outputs.
     if clim_out_path is not None:
         if fmt == "csv":
             raise ValueError("clim_out merging is not supported for CSV shards; CSV files do not record clim_out metadata.")
         if _paths_overlap(out_path, clim_out_path):
             raise ValueError(f"clim_out '{clim_out_path}' must not overlap out '{out_path}'.")
         validate_output_path(clim_out_path, paths)
-        pre_clim_paths = _read_shard_clim_out_paths(paths, fmt)
-        if len(pre_clim_paths) != len(paths):
+
+    clim_shard_paths: list[Path] = []
+    clim_fmt: str | None = None
+
+    def _validate_and_collect_clim(ordered: list[_ShardInfo]) -> None:
+        nonlocal clim_shard_paths, clim_fmt
+        if clim_out_path is None:
+            return
+        resolved_clim = [_resolve_clim_shard_path(inf) for inf in ordered]
+        if any(cp is None for cp in resolved_clim):
             raise ValueError(
                 "clim_out was requested in merge_shards, but not all input shards recorded a companion clim_out path."
             )
-        missing_clim = [str(cp) for cp in pre_clim_paths if not cp.exists()]
+        clim_paths = [cp for cp in resolved_clim if cp is not None]
+        missing_clim = [str(cp) for cp in clim_paths if not cp.exists()]
         if missing_clim:
             raise FileNotFoundError(f"Companion clim_out shard path(s) do not exist: {missing_clim}")
-        validate_output_path(out_path, pre_clim_paths)
-        validate_output_path(clim_out_path, pre_clim_paths)
-        clim_fmts = {detect_file_format(cp) for cp in pre_clim_paths}
+        validate_output_path(out_path, clim_paths)
+        validate_output_path(clim_out_path, clim_paths)
+        clim_fmts = {detect_file_format(cp) for cp in clim_paths}
         if len(clim_fmts) != 1:
             raise ValueError(f"All companion clim_out shards must have the same format, got {sorted(clim_fmts)}.")
-        clim_fmt = next(iter(clim_fmts))
+        cfmt = next(iter(clim_fmts))
+        if cfmt not in ("netcdf", "zarr"):
+            raise ValueError(f"Unsupported companion clim_out shard format '{cfmt}'; expected 'netcdf' or 'zarr'.")
         if clim_out_path.suffix:
             try:
                 clim_out_fmt = resolve_out_format(clim_out_path)
             except ValueError:
-                clim_out_fmt = clim_fmt
-            if clim_out_fmt != clim_fmt:
+                clim_out_fmt = cfmt
+            if clim_out_fmt != cfmt:
                 raise ValueError(
                     f"clim_out path '{clim_out_path}' implies format '{clim_out_fmt}', "
-                    f"which does not match companion clim shard format '{clim_fmt}'."
+                    f"which does not match companion clim shard format '{cfmt}'."
                 )
+        clim_shard_paths = clim_paths
+        clim_fmt = cfmt
 
-    ordered_infos: list[_ShardInfo] = []
-    ordered_paths: list[Path] = []
-    if fmt == "parquet":
-        ordered_infos = _merge_parquet_shards(paths, out_path, clim_out_path=clim_out_path)
-        ordered_paths = [inf.path for inf in ordered_infos]
-    elif fmt == "netcdf":
-        ordered_infos = _merge_netcdf_shards(paths, out_path, clim_out_path=clim_out_path)
-        ordered_paths = [inf.path for inf in ordered_infos]
-    elif fmt == "feather":
-        ordered_infos = _merge_feather_shards(paths, out_path, clim_out_path=clim_out_path)
-        ordered_paths = [inf.path for inf in ordered_infos]
-    elif fmt == "csv":
-        ordered_paths = _merge_csv_shards(paths, out_path)
-    else:
-        ordered_infos = _merge_zarr_shards(paths, out_path, clim_out_path=clim_out_path)
-        ordered_paths = [inf.path for inf in ordered_infos]
-
-    clim_shard_paths: list[Path] = []
-    if clim_out_path is not None:
-        clim_shard_paths = [Path(inf.clim_out) for inf in ordered_infos if inf.clim_out]
-        merge_shards(clim_shard_paths, clim_out_path, delete_shards=False)
+    primary_tmp: Path | None = None
+    clim_tmp: Path | None = None
+    try:
+        _, ordered_paths, primary_tmp = _stage_merge(
+            paths,
+            out_path,
+            fmt,
+            clim_out_path=clim_out_path,
+            on_ordered=_validate_and_collect_clim if clim_out_path is not None else None,
+        )
+        if clim_out_path is not None:
+            assert clim_fmt is not None
+            _, _, clim_tmp = _stage_merge(clim_shard_paths, clim_out_path, clim_fmt)
+        _commit_staged(primary_tmp, out_path, fmt)
+        primary_tmp = None
+        if clim_out_path is not None and clim_tmp is not None:
+            assert clim_fmt is not None
+            _commit_staged(clim_tmp, clim_out_path, clim_fmt)
+            clim_tmp = None
+    except BaseException:
+        _cleanup_path(clim_tmp)
+        _cleanup_path(primary_tmp)
+        raise
 
     if delete_shards:
         for p in (*ordered_paths, *clim_shard_paths):

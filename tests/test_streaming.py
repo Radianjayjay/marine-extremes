@@ -12,78 +12,10 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
+from conftest import make_grid as _make_grid
+from conftest import make_sst_sic_grid as _make_sst_sic_grid
 from marine_extremes import api as api_mod
 from marine_extremes import runtime as runtime_mod
-
-
-def _make_sst_sic_grid(
-    *,
-    start: str = "2001-01-01",
-    end: str = "2006-12-31",
-    n_lat: int = 8,
-    n_lon: int = 6,
-    seed: int = 2026,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    times = pd.date_range(start, end, freq="D")
-    nt = len(times)
-    doy = times.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    rng = np.random.default_rng(seed)
-    sst = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 0.6, size=(nt, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, nt)[:, None, None]
-    ).astype(np.float32)
-    # Inject MHW and MCS bursts + one invalid spike
-    sst[120:132, min(2, n_lat - 1), min(2, n_lon - 1)] += 5.5
-    sst[300:312, min(3, n_lat - 1), min(4, n_lon - 1)] -= 5.0
-    sst[400:410, min(4, n_lat - 1), min(1, n_lon - 1)] = 95.0
-    # Make rows 0..1 pure land (NaN) so empty tiles are exercised
-    sst[:, 0 : min(2, n_lat - 1), :] = np.nan
-
-    # Raw uint8 sea-ice (255 = open ocean no-data, 25 = sea ice on last row and seasonal on penultimate row)
-    sic = np.full((nt, n_lat, n_lon), 255, dtype=np.uint8)
-    if n_lat >= 4:
-        sic[:, n_lat - 1, :] = 25
-        winter = (doy < 60) | (doy > 320)
-        sic[winter, n_lat - 2, :] = 20
-
-    coords = {
-        "time": times,
-        "lat": np.linspace(10.0, 45.0, n_lat),
-        "lon": np.linspace(140.0, 165.0, n_lon),
-    }
-    sst_da = xr.DataArray(sst, dims=("time", "lat", "lon"), coords=coords, name="sst", attrs={"units": "degC"})
-    sic_da = xr.DataArray(sic, dims=("time", "lat", "lon"), coords=coords, name="sic")
-    return sst_da, sic_da
-
-
-def _make_grid(n_years: int = 5, n_lat: int = 6, n_lon: int = 8, seed: int = 42) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range("2001-01-01", f"{2000 + n_years}-12-31", freq="D")
-    n_t = len(dates)
-    doy = dates.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 15.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    vals = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 1.2, size=(n_t, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, n_t)[:, None, None]
-    ).astype(np.float32)
-    # Inject clear MHW and MCS spells and one all-NaN land pixel.
-    vals[180:195, 1, 2] += 6.0
-    vals[520:535, 1, 2] -= 6.0
-    vals[:, 0, 0] = np.nan
-    return xr.DataArray(
-        vals,
-        dims=("time", "lat", "lon"),
-        coords={
-            "time": dates,
-            "lat": np.linspace(-10.0, 10.0, n_lat, dtype=np.float32),
-            "lon": np.linspace(120.0, 140.0, n_lon, dtype=np.float32),
-        },
-        name="sst",
-        attrs={"units": "Celsius"},
-    )
 
 
 def test_multifile_glob_streaming_matches_inmemory_bit_for_bit(tmp_path: Path):

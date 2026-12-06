@@ -12,6 +12,8 @@ import xarray as xr
 import yaml
 
 import marine_extremes as mx
+from conftest import make_grid_da as _make_grid_da
+from conftest import make_sst_sic_grid as _make_sst_sic_grid
 from marine_extremes import (
     CATEGORY_MISSING,
     DetectResult,
@@ -65,69 +67,6 @@ def _make_io_grid(
         attrs={"units": "degC"},
     )
 
-
-def _make_grid_da(
-    start: str = "2000-01-01",
-    end: str = "2004-12-31",
-    shape: tuple[int, int] = (2, 3),
-    seed: int = 11,
-) -> xr.DataArray:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range(start, end, freq="D")
-    nt = dates.size
-    doy = dates.dayofyear.to_numpy()
-    data = 18.0 + 3.0 * np.sin(2.0 * np.pi * doy / 365.25)[:, None, None] + rng.normal(0.0, 0.4, (nt, *shape))
-    # Inject strong heatwave in June 2003
-    s0 = int(np.where(dates == pd.Timestamp("2003-06-05"))[0][0])
-    data[s0 : s0 + 12, :, :] += 5.0
-    return xr.DataArray(
-        data,
-        dims=("time", "lat", "lon"),
-        coords={"time": dates, "lat": [10.0 + i for i in range(shape[0])], "lon": [120.0 + j for j in range(shape[1])]},
-        name="sst",
-    )
-
-
-def _make_sst_sic_grid(
-    *,
-    start: str = "2001-01-01",
-    end: str = "2006-12-31",
-    n_lat: int = 8,
-    n_lon: int = 6,
-    seed: int = 2026,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    times = pd.date_range(start, end, freq="D")
-    nt = len(times)
-    doy = times.dayofyear.to_numpy(dtype=np.float64)
-    seasonal = 18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
-    rng = np.random.default_rng(seed)
-    sst = (
-        seasonal[:, None, None]
-        + rng.normal(0.0, 0.6, size=(nt, n_lat, n_lon))
-        + np.linspace(0.0, 0.8, nt)[:, None, None]
-    ).astype(np.float32)
-    # Inject MHW and MCS bursts + one invalid spike
-    sst[120:132, min(2, n_lat - 1), min(2, n_lon - 1)] += 5.5
-    sst[300:312, min(3, n_lat - 1), min(4, n_lon - 1)] -= 5.0
-    sst[400:410, min(4, n_lat - 1), min(1, n_lon - 1)] = 95.0
-    # Make rows 0..1 pure land (NaN) so empty tiles are exercised
-    sst[:, 0 : min(2, n_lat - 1), :] = np.nan
-
-    # Raw uint8 sea-ice (255 = open ocean no-data, 25 = sea ice on last row and seasonal on penultimate row)
-    sic = np.full((nt, n_lat, n_lon), 255, dtype=np.uint8)
-    if n_lat >= 4:
-        sic[:, n_lat - 1, :] = 25
-        winter = (doy < 60) | (doy > 320)
-        sic[winter, n_lat - 2, :] = 20
-
-    coords = {
-        "time": times,
-        "lat": np.linspace(10.0, 45.0, n_lat),
-        "lon": np.linspace(140.0, 165.0, n_lon),
-    }
-    sst_da = xr.DataArray(sst, dims=("time", "lat", "lon"), coords=coords, name="sst", attrs={"units": "degC"})
-    sic_da = xr.DataArray(sic, dims=("time", "lat", "lon"), coords=coords, name="sic")
-    return sst_da, sic_da
 
 
 @pytest.mark.parametrize(

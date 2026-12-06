@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import uuid
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -404,7 +405,7 @@ class OutputSpec:
 
 def _staging_path(path: Path, owner: Any) -> Path:
     """Build a unique sibling temp path for atomic replacement on finalize."""
-    return path.parent / f".{path.name}.tmp.{os.getpid()}.{id(owner)}"
+    return path.parent / f".{path.name}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}"
 
 
 def _cleanup_path(path: Path | None) -> None:
@@ -425,7 +426,7 @@ def _replace_directory(src_dir: Path, dst: Path) -> None:
     backup: Path | None = None
     if dst.exists():
         if dst.is_dir():
-            backup = dst.parent / f".{dst.name}.old.{os.getpid()}.{id(src_dir)}"
+            backup = dst.parent / f".{dst.name}.old.{os.getpid()}.{id(src_dir)}.{uuid.uuid4().hex[:8]}"
             if backup.exists():
                 shutil.rmtree(backup)
             os.replace(dst, backup)

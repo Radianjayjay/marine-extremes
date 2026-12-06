@@ -77,6 +77,7 @@ def _clear_hpc_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "SLURM_CPUS_PER_TASK",
         "SLURM_CPUS_ON_NODE",
         "SLURM_NTASKS_PER_NODE",
+        "SLURM_TASKS_PER_NODE",
         "SLURM_STEP_NUM_TASKS",
         "SLURM_PROCID",
         "SLURM_NTASKS",
@@ -208,6 +209,9 @@ def test_runtime_scheduler_memory_budget(tmp_path: Path, monkeypatch: pytest.Mon
 
 def test_runtime_resolve_thread_count_and_configure_threads(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_hpc_env(monkeypatch)
+    monkeypatch.setattr(runtime_mod.os, "cpu_count", lambda: 64)
+    if hasattr(runtime_mod.os, "sched_getaffinity"):
+        monkeypatch.setattr(runtime_mod.os, "sched_getaffinity", lambda pid: set(range(64)))
 
     # Explicit RAYON_NUM_THREADS always defers to Rayon (returns None)
     monkeypatch.setenv("RAYON_NUM_THREADS", "6")
@@ -934,6 +938,9 @@ def test_zarr_region_validates_dtype_and_shape_and_config_out_format(tmp_path: P
 
 def test_scheduler_quota_edge_cases_and_custom_compat_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_hpc_env(monkeypatch)
+    monkeypatch.setattr(runtime_mod.os, "cpu_count", lambda: 64)
+    if hasattr(runtime_mod.os, "sched_getaffinity"):
+        monkeypatch.setattr(runtime_mod.os, "sched_getaffinity", lambda pid: set(range(64)))
     # NCPUS takes precedence over multi-node total PBS_NP
     monkeypatch.setenv("PBS_NP", "64")
     monkeypatch.setenv("NCPUS", "4")
@@ -968,3 +975,330 @@ def test_scheduler_quota_edge_cases_and_custom_compat_hash(tmp_path: Path, monke
         p2 = r2.out_path
     with pytest.raises(ValueError, match="config hash mismatch"):
         merge_shards([p1, p2], tmp_path / "cp_merged.parquet")
+
+
+def test_merge_shards_shard0_empty_and_all_zero_events_across_formats(tmp_path: Path) -> None:
+    """Shard-0 empty (all-NaN) and all-zero-event merges preserve exact parity across all formats."""
+    base = mx.FixedBaseline("2000-01-01", "2003-12-31")
+    da_s0_empty = _make_test_grid(n_lat=6, n_lon=4, seed=1101).copy()
+    da_s0_empty.values[:, :3, :] = np.nan  # Shard 0 of 2 has 0 events; shard 1 has events
+    da_all_empty = xr.full_like(da_s0_empty, np.nan)
+
+    for label, da in (("s0_empty", da_s0_empty), ("all_empty", da_all_empty)):
+        with mx.detect(da, event="both", baseline=base) as ref:
+            ref_df = ref.events.to_pandas()
+            ref_clim = ref.clim.values.copy()
+
+        for ext, out_fmt in (
+            ("parquet", None),
+            ("nc", None),
+            ("feather", None),
+            ("zarr", None),
+            ("csv", None),
+            ("entries.csv", "csv_entries"),
+        ):
+            sub = tmp_path / f"{label}_{ext.replace('.', '_')}"
+            sub.mkdir()
+            base_out = sub / f"out.{ext}"
+            shard_paths = []
+            for i in range(2):
+                with mx.detect(da, event="both", baseline=base, out=base_out, out_format=out_fmt, shard=f"{i}/2") as r:
+                    shard_paths.append(r.out_path)
+            merged = merge_shards(shard_paths, sub / f"merged.{ext}")
+            if out_fmt == "csv_entries":
+                ref_ce = sub / "ref_entries.csv"
+                with mx.detect(da, event="both", baseline=base, out=ref_ce, out_format="csv_entries"):
+                    pass
+                assert merged.read_bytes() == ref_ce.read_bytes()
+            elif ext == "csv":
+                ref_csv = sub / "ref.csv"
+                with mx.detect(da, event="both", baseline=base, out=ref_csv):
+                    pass
+                assert merged.read_bytes() == ref_csv.read_bytes()
+            else:
+                with mx.open(merged) as got:
+                    assert got.events is not None
+                    got_df = got.events.to_pandas()
+                    if len(ref_df) == 0:
+                        assert len(got_df) == 0 and list(got_df.columns) == list(ref_df.columns)
+                        assert int(got.events.grid_offsets[-1]) == 0
+                    else:
+                        pd.testing.assert_frame_equal(got_df, ref_df, check_exact=True)
+                    if ext in ("nc", "zarr"):
+                        np.testing.assert_array_equal(got.clim.values, ref_clim)
+
+
+def test_merge_shards_zarr_clim_out_relative_cwd_and_atomic_corrupt_clim_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zarr clim_out merges bit-exact, relative clim_out resolves across cwds, and corrupt clim_out preserves out."""
+    da = _make_test_grid(n_lat=6, n_lon=4, seed=1102)
+    base = mx.FixedBaseline("2000-01-01", "2003-12-31")
+    with mx.detect(da, event="both", baseline=base, return_valid_count=True) as ref:
+        ref_df = ref.events.to_pandas()
+        ref_clim = ref.clim.values.copy()
+
+    # 1. Run with relative paths from work_a, then merge from a different cwd work_b
+    work_a = tmp_path / "work_a"
+    work_b = tmp_path / "work_b"
+    work_a.mkdir()
+    work_b.mkdir()
+    monkeypatch.chdir(work_a)
+    for i in range(2):
+        with mx.detect(
+            da,
+            event="both",
+            baseline=base,
+            return_valid_count=True,
+            out=Path("sub/ev.parquet"),
+            clim_out=Path("sub/clim.zarr"),
+            shard=f"{i}/2",
+        ):
+            pass
+
+    monkeypatch.chdir(work_b)
+    shard_pqs = sorted((work_a / "sub").glob("ev.shard_*_of_0002.parquet"))
+    merged_pq = work_b / "merged.parquet"
+    merged_clim_z = work_b / "merged_clim.zarr"
+    merge_shards(shard_pqs, merged_pq, clim_out=merged_clim_z)
+    with mx.open(merged_pq) as got_pq:
+        pd.testing.assert_frame_equal(got_pq.events.to_pandas(), ref_df, check_exact=True)
+    with xr.open_zarr(merged_clim_z, consolidated=False) as ds_cz:
+        np.testing.assert_array_equal(ds_cz["seas"].values, ref_clim)
+
+    # 2. Corrupt companion clim_out shard must fail WITHOUT clobbering pre-existing out_path
+    sentinel = b"EXISTING_OUTPUT_SENTINEL"
+    protected_out = tmp_path / "protected.parquet"
+    protected_out.write_bytes(sentinel)
+    corrupt_clim_dir = work_a / "sub" / "clim.shard_0001_of_0002.zarr"
+    (corrupt_clim_dir / "zarr.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises((ValueError, OSError)):
+        merge_shards(shard_pqs, protected_out, clim_out=tmp_path / "should_not_exist.zarr")
+    assert protected_out.read_bytes() == sentinel
+    assert not (tmp_path / "should_not_exist.zarr").exists()
+
+
+def test_zarr_region_baselines_metadata_and_coord_period_guards(tmp_path: Path) -> None:
+    """Verify zarr_region with Moving/Detrended/FixedThreshold/region/float32, Parquet metadata, and strict guards."""
+    da = _make_test_grid(n_lat=8, n_lon=4, seed=1103)
+    reg = {"lat": [-20.0, 20.0]}
+
+    # 1. Gridless init_zarr_output rejected
+    with pytest.raises(ValueError, match="at least one grid output variable"):
+        init_zarr_output(
+            da,
+            tmp_path / "gridless.zarr",
+            shard_count=2,
+            return_clim=False,
+            return_intensity_ts=False,
+            return_daily_category_ts=False,
+            return_event_category_ts=False,
+        )
+
+    # 2. MovingBaseline + region + float32 + companion Parquet metadata + <var>/c pre-creation
+    mov = mx.MovingBaseline(window_years=3, center=True, boundary="clamp")
+    z_mov = init_zarr_output(
+        da,
+        tmp_path / "mov_reg.zarr",
+        shard_count=2,
+        event="both",
+        baseline=mov,
+        region=reg,
+        clim_dtype="float32",
+        intensity_dtype="float32",
+        detect_period=("2001-01-01", "2002-12-31"),
+    )
+    assert (z_mov / "clim" / "c").is_dir()
+
+    # Equal-length (730 days) shifted detect_period rejected by moving_years / det_time value check
+    with pytest.raises(ValueError, match="detect_period|year"):
+        mx.detect(
+            da,
+            event="both",
+            baseline=mov,
+            region=reg,
+            clim_dtype="float32",
+            intensity_dtype="float32",
+            detect_period=("2002-01-01", "2003-12-31"),
+            out=z_mov,
+            shard="0/2",
+            zarr_region=True,
+        )
+    # Shifted spatial region with same grid shape (4 lats) rejected
+    with pytest.raises(ValueError, match="coordinate 'lat'"):
+        mx.detect(
+            da,
+            event="both",
+            baseline=mov,
+            region={"lat": [-30.0, 0.0]},
+            clim_dtype="float32",
+            intensity_dtype="float32",
+            detect_period=("2001-01-01", "2002-12-31"),
+            out=z_mov,
+            shard="0/2",
+            zarr_region=True,
+        )
+
+    ev_shards = []
+    for i in range(2):
+        with mx.detect(
+            da,
+            event="both",
+            baseline=mov,
+            region=reg,
+            clim_dtype="float32",
+            intensity_dtype="float32",
+            detect_period=("2001-01-01", "2002-12-31"),
+            out=z_mov,
+            shard=f"{i}/2",
+            zarr_region=True,
+        ) as r:
+            ev_p = Path(r.metadata["zarr_region_events_path"])
+            ev_shards.append(ev_p)
+    # Companion Parquet must record out_format="parquet", and merged Parquet must strip zarr_region_events_path
+    with mx.open(ev_shards[0]) as r_s0:
+        assert r_s0.metadata["out_format"] == "parquet"
+    merged_mov_ev = merge_shards(ev_shards, tmp_path / "mov_ev_merged.parquet")
+    with mx.open(merged_mov_ev) as r_mev:
+        assert "zarr_region_events_path" not in r_mev.metadata
+    with mx.detect(
+        da,
+        event="both",
+        baseline=mov,
+        region=reg,
+        clim_dtype="float32",
+        intensity_dtype="float32",
+        detect_period=("2001-01-01", "2002-12-31"),
+    ) as ref_mov:
+        with mx.open(z_mov) as got_mov:
+            np.testing.assert_array_equal(got_mov.clim.values, ref_mov.clim.values)
+            np.testing.assert_array_equal(got_mov.intensity_ts.values, ref_mov.intensity_ts.values)
+        with mx.open(merged_mov_ev) as got_ev:
+            pd.testing.assert_frame_equal(got_ev.events.to_pandas(), ref_mov.events.to_pandas(), check_exact=True)
+
+    # 3. DetrendedBaseline and FixedThreshold zarr_region round-trip
+    for tag, bl in (
+        ("det", mx.DetrendedBaseline("linear", start="2000-01-01", end="2003-12-31")),
+        ("fth", mx.FixedThreshold(threshold_high=24.0, climatology=18.0)),
+    ):
+        zp = init_zarr_output(da, tmp_path / f"zr_{tag}.zarr", shard_count=2, event="high", baseline=bl)
+        for i in range(2):
+            with mx.detect(da, event="high", baseline=bl, out=zp, shard=f"{i}/2", zarr_region=True):
+                pass
+        with mx.detect(da, event="high", baseline=bl) as ref_b, mx.open(zp) as got_b:
+            np.testing.assert_array_equal(got_b.daily_category_ts.values, ref_b.daily_category_ts.values)
+            if ref_b.trend is not None:
+                np.testing.assert_array_equal(
+                    got_b.trend["slope_per_step"].values, ref_b.trend["slope_per_step"].values
+                )
+
+
+def test_flat_split_netcdf_zarr_full_grid_parity_and_4d_open_spool_bounds(tmp_path: Path) -> None:
+    """Flat-split NetCDF/Zarr merges preserve all grids bit-exact and 4D open_spool spools only shard pixels."""
+    da = _make_test_grid(n_lat=3, n_lon=4, seed=1104)
+    base = mx.FixedBaseline("2000-01-01", "2003-12-31")
+    with mx.detect(da, event="both", baseline=base, return_valid_count=True) as ref:
+        ref_df = ref.events.to_pandas()
+        ref_clim = ref.clim.values.copy()
+        ref_int = ref.intensity_ts.values.copy()
+        ref_cat = ref.daily_category_ts.values.copy()
+
+    # n_lat=3 < 5 shards forces flat-split across both NetCDF and Zarr
+    for ext in ("nc", "zarr"):
+        out_base = tmp_path / f"flat5.{ext}"
+        shards = []
+        for i in range(5):
+            with mx.detect(da, event="both", baseline=base, return_valid_count=True, out=out_base, shard=f"{i}/5") as r:
+                assert r.metadata["shard_outer_start"] is None
+                shards.append(r.out_path)
+        merged = merge_shards(shards, tmp_path / f"flat5_merged.{ext}")
+        with mx.open(merged) as got:
+            pd.testing.assert_frame_equal(got.events.to_pandas(), ref_df, check_exact=True)
+            np.testing.assert_array_equal(got.clim.values, ref_clim)
+            np.testing.assert_array_equal(got.intensity_ts.values, ref_int)
+            np.testing.assert_array_equal(got.daily_category_ts.values, ref_cat)
+
+    # 4D (time, depth=2, lat=3, lon=4) with shard="1/4" (flat-split: 6 of 24 pixels)
+    da_4d = xr.concat([da, da + 0.5], dim=xr.DataArray([0.0, 10.0], dims="depth", name="depth")).transpose(
+        "time", "depth", "lat", "lon"
+    )
+    with mx.open_spool(da_4d, working_dtype="float32", spool_dir=tmp_path / "sp4d", shard="1/4") as sp:
+        assert sp.shard_bounds is not None and not sp.shard_bounds.is_outer_aligned
+        spooled_px = sum(hi - lo for lo, hi, _ in sp.spool._strips)
+        assert spooled_px == sp.shard_bounds.n_pixels == 6
+        with mx.detect(sp, event="both", baseline=base, working_dtype="float32") as r4:
+            assert r4.events is not None
+
+
+def test_zarr_string_coords_reversed_lat_mask_and_cli_slurm_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Zarr string coords, _coords_equal mixed str dtypes, reversed-lat sharded mask, sparse Slurm, CLI guards."""
+    from marine_extremes.sharding import _coords_equal
+
+    # 1. _coords_equal mixed string dtypes (object vs <U)
+    assert _coords_equal(np.array(["A", "B"], dtype=object), np.array(["A", "B"], dtype="<U4"))
+
+    # 2. Zarr string spatial coords shard merge
+    da = _make_test_grid(n_lat=6, n_lon=4, seed=1105)
+    base = mx.FixedBaseline("2000-01-01", "2003-12-31")
+    da_str = xr.DataArray(
+        da.values[:, :4, 0],
+        dims=("time", "station"),
+        coords={"time": da.coords["time"].values, "station": ["S1", "Station_Two", "S3", "Station_Four"]},
+        name="sst",
+    )
+    with mx.detect(da_str, event="both", baseline=base) as ref_str:
+        ref_str_df = ref_str.events.to_pandas()
+        ref_str_clim = ref_str.clim.values.copy()
+    z_str_base = tmp_path / "str_z.zarr"
+    for i in range(2):
+        with mx.detect(da_str, event="both", baseline=base, out=z_str_base, shard=f"{i}/2"):
+            pass
+    merged_z_str = merge_shards(str(tmp_path / "str_z.shard_*_of_0002.zarr"), tmp_path / "str_z_merged.zarr")
+    with mx.open(merged_z_str) as got_z_str:
+        pd.testing.assert_frame_equal(got_z_str.events.to_pandas(), ref_str_df, check_exact=True)
+        np.testing.assert_array_equal(got_z_str.clim.values, ref_str_clim)
+
+    # 3. Reversed-latitude mask (DataArray AND LazyMask) matches unsharded detect bit-exact
+    mask_vals = np.ones((da.sizes["lat"], da.sizes["lon"]), dtype=bool)
+    mask_vals[1, :] = False  # ascending lat index 1 masked
+    mask_rev_da = xr.DataArray(
+        mask_vals[::-1, :],
+        dims=("lat", "lon"),
+        coords={"lat": da.coords["lat"].values[::-1], "lon": da.coords["lon"].values},
+    )
+    lazy_rev = mx.build_mask(mask=mask_rev_da)
+    for m_label, m_obj in (("da", mask_rev_da), ("lazy", lazy_rev)):
+        with mx.detect(da, event="both", baseline=base, mask=m_obj) as ref_m:
+            ref_m_df = ref_m.events.to_pandas()
+            ref_m_clim = ref_m.clim.values.copy()
+        nc_m = tmp_path / f"rev_{m_label}.nc"
+        shards_m = []
+        for i in range(2):
+            with mx.detect(da, event="both", baseline=base, mask=m_obj, out=nc_m, shard=f"{i}/2") as r_m:
+                shards_m.append(r_m.out_path)
+        merged_m = merge_shards(shards_m, tmp_path / f"rev_{m_label}_merged.nc")
+        with mx.open(merged_m) as got_m:
+            pd.testing.assert_frame_equal(got_m.events.to_pandas(), ref_m_df, check_exact=True)
+            np.testing.assert_array_equal(got_m.clim.values, ref_m_clim)
+
+    # 4. Sparse Slurm job array rejected explicitly
+    _clear_hpc_env(monkeypatch)
+    monkeypatch.setenv("SLURM_ARRAY_TASK_ID", "2")
+    monkeypatch.setenv("SLURM_ARRAY_TASK_MIN", "0")
+    monkeypatch.setenv("SLURM_ARRAY_TASK_MAX", "5")
+    monkeypatch.setenv("SLURM_ARRAY_TASK_STEP", "1")
+    monkeypatch.setenv("SLURM_ARRAY_TASK_COUNT", "3")
+    with pytest.raises(ValueError, match="Non-contiguous/sparse Slurm"):
+        parse_shard("auto")
+
+    # 5. CLI guards: --shards without --init-zarr, and --init-zarr combined with --shard/--zarr-region
+    dummy_cfg = tmp_path / "dummy.yaml"
+    dummy_cfg.write_text("data: x.nc\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc1:
+        run_cli_main([str(dummy_cfg), "--shards", "4"])
+    assert exc1.value.code == 2
+    with pytest.raises(SystemExit) as exc2:
+        run_cli_main([str(dummy_cfg), "--init-zarr", "--shards", "4", "--shard", "0/4"])
+    assert exc2.value.code == 2

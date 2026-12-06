@@ -592,9 +592,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.init_zarr:
         if args.shards is None or args.shards < 1:
             parser.error("--init-zarr requires --shards N (with N >= 1).")
+        if args.shard is not None or args.zarr_region:
+            parser.error("--init-zarr cannot be combined with --shard or --zarr-region.")
         dest = init_zarr_from_config(args.config, shard_count=args.shards)
         print(f"Initialized Zarr store ({args.shards} shards) -> {dest}")
         return
+    if args.shards is not None:
+        parser.error("--shards is only valid with --init-zarr (use --shard INDEX/COUNT to run a shard).")
     with run_from_config(
         args.config,
         shard=args.shard,
