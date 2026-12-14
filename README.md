@@ -1,13 +1,15 @@
 # marine-extremes
 
+## [Project overview ↗](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)　·　[Config builder ↗](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)
+
+Explore the detection workflow and benchmarks, or choose settings and download `config.yaml` in your browser. Both pages follow your browser’s language preferences. You can switch between English and Chinese on either page.
+
 [![CI](https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml/badge.svg)](https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/marine-extremes.svg)](https://pypi.org/project/marine-extremes/)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24579203.svg)](https://doi.org/10.5281/zenodo.24579203)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/Radianjayjay/marine-extremes/blob/main/LICENSE)
 [![Python >= 3.11](https://img.shields.io/badge/Python-%3E%3D3.11-3776AB.svg)](pyproject.toml)
 [![Rust Core](https://img.shields.io/badge/Core-Rust%20%2B%20Rayon-DEA584.svg)](https://github.com/Radianjayjay/marine-extremes/blob/main/Cargo.toml)
-[![Live Site](https://img.shields.io/badge/Live_Site-Overview_%26_Benchmarks-0071e3?style=flat)](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)
-[![Web Tool](https://img.shields.io/badge/Web_Tool-Config_Builder-1d8348?style=flat)](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)
 
 **English** | [简体中文](https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md)
 
@@ -42,9 +44,9 @@ An assistant needs access to the machine holding your data to run the job. With 
 
 [Choose settings in a browser](#builder) · [SSH and file transfer only](#remote) · [Analyze existing results](#results) · [Set up Skill or MCP](#agent-setup) · [Use Python](#demo)
 
-> **0.2.0** — [Install or upgrade](#install) for persistent caching, spatial sharding, per-step diagnostics and compound event analysis. See the [changelog](CHANGELOG.md).
+> **0.2.1** — [Install or upgrade](#install) for persistent caching, spatial sharding, per-step diagnostics and compound event analysis. See the [changelog](CHANGELOG.md).
 
-Open the bilingual [overview and benchmarks](docs/marine_extremes_overview.html) or [configuration builder](docs/config-builder.html) locally in a browser. Both also work online via the [hosted overview](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html) and [hosted builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html).
+For offline use, download the [overview HTML](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/marine_extremes_overview.html) or [builder HTML](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html) and open it in a browser.
 
 <a id="demo"></a>
 
@@ -126,10 +128,10 @@ with mx.open("outputs/oisst_mhw.nc") as saved:
 
 ## Installation
 
-Use a Python 3.11+ virtual environment. To install or upgrade to 0.2.0 with NetCDF, Zarr and MATLAB support, run the following command.
+Use a Python 3.11+ virtual environment. To install or upgrade to 0.2.1 with NetCDF, Zarr and MATLAB support, run the following command.
 
 ```bash
-python -m pip install --upgrade "marine-extremes[io]==0.2.0"
+python -m pip install --upgrade "marine-extremes[io]==0.2.1"
 ```
 
 For the core package, omit `[io]`. To include the MCP server and plotting, replace `[io]` with `[io,mcp,plot]`.
@@ -222,7 +224,7 @@ One anomaly affecting ten grid cells can contribute ten event records. Duration 
 You can use the prompts above with a chat assistant that writes commands. The optional **Skill** guides coding assistants through the workflow. **MCP** gives compatible clients five tools running in your Python environment.
 
 - **Skill** — Copy [SKILL.md](skills/marine-extremes/SKILL.md) from this checkout to your assistant’s skills directory, for example `~/.codex/skills/marine-extremes/SKILL.md` or `~/.claude/skills/marine-extremes/SKILL.md`. Reload skills and ask the assistant to explain a marine-extremes configuration.
-- **MCP** — Run `python -m pip install "marine-extremes[io,mcp]==0.2.0"`. If your client uses `mcpServers`, add this server entry to its existing configuration. Replace the example path with the output of `python -c "import sys; print(sys.executable)"` in your environment.
+- **MCP** — Run `python -m pip install "marine-extremes[io,mcp]==0.2.1"`. If your client uses `mcpServers`, add this server entry to its existing configuration. Replace the example path with the output of `python -c "import sys; print(sys.executable)"` in your environment.
 
 ```json
 {
@@ -465,13 +467,13 @@ Send pull requests for bug fixes, calendar or I/O adapters, parity tests, or doc
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.0},
+  version   = {0.2.1},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>marine-extremes 0.2.0 · High and low ocean extremes</title>
+<title>marine-extremes 0.2.1 · High and low ocean extremes</title>
 <meta name="description" content="Detect high and low ocean extremes across SST (MHW/MCS), salinity, pCO2, pH, dissolved oxygen, and other scalar time series in one Rust-accelerated pass. Reuse input strips across runs and query Parquet shards directly.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="marine-extremes 0.2.0 · High and low ocean extremes">
+<meta property="og:title" content="marine-extremes 0.2.1 · High and low ocean extremes">
 <meta property="og:description" content="Detect high and low ocean extremes across SST (MHW/MCS), salinity, pCO2, pH, and O2 in one pass. Reuse input strips across runs and query Parquet shards directly.">
 <meta property="og:image" content="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -1205,7 +1205,7 @@
     <div class="wrap">
       <div class="hero__eyebrow">
         <span class="hero__dot" aria-hidden="true"></span>
-        <span>marine-extremes · 0.2.0</span>
+        <span>marine-extremes · 0.2.1</span>
       </div>
       <h1 id="hero-h" class="hero__h1">
         <span class="en">Find marine extremes fast.<br>High and low, one scan.</span>
@@ -1225,7 +1225,7 @@
           <svg class="btn__chev" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </a>
       </div>
-      <p class="hero__spec">Python 3.11+ · Rust + Rayon · <span class="en">pip install "marine-extremes[io]==0.2.0"</span><span class="zh" aria-hidden="true">pip install "marine-extremes[io]==0.2.0"</span></p>
+      <p class="hero__spec">Python 3.11+ · Rust + Rayon · <span class="en">pip install "marine-extremes[io]==0.2.1"</span><span class="zh" aria-hidden="true">pip install "marine-extremes[io]==0.2.1"</span></p>
       <div class="hero__tags" aria-label="Supported ocean variables">
         <span class="hero__tag"><span class="en">Temperature (MHW / MCS)</span><span class="zh" aria-hidden="true">海温（MHW / MCS）</span></span>
         <span class="hero__tag"><span class="en">Salinity</span><span class="zh" aria-hidden="true">盐度</span></span>
@@ -1241,7 +1241,7 @@
           <div class="mac-win__bar">
             <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="mac-win__title">OISST · 1° · 1982–2025</span>
-            <span class="mac-win__pill">0.2.0</span>
+            <span class="mac-win__pill">0.2.1</span>
           </div>
           <div class="term-body">
             <div class="term-cmd"><span class="prompt">✓</span><span class="en">First run with cache_dir · MHW + MCS</span><span class="zh" aria-hidden="true">首次启用 cache_dir · 同时检测热浪和冷事件</span></div>
@@ -1801,11 +1801,41 @@ mx.plot_diagnostics(hot, lat=10, lon=20)</code></pre>
 <script>
 "use strict";
 const meta = {
-  en: { lang: "en", title: "marine-extremes 0.2.0 · High and low ocean extremes" },
-  zh: { lang: "zh-CN", title: "marine-extremes 0.2.0 · 海洋极端事件检测" }
+  en: { lang: "en", title: "marine-extremes 0.2.1 · High and low ocean extremes" },
+  zh: { lang: "zh-CN", title: "marine-extremes 0.2.1 · 海洋极端事件检测" }
 };
 const navEl = document.getElementById("site-nav");
 const toggleEl = document.getElementById("nav-toggle");
+
+// The old mx-lang key was written on every load, even without a user choice.
+const languageKey = "marine-extremes:language";
+function browserLanguage() {
+  const preferences = navigator.languages?.length ? navigator.languages : [navigator.language];
+  for (const tag of preferences) {
+    const language = tag?.toLowerCase().split("-")[0];
+    if (language === "zh" || language === "en") return language;
+  }
+  return "en";
+}
+
+let languageOverride;
+try {
+  const saved = localStorage.getItem(languageKey);
+  if (saved === "zh" || saved === "en") languageOverride = saved;
+} catch {}
+
+function chooseLanguage(lang) {
+  languageOverride = lang === browserLanguage() ? null : lang;
+  try {
+    if (languageOverride) localStorage.setItem(languageKey, lang);
+    else localStorage.removeItem(languageKey);
+  } catch {}
+  setLang(lang);
+}
+
+window.addEventListener("languagechange", () => {
+  if (!languageOverride) setLang(browserLanguage());
+});
 
 function setLang(lang) {
   const isZh = lang === "zh";
@@ -1822,16 +1852,15 @@ function setLang(lang) {
   });
   document.querySelectorAll("span.en, tspan.en").forEach((el) => el.setAttribute("aria-hidden", isZh ? "true" : "false"));
   document.querySelectorAll("span.zh, tspan.zh").forEach((el) => el.setAttribute("aria-hidden", isZh ? "false" : "true"));
-  try { localStorage.setItem("mx-lang", lang); } catch {}
 }
 
 ["lang-en", "lang-en-m"].forEach((id) => {
   const b = document.getElementById(id);
-  if (b) b.addEventListener("click", () => setLang("en"));
+  if (b) b.addEventListener("click", () => chooseLanguage("en"));
 });
 ["lang-zh", "lang-zh-m"].forEach((id) => {
   const b = document.getElementById(id);
-  if (b) b.addEventListener("click", () => setLang("zh"));
+  if (b) b.addEventListener("click", () => chooseLanguage("zh"));
 });
 
 toggleEl.addEventListener("click", () => {
@@ -1851,9 +1880,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-let saved = "en";
-try { saved = localStorage.getItem("mx-lang") === "zh" ? "zh" : "en"; } catch {}
-setLang(saved);
+setLang(languageOverride || browserLanguage());
 </script>
 </body>
 </html>

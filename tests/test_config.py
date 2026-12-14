@@ -316,12 +316,12 @@ def test_config_builder_language_toggle():
             zh = re.search(r'data-zh="([^"]*)"', attrs).group(1)
             assert not cjk.search(en), f"data-en contains Chinese: {en}"
             assert cjk.search(zh), f"data-zh has no Chinese: {zh}"
-    assert 'setLang("en")' in html, "page must default to English"
     assert "querySelectorAll(\"option[data-en]\")" in html, "setLang must swap option texts"
 
 
-def test_config_builder_yaml_serialization_and_edge_cases():
-    """Generated YAML from config-builder.html must survive PyYAML on globs, Windows paths, and bad inputs."""
+@pytest.fixture
+def run_page_script():
+    """Run the standalone pages in an isolated Node context with a minimal DOM."""
     import re
     import shutil
     import subprocess
@@ -331,7 +331,9 @@ def test_config_builder_yaml_serialization_and_edge_cases():
         pytest.skip("node not available in PATH")
 
     html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
-    script = re.search(r"<script[^>]*>(.*?)</script>", html, re.S).group(1)
+    overview = Path(__file__).resolve().parents[1] / "docs" / "marine_extremes_overview.html"
+    scripts = [re.search(r"<script[^>]*>(.*?)</script>", page, re.S).group(1)
+               for page in (html, overview.read_text(encoding="utf-8"))]
 
     # Extract default form values/checked flags directly from HTML so the stub mirrors the real page.
     defaults: dict[str, dict[str, object]] = {}
@@ -358,7 +360,7 @@ def test_config_builder_yaml_serialization_and_edge_cases():
     harness = r"""
 const vm = require("vm");
 const defaults = __DEFAULTS__;
-const scriptSrc = __SCRIPT__;
+const [scriptSrc, overviewSrc] = __SCRIPTS__;
 
 function makeEl(id) {
   const init = defaults[id] || {};
@@ -375,14 +377,14 @@ function makeEl(id) {
       remove(c) { classes.delete(c); },
       contains(c) { return classes.has(c); },
     },
-    addEventListener() {},
+    addEventListener(event, callback) { this[event] = callback; },
     appendChild() {},
     setAttribute() {},
     getAttribute() { return ""; },
   };
 }
 
-function runScenario(overrides) {
+function loadPage(source = scriptSrc, navigator = { language: "en" }, storage = new Map()) {
   const els = {};
   const getEl = (id) => (els[id] ||= makeEl(id));
   const ctx = {
@@ -399,11 +401,60 @@ function runScenario(overrides) {
       addEventListener() {},
       createElement: () => makeEl("_tmp"),
     },
-    window: { location: { search: "" } },
-    localStorage: { getItem: () => null, setItem() {} },
+    navigator,
+    window: { location: { search: "" }, addEventListener(event, callback) { this[event] = callback; } },
+    localStorage: {
+      getItem: key => storage.get(key),
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
     module: { exports: {} },
   };
-  vm.runInNewContext(scriptSrc, ctx);
+  vm.runInNewContext(source, ctx);
+  return { ctx, getEl, language: () => ctx.document.documentElement.lang };
+}
+"""
+    setup = harness.replace("__DEFAULTS__", json.dumps(defaults)).replace("__SCRIPTS__", json.dumps(scripts))
+
+    def run(scenarios):
+        return subprocess.run([node], input=setup + scenarios, capture_output=True, text=True, check=True).stdout
+
+    return run
+
+
+def test_pages_follow_browser_and_share_manual_language(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+for (const source of [scriptSrc, overviewSrc]) {
+  const storage = new Map([["mx-lang", "en"]]); // 0.2.0 wrote this even on a first visit
+  const nav = { languages: ["fr", "zh-Hant-TW", "en"] };
+  const page = loadPage(source, nav, storage);
+  assert.equal(page.language(), "zh-CN");
+  assert.equal(storage.size, 1);
+  nav.languages = ["en-US", "zh-CN"];
+  page.ctx.window.languagechange();
+  assert.equal(page.language(), "en");
+  page.getEl("lang-zh").click();
+  assert.equal(page.language(), "zh-CN");
+  for (const next of [scriptSrc, overviewSrc]) {
+    assert.equal(loadPage(next, nav, storage).language(), "zh-CN");
+  }
+  page.getEl("lang-en").click();
+  assert.equal(loadPage(source, {language: "zh-CN"}, storage).language(), "zh-CN");
+  assert.equal(loadPage(source, {language: "es"}).language(), "en");
+  const blocked = loadPage(source, {language: "zh"}, null);
+  assert.equal(blocked.language(), "zh-CN");
+  blocked.getEl("lang-en").click();
+  assert.equal(blocked.language(), "en");
+}
+""")
+
+
+def test_config_builder_yaml_serialization_and_edge_cases(run_page_script):
+    """Generated YAML must survive PyYAML on globs, Windows paths, and bad inputs."""
+    scenarios = r"""
+function runScenario(overrides) {
+  const { ctx, getEl } = loadPage();
   for (const [k, v] of Object.entries(overrides)) {
     const el = getEl(k);
     if (typeof v === "boolean") el.checked = v;
@@ -425,21 +476,7 @@ function runScenario(overrides) {
 }
 
 function runMonthlyToggleScenario(extraOverrides) {
-  const els = {};
-  const getEl = (id) => (els[id] ||= makeEl(id));
-  const ctx = {
-    console, setTimeout, clearTimeout, URLSearchParams,
-    document: {
-      documentElement: { lang: "en" },
-      body: { classList: makeEl("_body").classList },
-      getElementById: getEl, querySelector: () => null, querySelectorAll: () => [],
-      addEventListener() {}, createElement: () => makeEl("_tmp"),
-    },
-    window: { location: { search: "" } },
-    localStorage: { getItem: () => null, setItem() {} },
-    module: { exports: {} },
-  };
-  vm.runInNewContext(scriptSrc, ctx);
+  const { ctx, getEl } = loadPage();
   getEl("freq").value = "monthly";
   ctx.module.exports.onFreqChange();
   for (const [k, v] of Object.entries(extraOverrides || {})) {
@@ -521,9 +558,7 @@ const results = {
 };
 process.stdout.write(JSON.stringify(results));
 """
-    code = harness.replace("__DEFAULTS__", json.dumps(defaults)).replace("__SCRIPT__", json.dumps(script))
-    proc = subprocess.run([node, "-e", code], capture_output=True, text=True, check=True)
-    res = json.loads(proc.stdout)
+    res = json.loads(run_page_script(scenarios))
 
     # 1. Globs starting with '*' / '[' and YAML special float '.nan' stay quoted strings under PyYAML.
     assert yaml.safe_load(res["globStar"]["yamlText"])["data"] == "*.nc"

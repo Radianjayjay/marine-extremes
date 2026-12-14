@@ -1485,7 +1485,7 @@
   <div class="wrap">
     <div class="hero__eyebrow">
       <span class="hero__dot" aria-hidden="true"></span>
-      <span>config.yaml · 0.2.0</span>
+      <span>config.yaml · 0.2.1</span>
     </div>
     <h1><span class="en">Config builder</span><span class="zh">配置生成器</span></h1>
     <p class="subtitle">
@@ -3400,6 +3400,36 @@ function focusFormField(fieldId) {
   flashTimer = setTimeout(() => { box.classList.remove("field-flash"); }, 1400);
 }
 
+// The old mx-lang key was written on every load, even without a user choice.
+const languageKey = "marine-extremes:language";
+function browserLanguage() {
+  const preferences = navigator.languages?.length ? navigator.languages : [navigator.language];
+  for (const tag of preferences) {
+    const language = tag?.toLowerCase().split("-")[0];
+    if (language === "zh" || language === "en") return language;
+  }
+  return "en";
+}
+
+let languageOverride;
+try {
+  const saved = localStorage.getItem(languageKey);
+  if (saved === "zh" || saved === "en") languageOverride = saved;
+} catch {}
+
+function chooseLanguage(lang) {
+  languageOverride = lang === browserLanguage() ? null : lang;
+  try {
+    if (languageOverride) localStorage.setItem(languageKey, lang);
+    else localStorage.removeItem(languageKey);
+  } catch {}
+  setLang(lang);
+}
+
+window.addEventListener("languagechange", () => {
+  if (!languageOverride) setLang(browserLanguage());
+});
+
 function setLang(lang) {
   const isZh = lang === "zh";
   document.body.classList.toggle("lang-zh", isZh);
@@ -3409,11 +3439,11 @@ function setLang(lang) {
   $("lang-en").classList.toggle("on", !isZh);
   $("lang-en").setAttribute("aria-pressed", String(!isZh));
   document.documentElement.lang = isZh ? "zh-CN" : "en";
+  document.title = isZh ? "marine-extremes 配置生成器" : "marine-extremes Config Builder";
   document.querySelectorAll("span.en, span.en-only").forEach((el) => el.setAttribute("aria-hidden", isZh ? "true" : "false"));
   document.querySelectorAll("span.zh, span.zh-only").forEach((el) => el.setAttribute("aria-hidden", isZh ? "false" : "true"));
   document.querySelectorAll("option[data-en]").forEach((o) => { o.textContent = o.getAttribute(isZh ? "data-zh" : "data-en"); });
   document.querySelectorAll("[data-ref-search]").forEach((inp) => { inp.placeholder = inp.getAttribute(isZh ? "data-ph-zh" : "data-ph-en") || ""; });
-  try { localStorage.setItem("mx-lang", lang); } catch {}
   updateRefLink();
   if (refOpen) filterRef();
   render();
@@ -3433,8 +3463,8 @@ document.addEventListener("change", (e) => {
   syncVisibility();
   render();
 });
-$("lang-zh").addEventListener("click", () => setLang("zh"));
-$("lang-en").addEventListener("click", () => setLang("en"));
+$("lang-zh").addEventListener("click", () => chooseLanguage("zh"));
+$("lang-en").addEventListener("click", () => chooseLanguage("en"));
 const copyBtn = $("copy-btn");
 const copyBtnDefaultHtml = copyBtn.innerHTML;
 let copyBtnTimer = null;
@@ -3538,13 +3568,11 @@ document.addEventListener("keydown", (e) => {
 });
 
 syncVisibility();
-setLang("en");
-try { if (localStorage.getItem("mx-lang") === "zh") setLang("zh"); } catch {}
+setLang(languageOverride || browserLanguage());
 try {
   const refParam = new URLSearchParams(window.location.search).get("ref");
   if (refParam && (hasRefSec(refParam) || hasRefAlias(refParam))) openRef(refParam);
 } catch {}
-render();
 if (typeof module !== "undefined") module.exports = { buildConfig, emitYaml, runHints, syncVisibility, onFreqChange };
 </script>
 </body>

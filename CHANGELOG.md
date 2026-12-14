@@ -2,6 +2,12 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.2.1] - 2026-12-14
+
+- Both READMEs now link directly to the live overview and config builder immediately below the project title.
+- The two standalone pages follow the browser's preferred supported language. Manual choices carry over between hosted pages when browser storage is available.
+- Fixed the config builder overwriting a saved language with English during startup. Detection algorithms and output formats are unchanged.
+
 ## [0.2.0] - 2026-12-14
 
 This release adds reusable input caches, spatial sharding, diagnostics and compound event analysis. Global 1° OISST events, grid indexes and climatology matched `v0.1.18`. Direct queries of two existing 0.25° shards matched all 123,147,177 reference events.

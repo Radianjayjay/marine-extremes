@@ -1,13 +1,15 @@
 # marine-extremes
 
+## [项目总览 ↗](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)　·　[配置生成器 ↗](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)
+
+**项目总览**介绍检测流程和性能实测。**配置生成器**可以直接选参数、下载 `config.yaml`。两页默认跟随浏览器的语言偏好。可在页面上切换中文或英文。
+
 [![CI](https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml/badge.svg)](https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/marine-extremes.svg)](https://pypi.org/project/marine-extremes/)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24579203.svg)](https://doi.org/10.5281/zenodo.24579203)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python >= 3.11](https://img.shields.io/badge/Python-%3E%3D3.11-3776AB.svg)](pyproject.toml)
 [![Rust Core](https://img.shields.io/badge/Core-Rust%20%2B%20Rayon-DEA584.svg)](Cargo.toml)
-[![在线网页](https://img.shields.io/badge/在线网页-图文总览与实测-0071e3?style=flat)](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)
-[![在线工具](https://img.shields.io/badge/在线工具-可视化配置生成器-1d8348?style=flat)](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)
 
 [English](README.md) | **简体中文**
 
@@ -42,9 +44,9 @@
 
 [自己在网页选参数](#builder) · [只有 SSH 和文件传输工具](#remote) · [已有结果，直接分析](#results) · [给助手安装 Skill 或 MCP](#agent-setup) · [自己写 Python](#demo)
 
-> **0.2.0**　[安装或升级](#install)后即可使用持久缓存、空间分片、逐日或逐月诊断和复合事件分析。详见[更新记录](CHANGELOG.md)。
+> **0.2.1**　[安装或升级](#install)后即可使用持久缓存、空间分片、逐日或逐月诊断和复合事件分析。详见[更新记录](CHANGELOG.md)。
 
-双语网页可离线使用。下载后用浏览器打开 [项目总览与实测](docs/marine_extremes_overview.html) 或 [配置生成器](docs/config-builder.html)。也可以访问[在线总览](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)和[在线配置页](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)。
+离线使用时，请下载并在浏览器中打开 [项目总览 HTML](docs/marine_extremes_overview.html) 或 [配置生成器 HTML](docs/config-builder.html)。
 
 <a id="demo"></a>
 
@@ -126,10 +128,10 @@ with mx.open("outputs/oisst_mhw.nc") as saved:
 
 ## 安装
 
-推荐使用 Python 3.11 或更高版本的独立环境。处理 NetCDF、Zarr 或 MATLAB 文件时，运行下面的命令安装或升级到 0.2.0。
+推荐使用 Python 3.11 或更高版本的独立环境。处理 NetCDF、Zarr 或 MATLAB 文件时，运行下面的命令安装或升级到 0.2.1。
 
 ```bash
-python -m pip install --upgrade "marine-extremes[io]==0.2.0"
+python -m pip install --upgrade "marine-extremes[io]==0.2.1"
 ```
 
 只需要核心功能时可去掉 `[io]`。如需同时使用 MCP 和绘图，请将 `[io]` 改为 `[io,mcp,plot]`。
@@ -222,7 +224,7 @@ cd /work/project && .venv/bin/marine-extremes-run config.yaml > run.log 2>&1
 只想让 AI 帮你写命令，可以直接用上面的提示词。**Skill** 教编程助手如何选择工作流程。**MCP** 让兼容的客户端直接调用运行环境中的五个工具。两者都可选。
 
 - **Skill**　从配套源码复制 [SKILL.md](skills/marine-extremes/SKILL.md) 到助手的技能目录，例如 `~/.codex/skills/marine-extremes/SKILL.md` 或 `~/.claude/skills/marine-extremes/SKILL.md`。重新加载技能后，让助手先解释配置，确认它能识别 `marine-extremes`。
-- **MCP**　运行 `python -m pip install "marine-extremes[io,mcp]==0.2.0"`。若客户端支持 `mcpServers`，把下面的服务条目加入现有配置。用 `python -c "import sys; print(sys.executable)"` 查出当前环境的解释器路径，替换示例路径。
+- **MCP**　运行 `python -m pip install "marine-extremes[io,mcp]==0.2.1"`。若客户端支持 `mcpServers`，把下面的服务条目加入现有配置。用 `python -c "import sys; print(sys.executable)"` 查出当前环境的解释器路径，替换示例路径。
 
 ```json
 {
@@ -465,13 +467,13 @@ python benchmarks/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016；Hobday et al., 2018；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.0},
+  version   = {0.2.1},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

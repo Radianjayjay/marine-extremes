@@ -4,7 +4,7 @@
 
 这里整理了 `mx.detect()`、`mx.compute_climatology()`、`mx.open_spool()`、`mx.open_shards()`、`mx.build_mask()`、`mx.merge_shards()`、`mx.init_zarr_output()` 的全部输入写法、参数选项、基线类、`compat` 兼容预设和输出字段定义。不想手写代码或 YAML 的话，直接打开 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，就能边对照这份说明边点出 `config.yaml`；习惯改文本也可以直接编辑根目录自带双语注释的 [config.yaml](../config.yaml)。
 
-**0.2.0**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。
+**0.2.1**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。
 
 - [支持的输入类型](#支持的输入类型)
 - [检测参数说明](#检测参数说明)
