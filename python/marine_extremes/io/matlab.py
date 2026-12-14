@@ -35,6 +35,7 @@ from marine_extremes.io.common import (
     _NP_TO_MATLAB_CLASS,
     ALL_GRID_VAR_NAMES,
     CLIM_VAR_NAMES,
+    DIAGNOSTIC_NAMES,
     TREND_VAR_NAMES,
     TS_VAR_NAMES,
     OutputSpec,
@@ -619,7 +620,7 @@ class _MatDetectcWriter(_BufferedGridWriter):
         for src_k, dst_k in rename.items():
             if src_k in self._grids:
                 payload[dst_k] = self._grids[src_k]
-        for extra_k in ("n_valid", "intensity_high_ts", "intensity_low_ts"):
+        for extra_k in ("n_valid", "intensity_high_ts", "intensity_low_ts", *DIAGNOSTIC_NAMES):
             if extra_k in self._grids:
                 payload[extra_k] = self._grids[extra_k]
         if "event_category_ts" in self._grids:
@@ -801,7 +802,7 @@ class _MatDetectcAdapter:
             da_v = _unwrap_mat(mat["mhw_ts"], ts_dims)
             da_v.attrs = grid_var_attrs("intensity_ts", units_str)
             data_vars["intensity_ts"] = da_v
-        for extra_k in ("intensity_high_ts", "intensity_low_ts"):
+        for extra_k in ("intensity_high_ts", "intensity_low_ts", *DIAGNOSTIC_NAMES):
             if extra_k in mat:
                 da_v = _unwrap_mat(mat[extra_k], ts_dims)
                 da_v.attrs = grid_var_attrs(extra_k, units_str)

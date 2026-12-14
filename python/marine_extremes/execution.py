@@ -1,0 +1,310 @@
+"""I/O strategy selection, output layout and streamed tile execution."""
+
+from __future__ import annotations
+
+import time as time_mod
+import warnings
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from marine_extremes.baselines import PreparedBaseline
+from marine_extremes.io import (
+    ClimSideWriter,
+    OutFormat,
+    OutputSpec,
+)
+from marine_extremes.io.common import DIAGNOSTIC_NAMES
+from marine_extremes.io.sinks import _BaseResultSink
+from marine_extremes.runtime import resolve_spool_root
+from marine_extremes.sharding import (
+    validate_zarr_region_store,
+    zarr_region_events_path,
+)
+from marine_extremes.spool import check_spool_disk_space
+from marine_extremes.streaming import (
+    OpenedInput,
+    SpatialTile,
+    _paths_overlap,
+    detect_compressed_fullframe_netcdf,
+    validate_output_path,
+)
+
+
+def warn_if_network_spool(spool_root: Path, is_net: bool, fs_type: str | None) -> None:
+    if is_net:
+        warnings.warn(
+            f"Spool directory '{spool_root}' is on network filesystem ({fs_type}); "
+            "pass spool_dir=... on local disk (e.g. /tmp or $TMPDIR) for faster I/O.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def choose_io_strategy(
+    opened: OpenedInput,
+    requested: str,
+    fmt: OutFormat | None,
+    budget: int,
+    array_bytes: int,
+    tiles: Sequence[SpatialTile],
+) -> tuple[str, str]:
+    if opened.spool is not None:
+        return "reuse", "reusing open spool"
+    if not tiles:
+        return "tile", "empty shard"
+    if requested == "preread":
+        if not opened.spatial_dims:
+            return "tile", "no spatial dimensions"
+        if array_bytes > int(budget * 0.85):
+            raise MemoryError(
+                f"io_strategy='preread' requires ~{array_bytes / (1024**2):.1f} MiB in RAM, "
+                f"exceeding 85% of memory_limit ({budget / (1024**2):.1f} MiB). "
+                "Use io_strategy='transpose_spool', io_strategy='tile', or raise memory_limit."
+            )
+        return requested, "explicit strategy"
+    if requested != "auto":
+        return requested, "explicit strategy"
+    if opened.da._in_memory or not opened.spatial_dims or len(tiles) == 1:
+        return "tile", "in memory or fits one tile"
+    # A tile boundary on a source chunk boundary never decompresses that chunk twice.
+    # Crops may have an unknown origin, so only use this shortcut for the original shape.
+    enc = opened.da.encoding
+    chunks = enc.get("preferred_chunks")
+    if isinstance(chunks, dict) and tuple(enc.get("original_shape", ())) == opened.da.shape:
+        if all(
+            d in chunks and chunks[d] and sl.start % chunks[d] == 0
+            for tile in tiles
+            for d, sl in tile.isel_dict.items()
+        ):
+            return "tile", "tiles aligned with spatial chunks"
+    if fmt not in ("npz", "mat_detectc") and array_bytes <= int(budget * 0.50):
+        return "preread", "fits half the memory budget"
+    if len(tiles) >= 4 and detect_compressed_fullframe_netcdf(opened.da, opened.time_dim):
+        return "transpose_spool", "compressed full-frame input across multiple tiles"
+    return "tile", "spatial chunks or few tiles"
+
+
+def available_spool_root(
+    spool_dir: str | Path | None, out_path: Path | None, size: int, automatic: bool, n_tiles: int
+) -> Path | None:
+    root = None
+    try:
+        root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, size)
+        ok, required, free = check_spool_disk_space(root, size)
+    except OSError as exc:
+        if not automatic:
+            raise
+        location = f"'{root}'" if root is not None else "spool directory"
+        reason = f"checking {location} failed ({exc})"
+    else:
+        if ok:
+            warn_if_network_spool(root, is_net, fs_type)
+            return root
+        if not automatic:
+            raise OSError(
+                f"Insufficient free disk space in '{root}' for io_strategy='transpose_spool': "
+                f"need ~{required / 2**20:.1f} MiB, available {free / 2**20:.1f} MiB. "
+                "Pass spool_dir=... on a larger filesystem or use io_strategy='tile'."
+            )
+        reason = (
+            f"free disk space in '{root}' ({free / 2**20:.1f} MiB) is below "
+            f"~{required / 2**20:.1f} MiB required for transpose_spool"
+        )
+    warnings.warn(
+        f"Compressed full-frame NetCDF detected ({n_tiles} tiles) but {reason}; falling back to io_strategy='tile'. "
+        "Pass spool_dir=... on an accessible local disk to avoid repeated decompression.",
+        UserWarning,
+        stacklevel=3,
+    )
+    return None
+
+
+def prepare_output(
+    prepared: PreparedBaseline,
+    metadata: dict[str, Any],
+    full_spatial_coords: dict[str, np.ndarray],
+    clim_out_dtype: np.dtype,
+    int_out_dtype: np.dtype,
+    ev_out_dtype: np.dtype,
+    *,
+    zarr_region: bool,
+    out_path: Path | None,
+    clim_out_path: Path | None,
+    input_paths: list[Path],
+) -> OutputSpec:
+    ctx = prepared.ctx
+    opened, ev_mode, shard_bounds = ctx.opened, ctx.ev_mode, ctx.shard_bounds
+    primary_write_clim = ctx.eff_return_clim and prepared.produces_clim
+    primary_write_nv = ctx.eff_return_n_valid and ctx.writes_grids and prepared.produces_clim
+    event_pixel_base = (
+        int(shard_bounds.flat_start) if (shard_bounds is not None and ctx.shard_outer_slice is not None) else 0
+    )
+    zarr_ev_path: Path | None = None
+    if zarr_region:
+        assert out_path is not None and shard_bounds is not None
+        zarr_ev_path = zarr_region_events_path(out_path, shard_bounds.shard)
+        validate_output_path(zarr_ev_path, input_paths)
+        if clim_out_path is not None and _paths_overlap(clim_out_path, zarr_ev_path):
+            raise ValueError(f"clim_out '{clim_out_path}' must not overlap zarr_region events path '{zarr_ev_path}'.")
+        metadata["zarr_region_events_path"] = str(zarr_ev_path)
+    spec = OutputSpec(
+        spatial_dims=opened.spatial_dims,
+        spatial_shape=opened.spatial_shape,
+        spatial_coords=opened.spatial_coords,
+        det_time=ctx.cal_det.raw_time,
+        time_dim=opened.time_dim,
+        year_len=ctx.cal_full.year_len,
+        moving_years=prepared.moving_years,
+        write_clim=primary_write_clim,
+        write_thresh_high=primary_write_clim and ev_mode in ("high", "both"),
+        write_thresh_low=primary_write_clim and ev_mode in ("low", "both"),
+        write_n_valid=primary_write_nv,
+        clim_dtype=clim_out_dtype,
+        write_intensity_ts=ctx.eff_return_int,
+        write_intensity_high_ts=ctx.eff_return_int and ev_mode in ("high", "both"),
+        write_intensity_low_ts=ctx.eff_return_int and ev_mode in ("low", "both"),
+        intensity_dtype=int_out_dtype,
+        write_daily_category_ts=ctx.eff_return_dcat,
+        write_event_category_ts=ctx.eff_return_ecat,
+        diagnostic_names=DIAGNOSTIC_NAMES if ctx.return_diagnostics else (),
+        write_trend=ctx.writes_grids and prepared.produces_trend,
+        write_events=True,
+        events_dtype=ev_out_dtype,
+        attrs=metadata,
+        event_pixel_base=event_pixel_base,
+        event_spatial_shape=ctx.full_spatial_shape if ctx.shard_outer_slice is not None else None,
+        event_spatial_coords=full_spatial_coords if ctx.shard_outer_slice is not None else None,
+        zarr_region_outer_start=(
+            int(shard_bounds.outer_start)
+            if (zarr_region and shard_bounds is not None and shard_bounds.outer_start is not None)
+            else None
+        ),
+        zarr_region_events_path=zarr_ev_path,
+    )
+    if zarr_region:
+        assert out_path is not None and shard_bounds is not None
+        full_n0 = shard_bounds.full_spatial_shape[0]
+        expected_var_specs = [
+            (name, (full_n0, *sh[1:]) if sh else (), dt) for name, _, sh, dt, _ in spec.grid_var_specs()
+        ]
+        validate_zarr_region_store(
+            out_path,
+            shard_bounds,
+            opened.spatial_dims,
+            expected_var_specs,
+            experiment_hash=metadata["experiment_hash"],
+            output_dtypes={k: metadata[k] for k in ("clim_dtype", "intensity_dtype", "events_dtype")},
+            spatial_coords=opened.spatial_coords,
+            time_dim=opened.time_dim,
+            det_time=ctx.cal_det.raw_time,
+            moving_years=prepared.moving_years,
+            calendar=ctx.cal_full.calendar,
+        )
+    return spec
+
+
+def run_tiles(
+    prepared: PreparedBaseline,
+    tiles: list[SpatialTile],
+    sink: _BaseResultSink,
+    clim_writer: ClimSideWriter | None,
+    metadata: dict[str, Any],
+    t_total_start: float,
+    emit: Callable[[str], None],
+) -> tuple[float, float, float, float]:
+    opened, cal_det = prepared.ctx.opened, prepared.ctx.cal_det
+    n_tiles = len(tiles)
+    # 3. Stream contiguous spatial tiles through Rust and assemble results.
+    crossed_steps = 0
+    degenerate_steps = 0
+    io_sec = 0.0
+    prep_sec = 0.0
+    compute_sec = 0.0
+    write_sec = 0.0
+    t_loop_start = time_mod.perf_counter()
+    last_log_t = t_loop_start
+    for tile_i, tile in enumerate(tiles, 1):
+        active_local, res_core = prepared.run_tile(tile)
+        io_sec += prepared.last_tile_io_sec
+        prep_sec += prepared.last_tile_prep_sec
+        compute_sec += prepared.last_tile_compute_sec
+        if opened.spool is not None and opened.owns_spool:
+            opened.spool.release_tile(tile.flat_start)
+
+        tw0 = time_mod.perf_counter()
+        if res_core is None:
+            sink.record_tile(tile, active_local, cal_det)
+            if clim_writer is not None:
+                clim_writer.record_tile(tile, active_local)
+        else:
+            crossed_steps += int(res_core.pop("crossed_threshold_steps", 0))
+            degenerate_steps += int(res_core.pop("degenerate_threshold_steps", 0))
+            clim_arr = res_core.pop("clim", None)
+            hi_arr = res_core.pop("thresh_high", None)
+            lo_arr = res_core.pop("thresh_low", None)
+            nv_arr = res_core.pop("n_valid", None)
+            trend_arr = res_core.pop("trend", None)
+            diagnostics = None
+            if prepared.ctx.return_diagnostics:
+                anomalies = res_core.pop("anomalies")
+                bits = res_core.pop("diagnostic_bits")
+                diagnostics = {"anomaly_ts": anomalies[:, 0], "standardized_anomaly_ts": anomalies[:, 1]}
+                for bit, name in enumerate(("valid_ts", "exceedance_high_ts", "exceedance_low_ts", "event_high_ts", "event_low_ts")):
+                    diagnostics[name] = (bits >> bit) & 1
+            sink.record_tile(
+                tile,
+                active_local,
+                cal_det,
+                diagnostics=diagnostics,
+                raw_events=res_core.pop("events"),
+                tile_summary=res_core.pop("tile_summary", None),
+                clim=clim_arr,
+                thresh_high=hi_arr,
+                thresh_low=lo_arr,
+                n_valid=nv_arr,
+                intensity_ts=res_core.pop("intensity_ts", None),
+                intensity_high_ts=res_core.pop("intensity_high_ts", None),
+                intensity_low_ts=res_core.pop("intensity_low_ts", None),
+                daily_category_ts=res_core.pop("daily_category_ts", None),
+                event_category_ts=res_core.pop("event_category_ts", None),
+                trend=trend_arr,
+            )
+            if clim_writer is not None:
+                clim_writer.record_tile(
+                    tile,
+                    active_local,
+                    clim=clim_arr,
+                    thresh_high=hi_arr,
+                    thresh_low=lo_arr,
+                    n_valid=nv_arr,
+                    trend=trend_arr,
+                )
+            del clim_arr, hi_arr, lo_arr, nv_arr, trend_arr
+        del res_core
+        write_sec += time_mod.perf_counter() - tw0
+
+        now = time_mod.perf_counter()
+        if tile_i == 1 or tile_i == n_tiles or (now - last_log_t) >= 1.0:
+            elapsed_loop = now - t_loop_start
+            eta = (elapsed_loop / tile_i) * (n_tiles - tile_i) if tile_i < n_tiles else 0.0
+            emit(
+                f"[marine_extremes] tile {tile_i}/{n_tiles} ({100.0 * tile_i / n_tiles:.1f}%) "
+                f"elapsed={now - t_total_start:.2f}s eta={eta:.2f}s "
+                f"io={io_sec:.2f}s prep={prep_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s"
+            )
+            last_log_t = now
+
+    if crossed_steps > 0:
+        metadata["crossed_threshold_steps"] = crossed_steps
+        warnings.warn(
+            f"Suppressed exceedance on {crossed_steps} pixel-step(s) where thresh_high < thresh_low.",
+            UserWarning,
+            stacklevel=3,
+        )
+    if degenerate_steps > 0:
+        metadata["degenerate_threshold_steps"] = degenerate_steps
+
+    return io_sec, prep_sec, compute_sec, write_sec

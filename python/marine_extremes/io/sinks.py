@@ -19,6 +19,7 @@ from marine_extremes.catalog import (
 )
 from marine_extremes.io.common import (
     CATEGORY_MISSING,
+    DIAGNOSTIC_NAMES,
     TREND_VAR_KEYS,
     TREND_VAR_NAMES,
     OutFormat,
@@ -145,6 +146,7 @@ class _BaseResultSink:
         intensity_low_ts: np.ndarray | None = None,
         daily_category_ts: np.ndarray | None = None,
         event_category_ts: np.ndarray | None = None,
+        diagnostics: dict[str, np.ndarray] | None = None,
         trend: np.ndarray | None = None,
     ) -> None:
         if active_local.size == 0:
@@ -192,6 +194,7 @@ class _BaseResultSink:
             intensity_low_ts=intensity_low_ts,
             daily_category_ts=daily_category_ts,
             event_category_ts=event_category_ts,
+            **(diagnostics or {}),
             trend=trend,
         )
 
@@ -239,6 +242,10 @@ class InMemoryResultSink(_BaseResultSink):
         self._int_lo = np.full((n_pix, n_det), np.nan, dtype=spec.intensity_dtype) if spec.write_intensity_low_ts else None
         self._dcat = np.full((n_pix, n_det), CATEGORY_MISSING, dtype=np.int8) if spec.write_daily_category_ts else None
         self._ecat = np.full((n_pix, n_det), CATEGORY_MISSING, dtype=np.int8) if spec.write_event_category_ts else None
+        self._diagnostics = {
+            name: np.full((n_pix, n_det), np.nan if i < 2 else 0, dtype=spec.intensity_dtype if i < 2 else np.int8)
+            for i, name in enumerate(DIAGNOSTIC_NAMES) if name in spec.diagnostic_names
+        }
         self._trend = np.full((n_pix, 3), np.nan, dtype=np.float64) if spec.write_trend else None
 
     def _on_empty_tile(self, tile: SpatialTile) -> None:
@@ -250,6 +257,8 @@ class InMemoryResultSink(_BaseResultSink):
 
     def _on_grids(self, tile: SpatialTile, active_local: np.ndarray, **arrays: np.ndarray | None) -> None:
         act = active_local + tile.flat_start
+        for name, buffer in self._diagnostics.items():
+            buffer[act] = arrays[name]
         for buf, val in (
             (self._clim, arrays.get("clim")),
             (self._hi, arrays.get("thresh_high")),
@@ -313,6 +322,7 @@ class InMemoryResultSink(_BaseResultSink):
             intensity_low_ts=_da(self._int_lo, "intensity_low_ts", spec.ts_dims, spec.ts_shape, ts_coords),
             daily_category_ts=_da(self._dcat, "daily_category_ts", spec.ts_dims, spec.ts_shape, ts_coords),
             event_category_ts=_da(self._ecat, "event_category_ts", spec.ts_dims, spec.ts_shape, ts_coords),
+            **{name: _da(buf, name, spec.ts_dims, spec.ts_shape, ts_coords) for name, buf in self._diagnostics.items()},
             trend=trend_ds,
             metadata=dict(spec.attrs),
         )
@@ -368,6 +378,8 @@ class FileResultSink(_BaseResultSink):
         _scatter_write("intensity_low_ts", arrays.pop("intensity_low_ts", None), spec.write_intensity_low_ts, (n_det,), spec.intensity_dtype, np.nan)
         _scatter_write("daily_category_ts", arrays.pop("daily_category_ts", None), spec.write_daily_category_ts, (n_det,), np.int8, CATEGORY_MISSING)
         _scatter_write("event_category_ts", arrays.pop("event_category_ts", None), spec.write_event_category_ts, (n_det,), np.int8, CATEGORY_MISSING)
+        for i, name in enumerate(DIAGNOSTIC_NAMES):
+            _scatter_write(name, arrays.pop(name, None), name in spec.diagnostic_names, (n_det,), spec.intensity_dtype if i < 2 else np.int8, np.nan if i < 2 else np.int8(0))
         trend_arr = arrays.pop("trend", None)
         if spec.write_trend and trend_arr is not None:
             for ci, tname in enumerate(TREND_VAR_NAMES):
@@ -395,7 +407,7 @@ class FileResultSink(_BaseResultSink):
                     ev_res = DetectResult.open(self.spec.zarr_region_events_path, events_in_memory=False)
                     res.events = ev_res.events
                     res._closers.extend(ev_res._closers)
-                res.metadata = dict(self.spec.attrs)
+                res.metadata = {k: v for k, v in self.spec.attrs.items() if k != "_geography"}
                 if res.events is not None and res.events._cached_summary is None:
                     res.events._cached_summary = cached_summary
                 return res

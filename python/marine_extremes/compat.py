@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
+
 QuantileMethod = Literal["type7", "type5"]
 Feb29Mode = Literal["interp_59_61", "window_direct", "heatwaver_series", "oliver_matrix"]
 SmoothNanPolicy = Literal["omit", "propagate"]
@@ -91,3 +93,26 @@ def resolve_compat(compat: str | CompatProfile) -> CompatProfile:
         return lower_map[key.lower()]
     valid = ", ".join(sorted(PRESETS.keys()))
     raise ValueError(f"Unknown compat preset '{compat}'. Expected one of: {valid}")
+
+
+def _normalize_event_mode(event: str) -> Literal["high", "low", "both"]:
+    """Map user-facing aliases ('mhw'/'mcs'/'high'/'low'/'both') to canonical modes."""
+    e = str(event).lower()
+    if e in ("high", "mhw"):
+        return "high"
+    if e in ("low", "mcs"):
+        return "low"
+    if e == "both":
+        return "both"
+    raise ValueError(
+        f"Unsupported event='{event}'. Expected 'high', 'low', 'both', 'mhw', or 'mcs'."
+    )
+
+
+def _resolve_float_dtype(value: str, name: str) -> np.dtype:
+    """Validate and map float output dtype ('float64' or 'float32')."""
+    if value == "float64":
+        return np.dtype(np.float64)
+    if value == "float32":
+        return np.dtype(np.float32)
+    raise ValueError(f"{name} must be 'float64' or 'float32', got '{value}'")

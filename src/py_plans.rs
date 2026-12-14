@@ -1,9 +1,11 @@
 //! Compiled stateful PyO3 execution plans (`FixedPlan`, `MovingPlan`, `CurvesPlan`),
 //! parameter validators, SoA event packing, and unified Rayon tile runner.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-
+mod events;
+mod execution;
+use execution::{
+    opt_chunks_mut, run_tile_parallel, vec_to_opt_array2, vec_to_opt_array3, PixelOuts, TileFlags,
+};
 use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
@@ -18,15 +20,13 @@ use crate::array_ops::{as_c_slice_2d, FloatArray2};
 use crate::baseline::{
     build_moving_schedule, build_window_plan, compute_moving_pixel_climatologies,
     compute_pixel_climatology_into, detrend_pixel_into, ClimatologyScratch, DetrendScratch,
-    MovingSchedule, MovingScratch, WindowPlan,
+    MovingSchedule, WindowPlan,
 };
 use crate::compat::{
     BoundPolicy, CompatConfig, DetrendOrder, EventMode, Feb29Mode, MovingBoundary, SmoothNanPolicy,
     ThresholdMethod,
 };
-use crate::detect::{
-    detect_pixel_with_curves, DetectDiagnostics, DetectParams, EventRecord, CATEGORY_MISSING,
-};
+use crate::detect::{detect_pixel_with_curves, DetectDiagnostics, DetectParams, EventRecord};
 use crate::quantile::QuantileMethod;
 
 type ClimResult2D<'py> = (
@@ -233,620 +233,6 @@ fn validate_active_indices(
     Ok(())
 }
 
-/// Split a flat per-tile output buffer into per-pixel mutable slices (or `None` when disabled).
-fn opt_chunks_mut<T>(buf: &mut [T], chunk_len: usize, n_active: usize) -> Vec<Option<&mut [T]>> {
-    if buf.is_empty() || chunk_len == 0 {
-        (0..n_active).map(|_| None).collect()
-    } else {
-        buf.chunks_mut(chunk_len).map(Some).collect()
-    }
-}
-
-// ============================================================================
-// Single SoA event packer, inline tile summary & unified Rayon tile runner
-// ============================================================================
-
-struct TileSummary {
-    n_events: i64,
-    n_high: i64,
-    n_low: i64,
-    category_counts: Vec<(i8, i64)>,
-    start_year_counts: Option<Vec<(i32, i64)>>,
-    dur_min: Option<i64>,
-    dur_max: Option<i64>,
-    dur_sum: i64,
-    max_abs_intensity: Option<f64>,
-    max_abs_intensity_f32: Option<f64>,
-}
-
-enum YearCounter {
-    Dense { min_yr: i32, counts: Vec<i64> },
-    Sparse(BTreeMap<i32, i64>),
-}
-
-impl YearCounter {
-    fn from_det_years(det_years: &[i32]) -> Self {
-        if det_years.is_empty() {
-            return Self::Sparse(BTreeMap::new());
-        }
-        let mut min_yr = det_years[0];
-        let mut max_yr = det_years[0];
-        for &y in det_years {
-            if y < min_yr {
-                min_yr = y;
-            }
-            if y > max_yr {
-                max_yr = y;
-            }
-        }
-        let span = (max_yr as i64) - (min_yr as i64) + 1;
-        if span > 0 && span <= 4096 {
-            Self::Dense {
-                min_yr,
-                counts: vec![0i64; span as usize],
-            }
-        } else {
-            Self::Sparse(BTreeMap::new())
-        }
-    }
-
-    #[inline]
-    fn add(&mut self, yr: i32) {
-        match self {
-            Self::Dense { min_yr, counts } => {
-                if let Some(slot) = usize::try_from(yr as i64 - *min_yr as i64)
-                    .ok()
-                    .and_then(|i| counts.get_mut(i))
-                {
-                    *slot += 1;
-                }
-            }
-            Self::Sparse(map) => {
-                *map.entry(yr).or_insert(0) += 1;
-            }
-        }
-    }
-
-    fn into_sorted_vec(self) -> Vec<(i32, i64)> {
-        match self {
-            Self::Dense { min_yr, counts } => counts
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, c)| (c > 0).then_some((min_yr + i as i32, c)))
-                .collect(),
-            Self::Sparse(map) => map.into_iter().filter(|&(_, c)| c > 0).collect(),
-        }
-    }
-}
-
-fn summary_to_pydict<'py>(py: Python<'py>, s: TileSummary) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("n_events", s.n_events)?;
-    d.set_item("n_high", s.n_high)?;
-    d.set_item("n_low", s.n_low)?;
-    let cats = PyDict::new(py);
-    for (k, v) in s.category_counts {
-        cats.set_item(k, v)?;
-    }
-    d.set_item("by_category_max", cats)?;
-    match s.start_year_counts {
-        Some(yrs) => {
-            let yd = PyDict::new(py);
-            for (k, v) in yrs {
-                yd.set_item(k, v)?;
-            }
-            d.set_item("by_start_year", yd)?;
-        }
-        None => {
-            d.set_item("by_start_year", py.None())?;
-        }
-    }
-    d.set_item("dur_min", s.dur_min)?;
-    d.set_item("dur_max", s.dur_max)?;
-    d.set_item("dur_sum", s.dur_sum)?;
-    d.set_item("max_abs_intensity", s.max_abs_intensity)?;
-    d.set_item("max_abs_intensity_f32", s.max_abs_intensity_f32)?;
-    Ok(d)
-}
-
-macro_rules! define_packed_events {
-    ($($field:ident : $ty:ty),* $(,)?) => {
-        struct PackedEvents {
-            $($field: Vec<$ty>,)*
-            grid_offsets: Vec<i64>,
-        }
-
-        fn pack_events(
-            per_pixel_events: Vec<Vec<EventRecord>>,
-            total_grid_pixels: usize,
-            active_pixel_indices: &[i64],
-            det_years: Option<&[i32]>,
-        ) -> (PackedEvents, TileSummary) {
-            let cap: usize = per_pixel_events.iter().map(|v| v.len()).sum();
-            let mut pe = PackedEvents {
-                $($field: Vec::with_capacity(cap),)*
-                grid_offsets: vec![0i64; total_grid_pixels + 1],
-            };
-            let mut cur = 0usize;
-            let mut count = 0i64;
-            let mut n_high = 0i64;
-            let mut n_low = 0i64;
-            let mut cat_counts = [0i64; 256];
-            let mut year_acc = det_years.map(YearCounter::from_det_years);
-            let mut dur_min: Option<i64> = None;
-            let mut dur_max: Option<i64> = None;
-            let mut dur_sum = 0i64;
-            let mut max_abs_f64: Option<f64> = None;
-            let mut max_abs_f32: Option<f64> = None;
-
-            for g in 0..total_grid_pixels {
-                pe.grid_offsets[g] = count;
-                if cur < active_pixel_indices.len() && active_pixel_indices[cur] as usize == g {
-                    let evs = &per_pixel_events[cur];
-                    for ev in evs {
-                        $(pe.$field.push(ev.$field);)*
-                        if ev.event_type > 0 {
-                            n_high += 1;
-                        } else {
-                            n_low += 1;
-                        }
-                        cat_counts[(ev.category_max as u8) as usize] += 1;
-                        let d = ev.duration as i64;
-                        dur_min = Some(dur_min.map_or(d, |m| m.min(d)));
-                        dur_max = Some(dur_max.map_or(d, |m| m.max(d)));
-                        dur_sum += d;
-                        if ev.int_max.is_finite() {
-                            let a64 = ev.int_max.abs();
-                            max_abs_f64 = Some(max_abs_f64.map_or(a64, |m| m.max(a64)));
-                        }
-                        let v32 = ev.int_max as f32;
-                        if v32.is_finite() {
-                            let a32 = (v32 as f64).abs();
-                            max_abs_f32 = Some(max_abs_f32.map_or(a32, |m| m.max(a32)));
-                        }
-                        if let (Some(dy), Some(acc)) = (det_years, year_acc.as_mut()) {
-                            if ev.index_start >= 0 {
-                                if let Some(&yr) = dy.get(ev.index_start as usize) {
-                                    acc.add(yr);
-                                }
-                            }
-                        }
-                    }
-                    count += evs.len() as i64;
-                    cur += 1;
-                }
-            }
-            pe.grid_offsets[total_grid_pixels] = count;
-
-            let mut category_counts = Vec::new();
-            for c in -128i16..=127i16 {
-                let ci = c as i8;
-                let cnt = cat_counts[(ci as u8) as usize];
-                if cnt > 0 {
-                    category_counts.push((ci, cnt));
-                }
-            }
-            let summary = TileSummary {
-                n_events: count,
-                n_high,
-                n_low,
-                category_counts,
-                start_year_counts: year_acc.map(YearCounter::into_sorted_vec),
-                dur_min,
-                dur_max,
-                dur_sum,
-                max_abs_intensity: max_abs_f64,
-                max_abs_intensity_f32: max_abs_f32,
-            };
-            (pe, summary)
-        }
-
-        fn packed_to_pydict<'py>(py: Python<'py>, pe: PackedEvents) -> PyResult<Bound<'py, PyDict>> {
-            let d = PyDict::new(py);
-            $(d.set_item(stringify!($field), PyArray1::from_vec(py, pe.$field))?;)*
-            d.set_item("grid_offsets", PyArray1::from_vec(py, pe.grid_offsets))?;
-            Ok(d)
-        }
-    };
-}
-
-define_packed_events! {
-    pixel_idx: i64,
-    event_type: i8,
-    index_start: i32,
-    index_peak: i32,
-    index_end: i32,
-    duration: i32,
-    int_max: f64,
-    int_mean: f64,
-    int_std: f64,
-    int_var: f64,
-    int_cum: f64,
-    int_max_rel_thresh: f64,
-    int_mean_rel_thresh: f64,
-    int_cum_rel_thresh: f64,
-    rate_onset: f64,
-    rate_decline: f64,
-    category_max: i8,
-    p_moderate: f64,
-    p_strong: f64,
-    p_severe: f64,
-    p_extreme: f64,
-    truncated_start: bool,
-    truncated_end: bool,
-    near_lower_bound: bool,
-}
-
-#[derive(Clone, Copy)]
-struct TileFlags {
-    event_mode: EventMode,
-    clim_stride: usize,
-    clim: bool,
-    hi: bool,
-    lo: bool,
-    n_valid: bool,
-    trend: bool,
-    intensity: bool,
-    intensity_high: bool,
-    intensity_low: bool,
-    daily_cat: bool,
-    event_cat: bool,
-}
-
-impl TileFlags {
-    fn ts_only(event_mode: EventMode, intensity: bool, daily_cat: bool, event_cat: bool) -> Self {
-        let is_both = intensity && matches!(event_mode, EventMode::Both);
-        Self {
-            event_mode,
-            clim_stride: 0,
-            clim: false,
-            hi: false,
-            lo: false,
-            n_valid: false,
-            trend: false,
-            intensity,
-            intensity_high: is_both,
-            intensity_low: is_both,
-            daily_cat,
-            event_cat,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_clim(
-        event_mode: EventMode,
-        clim_stride: usize,
-        return_clim: bool,
-        return_valid_count: bool,
-        trend: bool,
-        intensity: bool,
-        daily_cat: bool,
-        event_cat: bool,
-    ) -> Self {
-        let is_both = intensity && matches!(event_mode, EventMode::Both);
-        Self {
-            event_mode,
-            clim_stride,
-            clim: return_clim,
-            hi: return_clim && matches!(event_mode, EventMode::High | EventMode::Both),
-            lo: return_clim && matches!(event_mode, EventMode::Low | EventMode::Both),
-            n_valid: return_valid_count,
-            trend,
-            intensity,
-            intensity_high: is_both,
-            intensity_low: is_both,
-            daily_cat,
-            event_cat,
-        }
-    }
-}
-
-struct PixelOuts<'a> {
-    clim: Option<&'a mut [f64]>,
-    hi: Option<&'a mut [f64]>,
-    lo: Option<&'a mut [f64]>,
-    n_valid: Option<&'a mut [i32]>,
-    trend: Option<&'a mut [f64]>,
-    intensity: Option<&'a mut [f64]>,
-    intensity_high: Option<&'a mut [f64]>,
-    intensity_low: Option<&'a mut [f64]>,
-    daily_cat: Option<&'a mut [i8]>,
-    event_cat: Option<&'a mut [i8]>,
-}
-
-struct TileOutBufs {
-    packed: PackedEvents,
-    summary: TileSummary,
-    clim: Vec<f64>,
-    hi: Vec<f64>,
-    lo: Vec<f64>,
-    n_valid: Vec<i32>,
-    trend: Vec<f64>,
-    intensity: Vec<f64>,
-    intensity_high: Vec<f64>,
-    intensity_low: Vec<f64>,
-    daily_cat: Vec<i8>,
-    event_cat: Vec<i8>,
-    crossed_threshold_steps: u64,
-    degenerate_threshold_steps: u64,
-}
-
-/// Single shared Rayon tile executor used by all 3 compiled plan classes.
-#[allow(clippy::too_many_arguments)]
-fn run_tile_parallel<S, I, F>(
-    n_active: usize,
-    n_det: usize,
-    total_grid_pixels: usize,
-    active_idx: &[i64],
-    det_years: Option<&[i32]>,
-    flags: TileFlags,
-    run_when_empty_det: bool,
-    init_scratch: I,
-    per_pixel: F,
-) -> TileOutBufs
-where
-    I: Fn() -> S + Sync + Send,
-    F: Fn(&mut S, usize, PixelOuts<'_>, &mut DetectDiagnostics) -> Vec<EventRecord> + Sync + Send,
-{
-    let mut clim = if flags.clim {
-        vec![f64::NAN; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut hi = if flags.hi {
-        vec![f64::NAN; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut lo = if flags.lo {
-        vec![f64::NAN; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut n_valid = if flags.n_valid {
-        vec![0i32; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut trend = if flags.trend {
-        vec![f64::NAN; n_active * 3]
-    } else {
-        Vec::new()
-    };
-    let mut intensity = if flags.intensity {
-        vec![f64::NAN; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut intensity_high = if flags.intensity_high {
-        vec![f64::NAN; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut intensity_low = if flags.intensity_low {
-        vec![f64::NAN; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut daily_cat = if flags.daily_cat {
-        vec![CATEGORY_MISSING; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut event_cat = if flags.event_cat {
-        vec![CATEGORY_MISSING; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let crossed_total = AtomicU64::new(0);
-    let degenerate_total = AtomicU64::new(0);
-
-    let per_pixel_events: Vec<Vec<EventRecord>> =
-        if n_active > 0 && (n_det > 0 || run_when_empty_det) {
-            let s_slots = opt_chunks_mut(&mut clim, flags.clim_stride, n_active);
-            let h_slots = opt_chunks_mut(&mut hi, flags.clim_stride, n_active);
-            let l_slots = opt_chunks_mut(&mut lo, flags.clim_stride, n_active);
-            let nv_slots = opt_chunks_mut(&mut n_valid, flags.clim_stride, n_active);
-            let t_slots = opt_chunks_mut(&mut trend, 3, n_active);
-            let i_slots = opt_chunks_mut(&mut intensity, n_det, n_active);
-            let ih_slots = opt_chunks_mut(&mut intensity_high, n_det, n_active);
-            let il_slots = opt_chunks_mut(&mut intensity_low, n_det, n_active);
-            let d_slots = opt_chunks_mut(&mut daily_cat, n_det, n_active);
-            let e_slots = opt_chunks_mut(&mut event_cat, n_det, n_active);
-
-            s_slots
-                .into_par_iter()
-                .zip(h_slots.into_par_iter())
-                .zip(l_slots.into_par_iter())
-                .zip(nv_slots.into_par_iter())
-                .zip(t_slots.into_par_iter())
-                .zip(i_slots.into_par_iter())
-                .zip(ih_slots.into_par_iter())
-                .zip(il_slots.into_par_iter())
-                .zip(d_slots.into_par_iter())
-                .zip(e_slots.into_par_iter())
-                .enumerate()
-                .map_init(
-                    init_scratch,
-                    |scratch, (p, (((((((((s, h), l), nv), tr), i), ih), il), dc), ec))| {
-                        let mut diag = DetectDiagnostics::default();
-                        let evs = per_pixel(
-                            scratch,
-                            p,
-                            PixelOuts {
-                                clim: s,
-                                hi: h,
-                                lo: l,
-                                n_valid: nv,
-                                trend: tr,
-                                intensity: i,
-                                intensity_high: ih,
-                                intensity_low: il,
-                                daily_cat: dc,
-                                event_cat: ec,
-                            },
-                            &mut diag,
-                        );
-                        if diag.crossed_threshold_steps > 0 {
-                            crossed_total
-                                .fetch_add(diag.crossed_threshold_steps, Ordering::Relaxed);
-                        }
-                        if diag.degenerate_threshold_steps > 0 {
-                            degenerate_total
-                                .fetch_add(diag.degenerate_threshold_steps, Ordering::Relaxed);
-                        }
-                        evs
-                    },
-                )
-                .collect()
-        } else {
-            vec![Vec::new(); n_active]
-        };
-
-    let (packed, summary) = pack_events(per_pixel_events, total_grid_pixels, active_idx, det_years);
-    TileOutBufs {
-        packed,
-        summary,
-        clim,
-        hi,
-        lo,
-        n_valid,
-        trend,
-        intensity,
-        intensity_high,
-        intensity_low,
-        daily_cat,
-        event_cat,
-        crossed_threshold_steps: crossed_total.into_inner(),
-        degenerate_threshold_steps: degenerate_total.into_inner(),
-    }
-}
-
-fn vec_to_opt_array2<'py, T: numpy::Element>(
-    py: Python<'py>,
-    flat: Vec<T>,
-    shape: (usize, usize),
-    enabled: bool,
-) -> PyResult<Py<PyAny>> {
-    if !enabled {
-        return Ok(py.None());
-    }
-    let a =
-        Array2::from_shape_vec(shape, flat).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(a.into_pyarray(py).into_any().unbind())
-}
-
-fn vec_to_opt_array3<'py, T: numpy::Element>(
-    py: Python<'py>,
-    flat: Vec<T>,
-    shape: (usize, usize, usize),
-    enabled: bool,
-) -> PyResult<Py<PyAny>> {
-    if !enabled {
-        return Ok(py.None());
-    }
-    let a =
-        Array3::from_shape_vec(shape, flat).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(a.into_pyarray(py).into_any().unbind())
-}
-
-impl TileOutBufs {
-    fn into_pydict<'py>(
-        self,
-        py: Python<'py>,
-        n_active: usize,
-        n_det: usize,
-        flags: TileFlags,
-        clim_3d_years: Option<usize>,
-        year_len: usize,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let out = PyDict::new(py);
-        out.set_item("events", packed_to_pydict(py, self.packed)?)?;
-        out.set_item("tile_summary", summary_to_pydict(py, self.summary)?)?;
-        let int_obj = vec_to_opt_array2(py, self.intensity, (n_active, n_det), flags.intensity)?;
-        out.set_item("intensity_ts", int_obj.clone_ref(py))?;
-        let hi_obj = if flags.intensity_high {
-            vec_to_opt_array2(py, self.intensity_high, (n_active, n_det), true)?
-        } else if flags.intensity && matches!(flags.event_mode, EventMode::High) {
-            int_obj.clone_ref(py)
-        } else {
-            py.None()
-        };
-        let lo_obj = if flags.intensity_low {
-            vec_to_opt_array2(py, self.intensity_low, (n_active, n_det), true)?
-        } else if flags.intensity && matches!(flags.event_mode, EventMode::Low) {
-            int_obj
-        } else {
-            py.None()
-        };
-        out.set_item("intensity_high_ts", hi_obj)?;
-        out.set_item("intensity_low_ts", lo_obj)?;
-        out.set_item(
-            "daily_category_ts",
-            vec_to_opt_array2(py, self.daily_cat, (n_active, n_det), flags.daily_cat)?,
-        )?;
-        out.set_item(
-            "event_category_ts",
-            vec_to_opt_array2(py, self.event_cat, (n_active, n_det), flags.event_cat)?,
-        )?;
-
-        if flags.clim_stride > 0 {
-            if let Some(n_uy) = clim_3d_years {
-                out.set_item(
-                    "clim",
-                    vec_to_opt_array3(py, self.clim, (n_active, n_uy, year_len), flags.clim)?,
-                )?;
-                out.set_item(
-                    "thresh_high",
-                    vec_to_opt_array3(py, self.hi, (n_active, n_uy, year_len), flags.hi)?,
-                )?;
-                out.set_item(
-                    "thresh_low",
-                    vec_to_opt_array3(py, self.lo, (n_active, n_uy, year_len), flags.lo)?,
-                )?;
-                out.set_item(
-                    "n_valid",
-                    vec_to_opt_array3(
-                        py,
-                        self.n_valid,
-                        (n_active, n_uy, year_len),
-                        flags.n_valid,
-                    )?,
-                )?;
-            } else {
-                out.set_item(
-                    "clim",
-                    vec_to_opt_array2(py, self.clim, (n_active, year_len), flags.clim)?,
-                )?;
-                out.set_item(
-                    "thresh_high",
-                    vec_to_opt_array2(py, self.hi, (n_active, year_len), flags.hi)?,
-                )?;
-                out.set_item(
-                    "thresh_low",
-                    vec_to_opt_array2(py, self.lo, (n_active, year_len), flags.lo)?,
-                )?;
-                out.set_item(
-                    "n_valid",
-                    vec_to_opt_array2(py, self.n_valid, (n_active, year_len), flags.n_valid)?,
-                )?;
-            }
-        }
-        if flags.trend {
-            out.set_item(
-                "trend",
-                vec_to_opt_array2(py, self.trend, (n_active, 3), true)?,
-            )?;
-        }
-        out.set_item("crossed_threshold_steps", self.crossed_threshold_steps)?;
-        out.set_item(
-            "degenerate_threshold_steps",
-            self.degenerate_threshold_steps,
-        )?;
-        Ok(out)
-    }
-}
-
 /// Expand DOY-indexed climatology/threshold curves onto each detection step.
 fn expand_doy_curves(
     doys: &[u16],
@@ -968,6 +354,7 @@ impl FixedPlan {
             outs.intensity_low,
             outs.daily_cat,
             outs.event_cat,
+            outs.fields,
             Some(diag),
         )
     }
@@ -1111,9 +498,11 @@ impl FixedPlan {
         };
         let d_stop = match det_slice_stop {
             Some(v) => v,
-            None => det_slice_start.checked_add(d_doys_vec.len()).ok_or_else(|| {
-                PyValueError::new_err("det_slice_start + det_doys length overflowed")
-            })?,
+            None => det_slice_start
+                .checked_add(d_doys_vec.len())
+                .ok_or_else(|| {
+                    PyValueError::new_err("det_slice_start + det_doys length overflowed")
+                })?,
         };
         if !fit_mask_vec.is_empty() {
             let n_full = fit_mask_vec.len();
@@ -1195,7 +584,7 @@ impl FixedPlan {
                 s.par_chunks_mut(yl)
                     .zip(h.par_chunks_mut(yl))
                     .zip(l.par_chunks_mut(yl))
-                    .zip(nv_slots.into_par_iter())
+                    .zip(nv_slots)
                     .enumerate()
                     .for_each_init(
                         || {
@@ -1275,7 +664,7 @@ impl FixedPlan {
                     .zip(h.par_chunks_mut(yl))
                     .zip(l.par_chunks_mut(yl))
                     .zip(tr.par_chunks_mut(3))
-                    .zip(nv_slots.into_par_iter())
+                    .zip(nv_slots)
                     .enumerate()
                     .for_each_init(
                         || {
@@ -1336,7 +725,7 @@ impl FixedPlan {
         ))
     }
 
-    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, clim_slice_start=None, clim_slice_stop=None, indexed_rows=false))]
+    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, return_diagnostics=false, clim_slice_start=None, clim_slice_stop=None, indexed_rows=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_tile<'py>(
         &self,
@@ -1350,6 +739,7 @@ impl FixedPlan {
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
+        return_diagnostics: bool,
         clim_slice_start: Option<usize>,
         clim_slice_stop: Option<usize>,
         indexed_rows: bool,
@@ -1430,6 +820,7 @@ impl FixedPlan {
             return_intensity_ts,
             return_daily_category_ts,
             return_event_category_ts,
+            return_diagnostics,
         );
         let cbuf_cap = if c_mat_opt.is_some() { self.n_clim } else { 0 };
         let bufs = py.detach(|| {
@@ -1482,7 +873,7 @@ impl FixedPlan {
         bufs.into_pydict(py, n_active, n_det, flags, None, yl)
     }
 
-    #[pyo3(signature = (full_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, indexed_rows=false))]
+    #[pyo3(signature = (full_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, return_diagnostics=false, indexed_rows=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_detrended_tile<'py>(
         &self,
@@ -1495,6 +886,7 @@ impl FixedPlan {
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
+        return_diagnostics: bool,
         indexed_rows: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let f_mat = full_data.as_matrix("full_data")?;
@@ -1529,6 +921,7 @@ impl FixedPlan {
             return_intensity_ts,
             return_daily_category_ts,
             return_event_category_ts,
+            return_diagnostics,
         );
         let bufs = py.detach(|| {
             run_tile_parallel(
@@ -1768,17 +1161,16 @@ impl MovingPlan {
                 s.par_chunks_mut(stride)
                     .zip(h.par_chunks_mut(stride))
                     .zip(l.par_chunks_mut(stride))
-                    .zip(nv_slots.into_par_iter())
+                    .zip(nv_slots)
                     .enumerate()
                     .for_each_init(
                         || {
                             (
                                 ClimatologyScratch::new(yl),
-                                MovingScratch::default(),
                                 Vec::<f64>::with_capacity(self.n_clim),
                             )
                         },
-                        |(clim_sc, mov_sc, row_buf), (p, (((so, ho), lo), mut nvo))| {
+                        |(clim_sc, row_buf), (p, (((so, ho), lo), mut nvo))| {
                             let row = mat.row_f64(p, row_buf);
                             compute_moving_pixel_climatologies(
                                 row,
@@ -1791,7 +1183,6 @@ impl MovingPlan {
                                 self.min_valid_count,
                                 &self.compat,
                                 clim_sc,
-                                mov_sc,
                                 |w, sc| {
                                     for &yi in &self.sched.window_output_years[w] {
                                         let dst = yi * yl..(yi + 1) * yl;
@@ -1827,7 +1218,7 @@ impl MovingPlan {
         ))
     }
 
-    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, det_slice_start=None, det_slice_stop=None, indexed_rows=false))]
+    #[pyo3(signature = (clim_data, det_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, return_diagnostics=false, det_slice_start=None, det_slice_stop=None, indexed_rows=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_tile<'py>(
         &self,
@@ -1841,6 +1232,7 @@ impl MovingPlan {
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
+        return_diagnostics: bool,
         det_slice_start: Option<usize>,
         det_slice_stop: Option<usize>,
         indexed_rows: bool,
@@ -1918,6 +1310,7 @@ impl MovingPlan {
             return_intensity_ts,
             return_daily_category_ts,
             return_event_category_ts,
+            return_diagnostics,
         );
         let dbuf_cap = if d_mat_opt.is_some() { n_det } else { 0 };
         let bufs = py.detach(|| {
@@ -1932,7 +1325,6 @@ impl MovingPlan {
                 || {
                     (
                         ClimatologyScratch::new(yl),
-                        MovingScratch::default(),
                         vec![f64::NAN; n_det],
                         vec![f64::NAN; n_det],
                         vec![f64::NAN; n_det],
@@ -1941,7 +1333,7 @@ impl MovingPlan {
                         Vec::with_capacity(dbuf_cap),
                     )
                 },
-                |(clim_sc, mov_sc, st, ht, lt, pad, cbuf, dbuf), p, mut outs, diag| {
+                |(clim_sc, st, ht, lt, pad, cbuf, dbuf), p, mut outs, diag| {
                     let r = if indexed_rows {
                         active_idx[p] as usize
                     } else {
@@ -1959,7 +1351,6 @@ impl MovingPlan {
                         self.min_valid_count,
                         &self.compat,
                         clim_sc,
-                        mov_sc,
                         |w, sc| {
                             for &t in &self.sched.window_det_positions[w] {
                                 let di = (self.det_doys[t] as usize) - 1;
@@ -2007,6 +1398,7 @@ impl MovingPlan {
                         outs.intensity_low,
                         outs.daily_cat,
                         outs.event_cat,
+                        outs.fields,
                         Some(diag),
                     )
                 },
@@ -2098,7 +1490,7 @@ impl CurvesPlan {
         })
     }
 
-    #[pyo3(signature = (det_data, seas_ts, thresh_high_ts, thresh_low_ts, active_pixel_indices, total_grid_pixels, *, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
+    #[pyo3(signature = (det_data, seas_ts, thresh_high_ts, thresh_low_ts, active_pixel_indices, total_grid_pixels, *, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, return_diagnostics=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_curves<'py>(
         &self,
@@ -2112,6 +1504,7 @@ impl CurvesPlan {
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
+        return_diagnostics: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let d_mat = det_data.as_matrix("det_data")?;
         let (n_active, n_det) = (d_mat.nrows(), d_mat.ncols());
@@ -2145,6 +1538,7 @@ impl CurvesPlan {
             return_intensity_ts,
             return_daily_category_ts,
             return_event_category_ts,
+            return_diagnostics,
         );
         let bufs = py.detach(|| {
             run_tile_parallel(
@@ -2171,6 +1565,7 @@ impl CurvesPlan {
                         outs.intensity_low,
                         outs.daily_cat,
                         outs.event_cat,
+                        outs.fields,
                         Some(diag),
                     )
                 },
@@ -2179,7 +1574,7 @@ impl CurvesPlan {
         bufs.into_pydict(py, n_active, n_det, flags, None, 0)
     }
 
-    #[pyo3(signature = (det_data, seas_doy, thresh_high_doy, thresh_low_doy, active_pixel_indices, total_grid_pixels, *, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false))]
+    #[pyo3(signature = (det_data, seas_doy, thresh_high_doy, thresh_low_doy, active_pixel_indices, total_grid_pixels, *, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, return_diagnostics=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_doy_curves<'py>(
         &self,
@@ -2193,6 +1588,7 @@ impl CurvesPlan {
         return_intensity_ts: bool,
         return_daily_category_ts: bool,
         return_event_category_ts: bool,
+        return_diagnostics: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let doys = self
             .det_doys
@@ -2236,6 +1632,7 @@ impl CurvesPlan {
             return_intensity_ts,
             return_daily_category_ts,
             return_event_category_ts,
+            return_diagnostics,
         );
         let bufs = py.detach(|| {
             run_tile_parallel(
@@ -2279,101 +1676,12 @@ impl CurvesPlan {
                         outs.intensity_low,
                         outs.daily_cat,
                         outs.event_cat,
+                        outs.fields,
                         Some(diag),
                     )
                 },
             )
         });
         bufs.into_pydict(py, n_active, n_det, flags, None, 0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_event(
-        pixel_idx: i64,
-        event_type: i8,
-        index_start: i32,
-        duration: i32,
-        int_max: f64,
-        category_max: i8,
-    ) -> EventRecord {
-        EventRecord {
-            pixel_idx,
-            event_type,
-            index_start,
-            index_peak: index_start,
-            index_end: index_start + duration - 1,
-            duration,
-            int_max,
-            int_mean: int_max,
-            int_std: 0.0,
-            int_var: 0.0,
-            int_cum: int_max * (duration as f64),
-            int_max_rel_thresh: 1.0,
-            int_mean_rel_thresh: 1.0,
-            int_cum_rel_thresh: duration as f64,
-            rate_onset: 0.0,
-            rate_decline: 0.0,
-            category_max,
-            p_moderate: 100.0,
-            p_strong: 0.0,
-            p_severe: 0.0,
-            p_extreme: 0.0,
-            truncated_start: false,
-            truncated_end: false,
-            near_lower_bound: false,
-        }
-    }
-
-    #[test]
-    fn pack_events_inline_summary_both_and_empty() {
-        let det_years = vec![2001, 2001, 2002, 2003, 2003];
-        let per_px = vec![
-            vec![
-                mk_event(1, 1, 0, 6, 3.123456789, 2),
-                mk_event(1, -1, 2, 10, -4.5, 3),
-            ],
-            vec![],
-            vec![mk_event(4, 1, 4, 5, 2.0, 1)],
-        ];
-        let (packed, summary) = pack_events(per_px, 6, &[1, 3, 4], Some(&det_years));
-        assert_eq!(packed.grid_offsets, vec![0, 0, 2, 2, 2, 3, 3]);
-        assert_eq!(summary.n_events, 3);
-        assert_eq!(summary.n_high, 2);
-        assert_eq!(summary.n_low, 1);
-        assert_eq!(summary.category_counts, vec![(1, 1), (2, 1), (3, 1)]);
-        assert_eq!(
-            summary.start_year_counts,
-            Some(vec![(2001, 1), (2002, 1), (2003, 1)])
-        );
-        assert_eq!(summary.dur_min, Some(5));
-        assert_eq!(summary.dur_max, Some(10));
-        assert_eq!(summary.dur_sum, 21);
-        assert_eq!(summary.max_abs_intensity, Some(4.5));
-        assert_eq!(summary.max_abs_intensity_f32, Some(4.5));
-
-        // Empty tile
-        let (pe_empty, sum_empty) = pack_events(vec![], 4, &[], Some(&det_years));
-        assert_eq!(pe_empty.grid_offsets, vec![0, 0, 0, 0, 0]);
-        assert_eq!(sum_empty.n_events, 0);
-        assert_eq!(sum_empty.dur_min, None);
-        assert_eq!(sum_empty.dur_max, None);
-        assert_eq!(sum_empty.max_abs_intensity, None);
-        assert_eq!(sum_empty.start_year_counts, Some(vec![]));
-
-        // Sparse YearCounter (span > 4096) + f64 vs f32 peak difference, f32 overflow (1e40), and NaN
-        let sparse_years = vec![100, 5000, 9999];
-        let per_sparse = vec![vec![
-            mk_event(0, 1, 0, 5, 3.123456789, 2),
-            mk_event(0, 1, 1, 6, 1e40, 4), // finite in f64, +inf in f32
-            mk_event(0, -1, 2, 7, f64::NAN, 1),
-        ]];
-        let (_, s_sp) = pack_events(per_sparse, 1, &[0], Some(&sparse_years));
-        assert_eq!(s_sp.start_year_counts, Some(vec![(100, 1), (5000, 1), (9999, 1)]));
-        assert_eq!(s_sp.max_abs_intensity, Some(1e40));
-        assert_eq!(s_sp.max_abs_intensity_f32, Some((3.123456789f64 as f32) as f64));
     }
 }

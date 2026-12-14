@@ -2,7 +2,9 @@
 
 [English](reference.md) | **简体中文** | [返回 README](../README.zh-CN.md)
 
-这里整理了 `mx.detect()`、`mx.compute_climatology()`、`mx.open_spool()`、`mx.build_mask()`、`mx.merge_shards()`、`mx.init_zarr_output()` 的全部输入写法、参数选项、基线类、`compat` 兼容预设和输出字段定义。不想手写代码或 YAML 的话，直接打开 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，就能边对照这份说明边点出 `config.yaml`；习惯改文本也可以直接编辑根目录自带双语注释的 [config.yaml](../config.yaml)。
+这里整理了 `mx.detect()`、`mx.compute_climatology()`、`mx.open_spool()`、`mx.open_shards()`、`mx.build_mask()`、`mx.merge_shards()`、`mx.init_zarr_output()` 的全部输入写法、参数选项、基线类、`compat` 兼容预设和输出字段定义。不想手写代码或 YAML 的话，直接打开 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，就能边对照这份说明边点出 `config.yaml`；习惯改文本也可以直接编辑根目录自带双语注释的 [config.yaml](../config.yaml)。
+
+**0.2.0**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。
 
 - [支持的输入类型](#支持的输入类型)
 - [检测参数说明](#检测参数说明)
@@ -10,6 +12,8 @@
 - [跨工具兼容预设](#跨工具兼容预设)
 - [输出格式](#输出格式)
 - [单机与 HPC 集群分片](#单机与-hpc-集群分片)
+- [MCP 数据检查与运行](#mcp-数据检查与运行)
+- [MCP 分片查询](#mcp-分片查询)
 
 ## 支持的输入类型
 
@@ -73,7 +77,7 @@
 | `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、`pCO2`、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位像开尔文、下界填得像摄氏度，会自动发 `UserWarning` 提醒。 |
 | `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 将 `clim <= lb + 1e-9` 或 `thresh <= lb + 1e-9` 的步长按缺测跳过；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
 | `mask` | `None` | 可选布尔掩膜（`numpy.ndarray`、`xr.DataArray` 或 `mx.LazyMask`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外剔除，只自动跳过全 `NaN` 陆地像元；静态空间掩膜会在 `0 ms` 内跳过 `False` 格点，时变 `LazyMask` 或 Dask 分块掩膜严格按 `memory_limit` 惰性计算。 |
-| `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`（经度按 `[西界, 东界]`，如 `{"lat": [-35, -25], "lon": [145, 160]}`）；自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev`，支持 `0–360°`/`-180–180°` 自动换算及跨 `180°`/`0°` 经线（如 `lon: [170, -170]`）。分块前裁剪，配套的 `DataArray` 掩膜（含别名维度及 `config.yaml` 中的惰性 `mask.aux`）也会同步预裁剪。 |
+| `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`（经度按 `[西界, 东界]`，如 `{"lat": [-35, -25], "lon": [145, 160]}`）；自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev`，支持 `0–360°`/`-180–180°` 自动换算及跨 `180°`/`0°` 经线（如 `lon: [170, -170]`）。一维坐标轴和配套掩膜在分块前同步裁剪。非结构网格和曲线网格有成对辅助经纬度时，保留网格形状，屏蔽坐标无效或区域外的格点。事件目录按相同边界筛选。若维度索引已命名为 `lat` 或 `lon`，地理查询优先使用物理经纬度，输出中重名的物理坐标使用 `aux_lat` 或 `aux_lon`，保留原维度索引。 |
 
 ### 可选显式掩膜与海冰预处理（`mx.build_mask`）
 
@@ -104,19 +108,21 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `return_intensity_ts` | `True` | 是否输出逐时间步 Hobday 强度（`value - clim`，事件外为 `0.0`，陆地或缺失为 `NaN`）：输出合并的 `intensity_ts`，并在启用相应方向时分别输出高值事件强度 `intensity_high_ts`（`event` 为 `"high"`/`"both"`）与低值事件强度 `intensity_low_ts`（`event` 为 `"low"`/`"both"`）。设 `False` 可节省体积。 |
 | `return_daily_category_ts` | `True` | 是否输出/写入 `int8` 逐日 Hobday (2018) 等级格点 `daily_category_ts`（高值 `+1` 至 `+4`，低值 `-1` 至 `-4`，非事件 `0`，陆地/缺失 `-128`）。 |
 | `return_event_category_ts` | `False` | 是否输出/写入 `int8` 格点 `event_category_ts`，把每次事件的峰值等级（含正负号）填满该事件的全部时间步。 |
+| `return_diagnostics` | `False` | 在结果中加入观测距平、标准化距平、有效性、超阈值和合并事件数组。标准化距平使用检测时段内的有限观测值及总体标准差（`ddof=0`），计算先于检测补值和下界处理。要求内存或格点输出（`.nc`、`.zarr`、`.npz` 或 MATLAB v7.3）；不支持表格和 MATLAB `detectc` 输出。 |
 | `working_dtype` | `"auto"` | 送进 Rust 内核的瓦片缓冲精度（`"auto"`、`"float32"`、`"float64"`）。`"auto"` 遇到原始数据或 CF 打包编码为 `float32`/`float16`/`int16`/`uint16` 的输入时使用紧凑 `float32` 瓦片，内核累加仍全程用 `f64`。 |
 | `clim_dtype` | `"float64"` | `clim`、`thresh_high` 与 `thresh_low` 的存储精度：`"float64"` 或 `"float32"`（设为 `"float32"` 可将气候态体积与写入耗时减半，搭配 4D `MovingBaseline` 尤为明显）。 |
 | `intensity_dtype` | `"float64"` | `intensity_ts`、`intensity_high_ts` 与 `intensity_low_ts` 的输出与存储精度：`"float64"` 或 `"float32"`（可将强度时间序列内存与文件体积减半）。 |
 | `events_dtype` | `"float64"` | 事件表浮点指标列（`int_max`、`int_mean`、`int_cum`、变化率、等级占比）的存储精度：`"float64"` 或 `"float32"`（Parquet 体积约降 40–50% 且加速下游扫表）。 |
 | `align_time` | `"exact"` | 掩膜/辅助变量时间与坐标对齐方式：`"exact"`（默认严格对齐）或 `"date"`（自动对齐 `valid_time`/`time` 等时间维名、按日历日匹配 12:00 与 00:00、兼容 `float32`/`float64` 坐标尾差；真正跨日错位仍显式报错）。 |
 | `memory_limit` | `"auto"` | 空间分块估算的内存上限：`"auto"`（取可用内存的 80%，保底 512 MiB；同时感知 Linux `MemAvailable`、cgroup、Slurm `$SLURM_MEM_PER_NODE` / `$SLURM_MEM_PER_CPU` 与 PBS `$PBS_RESC_MEM`）、整数字节数或字符串（如 `"512MB"`、`"4GB"`、`"8GiB"`）。未设置 `RAYON_NUM_THREADS` 时，Rayon 线程池也会自动按 `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU 亲和度封顶。 |
-| `io_strategy` | `"auto"` | 文件型输入的读取策略：`"auto"` 在内存占用 `<= 50% memory_limit` 时采用单遍分批内存预读（含时变掩膜）；若内存装不下且检测到压缩全帧 NetCDF（`>= 4` 瓦片）且磁盘剩余空间 `>= 1.15x` 则自动切换 `"transpose_spool"` 临时落盘转置，否则退回 `"tile"`。也可显式指定 `"tile"`、`"preread"` 或 `"transpose_spool"`。 |
-| `spool_dir` | `None` | `io_strategy="transpose_spool"`（或 `"auto"` 自动触发时）临时未压缩条带文件的存放目录；采用 Rust 后台双缓冲写入器配合本地文件系统 `posix_fallocate` 预分配与 Linux `posix_fadvise(DONTNEED)` 页缓存驱逐，并结合融合流式读转置（`read_spool_strip_into`）与顺序条带缓存。为 `None` 时优先使用节点本地高速盘（`$SLURM_TMPDIR`、`$PBS_JOBFS`、`$JOBFS`、`$LOCAL_SCRATCH`、`$LSCRATCH`，需本地文件系统且剩余空间 `>= 1.15x`），其次 `$TMPDIR`/`/tmp`，不足时回退到 `out` 所在目录（若落在 NFS/Lustre/GPFS 等网络盘会发出告警），运行结束或出错时自动清理。若同一数据源需跑多个基线方案（如 `FixedBaseline` + `MovingBaseline`），可用 `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` 一次性解压落盘并共享给多次 `mx.detect()` / `mx.compute_climatology()` 调用。 |
+| `io_strategy` | `"auto"` | `"auto"` 在瓦片与文件空间块对齐时直接读取。其他情况下，内存占用 `<= 50% memory_limit` 时采用单遍分批内存预读（含时变掩膜）；若内存装不下且检测到压缩全帧 NetCDF（`>= 4` 瓦片）且磁盘剩余空间 `>= 1.15x` 则自动切换 `"transpose_spool"` 临时落盘转置，否则退回 `"tile"`。也可显式指定 `"tile"`、`"preread"` 或 `"transpose_spool"`。 |
+| `spool_dir` | `None` | `io_strategy="transpose_spool"`（或 `"auto"` 自动触发时）临时未压缩条带文件的存放目录；采用 Rust 后台双缓冲写入器配合本地文件预分配、融合流式读转置（`read_spool_strip_into`）与顺序条带缓存。在支持的 Linux 本地文件系统上，仅当暂存量超过自动探测内存预算的三分之二时，写入器才会请求释放页缓存。为 `None` 时优先使用节点本地高速盘（`$SLURM_TMPDIR`、`$PBS_JOBFS`、`$JOBFS`、`$LOCAL_SCRATCH`、`$LSCRATCH`，需本地文件系统且剩余空间 `>= 1.15x`），其次 `$TMPDIR`/`/tmp`，不足时回退到 `out` 所在目录（若落在 NFS/Lustre/GPFS 等网络盘会发出告警），运行结束或出错时自动清理。若同一数据源需跑多个基线方案（如 `FixedBaseline` + `MovingBaseline`），可用 `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` 一次性解压落盘并共享给多次 `mx.detect()` / `mx.compute_climatology()` 调用。 |
+| `cache_dir` | `None` | 跨进程保留未压缩条带。仅用于原始输入，要求 `auto` 或 `transpose_spool`，不能同时传 `spool_dir`。 |
 | `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 返回纯内存 `DetectResult`；传入路径后按空间瓦片流式写出，不产生伴随副文件。 |
 | `out_format` | `None` | 强制指定输出格式，优先级高于 `out` 扩展名（若后缀对不上会自动改写成所选格式的后缀）：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`、`"csv_entries"`（`"entries"`）。 |
 | `mat_layout` | `"v73"` | `.mat` 写入布局，两档都是无 2 GB 上限的 v7.3 HDF5：`"v73"` 流式写入格点场、事件结构体与 CSR `grid_offsets`（支持 O(1) 懒查表）；`"detectc"` 缓冲组装并写入兼容 MATLAB `m_mhw1.0` 的 `MHW` 元胞结构。 |
 | `clim_out` | `None` | 可选轻量化气候态副输出路径（`.nc`/`.zarr`），同遍流式写出 `seas`、`thresh_high`、`thresh_low`（及可选 `n_valid`、`trend_*`），即使主输出 `out` 为表格格式（`.parquet`/`.csv`/`.feather`）或纯内存也可用；格式与 `mx.compute_climatology()` 及 `ExternalClimatology.from_dataset()` 完全一致。 |
-| `shard` | `None` | 0 起始空间分片规格（`"auto"`、`"i/N"`、`(i, N)` 或 `mx.ShardSpec(i, N)`，满足 `0 <= i < N`），同样支持 `compute_climatology()`、`open_spool()`、`run_from_config()` 与 `marine-extremes-run --shard`。`"auto"` 自动识别 Slurm 作业数组（`SLURM_ARRAY_TASK_ID`）、PBS 作业数组（`PBS_ARRAY_INDEX`/`PBS_ARRAYID` 配合 `PBS_ARRAY_RANGE` 或 `MX_SHARD_COUNT`）及 MPI rank/size（`OMPI_COMM_WORLD_RANK`/`SIZE`、`PMI_RANK`/`SIZE`）。除非启用 `zarr_region=True`，输出（含 `clim_out`）自动追加 `stem.shard_0000_of_0016.ext` 后缀。 |
+| `shard` | `None` | Zarr 初始化和各分片的输出精度应保持一致。降精度写入 float32 缓存后，转回 float64 无法恢复已丢失的精度。0 起始空间分片规格（`"auto"`、`"i/N"`、`(i, N)` 或 `mx.ShardSpec(i, N)`，满足 `0 <= i < N`），同样支持 `compute_climatology()`、`open_spool()`、`run_from_config()` 与 `marine-extremes-run --shard`。`"auto"` 自动识别 Slurm 作业数组（`SLURM_ARRAY_TASK_ID`）、PBS 作业数组（`PBS_ARRAY_INDEX`/`PBS_ARRAYID` 配合 `PBS_ARRAY_RANGE` 或 `MX_SHARD_COUNT`）及 MPI rank/size（`OMPI_COMM_WORLD_RANK`/`SIZE`、`PMI_RANK`/`SIZE`）。除非启用 `zarr_region=True`，输出（含 `clim_out`）自动追加 `stem.shard_0000_of_0016.ext` 后缀。 |
 | `zarr_region` | `False` | Zarr 零合并并发区域写入模式。须配合 `shard=...` 及经 `mx.init_zarr_output(..., shard_count=N)` 或 `marine-extremes-run config.yaml --init-zarr --shards N` 预初始化的 `.zarr` 存储（块边界按分片宽度最大公约数严格对齐，无分块锁冲突）。格点场直接并发写入各自空间区域、免合片；事件表写入配套分片 Parquet（`stem.shard_0000_of_0016.parquet`）。 |
 | `progress` | `False` | 向 `stderr` 节流打印分块进度与 ETA（同时写入 `logging.getLogger("marine_extremes")`）。结构化耗时拆解（`io_strategy`、`n_tiles`、`preread_sec`、`io_sec`、`prep_sec`、`compute_sec`、`write_sec`、`total_sec`）始终记录在返回的 `result.metadata["timing_breakdown"]`（落盘元数据记录 finalize 前瓦片耗时，`.feather` 仅在内存中保留）。 |
 
@@ -126,9 +132,9 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | --- | --- |
 | `FixedBaseline(start=None, end=None, clim_data=None, clim_time=None, clim_var=None)` | 经典 Hobday et al. (2016) 固定参考期气候态，`start`/`end` 省略时默认取全时段；传入 `clim_data`（可选 `clim_time`、`clim_var`）可用外部数据集计算气候态，适合跨情景检测（如 CMIP6 历史期基准用于 SSP 未来情景）。 |
 | `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None, deseasonalize=True)` | 在 `fit_period`（默认全时段，忽略 `NaN`）上逐像元拟合线性或二次 OLS 趋势。默认 `deseasonalize=True` 时与各 DOY 季节均值联合拟合，避免非整年时段和海冰掩膜引起斜率偏差；保留均值并减去趋势项后再按 `(start, end)` 求气候态与事件，回归系数保存在 `res.trend`。 |
-| `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | 多年滑动窗口气候态（如 11 年或 31 年），Rust 内核对相邻年份采用零误差增量分位数归并加速。`center=True` 使用对称中心窗，`center=False` 使用向后滑动窗；`boundary="clamp"` 在序列首尾保持固定 `window_years` 年宽，`"shrink"` 会随可用年份收缩窗口；同样支持外接 `clim_data`、`clim_time`、`clim_var`。 |
+| `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | 多年滑动窗口气候态（如 11 年或 31 年）。在每个格点，起止年份相同的窗口共用一次计算结果。各窗口沿用固定基线算法，直接选取分位数对应的秩。当同时计算高低阈值且有效样本不超过 33 个时，只需一次小数组排序就能得到两个阈值。`center=True` 使用对称中心窗，`center=False` 使用向后滑动窗；`boundary="clamp"` 在序列首尾保持固定 `window_years` 年宽，`"shrink"` 会随可用年份收缩窗口；同样支持外接 `clim_data`、`clim_time`、`clim_var`。 |
 | `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | 直接指定标量或空间网格阈值（`float`、`numpy.ndarray` 或 `xr.DataArray`）及基准 `climatology`，适合珊瑚白化温度、盐度、pH、`pCO2` 或低氧固定阈值检测。 |
-| `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | 复用内存数组或 NetCDF/Zarr 文件中已算好的季节气候态 `seas` 与高低阈值（支持 `doy`、`(year, doy)` 或 `time` 维度布局），可直接用 `ExternalClimatology.from_dataset(clim_ds)` 从 `mx.compute_climatology(...)` 构造。 |
+| `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | 复用内存数组或 NetCDF/Zarr 文件中已算好的季节气候态 `seas` 与高低阈值（支持 `doy`、`(year, doy)` 或 `time` 维度布局），可直接用 `ExternalClimatology.from_dataset(clim_ds)` 从 `mx.compute_climatology(...)` 构造。带标签的时间轴须与完整输入或检测期的日期和顺序一致。`doy` 标签从 1 或 0 开始连续递增，年份标签必须是互不重复的整数。 |
 
 ## 跨工具兼容预设
 
@@ -177,7 +183,18 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `daily_category_ts` | `(*spatial, time)` | `int8` | 逐时间步 Hobday (2018) 等级：高值 `+1..+4`，低值 `-1..-4`，非事件 `0`，陆地或缺失记 `-128`（`mx.CATEGORY_MISSING`，用 `missing_value_code` 属性声明；省略 NetCDF `_FillValue`，避免 `xarray` 打开时将 `int8` 升格为浮点）。 |
 | `event_category_ts` | `(*spatial, time)` | `int8` | 与 `daily_category_ts` 编码一致，但将每次事件的峰值等级填满该事件持续期间的所有时间步（由 `return_event_category_ts=True` 开启）。 |
 | `trend_intercept`、`trend_slope_per_step`、`trend_quadratic_per_step2` | `(*spatial)` | `float64` | `DetrendedBaseline` 输出的逐像元 OLS 趋势系数（内存中汇集在 `res.trend` 的 `intercept`、`slope_per_step`、`quadratic_per_step2`）。 |
-| `grid_offsets` | `(n_pixels + 1,)` | `int64` | `.nc`、`.mat` v7.3、`.zarr`、`.npz` 与 `.parquet` 内置的 CSR 行偏移数组，用于 O(1) `res.events.sel(...)` 切片及免扫表 `count_map()`。 |
+| `grid_offsets` | `(n_pixels + 1,)` | `int64` | `.nc`、`.mat` v7.3、`.zarr`、`.npz` 与 `.parquet` 内置的 CSR 行偏移数组，用于 O(1) `res.events.isel(...)` 切片及免扫表 `count_map()`。 |
+
+### 逐时步诊断和复合事件
+
+开启 `return_diagnostics=True` 后，以下变量均按 `(*spatial, time)` 排列。大网格建议直接写入 NetCDF 或 Zarr。
+
+- `anomaly_ts` 为检测输入减季节气候态，去趋势基线使用去趋势后的输入。`standardized_anomaly_ts` 对每个格点在检测期内的有限距平减均值、除以总体标准差。标准差为零时返回 NaN。两者均在补值和物理下界处理之前计算。
+- `valid_ts` 标记有有效距平的观测。`exceedance_high_ts` 和 `exceedance_low_ts` 标记补值和下界处理后的越阈步。`event_high_ts` 和 `event_low_ts` 标记满足持续时间要求并合并间隔后的事件。五种标记均为 0 或 1。缺测日可能在补值后越阈，或处于合并间隔内，此时 `valid_ts` 仍为 0。
+- `mx.fit_seasonal(data, period=..., harmonics=2, pool_radius=0)` 逐格点拟合截距与年、半年周期，默认将全年残差的 10% 和 90% 线性插值分位数加回季节曲线。半径大于零时，按二维格点索引汇集方形邻域内的残差，边界截断，不跨边环绕。`n_samples` 记录参与分位数计算的样本数。局地拟合秩不足或未达到 `min_valid_count` 时，该格点曲线为 NaN。Dask 输入请按空间分块，时间轴保留单块。将返回值传给 `mx.ExternalClimatology.from_dataset(fit)` 即可复用。两侧共有的空间坐标和成对辅助经纬度必须数值、顺序一致。无标签的轴按位置读取。
+- `mx.compound_events(left, right, lag=2)` 要求两个结果均开启诊断，网格、时间和日历完全一致。默认将左侧高事件的第 t 步与右侧低事件的第 t+2 步配对。可用 `left_event` 和 `right_event` 改方向，或设 `basis="exceedance"` 改用越阈步。只统计两侧有效的配对。每个格点的 `n_overlap` 和 `n_joint_valid` 分别为重叠步数和共同有效步数。`left_id`、`right_id` 和 `compound_id` 分别标识两侧的连续区间和连续重叠区间，从 1 开始，非重叠步为 0。NetCDF 和 Zarr 诊断量按块延迟计算。大网格只需统计时，在关闭输入文件前执行 `joint[["n_overlap", "n_joint_valid"]].compute()`，可省去逐时步序列和编号的完整计算。
+- `events.sel(lat=..., lon=...)` 在一维非结构网格或二维曲线网格的成对辅助经纬度上按球面距离选最近点，跳过无效坐标。多层数据还须指定其余维度，例如 `events.sel(lat=35, lon=145, depth=10)`。区域筛选会对每个选中深度应用相同的水平边界。查询扫描一次格点坐标，再用 CSR 取事件行。用 `mx.open()` 恢复辅助坐标。CSV 不保存完整网格。
+- 安装 `pip install 'marine-extremes[plot]'` 后，`mx.plot_diagnostics(result, y=1, x=2)` 使用维度名和整数下标，返回 Matplotlib Axes。MCP 的 `detect_extremes` 支持 `return_diagnostics`，`query_events` 支持经纬度查询。拟合、配对和绘图见 [Python 示例](../examples/analysis_workflow.py)。
 
 ### 事件表字段说明
 
@@ -204,6 +221,62 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 
 每个 `marine-extremes` 进程在单节点内以 Rayon 共享内存多线程并行计算；跨节点扩展采用原生**零通信空间分片**（不涉及 MPI 集合通信）。
 
+### 跨任务复用缓存与直接查询分片
+
+默认临时条带会在关闭时删除。指定 `cache_dir` 后，每次打开会校验来源文件的路径、大小和时间等信息，以及变量、坐标、区域、掩膜、辅助输入、分片、工作精度和条带大小。更换基线或阈值可以复用同一份输入。文件校验不逐字节扫描内容。请使用可信的独立目录，等所有任务结束后再手动清理。来源无法可靠识别时请传原始文件路径。条带缺失或被截断时会报错，移走损坏目录后可重建。缓存身份规则已更新，旧版本生成的条带不会复用。
+
+```python
+import marine_extremes as mx
+
+with mx.open_spool("sst.nc", var="sst", cache_dir="cache") as sp:
+    print(sp.cache_hit, sp.cache_path)
+    for i in range(2):
+        with mx.detect(sp, event="both", shard=(i, 2), out="events.parquet") as result:
+            print(result.metadata["io_reason"])
+
+events = mx.open_shards("events.shard_*_of_0002.parquet")
+print(events.summary())
+print(events.isel(lat=0, lon=0))
+```
+
+多节点运行时先建好全幅缓存，再让每个进程重开同一个目录并处理一个分片。直接调用 `detect(path, cache_dir=..., shard=...)` 会分别缓存各片。共享盘的读取速度取决于带宽和负载。
+
+`open_shards` 接受一个目录、通配符或无序路径列表。每组必须完整且配置一致。单点查询只读取相关行组，旧文件缺少索引或摘要时按块补算。查询期间请保留原文件。需要交付单文件时使用 `merge_shards`。
+
+`mx.open_shards()` 返回 `EventCatalog`，直接调用 `.summary()`、`.sel()`、`.isel()` 或 `.count_map()`。它只提供事件表。普通单文件用 `mx.open()` 返回 `DetectResult`。Zarr 区域写出的事件在同名的配套 Parquet 分片里。
+
+`EventCatalog.iter_filtered(min_duration=..., chunk_rows=...)` 按源顺序逐块返回匹配的 pandas DataFrame；`filter(...)` 只收集匹配行并返回一个 DataFrame，不必先用 `to_pandas()` 加载整个目录。
+
+```python
+events = mx.open_shards("events.shard_*_of_0002.parquet")
+print(events.aggregate("year", min_duration=7))
+print(events.aggregate("season", region={"lon": [170, -170]}))
+counts = events.count_map(event_type="low", min_category=2)
+slope = events.annual_count_trend(range(1991, 2021), event_type="high")
+```
+
+按事件开始时间分组。跨年的事件只在开始年计一次，全部持续时间归入该年。季节按 DJF、MAM、JJA、SON 分组。高、低事件分开，每个格点事件权重相同。持续时间单位为输入时间步。`by="all"` 合并所有时段。只列出有事件的组。区域范围沿用 `detect` 的经纬度规则。筛选后的计数图保留原网格，范围外计数为零。
+
+`annual_count_trend` 对指定年份的事件数做最小二乘拟合，返回每年变化的事件数。请仅传入至少两个观测完整的年份。传入的年份没有匹配事件时按零计，缺测年应从列表移除。MCP 的 `summarize_result` 可选 `by` 和 `region`，返回相同的分组统计。
+
+有元数据的检测文件记录实际百分位或标准差倍数、检测时间段、软件版本，以及 `input_hash`、`baseline_hash` 和 `experiment_hash`。文件来源由路径和文件状态识别，内存数组按内容计算。换挂载路径或改写文件后应重建整组分片。
+
+`cache_dir` 会让 `auto` 选择条带缓存。它可传给 `detect()` 或 `open_spool()`。计算气候态时先打开缓存，再调用 `mx.compute_climatology(sp)`。运行时看 `result.metadata["io_reason"]` 和 `result.metadata.get("cache_hit")`。后者缺失表示未使用持久缓存。临时盘不足时自动策略会告警并回退，显式指定的缓存目录需要足够的可用空间。
+
+### MCP 数据检查与运行
+
+用户要求先看文件时，`inspect_dataset` 会读取指定输入的元数据和坐标。通配符可能打开多个文件。查看 `data_vars` 中的单位和维度，并结合 `recommended_var`、`time_range` 和 `notes` 判断是否需要补充信息。至少有 3 个时间点且通过相应日历连续性检查时，`recommended_freq` 返回 `daily` 或 `monthly`，否则为 `null`。建议只反映时间坐标，无法判断变量是否为日均值或月均值，也无法排除变量内部缺测。
+
+`run_config` 直接执行 YAML 或 JSON。相对路径从 MCP 服务的工作目录算起。`detect_extremes` 用于直接传参，默认 `event="both"`。两者的 `sample_limit` 只控制返回的示例行数（最多 50 行）。试算小区域请用 `region` 限定空间范围。
+
+### MCP 分片查询
+
+`query_events` 与 `summarize_result` 共用 `result_path`。传入单文件、Zarr 存储、一组 Parquet 分片的目录、通配符或路径列表。分片汇总的 `metadata.source` 为 `parquet_shards`。只统计总数时可给 `query_events` 传 `limit=0`。无筛选和排序时使用索引，并只返回有界切片；匹配总数也由索引取得。以下示例按格点查询。
+
+```json
+{"result_path": "events.shard_*_of_0002.parquet", "indices": {"lat": 0, "lon": 0}, "limit": 10}
+```
+
 ### 自动宿主与调度器资源感知
 
 保持默认配置（`memory_limit="auto"`、`spool_dir=None`）即可同时适配单机工作站、容器和 HPC 计算节点：
@@ -223,8 +296,7 @@ marine-extremes-run config.yaml --shard auto
 # 所有分片完成后无损合并为单个文件（支持 Parquet、NetCDF、Zarr、Feather、CSV）
 marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" \
   -o outputs/events.parquet \
-  --clim-out outputs/clim.nc \
-  --delete-shards
+  --clim-out outputs/clim.nc
 ```
 
 对应的 Python API：
@@ -240,15 +312,14 @@ mx.merge_shards(
     "outputs/events.shard_*_of_0016.parquet",
     "outputs/events.parquet",
     clim_out="outputs/clim.nc",
-    delete_shards=True,
 )
 ```
 
-`merge_shards` / `marine-extremes-merge` 会校验分片完整性（无缺片、无重复）、`shard_config_hash` 一致性、空间坐标与连续覆盖范围，并采用原子落盘（只有在合并文件成功替换后，才按 `--delete-shards` 清理分片）。对于 `.parquet`，合片过程以 O(1) 内存流式拼接行组、重接 CSR `grid_offsets`，并以 O(1) 归并页脚缓存汇总。
+`merge_shards` / `marine-extremes-merge` 会校验分片完整性（无缺片、无重复）、`shard_config_hash` 一致性、空间坐标与连续覆盖范围，并采用原子落盘（只有在合并文件成功替换后，才按 `--delete-shards` 清理分片）。带元数据的分片科学哈希包含来源和掩膜身份。文件身份依据路径及文件统计信息，不会校验文件内容；未经验证的 CSV 或旧版分片无法保证来源可追溯。Parquet 按批次读写事件行，CSR 索引的内存用量随格点数增长，页脚汇总按片归并。
 
 ### 工作流 B：Zarr 零合并并发区域写入
 
-当输出目标 `out` 为 `.zarr` 时，可先初始化一次全网格容器，将外层空间轴的块边界严格对齐到各分片宽度的最大公约数（确保不同分片绝不共享同一个分块文件，无锁竞争）：
+当输出目标 `out` 为 `.zarr` 时，可先初始化一次全网格容器，将外层空间轴的块边界严格对齐到各分片宽度的最大公约数（确保不同分片绝不共享同一个分块文件，无锁竞争）。请使用全新的输出 stem，不能已有 Zarr 存储或配套 Parquet 文件。初始化和所有 worker 必须使用相同的输入、检测设置、区域、掩膜和基线；使用同一 YAML 文件分别运行 `--init-zarr` 和 `--zarr-region`：
 
 ```bash
 # 1. 提交前在登录节点初始化一次（或调用 mx.init_zarr_output(..., shard_count=16)）
@@ -258,7 +329,7 @@ marine-extremes-run config.yaml --init-zarr --shards 16
 marine-extremes-run config.yaml --shard auto --zarr-region
 
 # 3. 可选：将各分片生成的配套事件 Parquet（stem.shard_0000_of_0016.parquet）合并为单文件
-marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst_events.parquet --delete-shards
+marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst_events.parquet
 ```
 
 ### 可直接复制使用的 Slurm / PBS 作业脚本
@@ -286,7 +357,7 @@ marine-extremes-run config.yaml --shard auto
 
 ```bash
 sbatch --dependency=afterok:${JOBID} --cpus-per-task=4 --mem=8G --time=00:30:00 \
-  --wrap='marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" -o outputs/events.parquet --clim-out outputs/clim.nc --delete-shards'
+  --wrap='marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" -o outputs/events.parquet --clim-out outputs/clim.nc'
 ```
 
 **PBS（`qsub -J 1-16`）**

@@ -6,7 +6,7 @@ import copy
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 import pandas as pd
@@ -14,8 +14,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import xarray as xr
 
+from marine_extremes import geography
 from marine_extremes.calendar import CalendarInfo, dates_to_yyyymmdd, format_date_column, yyyymmdd_to_dates
 from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES
+from marine_extremes.compat import _normalize_event_mode
 
 # ---------------------------------------------------------------------------
 # Single authoritative event schema & column codecs
@@ -547,6 +549,47 @@ class DiskEventStore:
 # ---------------------------------------------------------------------------
 
 
+def _filter_events_df(
+    df: pd.DataFrame,
+    *,
+    event_type_norm: str | None,
+    min_duration: int | None,
+    min_category: int | None,
+    start_key: int | None = None,
+    end_key: int | None = None,
+    exclude_truncated: bool = False,
+    exclude_near_lower_bound: bool = False,
+) -> pd.DataFrame:
+    mask = np.ones(len(df), dtype=bool)
+    if event_type_norm is not None:
+        mask &= df["event_type"].astype(str).to_numpy() == event_type_norm
+    if min_duration is not None:
+        mask &= df["duration"].to_numpy() >= min_duration
+    if min_category is not None:
+        mask &= df["category_max"].to_numpy() >= min_category
+    if start_key is not None or end_key is not None:
+        keys = dates_to_yyyymmdd(df["date_start"])
+        if start_key is not None:
+            mask &= keys >= start_key
+        if end_key is not None:
+            mask &= keys <= end_key
+    if exclude_truncated:
+        if "truncated_start" not in df.columns or "truncated_end" not in df.columns:
+            raise KeyError(
+                "Catalog does not contain truncated_start/truncated_end columns "
+                "(not stored by the MATLAB detectc cell layout)."
+            )
+        mask &= ~(df["truncated_start"] | df["truncated_end"]).to_numpy()
+    if exclude_near_lower_bound:
+        if "near_lower_bound" not in df.columns:
+            raise KeyError(
+                "Catalog does not contain near_lower_bound column "
+                "(not stored by the MATLAB detectc cell layout)."
+            )
+        mask &= ~df["near_lower_bound"].to_numpy()
+    return df.loc[mask]
+
+
 class EventCatalog:
     """Grid-indexed columnar catalog of detected marine extreme events.
 
@@ -576,6 +619,7 @@ class EventCatalog:
             raise ValueError("EventCatalog requires either `table` or `store`.")
 
         self.grid_offsets = np.asarray(grid_offsets, dtype=np.int64)
+        self.geographic_coords: dict[str, xr.Variable] = {}
         self.spatial_dims = tuple(spatial_dims)
         self.spatial_shape = tuple(spatial_shape)
         self.spatial_coords = {k: np.asarray(v) for k, v in spatial_coords.items()}
@@ -640,7 +684,7 @@ class EventCatalog:
         return self._slice_rows(int(self.grid_offsets[flat]), int(self.grid_offsets[flat + 1]))
 
     def sel(self, method: str = "nearest", **coords: Any) -> pd.DataFrame:
-        """O(1) event lookup for a single grid cell by physical coordinates."""
+        """Look up a cell by dimension coordinates or spherical auxiliary lat/lon."""
         if not self.spatial_dims:
             if coords:
                 raise ValueError(f"1D catalog takes no coordinate selectors, got {list(coords)}")
@@ -648,17 +692,22 @@ class EventCatalog:
         if method not in ("nearest", "exact"):
             raise ValueError("method must be 'nearest' or 'exact'")
 
-        missing = [d for d in self.spatial_dims if d not in coords]
+        indexers: dict[str, int] = {}
+        if self.geographic_coords and {"lat", "lon"} <= coords.keys():
+            axes = self.geographic_coords["lat"].dims
+            if set(axes).intersection(coords) - {"lat", "lon"}:
+                raise KeyError("Choose geographic coordinates or horizontal dimension coordinates.")
+            cell = geography.locate(self.geographic_coords, float(coords.pop("lat")), float(coords.pop("lon")), method)
+            indexers.update(zip(axes, cell, strict=True))
+        missing = [d for d in self.spatial_dims if d not in coords and d not in indexers]
         extra = [d for d in coords if d not in self.spatial_dims]
         if missing or extra:
             raise KeyError(
                 f"Expected coordinates for exact spatial dims {self.spatial_dims}; "
                 f"missing={missing}, unexpected={extra}"
             )
-        indexers: dict[str, int] = {}
-        for dim in self.spatial_dims:
+        for dim, target in coords.items():
             arr = self.spatial_coords[dim]
-            target = coords[dim]
             is_str_coord = is_str_dtype(arr.dtype)
             if method == "exact" or is_str_coord:
                 if is_str_coord:
@@ -694,15 +743,25 @@ class EventCatalog:
             )
         return self.isel(**dict(zip(self.spatial_dims, item, strict=False)))
 
-    def count_map(self) -> xr.DataArray:
-        """Instant spatial map of total detected event counts via CSR offsets (no table scan)."""
-        counts = np.diff(self.grid_offsets)
+    def _local_pixels(self, frame: pd.DataFrame) -> np.ndarray:
+        # A single shard stores global pixel IDs but its row offsets describe the local grid.
+        return np.searchsorted(self.grid_offsets, frame.index.to_numpy(), side="right") - 1
+
+    def count_map(self, **filters: Any) -> xr.DataArray:
+        """Count events per cell. Unfiltered counts use the index without reading event rows."""
+        if filters:
+            counts = np.zeros(self.n_pixels, dtype=np.int64)
+            for frame in self.iter_filtered(**filters):
+                if not frame.empty:
+                    np.add.at(counts, self._local_pixels(frame), 1)
+        else:
+            counts = np.diff(self.grid_offsets)
         if not self.spatial_dims:
             return xr.DataArray(int(counts[0]), name="event_count")
         return xr.DataArray(
             counts.reshape(self.spatial_shape),
             dims=self.spatial_dims,
-            coords={d: self.spatial_coords[d] for d in self.spatial_dims},
+            coords={**self.spatial_coords, **geography.named_coords(self.geographic_coords, self.spatial_dims)},
             name="event_count",
         )
 
@@ -743,31 +802,111 @@ class EventCatalog:
         min_category: int | None = None,
         exclude_truncated: bool = False,
         exclude_near_lower_bound: bool = False,
+        region: dict[str, list[float]] | None = None,
     ) -> pd.DataFrame:
-        """Convenience columnar filter returning a Pandas DataFrame."""
-        df = self.to_pandas()
-        if event_type is not None:
-            et = {"mhw": "high", "mcs": "low"}.get(event_type.lower(), event_type.lower())
-            df = df[df["event_type"] == et]
-        if min_duration is not None:
-            df = df[df["duration"] >= min_duration]
-        if min_category is not None:
-            df = df[df["category_max"] >= min_category]
-        if exclude_truncated:
-            if "truncated_start" not in df.columns or "truncated_end" not in df.columns:
-                raise KeyError(
-                    "Catalog does not contain truncated_start/truncated_end columns "
-                    "(not stored by the MATLAB detectc cell layout)."
-                )
-            df = df[~df["truncated_start"] & ~df["truncated_end"]]
-        if exclude_near_lower_bound:
-            if "near_lower_bound" not in df.columns:
-                raise KeyError(
-                    "Catalog does not contain near_lower_bound column "
-                    "(not stored by the MATLAB detectc cell layout)."
-                )
-            df = df[~df["near_lower_bound"]]
-        return df
+        """Collect matching rows. Use iter_filtered for bounded-memory consumption."""
+        parts = self.iter_filtered(
+            event_type=event_type, min_duration=min_duration, min_category=min_category,
+            exclude_truncated=exclude_truncated, exclude_near_lower_bound=exclude_near_lower_bound,
+            region=region,
+        )
+        return pd.concat(parts)
+
+    def iter_filtered(
+        self, *, event_type: str | None = None, min_duration: int | None = None,
+        min_category: int | None = None, exclude_truncated: bool = False,
+        exclude_near_lower_bound: bool = False, chunk_rows: int = 200_000,
+        region: dict[str, list[float]] | None = None,
+    ) -> Iterator[pd.DataFrame]:
+        """Yield matching rows in source order, retaining their original row indices."""
+        if chunk_rows < 1:
+            raise ValueError("chunk_rows must be >= 1")
+        selected = {}
+        geo_mask = None
+        if region:
+            from marine_extremes.streaming import slice_region, split_region
+
+            region, bounds = split_region(region, self.geographic_coords)
+            geo_mask = geography.region_mask(self.geographic_coords, bounds, self.spatial_dims, self.spatial_shape)
+            grid = xr.DataArray(np.broadcast_to(0, self.spatial_shape), dims=self.spatial_dims, coords=self.spatial_coords)
+            subset = slice_region(grid, region, time_dim=None)
+            for dim in self.spatial_dims:
+                if subset.sizes[dim] != grid.sizes[dim]:
+                    selected[dim] = np.isin(self.spatial_coords[dim], subset[dim].values)
+        et = _normalize_event_mode(event_type) if event_type is not None else None
+        offset = 0
+        emitted = False
+        for chunk in self.iter_chunks(chunk_rows):
+            frame = chunk.to_pandas()
+            frame.index = pd.RangeIndex(offset, offset + len(frame))
+            offset += len(frame)
+            matches = _filter_events_df(
+                frame, event_type_norm=None if et == "both" else et,
+                min_duration=min_duration, min_category=min_category,
+                exclude_truncated=exclude_truncated, exclude_near_lower_bound=exclude_near_lower_bound,
+            )
+            if (selected or geo_mask is not None) and not matches.empty:
+                positions = np.unravel_index(self._local_pixels(matches), self.spatial_shape)
+                keep = geo_mask[positions] if geo_mask is not None else np.ones(len(matches), dtype=bool)
+                for dim, allowed in selected.items():
+                    keep &= allowed[positions[self.spatial_dims.index(dim)]]
+                matches = matches.loc[keep]
+            if not matches.empty:
+                emitted = True
+                yield matches
+        if not emitted:
+            yield self._slice_rows(0, 0)
+
+    def aggregate(
+        self, by: Literal["year", "season", "all"] = "year", **filters: Any,
+    ) -> pd.DataFrame:
+        """Summarize events by start year or start season, keeping high and low separate.
+
+        Whole durations are assigned to the start period, in input time steps.
+        Each event has unit weight. Only groups with events appear.
+        """
+        if by not in ("year", "season", "all"):
+            raise ValueError("by must be 'year', 'season' or 'all'")
+        keys = ["event_type"] if by == "all" else [by, "event_type"]
+        reducers = {"n_events": "sum", "duration_total": "sum", "duration_max": "max", "max_abs_intensity": "max"}
+        totals = None
+        for frame in self.iter_filtered(**filters):
+            if frame.empty:
+                continue
+            values = frame[["event_type", "duration"]].copy()
+            if by != "all":
+                dates = dates_to_yyyymmdd(frame["date_start"])
+                if by == "year":
+                    values["year"] = dates // 10000
+                else:
+                    month = dates // 100 % 100
+                    values["season"] = np.array(["DJF", "MAM", "JJA", "SON"])[month % 12 // 3]
+            values["abs_peak"] = frame["int_max"].abs()
+            part = values.groupby(keys, observed=True).agg(
+                n_events=("duration", "size"), duration_total=("duration", "sum"),
+                duration_max=("duration", "max"), max_abs_intensity=("abs_peak", "max"),
+            )
+            if totals is None:
+                totals = part
+            else:
+                totals = pd.concat([totals, part]).groupby(level=keys, observed=True).agg(reducers)
+        if totals is None:
+            return pd.DataFrame(columns=[*keys, *reducers, "duration_mean"])
+        totals["duration_mean"] = totals.duration_total / totals.n_events
+        return totals.reset_index()
+
+    def annual_count_trend(self, years: Sequence[int], *, event_type: str, **filters: Any) -> float:
+        """Least-squares slope in events/year over explicitly observed years. Include only complete years."""
+        years_arr = np.asarray(years)
+        if (years_arr.ndim != 1 or years_arr.dtype.kind not in "iu" or len(years_arr) < 2
+                or len(np.unique(years_arr)) != len(years_arr)):
+            raise ValueError("Supply at least two distinct, fully observed integer years.")
+        if _normalize_event_mode(event_type) == "both":
+            raise ValueError("Choose one event_type for the annual count trend.")
+        annual = self.aggregate("year", event_type=event_type, **filters)
+        counts = annual.set_index("year")["n_events"].reindex(years_arr, fill_value=0).to_numpy(dtype=float)
+        centered = years_arr.astype(float) - years_arr.mean()
+        return float(centered @ (counts - counts.mean()) / (centered @ centered))
 
     def save(
         self,
@@ -785,6 +924,7 @@ class EventCatalog:
         out_fmt = resolve_out_format(out_path, out_format=fmt, mat_layout=mat_layout)
         out_path = align_out_suffix(out_path, out_fmt, fmt)
         attrs: dict[str, Any] = dict(metadata) if metadata else {}
+        attrs.update(geography.pack(self.geographic_coords, self.spatial_dims))
         attrs["out_format"] = out_fmt
         if self._store.calendar:
             attrs.setdefault("calendar", self._store.calendar)
@@ -831,10 +971,11 @@ class EventCatalog:
         """Open a single-file EventCatalog (``.parquet``, ``.feather``, ``.csv``, ``.nc``, ``.mat``, ``.zarr``, ``.npz``)."""
         from marine_extremes.io import open_single_file
 
-        _, catalog, _, closers = open_single_file(path, events_in_memory=in_memory)
+        _, catalog, metadata, closers = open_single_file(path, events_in_memory=in_memory)
         try:
             if catalog is None:
                 raise ValueError(f"File '{path}' does not contain an event catalog.")
+            catalog.geographic_coords = geography.unpack(metadata.get("_geography"), catalog.spatial_dims, catalog.spatial_shape)
             return catalog
         finally:
             for c in closers:

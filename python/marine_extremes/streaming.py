@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob as glob_mod
 import itertools
+import json
 import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -14,11 +15,16 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from marine_extremes import _core
+from marine_extremes import _core, geography
 from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim, select_dataset_var
 
 if TYPE_CHECKING:
     from marine_extremes.spool import TileSpoolStore
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra, rb = a.resolve(), b.resolve()
+    return ra == rb or ra in rb.parents or rb in ra.parents
 
 
 def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
@@ -27,15 +33,8 @@ def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
     if not out_str.strip():
         raise ValueError("Output path must be a non-empty string.")
     out_p = Path(out_str)
-    out_res = out_p.resolve()
     for in_p in input_paths:
-        in_res = Path(in_p).resolve()
-        if (
-            out_res == in_res
-            or out_res in in_res.parents
-            or in_res in out_res.parents
-            or (out_p.exists() and in_p.exists() and out_p.samefile(in_p))
-        ):
+        if _paths_overlap(out_p, in_p) or (out_p.exists() and in_p.exists() and out_p.samefile(in_p)):
             raise ValueError(
                 f"Output path '{out_str}' overlaps input dataset path '{in_p}'; choose a different output path."
             )
@@ -44,6 +43,18 @@ def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
             raise ValueError(f"Output path '{out_str}' is an existing directory.")
         if not ((out_p / "zarr.json").exists() or (out_p / ".zgroup").exists()):
             raise ValueError(f"Refusing to overwrite non-Zarr directory '{out_str}' with Zarr output.")
+
+        attrs = out_p / ("zarr.json" if (out_p / "zarr.json").exists() else ".zattrs")
+        doc = json.loads(attrs.read_text()) if attrs.exists() else {}
+        if "marine_extremes_format" not in doc.get("attributes", doc):
+            raise ValueError(f"Refusing to overwrite an unrelated Zarr store '{out_str}'.")
+
+
+def detection_input_paths(data: Any, mask: Any, baseline: Any) -> list[Path]:
+    paths = _collect_source_paths(data) + _collect_source_paths(mask)
+    for field in ("clim_data", "seas", "thresh_high", "thresh_low", "threshold_high", "threshold_low", "climatology"):
+        paths.extend(_collect_source_paths(getattr(baseline, field, None)))
+    return paths
 
 
 _REGION_ALIAS_GROUPS: tuple[tuple[frozenset[str], str, str], ...] = (
@@ -101,6 +112,29 @@ def _norm_lon(val: float, *, is_0_360: bool) -> float:
     return ((val + 180.0) % 360.0) - 180.0 if (val > 180.0 or val < -180.0) else val
 
 
+def _region_bounds(raw_dim, bounds):
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+        raise ValueError(f"Region bounds for '{raw_dim}' must be [min, max], got {bounds!r}")
+    if any(isinstance(b, bool) for b in bounds):
+        raise TypeError(f"Region bounds for '{raw_dim}' must be numeric, got {bounds!r}")
+    b0, b1 = float(bounds[0]), float(bounds[1])
+    if not (math.isfinite(b0) and math.isfinite(b1)):
+        raise ValueError(f"Region bounds for '{raw_dim}' must be finite, got {bounds!r}.")
+    return b0, b1
+
+
+def split_region(region, geo):
+    """Separate axis slices from bounds on paired auxiliary coordinates."""
+    axes, bounds = {}, {}
+    for dim, limits in region.items():
+        key = str(dim).strip().lower()
+        if geo and (key in LAT_DIM_NAMES or key in LON_DIM_NAMES):
+            bounds[key] = _region_bounds(dim, limits)
+        else:
+            axes[dim] = limits
+    return axes, bounds
+
+
 def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: Any) -> xr.DataArray:
     """Slice 1D monotonic spatial coordinates by [min, max] bounds (supports lat/lon aliases and lon wraparound)."""
     for raw_dim, bounds in region.items():
@@ -115,18 +149,12 @@ def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: 
                 f"Cannot slice time dimension '{dim}' via `region`; use `detect_period` "
                 "(MCP: `detect_start`/`detect_end`) instead."
             )
-        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
-            raise ValueError(f"Region bounds for '{raw_dim}' must be [min, max], got {bounds!r}")
-        if any(isinstance(b, bool) for b in bounds):
-            raise TypeError(f"Region bounds for '{raw_dim}' must be numeric, got {bounds!r}")
+        b0, b1 = _region_bounds(raw_dim, bounds)
         if dim not in da.coords or da.coords[dim].dims != (dim,):
             raise ValueError(f"Region slicing requires a 1D coordinate matching '{dim}'.")
         vals = np.asarray(da.coords[dim].values)
         if vals.dtype.kind not in ("i", "u", "f"):
             raise ValueError(f"Region slicing requires a numeric coordinate for '{dim}', got dtype {vals.dtype}.")
-        b0, b1 = float(bounds[0]), float(bounds[1])
-        if not (math.isfinite(b0) and math.isfinite(b1)):
-            raise ValueError(f"Region bounds for '{raw_dim}' must be finite, got {bounds!r}.")
         vf = vals.astype(np.float64, copy=False)
         if not np.all(np.isfinite(vf)):
             raise ValueError(f"Coordinate '{dim}' contains non-finite values and cannot be sliced via `region`.")
@@ -194,6 +222,27 @@ class OpenedInput:
     mask: Any | None = None
     spool: TileSpoolStore | None = None
     owns_spool: bool = True
+    region_mask: np.ndarray | None = None
+
+    def spatial_selection(self) -> np.ndarray | None:
+        """Keep spatial exclusions for an external baseline, never time-varying masks."""
+        if self.mask is None or self.time_dim in self.mask.dims:
+            return self.region_mask
+        shape = dict(zip(self.spatial_dims, self.spatial_shape, strict=True))
+        keep = xr.Variable(self.mask.dims, self.mask.values.copy()).set_dims(shape).values
+        return keep if self.region_mask is None else keep & self.region_mask
+
+    def slice_outer(self, outer: slice) -> None:
+        """Apply a contiguous outer shard to the data, its coordinates and any full cache."""
+        dim = self.spatial_dims[0]
+        if self.spool is not None:
+            stride = math.prod(self.spatial_shape[1:])
+            self.spool = self.spool.spatial_view(outer.start * stride, outer.stop * stride)
+        if self.region_mask is not None:
+            self.region_mask = self.region_mask[outer]
+        self.da = self.da.isel({dim: outer})
+        self.spatial_shape = (self.da.sizes[dim], *self.spatial_shape[1:])
+        self.spatial_coords[dim] = self.spatial_coords[dim][outer]
 
     def close(self) -> None:
         """Close any underlying file/Dataset handles and temporary tile spool."""
@@ -560,6 +609,7 @@ def estimate_max_tile_pixels(
     return_intensity_ts: bool,
     return_daily_category_ts: bool,
     return_event_category_ts: bool,
+    return_diagnostics: bool = False,
     moving_n_years: int = 0,
     year_len: int = 366,
     input_itemsize: int = 8,
@@ -592,6 +642,8 @@ def estimate_max_tile_pixels(
         bytes_per_pixel += n_intensity_arrays * (8 + intensity_itemsize) * n_det_time
     if return_daily_category_ts:
         bytes_per_pixel += n_det_time * 2
+    if return_diagnostics:
+        bytes_per_pixel += n_det_time * (16 + 6 + 2 * intensity_itemsize + 5)
     if return_event_category_ts:
         bytes_per_pixel += n_det_time * 2
     bytes_per_pixel = max(int(math.ceil(bytes_per_pixel * 1.5)), 1024)
@@ -671,6 +723,7 @@ def _load_tile_2d(
     mask: Any | None,
     *,
     time_first: bool,
+    region_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Read one spatial tile as C-contiguous ``(n_time, n_pixels)`` or ``(n_pixels, n_time)``."""
     spatial_dims = tuple(d for d in da.dims if d != time_dim)
@@ -696,6 +749,14 @@ def _load_tile_2d(
         m_flat = _extract_tile_mask(mask, tile, spatial_dims, time_dim, time_slice, n_time, time_first=time_first)
         if not np.any(m_flat):
             return np.full(out_shape, np.nan, dtype=out_dtype)
+
+    if region_mask is not None:
+        from marine_extremes.masking import LazyMask
+
+        selected = region_mask[tuple(tile.isel_dict[d] for d in spatial_dims)].reshape(-1)
+        if not selected.any():
+            return np.full(out_shape, np.nan, dtype=out_dtype)
+        m_flat = LazyMask._combine_flat_masks(m_flat, selected, time_first=time_first)
 
     raw_arr = np.asarray(sub.values)
     target_axis = 0 if time_first else -1
@@ -750,18 +811,23 @@ def _load_tile_2d(
 
 
 def load_tile_as_pixels_x_time(
-    da: xr.DataArray,
+    opened: OpenedInput,
     tile: SpatialTile,
-    time_dim: str,
     time_slice: slice | np.ndarray | None = None,
     dtype: np.dtype | type = np.float64,
-    mask: Any | None = None,
-    spool: TileSpoolStore | None = None,
 ) -> np.ndarray:
-    """Read one rectangular spatial tile and return C-contiguous ``(n_pixels, n_time)``."""
-    if spool is not None:
-        return spool.read_tile(tile, time_slice, dtype=dtype)
-    return _load_tile_2d(da, tile, time_dim, time_slice, dtype, mask, time_first=False)
+    """Read one rectangular spatial tile and return C-contiguous (n_pixels, n_time)."""
+    if opened.spool is not None:
+        values = opened.spool.read_tile(tile, time_slice, dtype=dtype)
+        # External climatology strips can cover a wider domain than the detection grid.
+        if opened.region_mask is not None:
+            selected = opened.region_mask[tuple(tile.isel_dict[d] for d in opened.spatial_dims)]
+            values[~selected.reshape(-1)] = np.nan
+        return values
+    return _load_tile_2d(
+        opened.da, tile, opened.time_dim, time_slice, dtype, opened.mask,
+        time_first=False, region_mask=opened.region_mask,
+    )
 
 
 # ============================================================================
@@ -819,9 +885,7 @@ def preread_time_batched(
     )
     for t0 in range(0, n_time, batch_steps):
         t1 = min(n_time, t0 + batch_steps)
-        arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(
-            opened.da, full_tile, opened.time_dim, slice(t0, t1), dtype=dt, mask=opened.mask
-        )
+        arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(opened, full_tile, slice(t0, t1), dtype=dt)
 
     new_dims = (*opened.spatial_dims, opened.time_dim)
     coords = {k: v for k, v in opened.da.coords.items() if set(v.dims).issubset(set(new_dims))}
@@ -832,7 +896,7 @@ def preread_time_batched(
         name=opened.da.name,
         attrs=opened.da.attrs,
     )
-    opened.mask = None
+    opened.mask = opened.region_mask = None
     return int(arr_mem.nbytes)
 
 
@@ -888,3 +952,92 @@ def detect_compressed_fullframe_netcdf(da: xr.DataArray, time_dim: str) -> bool:
     sp_chunk = int(math.prod(int(c) for i, c in enumerate(chunksizes) if i != t_ax))
     sp_orig = int(math.prod(int(s) for i, s in enumerate(orig_shape) if i != t_ax))
     return sp_orig > 0 and sp_chunk >= int(math.ceil(0.25 * sp_orig))
+
+
+def _lazy_origin(da: xr.DataArray) -> tuple[Path, Any, list] | None:
+    """Keep the original backend variable even when xarray has renamed the public array."""
+    from marine_extremes.masking import _unwrap_lazy_backend
+
+    leaf = da.variable._data
+    keys = []
+    while True:
+        backend = _unwrap_lazy_backend(leaf)
+        if backend is None:
+            return None
+        leaf, indexes = backend
+        keys.extend(key.tuple for key in indexes)
+        if type(leaf).__name__ not in ("_ElementwiseFunctionArray", "NativeEndiannessArray", "BoolTypeArray"):
+            break
+        leaf = leaf.array
+    if type(leaf).__name__ == "ZarrArrayWrapper":
+        array = leaf.get_array()
+        root = getattr(array.store, "root", None) or getattr(array.store, "path", None)
+        if root is not None:
+            return Path(root), array.path, keys
+    source = da.encoding.get("source")
+    variable = getattr(leaf, "variable_name", None)
+    if source and variable is not None:
+        group = getattr(getattr(leaf, "datastore", None), "_group", None)
+        return Path(source), (group, variable), keys
+    return None
+
+
+def _collect_source_paths(obj: Any, *, lazy_only: bool = False) -> list[Path]:
+    """Keep loaded origins for overwrite guards, only live dependencies for hashing."""
+    from marine_extremes.masking import LazyMask, get_lazy_mask_spec
+    from marine_extremes.spool import SpoolHandle
+
+    if obj is None:
+        return []
+    if isinstance(obj, SpoolHandle):
+        return list(obj.source_paths)
+    if isinstance(obj, (str, Path)) or (
+        isinstance(obj, Sequence)
+        and not isinstance(obj, (bytes, bytearray))
+        and len(obj) > 0
+        and isinstance(obj[0], (str, Path))
+    ):
+        try:
+            return resolve_config_input_paths(obj)
+        except FileNotFoundError:
+            return [Path(obj)] if isinstance(obj, (str, Path)) else [Path(x) for x in obj]
+    if isinstance(obj, LazyMask):
+        out_paths: list[Path] = []
+        for comp in (obj._mask_arr, obj._aux_arr, obj._data_arr):
+            out_paths.extend(_collect_source_paths(comp, lazy_only=lazy_only))
+        return out_paths
+    if isinstance(obj, xr.Dataset):
+        if lazy_only and all(v.variable._in_memory for v in obj.data_vars.values()):
+            return []
+        sources = [obj.encoding.get("source")] + [v.encoding.get("source") for v in obj.data_vars.values()]
+        return [Path(s) for s in sources if s]
+    if isinstance(obj, xr.DataArray):
+        source = obj.encoding.get("source")
+        found = [Path(source)] if source and not (lazy_only and obj.variable._in_memory) else []
+        if not found and not obj.variable._in_memory and obj.chunks is None:
+            origin = _lazy_origin(obj)
+            if origin is not None:
+                found.append(origin[0])
+        spec = get_lazy_mask_spec(obj)
+        if spec is not None:
+            found.extend(_collect_source_paths(spec, lazy_only=lazy_only))
+        return found
+    return []
+
+
+def _apply_region(opened: OpenedInput, region: dict[str, list[float]], mask: Any) -> Any:
+    """Crop dimension axes first, then mask individual geographic cells on the cropped grid."""
+    from marine_extremes.masking import slice_mask_for_region
+
+    axes, bounds = split_region(region, geography.geographic_variables(opened.da, opened.spatial_dims))
+    if axes:
+        opened.da = slice_region(opened.da, axes, time_dim=opened.time_dim)
+        if mask is not None:
+            targets = {k: str(resolve_region_dim(opened.da, k, time_dim=opened.time_dim)) for k in axes}
+            mask = slice_mask_for_region(mask, axes, opened.da, opened.time_dim, targets)
+        opened.spatial_shape = tuple(int(opened.da.sizes[d]) for d in opened.spatial_dims)
+        opened.spatial_coords = {d: np.asarray(opened.da[d].values) for d in opened.spatial_dims}
+    if bounds:
+        geo = geography.geographic_coords(opened.da, opened.spatial_dims)
+        opened.region_mask = geography.region_mask(geo, bounds, opened.spatial_dims, opened.spatial_shape)
+    return mask

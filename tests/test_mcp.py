@@ -77,6 +77,37 @@ def _write_sample_datasets(tmp_path: Path) -> dict[str, Path]:
     return {"oisst": oisst_p, "era5": era5_p, "cmip": cmip_p, "glob": tmp_path / "oisst_part_*.nc"}
 
 
+@pytest.mark.parametrize(
+    ("times", "expected"),
+    [
+        (pd.date_range("2000-02-28", periods=3), "daily"),
+        (pd.date_range("2000-01-01", periods=4, freq="MS"), "monthly"),
+        (xr.date_range("2000-01-01", periods=4, freq="MS", calendar="360_day", use_cftime=True), "monthly"),
+        (pd.date_range("2000-01-01", periods=1), None),
+        (pd.date_range("2000-01-31", periods=2), None),
+        (pd.to_datetime(["2000-01-01", "2000-01-02", "2000-01-04"]), None),
+        (pd.to_datetime(["2000-01-01", "2000-02-01", "2000-04-01"]), None),
+    ],
+)
+def test_inspect_dataset_recommends_only_supported_time_steps(tmp_path, times, expected):
+    path = tmp_path / "series.nc"
+    xr.Dataset({"sst": ("time", np.ones(len(times)))}, coords={"time": times}).to_netcdf(path)
+    info = mcp_server.inspect_dataset(str(path))
+    assert info["recommended_freq"] == expected
+    assert info["time_range"]["n_steps"] == len(times)
+    if expected is None:
+        assert info["notes"]
+
+
+def test_inspect_missing_time_coordinate(tmp_path):
+    path = tmp_path / "undated.nc"
+    xr.Dataset({"sst": ("time", np.ones(10))}).to_netcdf(path)
+    info = mcp_server.inspect_dataset(str(path))
+    assert info["time_range"] is None
+    assert info["recommended_freq"] is None
+    assert any("has no coordinate" in note for note in info["notes"])
+
+
 def test_inspect_dataset_covers_oisst_era5_cmip_and_glob(tmp_path: Path):
     paths = _write_sample_datasets(tmp_path)
 
@@ -151,6 +182,64 @@ def test_detect_query_and_summarize_roundtrip(tmp_path: Path):
     assert json.dumps(summary, allow_nan=False)
 
 
+def test_mcp_cached_shards_and_single_file_parity(tmp_path: Path):
+    path = str(_write_sample_datasets(tmp_path)["oisst"])
+    common = dict(var="sst", squeeze_singleton="zlev", cache_dir=str(tmp_path / "cache"))
+    full = str(tmp_path / "full.parquet")
+    first = mcp_server.detect_extremes(path, full, **common)
+    assert first["metadata"]["cache_hit"] is False
+    assert first["metadata"]["io_reason"]
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    pattern = str(folder / "sst.shard_*_of_0002.parquet")
+    parts = []
+    for i in range(2):
+        det = mcp_server.detect_extremes(path, str(folder / "sst.parquet"), shard=f"{i}/2", **common)
+        parts.append(det["out_path"])
+        assert det["metadata"]["cache_hit"] is False
+        if i == 0:
+            with pytest.raises(ValueError):
+                mcp_server.summarize_result(pattern)
+
+    summary = mcp_server.summarize_result(pattern)
+    assert summary["n_events"] == first["n_events"] > 0
+    assert summary["metadata"]["source"] == "parquet_shards"
+    assert mcp_server.query_events(str(folder), limit=0)["total_matched"] == first["n_events"]
+    for kw in ({"indices": {"lat": 3, "lon": 1}}, {"event_type": "low", "sort_by": "int_max", "limit": 3}):
+        actual = mcp_server.query_events(parts[::-1], **kw)
+        assert actual["result_path"] == parts[::-1]
+        assert actual["events"] == mcp_server.query_events(full, **kw)["events"]
+        assert actual["returned"] > 0
+    assert not (folder / "sst.parquet").exists()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps(dict(data=path, out=str(folder / "again.parquet"), shard="0/2", **common)))
+    assert mcp_server.run_config(str(cfg))["metadata"]["cache_hit"] is True
+
+
+def test_query_events_unfiltered_limit_one_counts_parquet_shards_without_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from marine_extremes.catalog import EventCatalog
+
+    path = str(_write_sample_datasets(tmp_path)["oisst"])
+    folder = tmp_path / "query_parts"
+    folder.mkdir()
+    paths = [
+        mcp_server.detect_extremes(
+            path, str(folder / "events.parquet"), var="sst", squeeze_singleton="zlev", shard=f"{i}/2"
+        )["out_path"]
+        for i in range(2)
+    ]
+    expected_count = mcp_server.summarize_result(paths)["n_events"]
+
+    def _unexpected(*args: object, **kwargs: object) -> object:
+        raise AssertionError("unfiltered limit=1 must not fully iterate or load the catalog")
+
+    monkeypatch.setattr(EventCatalog, "iter_chunks", _unexpected)
+    monkeypatch.setattr(EventCatalog, "to_pandas", _unexpected)
+    result = mcp_server.query_events(paths, limit=1)
+    assert result["total_matched"] == expected_count
+    assert result["returned"] == 1 and len(result["events"]) == 1
+
+
 def test_real_mcp_server_registration_and_missing_dep_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("mcp")
     paths = _write_sample_datasets(tmp_path)
@@ -160,6 +249,11 @@ def test_real_mcp_server_registration_and_missing_dep_error(tmp_path: Path, monk
     assert set(tool_map) == {"inspect_dataset", "run_config", "detect_extremes", "query_events", "summarize_result"}
 
     props = (getattr(tool_map["detect_extremes"], "input_schema", None) or tool_map["detect_extremes"].inputSchema)["properties"]
+    assert {"cache_dir", "shard", "zarr_region"} <= props.keys()
+    for name in ("query_events", "summarize_result"):
+        tool = tool_map[name]
+        schema = getattr(tool, "input_schema", None) or tool.inputSchema
+        assert "Parquet" in schema["properties"]["result_path"]["description"]
     assert "fixed" in props["baseline_type"]["enum"] and "enum" in props["event"]
     assert "description" in props["path"] and "description" in props["out"]
 
@@ -239,6 +333,18 @@ def test_mcp_stdio_subprocess_end_to_end(tmp_path: Path):
 
             r_sum = await session.call_tool("summarize_result", {"result_path": str(out_nc)})
             assert not _is_error(r_sum) and json.loads(_extract_tool_text(r_sum))["n_events"] == p_det["n_events"]
+
+            parts = []
+            for i in range(2):
+                args = {"path": str(paths["oisst"]), "out": str(tmp_path / "parts.parquet"), "var": "sst",
+                        "squeeze_singleton": "zlev", "shard": f"{i}/2", "cache_dir": str(tmp_path / "cache")}
+                shard = await session.call_tool("detect_extremes", args)
+                assert not _is_error(shard)
+                parts.append(json.loads(_extract_tool_text(shard))["out_path"])
+            summary = await session.call_tool("summarize_result", {"result_path": parts})
+            counts = await session.call_tool("query_events", {"result_path": str(tmp_path / "parts.shard_*.parquet"), "limit": 0})
+            assert not _is_error(summary) and not _is_error(counts)
+            assert json.loads(_extract_tool_text(summary))["n_events"] == json.loads(_extract_tool_text(counts))["total_matched"] > 0
 
             r_era = await session.call_tool("detect_extremes", {"path": str(paths["era5"]), "out": str(out_era), "lower_bound": -1.8, "sample_limit": 0})
             assert not _is_error(r_era) and out_era.is_file() and any("Kelvin" in w for w in json.loads(_extract_tool_text(r_era))["warnings"])
@@ -323,6 +429,7 @@ def test_path_safety_region_and_literal_bracket_filename(tmp_path: Path):
         coords={"time": pd.date_range("2000-01-01", periods=8, freq="6h"), "lat": [0.0, 1.0]},
     ).to_netcdf(subdaily_nc)
     info_6h = mcp_server.inspect_dataset(str(subdaily_nc))
+    assert info_6h["recommended_freq"] is None
     assert info_6h["time_range"] == {"start": "2000-01-01", "end": "2000-01-02", "n_steps": 8, "calendar": "standard"}
     assert any("sub-daily" in n for n in info_6h["notes"])
 
@@ -490,3 +597,17 @@ def test_run_config_rejects_overlapping_output(tmp_path: Path):
     cfg.write_text(f"data: {paths['oisst']}\nout: {paths['oisst']}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="overlaps input"):
         mcp_server.run_config(str(cfg))
+
+
+def test_mcp_paired_coordinates_and_diagnostics(tmp_path):
+    data = xr.DataArray(np.full((10, 2), 3.), dims=("time", "ncells"), name="sst",
+                        coords={"time": pd.date_range("2000-01-01", periods=10),
+                                "lat": ("ncells", [5., 6.]), "lon": ("ncells", [171., -179.])})
+    src, out = tmp_path / "in.nc", tmp_path / "out.nc"
+    data.to_netcdf(src)
+    mcp_server.detect_extremes(str(src), out=str(out), var="sst", baseline_type="fixed_threshold",
+                               threshold_high=1., event="high", return_diagnostics=True)
+    with xr.open_dataset(out) as ds:
+        assert ds.event_high_ts.sum() == 20
+    answer = mcp_server.query_events(str(out), coords={"lat": 6., "lon": 180.})
+    assert answer["events"][0]["pixel_idx"] == 1

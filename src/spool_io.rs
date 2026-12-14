@@ -119,7 +119,10 @@ fn write_batch_to_strips(
                     continue;
                 }
                 let row_off = col_start * itemsize;
-                let mut file = OpenOptions::new().create(true).append(true).open(&st.path)?;
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&st.path)?;
                 scratch.clear();
                 for t in 0..batch.n_t {
                     let base = t * row_stride + row_off;
@@ -190,13 +193,9 @@ fn spawn_writer_thread(
 ) -> JoinHandle<io::Result<()>> {
     thread::spawn(move || {
         while let Ok(batch) = rx.recv() {
-            if let Err(err) = write_batch_to_strips(
-                &mut mode,
-                &strip_bounds,
-                itemsize,
-                advise_every,
-                &batch,
-            ) {
+            if let Err(err) =
+                write_batch_to_strips(&mut mode, &strip_bounds, itemsize, advise_every, &batch)
+            {
                 if let Ok(mut guard) = err_slot.lock() {
                     if guard.is_none() {
                         *guard = Some(err.to_string());
@@ -631,18 +630,20 @@ fn read_strip_into_slice<T: SpoolFloat>(
     let row_bytes = strip_width.checked_mul(T::BYTES).ok_or_else(|| {
         SpoolError::Value("read_spool_strip_into strip row bytes overflowed".into())
     })?;
-    let total_file_bytes = (n_time as u64).checked_mul(row_bytes as u64).ok_or_else(|| {
-        SpoolError::Value("read_spool_strip_into total file bytes overflowed".into())
-    })?;
-    let seek_offset = (t_start as u64).checked_mul(row_bytes as u64).ok_or_else(|| {
-        SpoolError::Value("read_spool_strip_into seek offset overflowed".into())
-    })?;
-    let read_total_bytes = (n_t as u64).checked_mul(row_bytes as u64).ok_or_else(|| {
-        SpoolError::Value("read_spool_strip_into read length overflowed".into())
-    })?;
-    let required_end = seek_offset.checked_add(read_total_bytes).ok_or_else(|| {
-        SpoolError::Value("read_spool_strip_into file range overflowed".into())
-    })?;
+    let total_file_bytes = (n_time as u64)
+        .checked_mul(row_bytes as u64)
+        .ok_or_else(|| {
+            SpoolError::Value("read_spool_strip_into total file bytes overflowed".into())
+        })?;
+    let seek_offset = (t_start as u64)
+        .checked_mul(row_bytes as u64)
+        .ok_or_else(|| SpoolError::Value("read_spool_strip_into seek offset overflowed".into()))?;
+    let read_total_bytes = (n_t as u64)
+        .checked_mul(row_bytes as u64)
+        .ok_or_else(|| SpoolError::Value("read_spool_strip_into read length overflowed".into()))?;
+    let required_end = seek_offset
+        .checked_add(read_total_bytes)
+        .ok_or_else(|| SpoolError::Value("read_spool_strip_into file range overflowed".into()))?;
     if required_end > total_file_bytes {
         return Err(SpoolError::Value(
             "read_spool_strip_into range exceeds declared n_time * strip_width".into(),
@@ -805,10 +806,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "mx_spool_test_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mx_spool_test_{tag}_{}_{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -821,7 +820,11 @@ mod tests {
             let n_pixels = 50usize;
             let bounds = vec![(0usize, 19usize), (19usize, 50usize)];
             let paths: Vec<String> = (0..bounds.len())
-                .map(|i| dir.join(format!("strip_{i}.bin")).to_string_lossy().into_owned())
+                .map(|i| {
+                    dir.join(format!("strip_{i}.bin"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .collect();
 
             // Build deterministic f32 source data (n_time, n_pixels) including NaN
@@ -852,7 +855,10 @@ mod tests {
                 let dt = chunk_end - chunk_start;
                 let sub = &src_f32[chunk_start * n_pixels..chunk_end * n_pixels];
                 let raw = unsafe {
-                    std::slice::from_raw_parts(sub.as_ptr() as *const u8, std::mem::size_of_val(sub))
+                    std::slice::from_raw_parts(
+                        sub.as_ptr() as *const u8,
+                        std::mem::size_of_val(sub),
+                    )
                 };
                 writer.submit_raw_bytes(raw, dt, n_pixels).unwrap();
             }
@@ -862,10 +868,14 @@ mod tests {
             let (t0, t1) = (5usize, 63usize);
             let nt_sub = t1 - t0;
             let mut dst = vec![-999.0f32; 40 * nt_sub];
-            read_strip_into_slice(&paths[0], n_time, 19, &mut dst, 40, nt_sub, 2, 3, 17, t0, t1)
-                .unwrap();
-            read_strip_into_slice(&paths[1], n_time, 31, &mut dst, 40, nt_sub, 16, 0, 20, t0, t1)
-                .unwrap();
+            read_strip_into_slice(
+                &paths[0], n_time, 19, &mut dst, 40, nt_sub, 2, 3, 17, t0, t1,
+            )
+            .unwrap();
+            read_strip_into_slice(
+                &paths[1], n_time, 31, &mut dst, 40, nt_sub, 16, 0, 20, t0, t1,
+            )
+            .unwrap();
 
             for r in 0..14 {
                 let p = 3 + r;
@@ -993,8 +1003,10 @@ mod tests {
         let (t_start, t_stop) = (17usize, 591usize); // 574 steps -> 2 chunks (512 + 62)
         let n_t = t_stop - t_start;
         let mut dst = vec![-1.0f64; 15 * n_t];
-        read_strip_into_slice(&path, n_time, n_pixels, &mut dst, 15, n_t, 3, 4, 15, t_start, t_stop)
-            .unwrap();
+        read_strip_into_slice(
+            &path, n_time, n_pixels, &mut dst, 15, n_t, 3, 4, 15, t_start, t_stop,
+        )
+        .unwrap();
         for r in 0..11 {
             for dt in 0..n_t {
                 assert_eq!(
@@ -1019,13 +1031,18 @@ mod tests {
         .unwrap();
         let part = vec![2.0f64; 3 * 4];
         let raw = unsafe {
-            std::slice::from_raw_parts(part.as_ptr() as *const u8, std::mem::size_of_val(part.as_slice()))
+            std::slice::from_raw_parts(
+                part.as_ptr() as *const u8,
+                std::mem::size_of_val(part.as_slice()),
+            )
         };
         wt.submit_raw_bytes(raw, 3, 4).unwrap();
         wt.join_and_check_error().unwrap();
         assert_eq!(wt.submitted_time, 3);
         let mut small = vec![0.0f64; 4 * 10];
-        assert!(read_strip_into_slice(&trunc_path, 10, 4, &mut small, 4, 10, 0, 0, 4, 0, 10).is_err());
+        assert!(
+            read_strip_into_slice(&trunc_path, 10, 4, &mut small, 4, 10, 0, 0, 4, 0, 10).is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

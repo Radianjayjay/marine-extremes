@@ -195,6 +195,59 @@ class _TabularWriter:
             _cleanup_path(self._tmp_path)
 
 
+def _parquet_summary(
+    file_meta: dict, spatial_dims: tuple[str, ...], spatial_shape: tuple[int, ...], num_rows: int,
+) -> dict[str, Any] | None:
+    cached_summary: dict[str, Any] | None = None
+    raw_sum = file_meta.get(b"marine_extremes_summary")
+    if raw_sum is not None:
+        try:
+            cand_sum = json.loads(raw_sum.decode("utf-8"))
+            req_keys = {
+                "n_events",
+                "spatial_dims",
+                "spatial_shape",
+                "spatial_counts",
+                "by_event_type",
+                "by_category_max",
+                "by_start_year",
+                "duration",
+                "max_abs_intensity",
+            }
+            if (
+                isinstance(cand_sum, dict)
+                and req_keys.issubset(cand_sum.keys())
+                and type(cand_sum.get("n_events")) is int
+                and cand_sum["n_events"] == num_rows
+                and cand_sum.get("spatial_dims") == list(spatial_dims)
+                and cand_sum.get("spatial_shape") == list(spatial_shape)
+                and isinstance(cand_sum.get("spatial_counts"), dict)
+                and {
+                    "n_pixels",
+                    "pixels_with_events",
+                    "max_events_per_pixel",
+                    "mean_events_per_pixel",
+                }.issubset(cand_sum["spatial_counts"].keys())
+                and isinstance(cand_sum.get("duration"), dict)
+                and {"min", "mean", "max"}.issubset(cand_sum["duration"].keys())
+                and all(
+                    isinstance(cand_sum.get(k), dict)
+                    for k in ("by_event_type", "by_category_max", "by_start_year")
+                )
+                and (
+                    cand_sum.get("max_abs_intensity") is None
+                    or (
+                        isinstance(cand_sum.get("max_abs_intensity"), (int, float))
+                        and not isinstance(cand_sum.get("max_abs_intensity"), bool)
+                    )
+                )
+            ):
+                cached_summary = cand_sum
+        except Exception:
+            cached_summary = None
+    return cached_summary
+
+
 class _ParquetAdapter:
     def create_writer(self, path: Path, spec: OutputSpec) -> _TabularWriter:
         return _TabularWriter(path, "parquet", spec)
@@ -264,53 +317,7 @@ class _ParquetAdapter:
                 pix = pix - int(metadata["shard_flat_start"])
             grid_offsets = _offsets_from_pixel_idx(pix, n_pixels)
 
-        cached_summary: dict[str, Any] | None = None
-        raw_sum = file_meta.get(b"marine_extremes_summary")
-        if raw_sum is not None:
-            try:
-                cand_sum = json.loads(raw_sum.decode("utf-8"))
-                req_keys = {
-                    "n_events",
-                    "spatial_dims",
-                    "spatial_shape",
-                    "spatial_counts",
-                    "by_event_type",
-                    "by_category_max",
-                    "by_start_year",
-                    "duration",
-                    "max_abs_intensity",
-                }
-                if (
-                    isinstance(cand_sum, dict)
-                    and req_keys.issubset(cand_sum.keys())
-                    and type(cand_sum.get("n_events")) is int
-                    and cand_sum["n_events"] == pf.metadata.num_rows
-                    and cand_sum.get("spatial_dims") == list(spatial_dims)
-                    and cand_sum.get("spatial_shape") == list(spatial_shape)
-                    and isinstance(cand_sum.get("spatial_counts"), dict)
-                    and {
-                        "n_pixels",
-                        "pixels_with_events",
-                        "max_events_per_pixel",
-                        "mean_events_per_pixel",
-                    }.issubset(cand_sum["spatial_counts"].keys())
-                    and isinstance(cand_sum.get("duration"), dict)
-                    and {"min", "mean", "max"}.issubset(cand_sum["duration"].keys())
-                    and all(
-                        isinstance(cand_sum.get(k), dict)
-                        for k in ("by_event_type", "by_category_max", "by_start_year")
-                    )
-                    and (
-                        cand_sum.get("max_abs_intensity") is None
-                        or (
-                            isinstance(cand_sum.get("max_abs_intensity"), (int, float))
-                            and not isinstance(cand_sum.get("max_abs_intensity"), bool)
-                        )
-                    )
-                ):
-                    cached_summary = cand_sum
-            except Exception:
-                cached_summary = None
+        cached_summary = _parquet_summary(file_meta, spatial_dims, spatial_shape, pf.metadata.num_rows)
 
         if events_in_memory:
             store: Any = MemoryEventStore(pq.read_table(path), calendar=cal, date_resolution=dres)

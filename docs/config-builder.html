@@ -8,22 +8,24 @@
 <meta name="theme-color" content="#ffffff">
 <style>
   :root {
+    --glass-edge: inset 0 1px 1px #fff, inset 0 -1px 1px rgba(91,139,189,.17), 0 0 0 1px rgba(24,77,133,.08);
+    --glass: linear-gradient(135deg, rgba(255,255,255,.86), rgba(245,251,255,.62));
     --bg-white: #ffffff;
-    --bg-gray: #f5f5f7;
-    --bg-pill-track: #e8e8ed;
-    --bg-dark: #161617;
-    --bg-dark-bar: #212124;
+    --bg-gray: #edf5fc;
+    --bg-pill-track: #dbe9f5;
+    --bg-dark: #102237;
+    --bg-dark-bar: #19324c;
 
-    --ink: #1d1d1f;
-    --ink-muted: #6e6e73;
-    --ink-subtle: #636366;
+    --ink: #10273e;
+    --ink-muted: #40566e;
+    --ink-subtle: #425972;
     --ink-dark: #f5f5f7;
-    --ink-dark-muted: #a1a1a6;
+    --ink-dark-muted: #bdd0e5;
 
-    --apple-blue: #0071e3;
-    --apple-blue-hover: #0077ed;
+    --apple-blue: #0764cf;
+    --apple-blue-hover: #0056bb;
     --apple-blue-active: #0068d1;
-    --link-blue: #0066cc;
+    --link-blue: #0056b8;
 
     --danger: #d70015;
     --warn: #9a5400;
@@ -45,6 +47,7 @@
   *, *::before, *::after { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
   body {
+    display: flow-root;
     margin: 0;
     padding: 0;
     font-family: var(--font-sans);
@@ -85,19 +88,28 @@
   .wrap { width: min(100% - 48px, var(--max-w)); margin-inline: auto; }
   @media (max-width: 640px) { .wrap { width: min(100% - 32px, var(--max-w)); } }
 
-  /* Sticky Frosted Apple Nav */
+  /* An opaque fallback keeps text legible over dark sections. */
   .nav {
     position: sticky;
-    top: 0;
+    top: 12px;
     z-index: 100;
-    background: rgba(255, 255, 255, 0.78);
-    backdrop-filter: saturate(180%) blur(20px);
-    -webkit-backdrop-filter: saturate(180%) blur(20px);
-    border-bottom: 1px solid var(--line-light);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+    width: min(calc(100% - 32px), var(--max-w) + 40px);
+    margin: 12px auto 0;
+    background: #f9fcff;
+    border: 1px solid rgba(255,255,255,.94);
+    border-radius: 30px;
+    box-shadow: var(--glass-edge), 0 6px 28px rgba(22,69,110,.1);
+  }
+  @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .nav {
+      background: linear-gradient(165deg, rgba(255,255,255,.87), rgba(241,249,255,.75));
+      -webkit-backdrop-filter: blur(24px) saturate(160%);
+      backdrop-filter: blur(24px) saturate(160%);
+    }
   }
   .nav__bar {
-    height: 52px;
+    width: calc(100% - 34px);
+    height: 56px;
     display: flex;
     align-items: center;
     gap: 16px;
@@ -114,10 +126,10 @@
   }
   .brand:hover { text-decoration: none; opacity: 0.82; }
   .brand__mark {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    background: linear-gradient(145deg, #0a84ff, #0051a8);
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+    background: linear-gradient(150deg, #38cfe2, #086ae1 58%, #0647ae);
     display: grid;
     place-items: center;
     box-shadow: 0 2px 6px rgba(0, 113, 227, 0.25);
@@ -154,18 +166,19 @@
     align-items: center;
     padding: 3px;
     border-radius: 980px;
-    background: var(--bg-pill-track);
+    background: rgba(41,87,133,.1);
+    box-shadow: inset 0 1px 2px rgba(22,63,109,.12);
     flex-shrink: 0;
   }
   .lang-toggle button {
     border: 0;
     background: transparent;
-    color: #515154;
+    color: #324861;
     font-family: var(--font-sans);
     font-size: 12px;
     font-weight: 500;
     letter-spacing: 0.005em;
-    height: 26px;
+    height: 29px;
     padding: 0 12px;
     border-radius: 980px;
     cursor: pointer;
@@ -189,13 +202,32 @@
     .brand { font-size: 15.5px; }
   }
 
-  /* Pure White Header Band */
+  /* Fade the waves behind the text. */
   .hero-band {
-    background:
-      radial-gradient(60% 55% at 50% 0%, rgba(0, 113, 227, 0.05), transparent 70%),
-      var(--bg-white);
-    border-bottom: 1px solid var(--line-soft);
-    padding: clamp(32px, 5vw, 52px) 0 clamp(26px, 4vw, 38px);
+    isolation: isolate;
+    position: relative;
+    overflow: hidden;
+    margin-top: -70px;
+    background: radial-gradient(ellipse at 8% 0%, #b2eeee, transparent 45%),
+      radial-gradient(ellipse at 90% 5%, #c6d6ff, transparent 44%), #edf7ff;
+    padding: 110px 0 0;
+  }
+  .swell {
+    position: absolute;
+    pointer-events: none;
+    z-index: -2;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 122%;
+  }
+  .hero-band::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    background: linear-gradient(transparent 77%, var(--bg-gray)),
+      linear-gradient(100deg, #ecfaff 2%, rgba(239,248,255,.97) 35%, transparent 76%);
   }
   .hero__eyebrow {
     display: inline-flex;
@@ -205,9 +237,10 @@
     font-size: 12px;
     font-weight: 500;
     color: var(--ink-muted);
-    background: var(--bg-gray);
-    border: 1px solid var(--line-soft);
-    padding: 4px 12px;
+    background: var(--glass);
+    box-shadow: var(--glass-edge);
+    border: 1px solid rgba(255,255,255,.8);
+    padding: 5px 14px;
     border-radius: 980px;
     margin-bottom: 14px;
   }
@@ -238,15 +271,16 @@
     margin: 24px 0 0;
   }
   @media (max-width: 780px) { .steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 460px) { .steps { grid-template-columns: 1fr; } }
+  @media (max-width: 360px) { .steps { grid-template-columns: 1fr; } }
   .step {
     display: flex;
     align-items: center;
     gap: 10px;
     padding: 11px 14px;
-    border-radius: 14px;
-    background: var(--bg-gray);
-    border: 1px solid var(--line-soft);
+    border-radius: 18px;
+    background: var(--glass);
+    box-shadow: var(--glass-edge);
+    border: 1px solid #ffffff9c;
     font-size: 13px;
     font-weight: 500;
     color: var(--ink);
@@ -269,7 +303,10 @@
 
   /* Workspace Band */
   .workspace {
-    padding: 28px 0 64px;
+    padding: 24px 0 64px;
+    background: linear-gradient(var(--bg-gray), transparent 200px),
+      radial-gradient(ellipse 55% 520px at 96% 400px, #cadfff, transparent),
+      radial-gradient(ellipse 45% 600px at 0 500px, #c8f1ef, transparent);
   }
   .layout {
     display: grid;
@@ -284,16 +321,14 @@
   }
 
   /* Top Time-Scale Switcher */
-  .scale-card {
-    background: var(--bg-white);
-    border: 1px solid var(--line-soft);
-    border-radius: 20px;
-    padding: 16px 22px 18px;
+  .scale-card, details.card {
+    background: linear-gradient(140deg, #fffffffa, #ffffffd9);
+    border: 1px solid #fff;
+    border-radius: 23px;
     margin-bottom: 16px;
-    box-shadow:
-      0 2px 10px rgba(0, 0, 0, 0.025),
-      0 12px 30px -22px rgba(0, 0, 0, 0.10);
+    box-shadow: var(--glass-edge), 0 10px 28px -14px #20466b2e;
   }
+  .scale-card { padding: 16px 22px 18px; }
   .scale-head {
     display: flex;
     align-items: center;
@@ -308,6 +343,8 @@
   @media (max-width: 520px) { .scale-seg { grid-template-columns: 1fr; } }
   .scale-btn {
     text-align: left;
+    display: flex;
+    flex-direction: column;
     border: 1.5px solid var(--line-soft);
     background: var(--bg-gray);
     border-radius: 14px;
@@ -320,7 +357,7 @@
   .scale-btn:active { transform: scale(0.985); }
   .scale-btn.on {
     border-color: var(--apple-blue);
-    background: rgba(0, 113, 227, 0.06);
+    background: linear-gradient(145deg,#f7fdff,#deefff);
     box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
   }
   .scale-btn__title {
@@ -334,23 +371,13 @@
   .scale-btn__desc {
     display: block;
     margin-top: 4px;
-    font-size: 12.5px;
-    line-height: 1.45;
+    font-size: 13px;
+    line-height: 1.5;
     color: var(--ink-muted);
   }
   body.freq-monthly .unit-daily, body:not(.freq-monthly) .unit-monthly { display: none; }
 
-  /* Elevated Apple Accordion Cards */
-  details.card {
-    background: var(--bg-white);
-    border: 1px solid var(--line-soft);
-    border-radius: 20px;
-    margin-bottom: 16px;
-    overflow: hidden;
-    box-shadow:
-      0 2px 10px rgba(0, 0, 0, 0.025),
-      0 12px 30px -22px rgba(0, 0, 0, 0.10);
-  }
+  details.card { overflow: hidden; }
   details.card > summary {
     list-style: none;
     cursor: pointer;
@@ -621,7 +648,7 @@
   .note { font-size: 13px; font-weight: 500; color: var(--warn); margin: 10px 0 0; }
 
   /* Sticky macOS Live YAML Preview Window */
-  .preview-col { position: sticky; top: 70px; }
+  .preview-col { position: sticky; top: 86px; }
   .preview-card {
     background: var(--bg-dark);
     color: var(--ink-dark);
@@ -684,6 +711,7 @@
     background: var(--apple-blue);
     color: #ffffff;
     border-color: transparent;
+    box-shadow: inset 0 1px 1px #ffffff66;
   }
   .btn.primary:hover { background: var(--apple-blue-hover); }
   .preview-head .btn:first-of-type { margin-left: auto; }
@@ -721,7 +749,12 @@
     font-size: 12.5px;
     color: var(--ink-dark-muted);
   }
+  .preview-head button:disabled { opacity: .48; cursor: not-allowed; }
+  .run-hint div + div { margin-top: 9px; }
   .run-hint code {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
     font-family: var(--font-mono);
     font-size: 12.5px;
     color: #64d2ff;
@@ -764,16 +797,18 @@
     padding: 24px;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 180ms var(--ease-apple);
+    visibility: hidden;
+    transition: opacity 180ms var(--ease-apple), visibility 180ms;
   }
   .ref-backdrop.open {
+    visibility: visible;
     opacity: 1;
     pointer-events: auto;
   }
   .ref-sheet {
     width: min(1080px, 100%);
     height: min(86vh, 840px);
-    background: var(--bg-white);
+    background: #ebf4fc;
     border: 1px solid rgba(0, 0, 0, 0.10);
     border-radius: 22px;
     box-shadow:
@@ -796,7 +831,7 @@
     gap: 12px;
     padding: 13px 20px;
     border-bottom: 1px solid var(--line-soft);
-    background: rgba(255, 255, 255, 0.98);
+    background: var(--glass);
     flex-shrink: 0;
   }
   .ref-head__brand {
@@ -1291,13 +1326,74 @@
     .ref-gh { display: none; }
     .ref-nav { padding: 8px 12px; gap: 5px; }
     .ref-body { padding: 14px 12px 24px; }
+    .ref-close { margin-left: auto; }
+    .ref-search { font-size: 16px; }
     .ref-table { min-width: 640px; }
+    /* Keep each option beside its description without a sideways scroll. */
+    .ref-table:has([data-ref-param]) { min-width: 0; }
+    .ref-table:has([data-ref-param]) thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .ref-table [data-ref-param], .ref-table [data-ref-param] tr,
+    .ref-table [data-ref-param] td {
+      display: block;
+      width: auto;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .ref-table [data-ref-param] td { border: 0; padding: 0 12px 10px; }
+    .ref-table [data-ref-param] tr + tr { border-top: 1px solid var(--line-soft); }
+    .ref-table [data-ref-param] .col-param { background: #ecf4fc; padding-top: 10px; }
+    .ref-table [data-ref-param] .col-val { padding-top: 10px; padding-bottom: 6px; }
+    .ref-table [data-ref-param] :is(.opt-val, .opt-plain) { max-width: 100%; white-space: normal; }
+    .param-head { flex-wrap: wrap; }
+    .ref-jump { padding: 6px 12px; }
     .ref-foot-note { display: none; }
   }
 
+  .step {
+    -webkit-backdrop-filter: blur(15px) saturate(135%);
+    backdrop-filter: blur(15px) saturate(135%);
+  }
+  @media (max-width: 640px) {
+    .nav { top: 8px; width: calc(100% - 20px); }
+    .nav__bar { width: calc(100% - 24px); }
+  }
+  html { scroll-padding-top: 88px; }
+  @media (max-width: 980px) {
+    .hero-band::before { background: linear-gradient(#effaff3d, #f4faffcc 40%, #f2f9ffdc 68%, #edf5fc66 84%, var(--bg-gray)); }
+  }
+  @media (max-width: 720px) {
+    .nav__link, .nav__ext { display: none; }
+    .nav__bar { gap: 6px; }
+    .nav__btn { margin-left: auto; }
+    .lang-toggle { margin-left: 0; }
+    .subtitle { font-size: 16px; }
+    .step { gap: 6px; padding: 10px; }
+    .scale-card { padding: 16px; }
+    input[type="text"], input[type="number"], select { font-size: 16px; }
+  }
+  @media (max-width: 490px) {
+    .brand span:last-child { display: none; }
+    .brand { margin-right: auto; }
+    .nav__btn { margin-left: 0; padding-inline: 6px; }
+  }
+  @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+    :root { --glass: white; }
+    .swell { display: none; }
+    .nav, .step {
+      background: white;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
   @media (pointer: coarse) {
     .lang-toggle button { height: 34px; padding: 0 14px; }
-    .nav__btn { min-height: 36px; padding: 6px 12px; }
+    .nav__btn { min-height: 38px; }
     .btn { height: 38px; padding: 0 15px; }
     .ref-close { width: 40px; height: 40px; }
     .ref-nav-btn { min-height: 38px; }
@@ -1309,10 +1405,10 @@
     .lang-toggle button:active { transform: none !important; }
     .switch input[type="checkbox"]:active::after { width: 22px; }
     .switch input[type="checkbox"]:checked:active::after { transform: translateX(16px); }
-    *, *::before, *::after { transition-duration: 120ms !important; }
+    *, *::before, *::after { transition: none !important; }
   }
   @media (prefers-reduced-transparency: reduce) {
-    .nav { background: #ffffff; backdrop-filter: none; -webkit-backdrop-filter: none; }
+    .scale-card, details.card { background: #fff; }
     .ref-backdrop { background: rgba(18, 18, 20, 0.72); backdrop-filter: none; -webkit-backdrop-filter: none; }
   }
   @media (prefers-contrast: more) {
@@ -1337,7 +1433,7 @@
 
 <header class="nav">
   <div class="wrap nav__bar">
-    <a class="brand" href="marine_extremes_overview.html">
+    <a class="brand" aria-label="marine-extremes" href="marine_extremes_overview.html">
       <span class="brand__mark" aria-hidden="true">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
           <path d="M1.5 9.5C3 6.5 4.8 6.5 6.3 9.5C7.8 12.5 9.6 12.5 11.1 9.5C12.2 7.3 13.4 6.8 14.5 7.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>
@@ -1359,21 +1455,48 @@
 </header>
 
 <section class="hero-band">
+  <svg class="swell" viewBox="0 0 1440 700" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="tide" x2="0.96" y2="0.3">
+        <stop stop-color="#35cfd1"/><stop offset=".28" stop-color="#c0f5fc"/>
+        <stop offset=".58" stop-color="#d3eaff"/><stop offset=".83" stop-color="#81b6ff"/>
+        <stop offset="1" stop-color="#7875ef"/>
+      </linearGradient>
+      <linearGradient id="crest" x2="0" y2="1">
+        <stop stop-color="white" stop-opacity=".96"/><stop offset=".11" stop-color="#c0faff" stop-opacity=".68"/>
+        <stop offset=".48" stop-color="#3996ee" stop-opacity=".38"/><stop offset="1" stop-color="#c6f2ff" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="surf" x2=".16" y2="1">
+        <stop stop-color="#fff"/><stop offset=".27" stop-color="#e3faff" stop-opacity=".73"/>
+        <stop offset=".7" stop-color="#eaf4ff" stop-opacity=".12"/><stop offset="1" stop-color="#eaf4ff"/>
+      </linearGradient>
+    </defs>
+    <path fill="url(#tide)" d="M-10 212C245 243 246 567 615 541S1080 461 1270 250Q1350 160 1450 166V710H-10Z"/>
+    <path fill="url(#crest)" stroke="#fff" stroke-opacity=".7" stroke-width="2" d="M-10 248C244 275 293 631 810 565S1130 165 1450 127V710H-10Z"/>
+    <path fill="url(#surf)" d="M-10 410C150 467 178 351 419 453S827 706 1128 458S1324 341 1450 338V710H-10Z"/>
+    <path fill="url(#crest)" d="M-10 329C194 312 384 663 719 572S1165 298 1450 402V710H-10Z"/>
+    <path fill="url(#surf)" d="M-10 493Q163 399 392 493T885 566C1145 567 1211 401 1450 447V710H-10Z"/>
+    <g fill="none" stroke="white" stroke-opacity=".67">
+      <path d="M-10 226C244 261 293 617 810 551S1130 151 1450 113"/>
+      <path d="M-10 234C244 269 293 625 810 559S1130 159 1450 121"/>
+      <path d="M-10 319C194 302 384 653 719 562S1165 288 1450 392"/>
+    </g>
+  </svg>
   <div class="wrap">
     <div class="hero__eyebrow">
       <span class="hero__dot" aria-hidden="true"></span>
-      <span>config.yaml</span>
+      <span>config.yaml · 0.2.0</span>
     </div>
     <h1><span class="en">Config builder</span><span class="zh">配置生成器</span></h1>
     <p class="subtitle">
-      <span class="en">Configure high and low extreme detection for SST (MHW / MCS), salinity, pCO2, pH, dissolved oxygen, or any other scalar ocean variable. Download <b>config.yaml</b> and run one command on your machine or cluster.<br>Everything runs locally in your browser; your paths never leave your machine. <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
-      <span class="zh">配置海温（MHW / MCS）、盐度、pCO2、pH、溶解氧等海洋标量的极端事件检测参数；下载 <b>config.yaml</b> 后上传到服务器，一行命令即可运行。<br>页面在浏览器本地运行，文件路径与参数不会上传。<a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
+      <span class="en">Configure high and low extreme detection for SST (MHW / MCS), salinity, pCO2, pH, dissolved oxygen, or any other scalar ocean variable. Download <b>config.yaml</b> and follow the run instructions beside the preview. Cache and shard options require version 0.2.0 or later.<br>Everything runs locally in your browser; your paths never leave your machine. <a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
+      <span class="zh">配置海温（MHW / MCS）、盐度、pCO2、pH、溶解氧等海洋标量的极端事件检测参数。下载 <b>config.yaml</b>，按预览区的提示运行。缓存与分片选项需要 0.2.0 或更高版本。<br>页面在浏览器本地运行，文件路径与参数不会上传。<a href="https://github.com/Radianjayjay/marine-extremes" target="_blank" rel="noopener">GitHub</a></span>
     </p>
     <div class="steps">
       <span class="step"><b>1</b><span class="en">Choose settings</span><span class="zh">选好参数</span></span>
       <span class="step"><b>2</b><span class="en">Save config.yaml</span><span class="zh">保存 config.yaml</span></span>
       <span class="step"><b>3</b><span class="en">Copy to server</span><span class="zh">传到服务器</span></span>
-      <span class="step"><b>4</b><span class="en">Run one command</span><span class="zh">运行一行命令</span></span>
+      <span class="step"><b>4</b><span class="en">Run the job</span><span class="zh">运行任务</span></span>
     </div>
   </div>
 </section>
@@ -1490,7 +1613,7 @@
             </div>
             <div class="field">
               <label class="f-label"><span class="zh">空间子区域</span><span class="en">Spatial subset</span> <span class="f-key">region</span><button type="button" class="f-q" data-open-ref="sec-2" data-ref-item="region" aria-label="Help: region">?</button></label>
-              <p class="f-help"><span class="zh">输入全球数据时可按经纬度框裁剪，读块前先过滤并同步裁剪配套掩膜；自动匹配 lat/latitude 与 lon/longitude，支持 0–360° 与 -180–180° 换算及跨 180°/0° 经线（如 170 到 -170）。</span><span class="en">Crop a lat/lon box inside a global file before tiling (and pre-slice matching masks); auto-matches lat/latitude and lon/longitude, converts 0 to 360° / -180 to 180°, and wraps across 180° or 0° (for example 170 to -170).</span></p>
+              <p class="f-help"><span class="zh">一维经纬度轴和掩膜同步裁剪。成对辅助经纬度保留原网格，逐层屏蔽区域外的格点。支持跨日界线，如 170 到 -170。</span><span class="en">Crop 1D axes and matching masks. Paired auxiliary coordinates preserve the grid and mask cells outside the box at each depth. Longitude can cross the date line, for example 170 to -170.</span></p>
               <label class="switch"><input type="checkbox" id="rg-on" /><span class="zh">裁剪经纬度范围（默认全网格）</span><span class="en">Limit lat/lon box (default: full grid)</span></label>
               <div class="sub hidden" id="rg-sub">
                 <div class="row4">
@@ -1792,6 +1915,7 @@
                 <label class="switch"><input type="checkbox" id="return_intensity_ts" checked /><span class="switch-text"><span><span class="zh"><span class="unit-daily">逐日</span><span class="unit-monthly">逐月</span>强度场</span><span class="en"><span class="unit-daily">Daily</span><span class="unit-monthly">Monthly</span> intensity</span></span><span class="f-key">return_intensity_ts</span></span></label>
                 <label class="switch"><input type="checkbox" id="return_daily_category_ts" checked /><span class="switch-text"><span><span class="zh"><span class="unit-daily">逐日</span><span class="unit-monthly">逐月</span>等级场</span><span class="en"><span class="unit-daily">Daily</span><span class="unit-monthly">Monthly</span> category</span></span><span class="f-key">return_daily_category_ts</span></span></label>
                 <label class="switch"><input type="checkbox" id="return_event_category_ts" /><span class="switch-text"><span><span class="zh">事件峰值等级场</span><span class="en">Event peak category</span></span><span class="f-key">return_event_category_ts</span></span></label>
+                <label class="switch"><input type="checkbox" id="return_diagnostics" /><span class="switch-text"><span><span class="zh">逐时步诊断量</span><span class="en">Per-step diagnostics</span></span><span class="f-key">return_diagnostics</span></span></label>
                 <label class="switch"><input type="checkbox" id="progress" /><span class="switch-text"><span><span class="zh">打印分块进度</span><span class="en">Tile progress (stderr)</span></span><span class="f-key">progress</span></span></label>
               </div>
             </div>
@@ -1811,6 +1935,11 @@
                   <input type="text" id="spool_dir" placeholder="/scratch/tmp" />
                 </div>
               </div>
+            </div>
+            <div class="field">
+              <label class="f-label" for="cache_dir"><span class="zh">持久化缓存目录（可选）</span><span class="en">Persistent cache directory (optional)</span> <span class="f-key">cache_dir</span><button type="button" class="f-q" data-open-ref="sec-4" data-ref-item="cache_dir" aria-label="Help: cache_dir">?</button></label>
+              <p class="f-help"><span class="zh">重复分析同一输入时填写。选 auto 或 transpose_spool，留空 spool_dir。每个分片单独缓存，所有任务结束后手动清理。</span><span class="en">For repeat runs, choose auto or transpose_spool and leave spool_dir blank. Each shard caches separately. Remove caches after all readers finish.</span></p>
+              <input type="text" id="cache_dir" placeholder="/scratch/mx-cache" />
             </div>
             <div class="field">
               <div class="row2">
@@ -1929,12 +2058,7 @@
           </div>
           <pre id="yaml"></pre>
           <div class="warns" id="warns" role="status" aria-live="polite"></div>
-          <div class="run-hint">
-            <span class="en">Single machine:</span><span class="zh">单机运行：</span><br />
-            <code>marine-extremes-run config.yaml</code><br />
-            <span class="en" style="display:inline-block;margin-top:8px;">HPC job array (Slurm/PBS):</span><span class="zh" style="display:inline-block;margin-top:8px;">HPC 作业数组（Slurm / PBS）：</span><br />
-            <code>marine-extremes-run config.yaml --shard auto</code>
-          </div>
+          <div class="run-hint" id="run-hint"></div>
         </div>
       </div>
     </div>
@@ -2070,7 +2194,7 @@
                   </tbody>
                   <tbody data-ref-param="region">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">region</span></div><div class="param-meta"><span class="param-name"><span class="en">Spatial subset</span><span class="zh">空间子区域</span></span><button type="button" class="ref-jump" data-focus-field="rg-on"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-plain"><span class="en">off</span><span class="zh">关闭</span></span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Runs on the whole grid.</span><span class="zh">对整个网格做检测。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">{lat: [...], lon: [...]}</span></td><td><span class="en">Crops a 1D lat/lon box before reading tiles (auto-matches lat/latitude and lon/longitude, treats lon as [west, east], converts 0 to 360° / -180 to 180°, wraps across 180° or 0°, and pre-slices matching masks).</span><span class="zh">读数据前先裁出经纬度框，自动匹配 lat/latitude 与 lon/longitude，经度按 [西界, 东界] 解释，支持 0–360° 与 -180–180° 换算及跨 180°/0° 经线，配套掩膜也会先裁剪。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">{lat: [...], lon: [...]}</span></td><td><span class="en">Masks individual cells on grids with paired auxiliary coordinates. Crops a 1D lat/lon box before reading tiles (auto-matches lat/latitude and lon/longitude, treats lon as [west, east], converts 0 to 360° / -180 to 180°, wraps across 180° or 0°, and pre-slices matching masks).</span><span class="zh">成对辅助经纬度按格点应用掩膜。一维经纬度在读取前裁剪，自动匹配 lat/latitude 与 lon/longitude，经度按 [西界, 东界] 解释，支持 0–360° 与 -180–180° 换算及跨 180°/0° 经线，配套掩膜也会先裁剪。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="baseline">
                     <tr><td class="col-param" rowspan="5"><div class="param-head"><span class="param-key">baseline.kind</span></div><div class="param-meta"><span class="param-name"><span class="en">Climatology baseline</span><span class="zh">气候态基线</span></span><button type="button" class="ref-jump" data-focus-field="bkind"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">fixed</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Hobday (2016) fixed reference period, usually 30 years. Monthly mode in this builder hides baseline.kind and emits fixed with start/end dates.</span><span class="zh">Hobday (2016) 固定参考时段，通常取 30 年。本页面在月尺度下会隐藏基线类型，直接按固定参考时段起止日期输出。</span></td></tr>
@@ -2277,17 +2401,20 @@
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">clim_out</span></div><div class="param-meta"><span class="param-name"><span class="en">Climatology side output</span><span class="zh">独立气候态副输出</span></span><button type="button" class="ref-jump" data-focus-field="clim_out"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">.nc / .zarr</span></td><td><span class="en">Streams seas, thresh_high, thresh_low (plus optional n_valid and trend) in the same pass alongside a tabular out file.</span><span class="zh">在写出表格主文件的同一遍流式保存 seas、上下阈值（及可选 n_valid、trend），无需二次扫盘。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="io_strategy">
-                    <tr><td class="col-param" rowspan="4"><div class="param-head"><span class="param-key">io_strategy</span></div><div class="param-meta"><span class="param-name"><span class="en">I/O strategy</span><span class="zh">读取策略</span></span><button type="button" class="ref-jump" data-focus-field="io_strategy"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Pre-reads in RAM when the array fits inside 50% of memory_limit, auto-spools compressed full-frame NetCDF files when disk space allows, or streams tile by tile.</span><span class="zh">原数组占内存预算 50% 以内时走内存预读；压缩全帧 NetCDF 在磁盘空间充足时自动落盘转置，否则逐瓦片直读。</span></td></tr>
+                    <tr><td class="col-param" rowspan="4"><div class="param-head"><span class="param-key">io_strategy</span></div><div class="param-meta"><span class="param-name"><span class="en">I/O strategy</span><span class="zh">读取策略</span></span><button type="button" class="ref-jump" data-focus-field="io_strategy"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">auto</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Reads aligned spatial chunks directly. Otherwise it can pre-read arrays within half the memory budget or spool compressed full frames when disk space allows.</span><span class="zh">瓦片与文件空间块对齐时直接读取。其他情况下，数组能放进一半内存预算时可预读，压缩全帧数据在磁盘空间充足时可落盘转置。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">preread</span></td><td><span class="en">Forces single-pass sequential RAM pre-read.</span><span class="zh">强制按时间分批单遍读入内存。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">transpose_spool</span></td><td><span class="en">Decompresses once into temporary uncompressed time-major strips under spool_dir with cached sequential tile reads (cleaned up automatically).</span><span class="zh">顺序解压一次写入 spool_dir 下的未压缩时间优先条带文件，并带顺序读取缓存，结束后自动清理。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">transpose_spool</span></td><td><span class="en">Decompress once into strips. Temporary strips are removed on close. Set cache_dir to keep them.</span><span class="zh">解压一次并写成条带。默认关闭后删除，设置 cache_dir 可保留条带。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">tile</span></td><td><span class="en">Reads each spatial tile directly from the input files.</span><span class="zh">每个空间瓦片直接从输入文件读取。</span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="cache_dir">
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">cache_dir</span></div><div class="param-meta"><span class="param-name"><span class="en">Persistent cache</span><span class="zh">持久化缓存</span></span><button type="button" class="ref-jump" data-focus-field="cache_dir"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">/scratch/mx-cache</span></td><td><span class="en">Keep uncompressed input strips across runs. A change in the source, mask, region, shard or working precision creates a separate cache. Use auto or transpose_spool and leave spool_dir empty.</span><span class="zh">多次运行复用未压缩的输入条带。来源、掩膜、区域、分片或工作精度变化时另建缓存。请选 auto 或 transpose_spool，并留空 spool_dir。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="spool_dir">
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">spool_dir</span></div><div class="param-meta"><span class="param-name"><span class="en">Spool directory</span><span class="zh">转置临时目录</span></span><button type="button" class="ref-jump" data-focus-field="spool_dir"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">/scratch/tmp</span></td><td><span class="en">Directory for temporary transpose_spool files; when empty, prefers HPC node-local scratch ($SLURM_TMPDIR, $PBS_JOBFS, $LOCAL_SCRATCH) then local $TMPDIR / /tmp with sufficient space, falling back to out's parent folder.</span><span class="zh">transpose_spool 临时目录；留空时优先选 HPC 本地高速盘（$SLURM_TMPDIR、$PBS_JOBFS、$LOCAL_SCRATCH）与本地 $TMPDIR / /tmp，空间不足时回退到 out 所在目录。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="shard">
                     <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">shard</span></div><div class="param-meta"><span class="param-name"><span class="en">HPC spatial shard</span><span class="zh">HPC 空间分片</span></span><button type="button" class="ref-jump" data-focus-field="shard"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">empty</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Runs the full spatial grid on a single machine (Rayon multi-core shared memory).</span><span class="zh">单机全量网格运行（Rayon 多核共享内存并行）。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">auto</span></td><td><span class="en">Zero-communication sharding for Slurm (SLURM_ARRAY_TASK_ID), PBS (PBS_ARRAY_INDEX + MX_SHARD_COUNT), or MPI rank/size. Writes stem.shard_XXXX_of_YYYY.ext; merge afterwards with marine-extremes-merge.</span><span class="zh">零通信空间分片，自动识别 Slurm / PBS 作业数组或 MPI rank/size；输出自动带 .shard_XXXX_of_YYYY 后缀，跑完用 marine-extremes-merge 无损合并。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">auto</span></td><td><span class="en">Zero-communication sharding for Slurm (SLURM_ARRAY_TASK_ID), PBS (PBS_ARRAY_INDEX + MX_SHARD_COUNT), or MPI rank/size. Open complete Parquet sets with mx.open_shards(). Use marine-extremes-merge for single-file delivery.</span><span class="zh">零通信空间分片，自动识别 Slurm / PBS 作业数组或 MPI rank/size；完整的 Parquet 分片可用 mx.open_shards() 直接查询，交付单文件时再用 marine-extremes-merge。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">"0/16"</span></td><td><span class="en">Explicit zero-based shard index/count (0 &lt;= index &lt; count); can also be passed at launch via marine-extremes-run config.yaml --shard 0/16.</span><span class="zh">显式指定 0 起始的 index/count 分片编号（0 &lt;= index &lt; count）；也支持运行时通过 --shard 0/16 覆盖。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="zarr_region">
@@ -2317,6 +2444,10 @@
                   <tbody data-ref-param="return_event_category_ts">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">return_event_category_ts</span></div><div class="param-meta"><span class="param-name"><span class="en">Event peak category</span><span class="zh">事件峰值等级</span></span><button type="button" class="ref-jump" data-focus-field="return_event_category_ts"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">false</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Does not write event_category_ts.</span><span class="zh">不额外写出事件峰值等级场。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">true</span></td><td><span class="en">Fills every step of an event with its peak category.<button type="button" class="ref-inline-link" data-open-ref="outputs">See all output fields</button></span><span class="zh">把每次事件的峰值等级填满该事件全过程。<button type="button" class="ref-inline-link" data-open-ref="outputs">查看全部输出字段</button></span></td></tr>
+                  </tbody>
+                  <tbody data-ref-param="return_diagnostics">
+                    <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">return_diagnostics</span></div><div class="param-meta"><span class="param-name"><span class="en">Detection diagnostics</span><span class="zh">检测诊断量</span></span><button type="button" class="ref-jump" data-focus-field="return_diagnostics"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">false</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Keeps optional per-step anomaly, standardized anomaly, validity, threshold exceedance, and accepted-event masks. Grid output only; unsupported for tabular formats and MATLAB detectc.</span><span class="zh">默认不保留逐步诊断量；开启后输出异常、标准化异常、有效性、阈值超越及已确认事件掩膜。仅支持格点输出，不支持表格格式或 MATLAB detectc。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">true</span></td><td><span class="en">Adds the diagnostic time series to the result. Use <code>mx.plot_diagnostics(result, ...)</code> to inspect them.</span><span class="zh">将诊断时间序列加入结果，可用 <code>mx.plot_diagnostics(result, ...)</code> 检查。</span></td></tr>
                   </tbody>
                 </table>
               </div>
@@ -2592,6 +2723,7 @@ function pathBase(p) { return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf
 function buildConfig() {
   const cfg = {};
   const warns = [];
+  let blocked = false;
   const monthly = val("freq") === "monthly";
   cfg.data = val("data");
   if (val("var")) cfg.var = val("var");
@@ -2810,18 +2942,33 @@ function buildConfig() {
   if (!checked("return_intensity_ts")) cfg.return_intensity_ts = false;
   if (!checked("return_daily_category_ts")) cfg.return_daily_category_ts = false;
   if (checked("return_event_category_ts")) cfg.return_event_category_ts = true;
+  if (checked("return_diagnostics")) {
+    cfg.return_diagnostics = true;
+    if (["parquet", "feather", "csv", "csv_entries"].includes(outFmt) || (isMat && cfg.mat_layout === "detectc") || outFmt === "mat_detectc") {
+      blocked = true;
+      warns.push(["return_diagnostics 仅支持格点输出，不支持表格格式或 MATLAB detectc。", "return_diagnostics requires gridded output and does not support tabular formats or MATLAB detectc."]);
+    }
+  }
   if (checked("progress")) cfg.progress = true;
   if (val("io_strategy") && val("io_strategy") !== "auto") cfg.io_strategy = val("io_strategy");
   if (val("spool_dir")) cfg.spool_dir = val("spool_dir");
+  if (val("cache_dir")) {
+    cfg.cache_dir = val("cache_dir");
+    if (cfg.spool_dir || ["tile", "preread"].includes(cfg.io_strategy)) {
+      blocked = true;
+      warns.push(["使用 cache_dir 时请留空 spool_dir，并选择 auto 或 transpose_spool。", "For cache_dir, clear spool_dir and select auto or transpose_spool."]);
+    }
+  }
   const shardRaw = val("shard");
   if (shardRaw) {
     if (/^auto$/i.test(shardRaw)) {
       cfg.shard = "auto";
     } else {
       const sm = /^(\d+)\s*\/\s*(\d+)$/.exec(shardRaw);
-      if (sm && Number(sm[2]) >= 1 && Number(sm[1]) < Number(sm[2])) {
+      if (sm && Number.isSafeInteger(Number(sm[2])) && Number(sm[2]) >= 1 && Number(sm[1]) < Number(sm[2])) {
         cfg.shard = Number(sm[1]) + "/" + Number(sm[2]);
       } else {
+        blocked = true;
         warns.push(["shard 必须是 auto 或 0 起始的 index/count（如 0/16，且 0 <= index < count）。", "shard must be 'auto' or zero-based 'index/count' (e.g. '0/16' with 0 <= index < count)."]);
       }
     }
@@ -2829,9 +2976,11 @@ function buildConfig() {
   if (checked("zarr_region")) {
     cfg.zarr_region = true;
     if (!cfg.shard) {
+      blocked = true;
       warns.push(["启用 zarr_region 需要同时设置 shard（如 auto 或 0/16）。", "zarr_region requires shard to be set (e.g. 'auto' or '0/16')."]);
     }
     if (outFmt !== "zarr") {
+      blocked = true;
       warns.push(["zarr_region 仅支持 .zarr 输出（请将 out 设为 .zarr 或 out_format 设为 zarr）。", "zarr_region requires a .zarr output path (or out_format: zarr)."]);
     }
   }
@@ -2861,14 +3010,16 @@ function buildConfig() {
 
   if (!cfg.data) warns.push(["还没有填写 data 输入数据路径。", "Enter the data input path before downloading."]);
   if (!cfg.out) warns.push(["还没有填写 out 输出文件路径。", "Enter the out output path before downloading."]);
-  if (cfg.data && cfg.out && cfg.data === cfg.out) warns.push(["out 和 data 写成了同一个路径，运行会覆盖原始输入文件。", "out matches data, so running this config would overwrite your input file."]);
-  if (cfg.clim_out && (cfg.clim_out === cfg.data || cfg.clim_out === cfg.out)) warns.push(["clim_out 不能与 data 或 out 路径相同。", "clim_out must not match data or out."]);
+  const sources = [cfg.data, cfg.mask?.file, cfg.mask?.aux_file, b.clim_data, b.seas, b.thresh_high, b.thresh_low].flat().filter(Boolean);
+  for (const key of ["out", "clim_out"]) {
+    if (cfg[key] && (sources.includes(cfg[key]) || (key === "clim_out" && cfg[key] === cfg.out))) {
+      blocked = true;
+      warns.push([key + " 与输入或另一输出重名，请更换路径。", key + " matches an input or another output. Choose a different path."]);
+    }
+  }
   if (cfg.clim_out && !/\.(nc|nc4|cdf|zarr)$/i.test(cfg.clim_out)) warns.push(["clim_out 必须以 .nc、.nc4、.cdf 或 .zarr 结尾。", "clim_out must end with .nc, .nc4, .cdf, or .zarr."]);
-  const maskPaths = [cfg.mask?.file, cfg.mask?.aux_file].filter(Boolean);
-  if (cfg.out && maskPaths.includes(cfg.out)) warns.push(["out 不能与 mask.file 或 mask.aux_file 路径相同。", "out must not match mask.file or mask.aux_file."]);
-  if (cfg.clim_out && maskPaths.includes(cfg.clim_out)) warns.push(["clim_out 不能与 mask.file 或 mask.aux_file 路径相同。", "clim_out must not match mask.file or mask.aux_file."]);
   if ((kind === "threshold" || kind === "external") && (cfg.clim_out || cfg.return_valid_count)) warns.push(["threshold / external 基线不生成气候态，不能同时启用 clim_out 或 return_valid_count。", "clim_out and return_valid_count require fixed, detrended, or moving baseline (not threshold/external)."]);
-  return { cfg, warns };
+  return { cfg, warns, blocked };
 }
 
 function emitYaml(cfg) {
@@ -2880,8 +3031,9 @@ function emitYaml(cfg) {
     if (Array.isArray(v)) return "[" + v.map(scalar).join(", ") + "]";
     return yScalar(v);
   };
-  const order = ["data", "var", "out", "out_format", "mat_layout", "clim_out", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "io_strategy", "spool_dir", "shard", "zarr_region", "working_dtype", "clim_dtype", "intensity_dtype", "events_dtype", "return_clim", "return_valid_count", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "progress", "squeeze_singleton", "time_dim", "align_time", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
+  const order = ["data", "var", "out", "out_format", "mat_layout", "clim_out", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "io_strategy", "spool_dir", "cache_dir", "shard", "zarr_region", "working_dtype", "clim_dtype", "intensity_dtype", "events_dtype", "return_clim", "return_valid_count", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "return_diagnostics", "progress", "squeeze_singleton", "time_dim", "align_time", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
   L.push("# Generated by marine-extremes config builder");
+  if (cfg.zarr_region && cfg.shard) L.push("# Initialize once before running workers: " + initCommand(cfg));
   L.push("# Run: marine-extremes-run config.yaml");
   for (const k of order) {
     if (!(k in cfg)) continue;
@@ -2897,11 +3049,56 @@ function emitYaml(cfg) {
   return L.join("\n") + "\n";
 }
 
+function initCommand(cfg) {
+  const count = cfg.shard === "auto" ? "N" : cfg.shard.split("/")[1];
+  return "marine-extremes-run config.yaml --init-zarr --shards " + count;
+}
+
+function runHints(cfg, zh) {
+  const rows = [];
+  const auto = cfg.shard === "auto";
+  if (cfg.zarr_region) {
+    const once = zh ? "选用新输出名，初始化一次，节点共用此配置" : "Choose a fresh output stem and initialize once. Use this config on every worker";
+    const n = zh ? "，把 N 替换为分片总数" : " (replace N with the shard count)";
+    rows.push([once + (auto ? n : ""), initCommand(cfg)]);
+  }
+  const label = auto ? (zh ? "在每个作业数组任务或 MPI 进程中运行" : "Run in each array task or MPI rank")
+    : cfg.shard ? (zh ? "仅运行分片 " : "Run only shard ") + cfg.shard
+    : (zh ? "单机运行" : "Run locally");
+  rows.push([label, "marine-extremes-run config.yaml"]);
+  if (cfg.cache_dir) rows.push([zh ? "保留未压缩条带。所有任务结束后再清理。" : "Input strips persist. Clean up after all readers finish."]);
+  if (cfg.shard && (cfg.zarr_region || /\.(parquet|pq)$/i.test(cfg.out))) {
+    const count = auto ? "*" : cfg.shard.split("/")[1].padStart(4, "0");
+    const ext = cfg.zarr_region ? "parquet" : cfg.out.split(".").pop();
+    const stem = cfg.out.slice(0, cfg.out.lastIndexOf(".")).replace(/[?*\[]/g, ch => "[" + ch + "]");
+    const pattern = stem + ".shard_*_of_" + count + "." + ext;
+    rows.push([zh ? "全部分片完成后用 Python 查询，保留源文件" : "Once all shards finish, keep the files and query in Python",
+               "import marine_extremes as mx\nprint(mx.open_shards(" + JSON.stringify(pattern) + ").summary())"]);
+  }
+  return rows;
+}
+
 function render() {
-  const { cfg, warns } = buildConfig();
+  const { cfg, warns, blocked } = buildConfig();
   const text = emitYaml(cfg);
   $("yaml").textContent = text;
   const zh = document.documentElement.lang === "zh-CN";
+  $("copy-btn").disabled = $("dl-btn").disabled = blocked;
+  const hints = $("run-hint");
+  hints.textContent = "";
+  if (!blocked) {
+    for (const [label, command] of runHints(cfg, zh)) {
+      const row = document.createElement("div");
+      row.textContent = label;
+      if (command) {
+        const code = document.createElement("code");
+        code.textContent = command;
+        row.appendChild(document.createElement("br"));
+        row.appendChild(code);
+      }
+      hints.appendChild(row);
+    }
+  }
   $("warns").innerHTML = "";
   for (const [wzh, wen] of warns) { const d = document.createElement("div"); d.textContent = "⚠ " + (zh ? wzh : wen); $("warns").appendChild(d); }
   return text;
@@ -3108,6 +3305,10 @@ function filterRef() {
   if (empty) empty.classList.toggle("hidden", !(q && totalHits === 0));
 }
 
+function scrollBehavior() {
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+}
+
 function openRef(section, opts = {}) {
   let targetSec = section || activeRefSec;
   let expandFold = opts.expandFold || "";
@@ -3150,7 +3351,7 @@ function openRef(section, opts = {}) {
     const fold = document.querySelector('[data-ref-fold="' + expandFold + '"]');
     if (fold) {
       fold.open = true;
-      setTimeout(() => { fold.scrollIntoView({ behavior: "smooth", block: "start" }); }, 60);
+      setTimeout(() => { fold.scrollIntoView({ behavior: scrollBehavior(), block: "start" }); }, 60);
       return;
     }
   }
@@ -3160,7 +3361,7 @@ function openRef(section, opts = {}) {
     if (target) {
       document.querySelectorAll(".ref-flash").forEach((el) => el.classList.remove("ref-flash"));
       setTimeout(() => {
-        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
         target.classList.add("ref-flash");
         if (refFlashTimer) clearTimeout(refFlashTimer);
         refFlashTimer = setTimeout(() => { target.classList.remove("ref-flash"); }, 1500);
@@ -3191,8 +3392,7 @@ function focusFormField(fieldId) {
   if (fieldId === "bkind" && $("bkind").classList.contains("hidden")) el = $("b-start");
   if (fieldId === "std_high" && $("fld-stds").classList.contains("hidden")) el = $("threshold_method");
   const box = el.closest(".field") || el.closest(".scale-card") || el;
-  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  box.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+  box.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
   try { el.focus({ preventScroll: true }); } catch { el.focus(); }
   document.querySelectorAll(".field.field-flash").forEach((f) => f.classList.remove("field-flash"));
   box.classList.add("field-flash");
@@ -3345,7 +3545,7 @@ try {
   if (refParam && (hasRefSec(refParam) || hasRefAlias(refParam))) openRef(refParam);
 } catch {}
 render();
-if (typeof module !== "undefined") module.exports = { buildConfig, emitYaml, syncVisibility, onFreqChange };
+if (typeof module !== "undefined") module.exports = { buildConfig, emitYaml, runHints, syncVisibility, onFreqChange };
 </script>
 </body>
 </html>

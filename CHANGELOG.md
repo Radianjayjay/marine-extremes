@@ -2,21 +2,42 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-14
 
-Major architecture, Rust I/O hotpath, and standalone + HPC dual-mode update preparing for `v0.2.0` (0-ULP / 0-event parity with `v0.1.18`):
+This release adds reusable input caches, spatial sharding, diagnostics and compound event analysis. Global 1° OISST events, grid indexes and climatology matched `v0.1.18`. Direct queries of two existing 0.25° shards matched all 123,147,177 reference events.
 
 ### Added
+- MCP `inspect_dataset` reports `recommended_freq` for compatible daily or monthly coordinates. Short, missing or irregular time axes return `null` with guidance in `notes`.
+- Optional per-step diagnostics via `return_diagnostics=True`, seasonal harmonic fitting with `mx.fit_seasonal`, paired analyses with `mx.compound_events`, coordinate-based nearest selection for auxiliary-coordinate grids, and optional diagnostic plotting (`marine-extremes[plot]`).
+- `EventCatalog.iter_filtered()` streams matches. Use `aggregate()` for yearly, seasonal and regional summaries, `count_map()` for filtered maps and `annual_count_trend()` for slopes over observed years. MCP `summarize_result` supports grouped statistics.
+- Saved experiment metadata includes normalized thresholds, detection period, package version and source fingerprints. Shards and initialized Zarr stores validate the same science settings.
+- MCP `query_events` and `summarize_result` accept complete Parquet shard sets as a glob, directory or list via `result_path`. Unfiltered count-only queries use the index.
+- The bilingual config builder generates run and query instructions for the selected shard and Zarr mode. It flags conflicting cache and shard options before export.
+- `mx.open_spool(..., cache_dir=...)` and `mx.detect(..., cache_dir=...)` retain validated uncompressed strips for reuse across runs. A full cached handle can also feed aligned Zarr region writes.
+- `mx.open_shards(...)` queries complete Parquet shard sets through the existing event catalog without writing a merged file.
 - **HPC scheduler & host auto-awareness (`runtime.py`, `src/lib.rs`)**: `resolve_spool_root` prioritizes node-local high-speed scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`, then `$TMPDIR`/`/tmp`); `memory_limit="auto"` respects Slurm (`$SLURM_MEM_PER_NODE`, `$SLURM_MEM_PER_CPU`) and PBS (`$PBS_RESC_MEM`) quotas alongside cgroups and `MemAvailable`; `configure_runtime_threads` / `_core.configure_threads` caps Rayon threads to `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU affinity unless `RAYON_NUM_THREADS` is set.
-- **Zero-communication spatial sharding (`sharding.py`, `api.py`, `config.py`, `baselines.py`)**: Added 0-based `shard` (`"auto"`, `"i/N"`, `(i, N)`, `ShardSpec`) across `detect()`, `compute_climatology()`, `open_spool()`, `run_from_config()`, `mcp_server`, and `marine-extremes-run config.yaml --shard auto` (auto-detecting Slurm job arrays, PBS job arrays, and MPI ranks). Outputs are auto-tagged `stem.shard_XXXX_of_YYYY.ext` with embedded `shard_config_hash` and pixel bounds.
-- **Lossless shard merging (`mx.merge_shards`, `marine-extremes-merge`)**: Streaming merge for Parquet (O(1)-RAM row-group copy + CSR offset stitching + O(1) summary merge), NetCDF (full grids, `/events`, and companion `clim_out`), Zarr, Feather, and CSV with strict completeness, config-hash, schema, and coordinate validation plus optional `delete_shards=True`.
+- **Zero-communication spatial sharding (`sharding/`, `api.py`, `config.py`, `baselines.py`)**: Added 0-based `shard` (`"auto"`, `"i/N"`, `(i, N)`, `ShardSpec`) across `detect()`, `compute_climatology()`, `open_spool()`, `run_from_config()`, `mcp_server`, and `marine-extremes-run config.yaml --shard auto` (auto-detecting Slurm job arrays, PBS job arrays, and MPI ranks). Outputs are auto-tagged `stem.shard_XXXX_of_YYYY.ext` with embedded `shard_config_hash` and pixel bounds.
+- **Lossless shard merging (`mx.merge_shards`, `marine-extremes-merge`)**: Streaming merge for Parquet (batched event reads, grid-sized CSR index and combined footer summaries), NetCDF (full grids, `/events`, and companion `clim_out`), Zarr, Feather, and CSV with strict completeness, config-hash, schema, and coordinate validation plus optional `delete_shards=True`.
 - **Zarr zero-merge concurrent region writes (`mx.init_zarr_output`, `--init-zarr --shards N`, `--zarr-region`)**: Pre-initializes a full-grid `.zarr` store whose outer chunk size divides every shard width (GCD-aligned) so concurrent HPC array jobs write disjoint chunks without lock contention, paired with lightweight per-shard Parquet event outputs.
-- **Rust spool & in-place masking kernels (`src/spool_io.rs`, `src/array_ops.rs`, `src/py_plans.rs`)**: Added background double-buffered Rust `SpoolWriter` with Linux `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction, fused streaming `read_spool_strip_into`, Rayon single-pass in-place `apply_mask_inplace` / `aux_any_valid`, and inline Rust tile summary accumulation inside `pack_events`.
+- **Rust spool & in-place masking kernels (`src/spool_io.rs`, `src/mask.rs`, `src/py_plans/`)**: Added background double-buffered Rust `SpoolWriter` with Linux `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction, fused streaming `read_spool_strip_into`, Rayon single-pass in-place `apply_mask_inplace` / `aux_any_valid`, and inline Rust tile summary accumulation inside `pack_events`.
 - **Engineering guardrails**: Added `ruff` linting config, `cargo clippy --lib -- -D warnings` CI gate, `CONTRIBUTING.md`, `.pre-commit-config.yaml`, and domain-organized test suite (`tests/test_hpc_sharding.py`, `tests/test_runtime_spool.py`, `tests/test_io_grid.py`, `tests/test_io_matlab.py`, `tests/test_io_tabular.py`).
 
 ### Changed
+- Shared I/O selection and tile execution live in `execution.py`. The `sharding` package shares validation and indexing across direct reads and merges. Rust event packing, parallel execution and masks have separate modules. Progress and `metadata["io_reason"]` explain the selected I/O strategy.
 - **Modular codebase layout**: Split monolithic `io_formats.py` into `python/marine_extremes/io/` (`common.py`, `sinks.py`, `netcdf.py`, `zarr.py`, `matlab.py`, `tabular.py`, `npz.py`), split `streaming.py` into `runtime.py` + `spool.py` + `streaming.py`, split Rust `src/lib.rs` and `src/baseline.rs` into `src/array_ops.rs`, `src/py_plans.rs`, `src/spool_io.rs`, and `src/baseline/{mod,window,fixed,detrend,moving,smooth}.rs`, removed unused `docs/assets/`, and moved benchmarks into `benchmarks/`.
 - **Feather `event_type` canonical parity (`io/tabular.py`)**: `_FeatherAdapter.open` now restores flattened string `event_type` columns back into the canonical `Categorical(['low', 'high'])` dictionary array matching Parquet, CSV, NetCDF, Zarr, MAT, NPZ, and in-memory catalogs.
+
+### Fixed
+- Apply geographic and spatial masks to external reference data when either input uses a spool. Keep paired coordinates even when their names conflict with dimension indexes.
+- Decode external time labels using the same calendar rules as the input. Saving a partial diagnostic result now preserves exactly the supplied diagnostic fields.
+- Validate external dates, day-of-year ordering and unique year labels before replay. Preserve horizontal coordinates across depth levels and shard boundaries. Reject incompatible Zarr output precisions before writes and prevent integer overflow in seasonal fit options.
+- Reject misaligned baseline coordinates, mixed shard precision after lossy cache conversion, and Zarr workers with a different event table dtype. Loaded arrays remain usable when their source files move.
+- Use paired latitude and longitude for regional detection and catalog filters on curvilinear and unstructured grids. Preserve those coordinates through climatology shard merges and allow repeat writes to package-owned Zarr climatologies.
+- Keep NetCDF compound analysis lazy, compute overlap counts independently of run IDs, and handle unsigned NumPy lags correctly.
+- Protect external data, mask and threshold stores during output initialization. Reject existing Zarr region targets and leftover companion shards. Resolve literal bracketed paths before expanding shard globs.
+- Distinguish renamed variables in the persistent cache. Older cache entries are ignored. Plain MCP previews use the row index and avoid scanning the full catalog.
+- **Moving baseline performance**: Reuse the fixed-baseline calculation for each distinct moving window. Use rank selection for single-tail detection and larger samples. For two tails with up to 33 valid samples, sort once to get both percentiles. The new `benchmarks/bench_moving.py` compares median timings and event-table digests across 12 cases.
+- **Spool readback**: Keep small spools eligible for page-cache reuse on Linux. Request eviction only above two thirds of the automatically detected memory budget.
 
 ## [0.1.18] - 2026-12-05
 

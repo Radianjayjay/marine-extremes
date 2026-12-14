@@ -8,7 +8,7 @@ into one NetCDF first, or pass any global SST NetCDF/Zarr path. Each workload
 runs in its own subprocess (matching the README methodology), executing the
 same mx.detect(...) call used for the README table, and prints wall time,
 event counts, and that workload's peak RSS next to the reference values
-measured on the reference server (Dual Xeon Gold 6132, 28C @ 2.60 GHz, 220 GiB RAM).
+measured with marine-extremes 0.1.7 on the reference server (Dual Xeon Gold 6132, 28C @ 2.60 GHz, 220 GiB RAM).
 """
 
 from __future__ import annotations
@@ -89,7 +89,7 @@ def run_workloads(data: str) -> None:
             stats = json.loads(proc.stdout.strip().splitlines()[-1])
             print(
                 f"{name}\n  {stats['seconds']:.2f} s, {stats['n_events']:,} events, "
-                f"peak RSS {stats['peak_rss_gb']:.2f} GB (README: {reference})"
+                f"peak RSS {stats['peak_rss_gb']:.2f} GB (README, 0.1.7: {reference})"
             )
             if out.is_dir():
                 import shutil

@@ -153,7 +153,7 @@ pub fn compute_pixel_climatology_into(
 
 /// Run Feb 29 interpolation, circular smoothing, and NaN bleed protection on populated raw DOY arrays.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_climatology_from_raw(
+fn finalize_climatology_from_raw(
     interp_feb29_after: bool,
     need_high: bool,
     need_low: bool,

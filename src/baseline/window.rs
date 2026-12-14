@@ -185,7 +185,9 @@ pub fn build_window_plan(
                     if expanded_in_period[pos] != 0 && expanded_doys[pos] == d_one {
                         any_match = true;
                         let lo = pos.saturating_sub(window_half_width);
-                        let hi = pos.saturating_add(window_half_width).min(m.saturating_sub(1));
+                        let hi = pos
+                            .saturating_add(window_half_width)
+                            .min(m.saturating_sub(1));
                         included[lo..=hi].fill(true);
                     }
                 }
@@ -206,49 +208,4 @@ pub fn build_window_plan(
             }
         }
     }
-}
-
-pub(super) fn expand_runs(runs: &[(u32, u16)], out: &mut Vec<u32>) {
-    out.clear();
-    for &(start, len) in runs {
-        let s = start;
-        let e = s + len as u32;
-        out.extend(s..e);
-    }
-}
-
-pub(super) fn push_compressed_runs(
-    indices: &[u32],
-    pool: &mut Vec<(u32, u16)>,
-) -> Option<(u32, u16)> {
-    let start_len = pool.len();
-    let off = u32::try_from(start_len).ok()?;
-    let mut i = 0usize;
-    let n = indices.len();
-    while i < n {
-        let start = indices[i];
-        let mut cur = start;
-        i += 1;
-        while i < n && indices[i] == cur + 1 {
-            cur = indices[i];
-            i += 1;
-        }
-        let mut s = start;
-        let mut rem = (cur - start + 1) as usize;
-        while rem > 0 {
-            let chunk = rem.min(u16::MAX as usize);
-            pool.push((s, chunk as u16));
-            s += chunk as u32;
-            rem -= chunk;
-        }
-    }
-    let count = pool.len() - start_len;
-    let len = match u16::try_from(count) {
-        Ok(v) if pool.len() <= u32::MAX as usize => v,
-        _ => {
-            pool.truncate(start_len);
-            return None;
-        }
-    };
-    Some((off, len))
 }

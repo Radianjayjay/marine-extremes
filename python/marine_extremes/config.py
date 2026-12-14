@@ -10,6 +10,7 @@ from typing import Any
 import xarray as xr
 import yaml
 
+from marine_extremes import geography
 from marine_extremes.api import detect
 from marine_extremes.baselines import (
     DetrendedBaseline,
@@ -29,6 +30,7 @@ from marine_extremes.streaming import (
     resolve_config_input_paths,
     resolve_region_dim,
     slice_region,
+    split_region,
     validate_output_path,
 )
 
@@ -431,6 +433,10 @@ def run_from_config(
     zarr_region: bool | None = None,
 ) -> DetectResult:
     """Run detection from a YAML or JSON configuration file."""
+    return _run_config(path, shard=shard, zarr_region=zarr_region)
+
+
+def _run_config(path, *, shard=None, zarr_region=None, init_count=None):
     cfg = _load_config(path)
     if "data" not in cfg or cfg["data"] is None:
         raise ValueError("Config must specify 'data'.")
@@ -462,6 +468,7 @@ def run_from_config(
     closers: list[Any] = []
     try:
         ds = None
+        mask_region = detect_kwargs.get("region")
         if isinstance(mask_cfg, dict):
             # Guard against out/clim_out overwriting mask.file or mask.aux_file (even if region concat strips encoding.source).
             mask_in_paths: list[Path] = []
@@ -487,16 +494,23 @@ def run_from_config(
                 or (isinstance(mask_cfg.get("mask"), str) and mask_cfg.get("file") is None)
                 or any(mask_cfg.get(k) is not None for k in ("exclude_value", "exclude_range", "valid_range"))
             )
-            if needs_input_ds:
+            if needs_input_ds or mask_region:
                 ds, _ = open_path_dataset(data)
                 closers.append(ds)
+            if mask_region:
+                time_dim = detect_kwargs.get("time_dim", "auto")
+                target = select_dataset_var(ds, var, time_dim=time_dim)
+                target = _squeeze_da_for_config(target, detect_kwargs.get("squeeze_singleton", False), time_dim)
+                time_axis = resolve_time_dim(target, time_dim)
+                geo = geography.geographic_variables(target, tuple(d for d in target.dims if d != time_axis))
+                mask_region, _ = split_region(mask_region, geo)
         mask = (
             _parse_mask(
                 mask_cfg,
                 ds,
                 data=None,
                 default_var=var,
-                region=detect_kwargs.get("region"),
+                region=mask_region,
                 time_dim=detect_kwargs.get("time_dim", "auto"),
                 squeeze_singleton=detect_kwargs.get("squeeze_singleton", False),
                 align_time=detect_kwargs.get("align_time", "exact"),
@@ -505,6 +519,20 @@ def run_from_config(
             if mask_cfg is not None
             else None
         )
+        if init_count is not None:
+            from marine_extremes.sharding import init_zarr_output
+
+            if out is None:
+                raise ValueError("Config must specify 'out' (a .zarr path) for --init-zarr.")
+            out_fmt = detect_kwargs.pop("out_format", None)
+            if out_fmt is not None:
+                fmt = resolve_out_format(Path(out), out_format=out_fmt, mat_layout=cfg.get("mat_layout", "v73"))
+                if fmt != "zarr":
+                    raise ValueError("--init-zarr requires a .zarr output.")
+                out = align_out_suffix(Path(out), fmt, out_fmt)
+            for key in ("shard", "zarr_region", "progress", "memory_limit", "mat_layout", "clim_out", "io_strategy", "spool_dir", "cache_dir"):
+                detect_kwargs.pop(key, None)
+            return init_zarr_output(data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, **detect_kwargs)
         return detect(data, var=var, out=out, baseline=baseline, mask=mask, **detect_kwargs)
     finally:
         for obj in closers:
@@ -516,47 +544,7 @@ def run_from_config(
 
 def init_zarr_from_config(path: str | Path, *, shard_count: int) -> Path:
     """Pre-initialize the target ``.zarr`` output defined in a config file for concurrent shard writes."""
-    from marine_extremes.sharding import init_zarr_output
-
-    cfg = _load_config(path)
-    if "data" not in cfg or cfg["data"] is None:
-        raise ValueError("Config must specify 'data'.")
-    if "out" not in cfg or cfg["out"] is None:
-        raise ValueError("Config must specify 'out' (a .zarr path) for --init-zarr.")
-
-    out_path = Path(cfg["out"])
-    out_fmt = cfg.get("out_format")
-    if out_fmt is not None:
-        resolved_fmt = resolve_out_format(out_path, out_format=out_fmt, mat_layout=cfg.get("mat_layout", "v73"))
-        if resolved_fmt != "zarr":
-            raise ValueError(f"--init-zarr requires a zarr output format, got out_format={out_fmt!r}.")
-        out_path = align_out_suffix(out_path, resolved_fmt, out_fmt)
-
-    baseline = _parse_baseline(cfg.get("baseline"))
-    detect_period = _as_optional_pair(cfg.get("detect_period"), "detect_period")
-    return init_zarr_output(
-        cfg["data"],
-        out_path,
-        shard_count=shard_count,
-        var=cfg.get("var"),
-        time=cfg.get("time"),
-        time_dim=cfg.get("time_dim", "auto"),
-        squeeze_singleton=cfg.get("squeeze_singleton", False),
-        event=cfg.get("event", "high"),
-        baseline=baseline,
-        detect_period=detect_period,
-        freq=cfg.get("freq", "daily"),
-        region=cfg.get("region"),
-        calendar=cfg.get("calendar"),
-        return_clim=cfg.get("return_clim", True),
-        return_valid_count=cfg.get("return_valid_count", False),
-        return_intensity_ts=cfg.get("return_intensity_ts", True),
-        return_daily_category_ts=cfg.get("return_daily_category_ts", True),
-        return_event_category_ts=cfg.get("return_event_category_ts", False),
-        clim_dtype=cfg.get("clim_dtype", "float64"),
-        intensity_dtype=cfg.get("intensity_dtype", "float64"),
-        events_dtype=cfg.get("events_dtype", "float64"),
-    )
+    return _run_config(path, init_count=shard_count)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

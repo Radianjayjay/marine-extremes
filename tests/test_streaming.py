@@ -288,4 +288,23 @@ def test_auto_io_strategy_oserror_falls_back_to_tile(
     with pytest.warns(UserWarning, match="falling back to io_strategy='tile'"):
         with mx.detect(nc_path, var="sst", event="high", memory_limit="4KB", io_strategy="auto") as res:
             assert res.metadata["timing_breakdown"]["io_strategy"] == "tile"
+            assert "inaccessible" in res.metadata["io_reason"]
             assert res.events is not None
+
+
+def test_auto_uses_spatially_aligned_chunks_without_spooling(tmp_path, monkeypatch):
+    data = _make_grid(n_years=2, n_lat=8, n_lon=6)
+    monkeypatch.setattr(api_mod, "estimate_max_tile_pixels", lambda *a, **k: 12)
+    for rows, expected in [(8, "transpose_spool"), (2, "tile")]:
+        path = tmp_path / f"chunks_{rows}.nc"
+        data.to_dataset(name="sst").to_netcdf(
+            path, encoding={"sst": {"zlib": True, "chunksizes": (1, rows, 6)}}
+        )
+        with mx.detect(path, memory_limit=data.nbytes, spool_dir=tmp_path) as result:
+            timing = result.metadata["timing_breakdown"]
+            assert timing["io_strategy"] == expected
+            if rows == 8:
+                reference = result.events.to_pandas()
+            else:
+                assert "aligned" in result.metadata["io_reason"]
+                pd.testing.assert_frame_equal(reference, result.events.to_pandas(), check_exact=True)

@@ -1,7 +1,9 @@
-"""Temporary uncompressed per-tile binary spool and reusable SpoolHandle."""
+"""Temporary and persistent input strips and reusable SpoolHandle."""
 
 from __future__ import annotations
 
+import copy
+import json
 import math
 import os
 import shutil
@@ -17,12 +19,14 @@ import xarray as xr
 
 from marine_extremes import _core, runtime
 from marine_extremes.runtime import _FALLOCATE_SAFE_FS, check_spool_disk_space
+from marine_extremes.spool_cache import cache_path, read_manifest
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
     _compute_time_batch_steps,
     _full_spatial_tile,
     _load_tile_2d,
+    iter_shard_tiles,
 )
 
 __all__ = [
@@ -47,6 +51,7 @@ class TileSpoolStore:
         spool_root: Path,
         *,
         progress_cb: Callable[[str], None] | None = None,
+        cache_key: Callable[[], dict] | None = None,
     ) -> None:
         # shortcut: spools full 0..n_time so slice indices (det_slice/clim_slice/fit_mask) stay unchanged
         self._dtype = np.dtype(tile_dtype)
@@ -55,9 +60,30 @@ class TileSpoolStore:
         self._strips: list[tuple[int, int, Path]] = []
         # Retain at most one partially consumed strip across consecutive sub-tiles to prevent read amplification.
         self._cached_strip: tuple[Path, tuple[int, int, int] | None, np.ndarray] | None = None
+        self._dir: Path | None = None
+        self.cache_path: Path | None = None
+        self.cache_hit = False
         if not tiles:
-            self._dir: Path | None = None
             return
+        if cache_key is not None:
+            key = cache_key()
+            self.cache_path = cache_path(spool_root, key)
+            start, stop = tiles[0].flat_start, tiles[-1].flat_end
+            stride = self._n_time * self._dtype.itemsize
+            if self.cache_path.exists():
+                self._attach_cache(key, start, stop, stride)
+                self.cache_hit = True
+                if progress_cb:
+                    progress_cb(f"[marine_extremes] cache hit {self.cache_path}")
+                return
+            # Future consumers can use smaller tiles. Bound each persistent strip so
+            # a partial strip can be reused across consecutive reads without rereading it.
+            cap = max(1, _MAX_CACHED_STRIP_BYTES // stride)
+            if any(t.n_pixels > cap for t in tiles):
+                tiles = list(iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, cap, start, stop))
+            ok, required, free = check_spool_disk_space(spool_root, (stop - start) * stride)
+            if not ok:
+                raise OSError(f"Insufficient free disk space for cache_dir: need {required} bytes, have {free}")
         spool_root.mkdir(parents=True, exist_ok=True)
         self._dir = Path(tempfile.mkdtemp(prefix=".mx_spool_", dir=str(spool_root)))
         writer: Any = None
@@ -100,14 +126,17 @@ class TileSpoolStore:
                 self._n_time,
                 self._dtype.itemsize,
                 preallocate=can_fallocate,
-                advise_dontneed=can_fallocate,
+                # Spools are read back immediately. Let Linux reclaim these
+                # pages on demand. Only advise eviction above two thirds of the auto budget.
+                advise_dontneed=can_fallocate and total_bytes > runtime.parse_memory_limit("auto") * 2 // 3,
                 keep_open=keep_open,
                 buf_bytes=buf_bytes,
             )
             for t0 in range(0, self._n_time, batch_steps):
                 t1 = min(self._n_time, t0 + batch_steps)
                 batch_t_px = _load_tile_2d(
-                    opened.da, full_tile, opened.time_dim, slice(t0, t1), self._dtype, opened.mask, time_first=True
+                    opened.da, full_tile, opened.time_dim, slice(t0, t1), self._dtype, opened.mask,
+                    time_first=True, region_mask=opened.region_mask,
                 )
                 writer.submit_batch(batch_t_px)
                 del batch_t_px
@@ -127,6 +156,24 @@ class TileSpoolStore:
 
             writer.finish()
             writer = None
+            if self.cache_path is not None and cache_key is not None:
+                if key != cache_key():
+                    raise ValueError("Spool source changed during cache construction")
+                doc = {"key": key, "ends": [end for _, end, _ in self._strips]}
+                (self._dir / "manifest.json").write_text(json.dumps(doc))
+                read_manifest(self._dir, key, start, stop, stride)
+                try:
+                    self._dir.rename(self.cache_path)
+                    self._dir = None
+                except OSError:
+                    # A concurrent writer may have published its complete directory first.
+                    if not self.cache_path.is_dir():
+                        raise
+                    self.close()
+                    self.cache_hit = True
+                self._attach_cache(key, start, stop, stride)
+                if progress_cb:
+                    progress_cb(f"[marine_extremes] cache ready {self.cache_path}")
         except BaseException:
             # Deterministically join the writer thread and close all strip fds before rmtree (Windows lock safety).
             try:
@@ -139,6 +186,20 @@ class TileSpoolStore:
             finally:
                 self.close()
             raise
+
+    def _attach_cache(self, key: dict, start: int, stop: int, stride: int) -> None:
+        assert self.cache_path is not None
+        self._strips = read_manifest(self.cache_path, key, start, stop, stride)
+        self._tile_paths = {lo: (path, hi - lo) for lo, hi, path in self._strips}
+
+    def spatial_view(self, start: int, stop: int) -> TileSpoolStore:
+        """Rebase a full cache for a shard, preserving on-disk widths even at split strips."""
+        assert self.cache_path is not None and self._dir is None
+        view = copy.copy(self)
+        view._cached_strip = None
+        view._strips = [(lo - start, hi - start, p) for lo, hi, p in self._strips if lo < stop and hi > start]
+        view._tile_paths = {lo: (p, hi - lo) for lo, hi, p in view._strips}
+        return view
 
     def _time_slice_len(self, time_slice: slice | np.ndarray | None) -> int:
         if time_slice is None:
@@ -208,7 +269,7 @@ class TileSpoolStore:
                 return out
             return np.ascontiguousarray(raw.T, dtype=out_dtype)
         # Preallocate (n_pixels, n_t) once and stream full strips via Rust read+transpose (zero full-strip buffer)
-        # while retaining at most one partially consumed strip for consecutive sub-tiles (1.00x read amplification).
+        # while retaining at most one partially consumed strip for consecutive sub-tiles when it fits.
         n_t = self._time_slice_len(time_slice)
         out = np.empty((tile.n_pixels, n_t), dtype=out_dtype)
         slice_key: tuple[int, int, int] | None | bool = (
@@ -274,6 +335,8 @@ class TileSpoolStore:
 
     def release_tile(self, flat_start: int) -> None:
         """Delete a finished tile's spool file immediately to reclaim disk space."""
+        if self.cache_path is not None:
+            return
         entry = self._tile_paths.pop(flat_start, None)
         if entry is not None:
             if self._cached_strip is not None and self._cached_strip[0] == entry[0]:
@@ -308,9 +371,12 @@ class SpoolHandle:
         spool: TileSpoolStore,
         n_bytes: int,
         preread_sec: float,
+        input_hash: str,
+        source_dtype: np.dtype,
         source_paths: Sequence[Path] = (),
         shard_bounds: Any | None = None,
         full_spatial_coords: dict[str, np.ndarray] | None = None,
+        spatial_selection: np.ndarray | None = None,
     ) -> None:
         self.da = da_meta
         self.time_dim = time_dim
@@ -319,10 +385,15 @@ class SpoolHandle:
         self.spatial_coords = spatial_coords
         self.tile_dtype = np.dtype(tile_dtype)
         self.spool: TileSpoolStore | None = spool
+        self.cache_hit = spool.cache_hit
+        self.cache_path = spool.cache_path
         self.n_bytes = int(n_bytes)
         self.preread_sec = float(preread_sec)
+        self.input_hash = input_hash
+        self.source_dtype = source_dtype
         self.source_paths: tuple[Path, ...] = tuple(Path(p) for p in source_paths)
         self.shard_bounds: Any | None = shard_bounds
+        self.spatial_selection = spatial_selection
         self.full_spatial_coords: dict[str, np.ndarray] | None = (
             {k: np.asarray(v) for k, v in full_spatial_coords.items()} if full_spatial_coords is not None else None
         )
@@ -345,6 +416,7 @@ class SpoolHandle:
             mask=None,
             spool=self.spool,
             owns_spool=False,
+            region_mask=self.spatial_selection,
         )
 
     def close(self) -> None:

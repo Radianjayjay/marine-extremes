@@ -5,14 +5,16 @@ mod array_ops;
 mod baseline;
 mod compat;
 mod detect;
+mod mask;
 mod py_plans;
 mod quantile;
 mod spool_io;
 
 use pyo3::prelude::*;
 
-use array_ops::{apply_mask_inplace, aux_any_valid, find_active_rows, transpose_into};
+use array_ops::{find_active_rows, transpose_into};
 use detect::CATEGORY_MISSING;
+use mask::{apply_mask_inplace, aux_any_valid};
 use py_plans::{CurvesPlan, FixedPlan, MovingPlan};
 use spool_io::{read_spool_strip_into, SpoolWriter};
 

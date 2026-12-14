@@ -1,4 +1,4 @@
-"""Tests for MovingBaseline windows, boundary policies, compact runs, and incremental parity."""
+"""Tests for MovingBaseline windows, boundary policies, compact runs, and tile/spool parity."""
 
 from __future__ import annotations
 
@@ -48,6 +48,30 @@ def _synthetic_grid(
         coords = {"time": dates, **{d: np.arange(n) for d, n in zip(dims[1:], shape, strict=False)}}
     return xr.DataArray(data.reshape((nt, *shape)), dims=dims, coords=coords, name="sst")
 
+
+
+@pytest.mark.parametrize("event", ["high", "low"])
+def test_three_year_single_tail_matches_fixed_windows_and_both(event: str) -> None:
+    da = _synthetic_grid(n_years=5, shape=(2, 2), seed=42)
+    da.values[200:230, 0, 1] = np.nan
+    base = mx.MovingBaseline(window_years=3, center=True, boundary="clamp")
+    threshold = f"thresh_{event}"
+    with mx.detect(da, baseline=base, event=event, return_valid_count=True) as one:
+        with mx.detect(da, baseline=base, event="both") as both:
+            expected = both.events.to_pandas()
+            expected = expected.loc[expected.event_type == event].reset_index(drop=True)
+            assert len(expected) > 0
+            pd.testing.assert_frame_equal(one.events.to_pandas(), expected, check_exact=True)
+
+        # Both ends reuse the nearest complete window. Check every year, including leap day.
+        for year, start in zip(range(1982, 1987), [1982, 1982, 1983, 1984, 1984], strict=True):
+            fixed = mx.compute_climatology(
+                da, baseline=mx.FixedBaseline(f"{start}-01-01", f"{start + 2}-12-31"), return_valid_count=True
+            )
+            for key, grid in (("seas", one.clim), (threshold, getattr(one, threshold)), ("n_valid", one.n_valid)):
+                got = grid.sel(year=year).values
+                assert got.dtype == fixed[key].dtype
+                assert got.tobytes() == fixed[key].values.tobytes(), (year, key)
 
 
 @pytest.mark.parametrize("window_years", [11, 31])
@@ -173,7 +197,7 @@ def test_moving_baseline_compact_runs_and_zero_alloc_parity(compat: str) -> None
             np.testing.assert_array_equal(r_with_clim.n_valid.values, clim_ds["n_valid"].values)
 
 
-def test_indexed_rows_and_moving_incremental_parity(tmp_path: Path) -> None:
+def test_indexed_rows_and_moving_tile_spool_parity(tmp_path: Path) -> None:
     rng = np.random.default_rng(42)
     dates = pd.date_range("2000-01-01", "2014-12-31", freq="D")
     nt = len(dates)
@@ -214,7 +238,7 @@ def test_indexed_rows_and_moving_incremental_parity(tmp_path: Path) -> None:
         )
         assert isinstance(mask, mx.LazyMask)
 
-        # Compare direct tile read vs open_spool (time_first + posix_fallocate + transpose_into)
+        # Compare direct tile reads with time-first spool reads
         # across FixedBaseline (sub-period + full), DetrendedBaseline, and MovingBaseline (clamp + shrink, type5 + type7).
         baselines = [
             ("fixed_full", mx.FixedBaseline("2000-01-01", "2010-12-31"), None, "standard", "percentile"),

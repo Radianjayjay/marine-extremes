@@ -323,3 +323,126 @@ def test_feather_open_preserves_null_and_noncanonical_event_type(tmp_path: Path)
         assert r_custom.events is not None
         vals = r_custom.events.to_arrow().column("event_type").to_pylist()
         assert vals == ["mhw", "high"]
+
+
+@pytest.mark.parametrize(
+    ("sources", "mask_ids", "should_reject"),
+    [
+        ((0, 0), (None, None), False),
+        ((0, 0), (0, 0), False),
+        ((0, 1), (None, None), True),
+        ((0, 0), (0, 1), True),
+    ],
+)
+def test_shards_require_matching_input_and_mask(
+    tmp_path: Path, sources: tuple[int, int], mask_ids: tuple[int | None, int | None], should_reject: bool
+) -> None:
+    """Shard sets with matching shapes and dates still must share data and mask provenance."""
+    from marine_extremes import FixedThreshold
+
+    time = pd.date_range("2001-01-01", periods=8)
+    data = xr.DataArray(
+        np.full((8, 2, 2), 3.0),
+        dims=("time", "lat", "lon"),
+        coords={"time": time, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
+        name="sst",
+    )
+    inputs = [tmp_path / f"input_{i}.nc" for i in range(2)]
+    xr.Dataset({"sst": data}).to_netcdf(inputs[0])
+    xr.Dataset({"sst": data * 0.0}).to_netcdf(inputs[1])
+    masks = [
+        xr.DataArray(np.ones(data.shape, dtype=bool), dims=data.dims, coords=data.coords),
+        xr.DataArray(np.zeros(data.shape, dtype=bool), dims=data.dims, coords=data.coords),
+    ]
+
+    shard_paths = []
+    for shard_idx, (source_idx, mask_idx) in enumerate(zip(sources, mask_ids, strict=True)):
+        out_base = tmp_path / "set.parquet"
+        kwargs = {"mask": masks[mask_idx]} if mask_idx is not None else {}
+        with mx.detect(
+            inputs[source_idx],
+            baseline=FixedThreshold(threshold_high=2.0, climatology=0.0),
+            shard=(shard_idx, 2),
+            out=out_base,
+            **kwargs,
+        ) as result:
+            shard_paths.append(result.out_path)
+
+    if should_reject:
+        with pytest.raises(ValueError):
+            mx.open_shards(shard_paths)
+        with pytest.raises(ValueError):
+            mx.merge_shards(shard_paths, tmp_path / "merged.parquet")
+    else:
+        catalog = mx.open_shards(shard_paths)
+        assert catalog is not None
+        mx.merge_shards(shard_paths, tmp_path / "merged.parquet")
+
+
+def test_parquet_metadata_roundtrips_high_percentile(tmp_path: Path) -> None:
+    data = _make_grid(n_years=2, n_lat=4, n_lon=4, seed=32)
+    path = tmp_path / "pctile.parquet"
+    with mx.detect(data, event="high", pctile_high=0.95, out=path):
+        pass
+    with mx.open(path) as reopened:
+        assert reopened.metadata["pctile_high"] == pytest.approx(0.95)
+
+
+def test_grouped_statistics_across_shards_and_year_boundary(tmp_path, monkeypatch):
+    from marine_extremes.mcp_server import summarize_result
+
+    time = pd.date_range("2000-01-01", "2002-12-31")
+    da = xr.DataArray(
+        np.zeros((len(time), 3)), dims=("time", "lon"),
+        coords={"time": time, "lon": [-175.0, 0.0, 175.0]}, name="sst",
+    )
+    da.loc["2000-12-30":"2001-01-05", -175] = 3
+    da.loc["2001-03-01":"2001-03-06", 0] = -4
+    da.loc["2002-07-01":"2002-07-05", 175] = 4
+    da.loc["2002-09-01":"2002-09-06", 175] = 5
+    base = mx.FixedThreshold(threshold_high=2, threshold_low=-2)
+    for i in range(2):
+        with mx.detect(da, baseline=base, event="both", shard=(i, 2), out=tmp_path / "parts.parquet") as part:
+            np.testing.assert_array_equal(part.events.count_map(min_duration=1), part.events.count_map())
+            if i == 1:
+                assert len(part.events.filter(region={"lon": [170, 180]})) == 2
+    events = mx.open_shards(tmp_path)
+    monkeypatch.setattr(mx.EventCatalog, "to_pandas", lambda *args: pytest.fail("loaded all rows"))
+    annual = events.aggregate("year", chunk_rows=1)
+    pd.testing.assert_frame_equal(annual, events.aggregate("year"))
+    assert annual["year"].tolist() == [2000, 2001, 2002]
+    assert annual.n_events.tolist() == [1, 1, 2]
+    assert annual.duration_total.tolist() == [7, 6, 11]
+    assert annual.duration_mean.tolist() == [7, 6, 5.5]
+    assert annual.max_abs_intensity.tolist() == [3, 4, 5]
+    region = {"lon": [170, -170]}
+    assert set(events.aggregate("season", region=region).season) == {"DJF", "JJA", "SON"}
+    assert set(events.aggregate("season").season) == {"DJF", "MAM", "JJA", "SON"}
+    assert events.count_map(min_duration=6).values.tolist() == [1, 1, 1]
+    assert events.count_map(region=region).values.tolist() == [1, 0, 2]
+    assert events.annual_count_trend([2000, 2001, 2002], event_type="high") == pytest.approx(0.5)
+    assert events.annual_count_trend([2000, 2001], event_type="high") == pytest.approx(-1)
+    assert events.annual_count_trend([2000, 2001], event_type="low", region=region) == 0
+    assert events.aggregate("year", min_duration=50).empty
+    with pytest.raises(ValueError):
+        events.annual_count_trend([2001, 2001], event_type="low")
+    assert summarize_result(str(tmp_path), by="all", region=region)["groups"][0]["n_events"] == 3
+
+
+def test_science_metadata_shared_across_cache_shards_and_climatology(tmp_path):
+    da = _make_grid(n_years=3, n_lat=4, n_lon=3, seed=128)
+    opts = dict(pctile_high=95, pctile_low=0.05, window_half_width=3)
+    clim = mx.compute_climatology(da, **opts)
+    assert clim.attrs["pctile_high"] == 0.95
+    assert clim.attrs["pctile_low"] == 0.05
+    assert clim.attrs["marine_extremes_version"] == mx.__version__
+    with mx.detect(da, out=tmp_path / "events.parquet", **opts) as result:
+        metadata = result.metadata
+    with mx.open_spool(da, cache_dir=tmp_path / "cache") as handle:
+        with mx.detect(handle, shard="1/2", **opts) as part:
+            assert part.metadata["experiment_hash"] == metadata["experiment_hash"]
+    with mx.open(tmp_path / "events.parquet") as reopened:
+        assert reopened.metadata["input_hash"] == clim.attrs["input_hash"]
+        assert reopened.metadata["experiment_hash"] == metadata["experiment_hash"]
+        assert reopened.metadata["pctile_high"] == 0.95
+        assert "pctile_low" not in reopened.metadata

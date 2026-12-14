@@ -345,12 +345,12 @@ def test_file_backed_lazy_mask_no_eager_read_single_sst_read_and_pixel_scope(tmp
         spy_calls = 0
         orig_load_tile = bl_mod.load_tile_as_pixels_x_time
 
-        def spy_load_tile(da, tile, time_dim, time_slice=None, dtype=np.float64, mask=None, spool=None):
+        def spy_load_tile(opened, tile, time_slice=None, dtype=np.float64):
             nonlocal spy_calls
             spy_calls += 1
             # Verify reuse_primary_data is active so SST is never read twice
-            assert isinstance(mask, mx.LazyMask) and mask.reuse_primary_data
-            return orig_load_tile(da, tile, time_dim, time_slice=time_slice, dtype=dtype, mask=mask, spool=spool)
+            assert isinstance(opened.mask, mx.LazyMask) and opened.mask.reuse_primary_data
+            return orig_load_tile(opened, tile, time_slice=time_slice, dtype=dtype)
 
         # Count raw NetCDF reads via wrapping _slice_component_to_tile & sub.values
         orig_slice_comp = mx.LazyMask._slice_component_to_tile

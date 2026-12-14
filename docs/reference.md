@@ -2,7 +2,9 @@
 
 **English** | [简体中文](reference.zh-CN.md) | [Back to README](../README.md)
 
-Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.build_mask()`, `mx.merge_shards()`, `mx.init_zarr_output()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
+Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.open_shards()`, `mx.build_mask()`, `mx.merge_shards()`, `mx.init_zarr_output()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
+
+**0.2.0** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup).
 
 - [Supported inputs](#supported-inputs)
 - [Detection parameters](#detection-parameters)
@@ -10,6 +12,8 @@ Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.
 - [Cross-tool compatibility profiles](#cross-tool-compatibility-profiles)
 - [Output formats](#output-formats)
 - [Standalone and HPC cluster sharding](#standalone-and-hpc-cluster-sharding)
+- [MCP inspection and execution](#mcp-inspection-and-execution)
+- [MCP shard queries](#mcp-shard-queries)
 
 ## Supported inputs
 
@@ -73,7 +77,7 @@ For `"low"` (`"mcs"`, low pH, low oxygen, low salinity) events, intensity column
 | `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, `pCO2`, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
 | `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where `clim <= lb + 1e-9` or `thresh <= lb + 1e-9`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
 | `mask` | `None` | Optional boolean mask (`numpy.ndarray`, `xr.DataArray`, or `mx.LazyMask`, `True=keep`, `False=exclude`), also accepted by `compute_climatology(...)`. Default `None` applies no extra masking (only all-`NaN` land pixels are skipped automatically); static spatial masks drop `False` pixels in `0 ms`, and time-varying `LazyMask` or Dask masks evaluate lazily within `memory_limit`. |
-| `region` | `None` | Optional spatial subset mapping dim -> `[min, max]` (`lon` uses `[west, east]`, e.g. `{"lat": [-35, -25], "lon": [145, 160]}`); auto-matches `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev`, converts `0-360°`/`-180-180°`, and wraps across `180°`/`0°` (e.g. `lon: [170, -170]`). Slices before tiling, and pre-slices matching `DataArray` masks (including alias dim names and lazy `config.yaml` `mask.aux` inputs) the same way. |
+| `region` | `None` | Optional spatial subset mapping dim -> `[min, max]` (`lon` uses `[west, east]`, e.g. `{"lat": [-35, -25], "lon": [145, 160]}`); auto-matches `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev`, converts `0-360°`/`-180-180°`, and wraps across `180°`/`0°` (e.g. `lon: [170, -170]`). One-dimensional axes and matching masks are cropped before tiling. On unstructured and curvilinear grids with paired auxiliary latitude and longitude, detection preserves the grid shape and masks invalid and out-of-region cells. Catalog filters apply the same bounds. If dimension indexes are named `lat` or `lon`, the physical coordinates take precedence in geographic queries and appear as `aux_lat` or `aux_lon` on output to preserve the indexes. |
 
 ### Optional explicit masking (`mx.build_mask`)
 
@@ -104,19 +108,21 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `return_intensity_ts` | `True` | Include step-by-step Hobday intensity arrays (`value - clim` inside active events, `0.0` on non-event ocean steps, `NaN` on land/missing): combined `intensity_ts` plus separate `intensity_high_ts` (when `event` is `"high"` or `"both"`) and `intensity_low_ts` (when `event` is `"low"` or `"both"`). Set `False` to save memory and disk space. |
 | `return_daily_category_ts` | `True` | Include signed `int8` Hobday (2018) category grid `daily_category_ts` (`+1` to `+4` for high, `-1` to `-4` for low, `0` non-event, `-128` land/missing). |
 | `return_event_category_ts` | `False` | Include signed `int8` grid `event_category_ts` filling every step of each event with that event's peak category. |
+| `return_diagnostics` | `False` | Include observed anomaly, standardized anomaly, validity, exceedance, and merged event arrays. Standardized anomalies use finite observations in the detection period and population standard deviation (`ddof=0`), computed before padding and physical-bound handling. Requires in-memory or gridded output (`.nc`, `.zarr`, `.npz`, or MATLAB v7.3); tabular and MATLAB `detectc` output are unsupported. |
 | `working_dtype` | `"auto"` | Precision of input tile buffers passed to Rust (`"auto"`, `"float32"`, `"float64"`). `"auto"` uses `float32` buffers when input data or raw CF encoding is `float32`/`float16`/`int16`/`uint16` and accumulates internally in `f64`. |
 | `clim_dtype` | `"float64"` | Storage dtype for `clim`, `thresh_high`, and `thresh_low`: `"float64"` or `"float32"` (`"float32"` halves climatology disk size and write time, useful for 4D `MovingBaseline` cubes). |
 | `intensity_dtype` | `"float64"` | Storage dtype for `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts`: `"float64"` or `"float32"` (halves intensity array RAM and file size). |
 | `events_dtype` | `"float64"` | Storage dtype for floating-point event metric columns (`int_max`, `int_mean`, `int_cum`, rates, `p_*`): `"float64"` or `"float32"` (~40–50% smaller Parquet and faster downstream scans). |
 | `align_time` | `"exact"` | Mask/auxiliary coordinate alignment mode: `"exact"` (default, strict) or `"date"` (auto-aligns `time`-like dim names such as `valid_time` vs `time`, matches 12:00 vs 00:00 by calendar date, and tolerates `float32`/`float64` spatial coordinate rounding while still rejecting calendar date shifts). |
 | `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, floored at 512 MiB; respects Linux `MemAvailable`, cgroups, Slurm `$SLURM_MEM_PER_NODE` / `$SLURM_MEM_PER_CPU`, and PBS `$PBS_RESC_MEM`), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. Rayon's thread pool also auto-caps to `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU affinity unless `RAYON_NUM_THREADS` is set. |
-| `io_strategy` | `"auto"` | File-backed read strategy: `"auto"` picks single-pass time-batched RAM pre-read when `<= 50%` of `memory_limit` (including with time-varying masks), falls back to `"transpose_spool"` for compressed full-frame NetCDF files (`>= 4` tiles) when free disk space is `>= 1.15x` uncompressed size, or `"tile"` otherwise. Pass `"tile"`, `"preread"`, or `"transpose_spool"` to force a strategy. |
-| `spool_dir` | `None` | Directory for temporary uncompressed spool strips under `io_strategy="transpose_spool"` (or `"auto"` fallback). Uses a Rust background double-buffered writer with local-FS `posix_fallocate` preallocation and Linux `posix_fadvise(DONTNEED)` page-cache eviction, plus fused streaming read+transpose (`read_spool_strip_into`) and sequential strip caching. When `None`, prefers local node scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`) if local and having `>= 1.15x` free space, then local `$TMPDIR`/`/tmp`, falling back to `out`'s parent directory (with a warning if on a network mount such as NFS/Lustre/GPFS); cleaned up automatically on completion or error. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), wrap the input once with `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` and pass `sp` to multiple `mx.detect()` / `mx.compute_climatology()` calls. |
+| `io_strategy` | `"auto"` | `"auto"` reads aligned spatial chunks directly. Otherwise it picks single-pass time-batched RAM pre-read when `<= 50%` of `memory_limit` (including with time-varying masks), falls back to `"transpose_spool"` for compressed full-frame NetCDF files (`>= 4` tiles) when free disk space is `>= 1.15x` uncompressed size, or `"tile"` otherwise. Pass `"tile"`, `"preread"`, or `"transpose_spool"` to force a strategy. |
+| `spool_dir` | `None` | Directory for temporary uncompressed spool strips under `io_strategy="transpose_spool"` (or `"auto"` fallback). Uses a Rust background double-buffered writer with local preallocation and fused streaming read+transpose (`read_spool_strip_into`) and sequential strip caching. On supported local Linux filesystems the writer requests page-cache eviction only when the spool exceeds two thirds of the automatically detected memory budget. When `None`, prefers local node scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`) if local and having `>= 1.15x` free space, then local `$TMPDIR`/`/tmp`, falling back to `out`'s parent directory (with a warning if on a network mount such as NFS/Lustre/GPFS); cleaned up automatically on completion or error. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), wrap the input once with `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` and pass `sp` to multiple `mx.detect()` / `mx.compute_climatology()` calls. |
+| `cache_dir` | `None` | Persist uncompressed strips across processes. Use raw input with `auto` or `transpose_spool` and omit `spool_dir`. |
 | `out` | `None` | Destination path for single-target output (`.nc`, `.mat`, `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`). `None` keeps results in memory as a `DetectResult`. |
 | `out_format` | `None` | Overrides the `out` extension (if `out` ends in a conflicting known extension, the filename is rewritten to match): `"netcdf"` (`"nc"`, `"nc4"`, `"netcdf4"`), `"mat"` (`"mat73"`, `"matlab"`), `"mat_detectc"` (`"mat_cell"`, `"detectc"`), `"zarr"`, `"npz"` (`"numpy"`), `"parquet"` (`"pq"`), `"feather"` (`"ipc"`, `"arrow"`), `"csv"`, or `"csv_entries"` (`"entries"`). |
 | `mat_layout` | `"v73"` | Layout for `.mat` files; both write v7.3 HDF5 with no 2 GB limit. `"v73"` streams grids alongside an `events` struct and CSR `grid_offsets` for O(1) lazy slicing; `"detectc"` buffers an `m_mhw1.0`-style `MHW` cell layout. |
 | `clim_out` | `None` | Optional lightweight `.nc`/`.zarr` climatology side output (`seas`, `thresh_high`, `thresh_low`, optional `n_valid`, optional `trend_*`) streamed in the same pass even when `out` is tabular (`.parquet`/`.csv`/`.feather`) or in-memory. Schema matches `mx.compute_climatology()` and `ExternalClimatology.from_dataset()`. |
-| `shard` | `None` | Zero-based spatial shard specification (`"auto"`, `"i/N"`, `(i, N)`, or `mx.ShardSpec(i, N)` with `0 <= i < N`), also accepted by `compute_climatology()`, `open_spool()`, `run_from_config()`, and `marine-extremes-run --shard`. `"auto"` detects Slurm job arrays (`SLURM_ARRAY_TASK_ID`), PBS arrays (`PBS_ARRAY_INDEX`/`PBS_ARRAYID` + `PBS_ARRAY_RANGE` or `MX_SHARD_COUNT`), and MPI rank/size (`OMPI_COMM_WORLD_RANK`/`SIZE`, `PMI_RANK`/`SIZE`). Auto-suffixes `out` (and `clim_out`) as `stem.shard_0000_of_0016.ext` unless `zarr_region=True`. |
+| `shard` | `None` | Use the same output dtypes on every worker and at Zarr initialization. Widening a rounded float32 cache cannot restore float64 precision. Zero-based spatial shard specification (`"auto"`, `"i/N"`, `(i, N)`, or `mx.ShardSpec(i, N)` with `0 <= i < N`), also accepted by `compute_climatology()`, `open_spool()`, `run_from_config()`, and `marine-extremes-run --shard`. `"auto"` detects Slurm job arrays (`SLURM_ARRAY_TASK_ID`), PBS arrays (`PBS_ARRAY_INDEX`/`PBS_ARRAYID` + `PBS_ARRAY_RANGE` or `MX_SHARD_COUNT`), and MPI rank/size (`OMPI_COMM_WORLD_RANK`/`SIZE`, `PMI_RANK`/`SIZE`). Auto-suffixes `out` (and `clim_out`) as `stem.shard_0000_of_0016.ext` unless `zarr_region=True`. |
 | `zarr_region` | `False` | Concurrent zero-merge Zarr region writes. Requires `shard=...` and a `.zarr` store pre-initialized via `mx.init_zarr_output(..., shard_count=N)` or `marine-extremes-run config.yaml --init-zarr --shards N` (aligning chunk boundaries to the shard GCD so shards never share chunks). Gridded variables write directly into exclusive regions; events write to companion per-shard Parquet `stem.shard_0000_of_0016.parquet`. |
 | `progress` | `False` | Print throttled per-tile progress and ETA to `stderr` (also logged to `logging.getLogger("marine_extremes")`). Structured timing (`io_strategy`, `n_tiles`, `preread_sec`, `io_sec`, `prep_sec`, `compute_sec`, `write_sec`, `total_sec`) is always stored in the returned `result.metadata["timing_breakdown"]` (on-disk metadata reflects pre-finalize tile timing; `.feather` records it in memory only). |
 
@@ -126,9 +132,9 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | --- | --- |
 | `FixedBaseline(start=None, end=None, clim_data=None, clim_time=None, clim_var=None)` | Fixed climatology period (classic Hobday et al., 2016). `start` and `end` default to the full series. Pass `clim_data` (with optional `clim_time` and `clim_var`) to derive climatology and thresholds from an external dataset (such as a CMIP6 historical run applied to SSP projections). |
 | `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None, deseasonalize=True)` | Fits per-pixel linear or quadratic OLS trends over `fit_period` (defaults to the full series, ignoring `NaN`s). With `deseasonalize=True`, the trend is fitted jointly with per-DOY seasonal means so partial years and seasonal sea-ice masks do not bias the slope. Subtracts the centered trend while preserving the mean level, then computes fixed climatology on `(start, end)` and stores coefficients in `res.trend`. |
-| `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | Sliding multi-year climatology window (for example 11-year or 31-year) with bit-exact incremental quantile merging across consecutive years in Rust. `center=True` centers the window symmetrically on each year (`center=False` uses trailing windows). `boundary="clamp"` keeps constant `window_years` width near series edges; `"shrink"` shortens edge windows to available years. Optionally accepts external `clim_data`, `clim_time`, and `clim_var`. |
+| `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | Sliding multi-year climatology window (for example 11-year or 31-year) computed once per distinct year range at each pixel. Each window uses the fixed-baseline calculation. Rust selects percentile ranks directly, except when both tails are requested with at most 33 valid samples. In that case one short sort supplies both thresholds. `center=True` centers the window symmetrically on each year (`center=False` uses trailing windows). `boundary="clamp"` keeps constant `window_years` width near series edges; `"shrink"` shortens edge windows to available years. Optionally accepts external `clim_data`, `clim_time`, and `clim_var`. |
 | `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | Explicit constant or spatial thresholds (`float`, `numpy.ndarray`, or `xr.DataArray`) paired with a reference `climatology` (scalar or spatial array), suited to coral bleaching temperature, salinity, pH, `pCO2`, or hypoxia thresholds. |
-| `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | Reuses precomputed `seas`, `thresh_high`, and `thresh_low` arrays or NetCDF/Zarr file paths laid out by `doy`, `(year, doy)`, or `time`. Call `ExternalClimatology.from_dataset(clim_ds)` to build directly from `mx.compute_climatology(...)`. |
+| `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | Reuses precomputed `seas`, `thresh_high`, and `thresh_low` arrays or NetCDF/Zarr file paths laid out by `doy`, `(year, doy)`, or `time`. Call `ExternalClimatology.from_dataset(clim_ds)` to build directly from `mx.compute_climatology(...)`. Labeled time axes must match the full input or detection dates in order. A labeled `doy` axis runs consecutively from 1 or 0. Year labels must be unique integers. |
 
 ## Cross-tool compatibility profiles
 
@@ -177,7 +183,18 @@ Grid-capable outputs (`.nc`, `.mat`, `.zarr`, `.npz`) write the enabled variable
 | `daily_category_ts` | `(*spatial, time)` | `int8` | Hobday (2018) step severity: `+1..+4` high, `-1..-4` low, `0` non-event, `-128` (`mx.CATEGORY_MISSING`) land/missing via `missing_value_code` attribute (NetCDF `_FillValue` is omitted so `xarray` keeps compact `int8` instead of upcasting to float). |
 | `event_category_ts` | `(*spatial, time)` | `int8` | Same severity codes assigned across all steps of an event using its peak signed category (enabled via `return_event_category_ts=True`). |
 | `trend_intercept`, `trend_slope_per_step`, `trend_quadratic_per_step2` | `(*spatial)` | `float64` | OLS regression coefficients saved by `DetrendedBaseline` (`res.trend` dataset exposes `intercept`, `slope_per_step`, `quadratic_per_step2`). |
-| `grid_offsets` | `(n_pixels + 1,)` | `int64` | Internal CSR row offsets written into `.nc`, `.mat` v7.3, `.zarr`, `.npz`, and `.parquet` for O(1) `res.events.sel(...)` and zero-scan `count_map()`. |
+| `grid_offsets` | `(n_pixels + 1,)` | `int64` | Internal CSR row offsets written into `.nc`, `.mat` v7.3, `.zarr`, `.npz`, and `.parquet` for O(1) `res.events.isel(...)` and zero-scan `count_map()`. |
+
+### Per-step diagnostics and compound events
+
+With `return_diagnostics=True`, each array below has shape `(*spatial, time)`. For large grids, write directly to NetCDF or Zarr.
+
+- `anomaly_ts` is the detection input minus its seasonal baseline. A detrended baseline uses detrended input. `standardized_anomaly_ts` centers finite anomalies on their cell mean and divides by the population standard deviation over the detection period. Constant series give NaN. Both precede gap padding and physical bounds.
+- `valid_ts` marks observed finite anomalies. `exceedance_high_ts` and `exceedance_low_ts` mark crossings after padding and bounds. `event_high_ts` and `event_low_ts` mark membership after duration filtering and gap merging. All five flags are 0 or 1. A missing day may exceed after padding or fall within a merged event while `valid_ts` remains 0.
+- `mx.fit_seasonal(data, period=..., harmonics=2, pool_radius=0)` fits an intercept and annual and semiannual harmonics per cell. By default it adds the linearly interpolated 10th and 90th percentiles of year-round residuals to the fitted curve. A positive radius pools residuals in a square of grid indices, clipped at the edges without wrapping. `n_samples` counts pooled samples. Cells with a rank-deficient fit or fewer than `min_valid_count` local samples retain NaN curves. Chunk Dask arrays spatially with one chunk along time. Reuse the dataset via `mx.ExternalClimatology.from_dataset(fit)`. Shared spatial labels and paired geographic coordinates must match in value and order. Unlabeled axes use positional indexing.
+- `mx.compound_events(left, right, lag=2)` requires diagnostics on identical grids, dates and calendars. It pairs a high event at left step t with a low event at right step t+2. Set `left_event` and `right_event` to change directions or `basis="exceedance"` to compare threshold crossings. Only jointly observed pairs count. Each cell reports `n_overlap` and `n_joint_valid`. During overlap, `left_id`, `right_id` and `compound_id` identify the respective runs and contiguous overlap from 1. All IDs are zero outside overlap. NetCDF and Zarr diagnostics use lazy blocks. For large grids, compute `joint[["n_overlap", "n_joint_valid"]].compute()` while the input files are open to skip materializing time series and IDs.
+- `events.sel(lat=..., lon=...)` scans paired auxiliary coordinates on unstructured or curvilinear grids for the nearest point on the sphere, ignoring invalid coordinates. If the horizontal grid spans multiple depths, supply the remaining coordinate as well, for example `events.sel(lat=35, lon=145, depth=10)`. A regional filter applies the same horizontal bounds at each selected depth. The CSR index then supplies the event rows. Reopen via `mx.open()` to recover these coordinates. CSV omits the full grid.
+- Install `pip install 'marine-extremes[plot]'` for `mx.plot_diagnostics(result, y=1, x=2)`. Use dimension names and integer indices. It returns a Matplotlib Axes. MCP supports `return_diagnostics` in `detect_extremes` and coordinate lookup in `query_events`. See the [Python example](../examples/analysis_workflow.py) for fitting, pairing and plotting.
 
 ### Event catalog columns
 
@@ -204,6 +221,62 @@ Every format writes `res.events` with the same schema (on-disk spatial columns a
 
 Each `marine-extremes` process parallelizes across cores on one node with Rayon shared-memory threading, while multi-node cluster scaling uses native **zero-communication spatial sharding** (no MPI collective communication).
 
+### Reuse input strips and query shards directly
+
+Temporary strips are deleted on close. With `cache_dir`, reopening checks file identity, size and timestamps, variable, coordinates, region, mask and auxiliary inputs, shard, precision and strip sizes. Changing the baseline or threshold can reuse the same input. File checks do not scan every byte. Use a trusted, dedicated directory and remove caches only after all readers finish. Pass the original path if a lazy source cannot be identified. Missing or truncated strips raise an error. Move the damaged directory aside to rebuild. The cache identity has changed; strips made by earlier versions are not reused.
+
+```python
+import marine_extremes as mx
+
+with mx.open_spool("sst.nc", var="sst", cache_dir="cache") as sp:
+    print(sp.cache_hit, sp.cache_path)
+    for i in range(2):
+        with mx.detect(sp, event="both", shard=(i, 2), out="events.parquet") as result:
+            print(result.metadata["io_reason"])
+
+events = mx.open_shards("events.shard_*_of_0002.parquet")
+print(events.summary())
+print(events.isel(lat=0, lon=0))
+```
+
+For multiple nodes, build the full cache once, then reopen it on each worker and process one shard. Calling `detect(path, cache_dir=..., shard=...)` directly caches each shard separately. Shared disk performance depends on bandwidth and contention.
+
+`open_shards` accepts a directory, glob or unordered paths for one complete, compatible set. Point queries read the relevant row groups. Missing legacy indexes or summaries are reconstructed in batches. Keep all inputs unchanged while querying. Use `merge_shards` to deliver a single file.
+
+`mx.open_shards()` returns an event-only `EventCatalog`. Call `.summary()`, `.sel()`, `.isel()` or `.count_map()` directly. For a single file use `mx.open()` to get a `DetectResult`. Zarr region writes store events in companion Parquet shards.
+
+`EventCatalog.iter_filtered(min_duration=..., chunk_rows=...)` yields matching pandas DataFrames in source order. `filter(...)` collects only matching rows into one DataFrame. Neither requires `to_pandas()` on the complete catalog.
+
+```python
+events = mx.open_shards("events.shard_*_of_0002.parquet")
+print(events.aggregate("year", min_duration=7))
+print(events.aggregate("season", region={"lon": [170, -170]}))
+counts = events.count_map(event_type="low", min_category=2)
+slope = events.annual_count_trend(range(1991, 2021), event_type="high")
+```
+
+Groups use the start date. A cross-year event counts once and contributes its entire duration to its start year. Seasons are DJF, MAM, JJA and SON. High and low events are separate. Each grid-cell event has equal weight. Durations use input time steps. Use `by="all"` to pool periods. Only groups with events appear. Region bounds follow `detect`. Filtered count maps keep the original grid and count zero outside the selection.
+
+`annual_count_trend` fits a least-squares slope in events per year. Supply at least two fully observed years. Years in the list without matches count as zero. Omit missing years. MCP `summarize_result` accepts optional `by` and `region` for the same grouped statistics.
+
+Detection files with metadata record normalized percentiles or standard-deviation multipliers, detection dates, software version, `input_hash`, `baseline_hash` and `experiment_hash`. Input identity uses paths and file stats for files and content for in-memory arrays. Rebuild the set after changing mount paths or rewriting sources.
+
+Setting `cache_dir` selects persistent strips even in `auto` mode. Pass it to `detect()` or `open_spool()`. For climatology, open the cache first and call `mx.compute_climatology(sp)`. Inspect `result.metadata["io_reason"]` and `result.metadata.get("cache_hit")` at run time. The latter is absent without a persistent cache. Automatic temporary spooling warns and falls back if space runs out during planning. Explicit caches require enough free space.
+
+### MCP inspection and execution
+
+On request, `inspect_dataset` reads metadata and coordinates from the specified input. A glob can open many files. Review units and dimensions in `data_vars` alongside `recommended_var`, `time_range` and `notes`. With at least three timestamps, `recommended_freq` suggests `daily` or `monthly` if the coordinate passes the corresponding calendar checks. Otherwise it returns `null`. Sampling alone cannot establish whether values are averages or whether observations are missing within a variable.
+
+`run_config` executes YAML or JSON. Relative paths start in the MCP server's working directory. `detect_extremes` takes explicit arguments and defaults to `event="both"`. For both tools `sample_limit` caps returned examples at 50 rows. To reduce the trial area, set `region`.
+
+### MCP shard queries
+
+Both `query_events` and `summarize_result` accept a single file, a Zarr store, a directory of Parquet shards, a glob or a path list as `result_path`. Shard summaries report `metadata.source` as `parquet_shards`. For counts alone, pass `limit=0` to `query_events`. Without sorting or filters, queries use the index and return a bounded slice; the total matched count comes from the index. Here is a point query.
+
+```json
+{"result_path": "events.shard_*_of_0002.parquet", "indices": {"lat": 0, "lon": 0}, "limit": 10}
+```
+
 ### Automatic host and scheduler awareness
 
 With defaults (`memory_limit="auto"`, `spool_dir=None`), `marine-extremes` adapts automatically to standalone workstations, containers, and HPC batch nodes:
@@ -223,8 +296,7 @@ marine-extremes-run config.yaml --shard auto
 # Losslessly merge all completed shards into one output file (supports Parquet, NetCDF, Zarr, Feather, CSV)
 marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" \
   -o outputs/events.parquet \
-  --clim-out outputs/clim.nc \
-  --delete-shards
+  --clim-out outputs/clim.nc
 ```
 
 Equivalent Python API:
@@ -240,15 +312,14 @@ mx.merge_shards(
     "outputs/events.shard_*_of_0016.parquet",
     "outputs/events.parquet",
     clim_out="outputs/clim.nc",
-    delete_shards=True,
 )
 ```
 
-`merge_shards` / `marine-extremes-merge` validates shard completeness (no missing or duplicate indices), matching `shard_config_hash`, grid coordinates, and contiguous spatial coverage before atomically writing the merged target (and optionally deleting shard files only after atomic replacement). For `.parquet`, merging streams row groups in O(1) RAM, stitches CSR `grid_offsets`, and merges cached footer summaries in O(1).
+`merge_shards` / `marine-extremes-merge` validates shard completeness (no missing or duplicate indices), matching `shard_config_hash`, grid coordinates, and contiguous spatial coverage before atomically writing the merged target (and optionally deleting shard files only after atomic replacement). For metadata-bearing shards, the scientific hash includes source and mask identity. File identity uses paths and file stats, not content hashing; unverified CSV or legacy shards cannot guarantee provenance. For `.parquet`, event rows stream in batches. The CSR index scales with the number of grid cells, and cached summaries are combined across shards.
 
 ### Workflow B: Zarr zero-merge concurrent region writes
 
-When `out` is a `.zarr` store, pre-initialize the full grid once so chunk boundaries along the outer spatial axis align strictly to the GCD of all shard widths (guaranteeing zero chunk sharing and zero lock contention across concurrent nodes):
+When `out` is a `.zarr` store, pre-initialize the full grid once so chunk boundaries along the outer spatial axis align strictly to the GCD of all shard widths (guaranteeing zero chunk sharing and zero lock contention across concurrent nodes). Use a fresh output stem: no existing Zarr store or companion Parquet files may be present. Initialize and run every worker with the same input, detection settings, region, mask, and baseline; use the same YAML file with `--init-zarr` and `--zarr-region`:
 
 ```bash
 # 1. Pre-initialize once on login/head node (or mx.init_zarr_output(..., shard_count=16))
@@ -258,7 +329,7 @@ marine-extremes-run config.yaml --init-zarr --shards 16
 marine-extremes-run config.yaml --shard auto --zarr-region
 
 # 3. Optional: merge the companion per-shard event Parquet files (stem.shard_0000_of_0016.parquet)
-marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst_events.parquet --delete-shards
+marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst_events.parquet
 ```
 
 ### Copy-ready Slurm and PBS job scripts
@@ -286,7 +357,7 @@ After submission (`JOBID=$(sbatch --parsable run_slurm.sh)`), chain the lossless
 
 ```bash
 sbatch --dependency=afterok:${JOBID} --cpus-per-task=4 --mem=8G --time=00:30:00 \
-  --wrap='marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" -o outputs/events.parquet --clim-out outputs/clim.nc --delete-shards'
+  --wrap='marine-extremes-merge "outputs/events.shard_*_of_0016.parquet" -o outputs/events.parquet --clim-out outputs/clim.nc'
 ```
 
 **PBS (`qsub -J 1-16`)**

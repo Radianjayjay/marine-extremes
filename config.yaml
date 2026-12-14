@@ -4,6 +4,11 @@
 # Edit this file, then run: marine-extremes-run config.yaml
 # 修改本文件后运行: marine-extremes-run config.yaml
 #
+# Example for daily OISST. Check data, var, out, freq and baseline dates before running.
+# 这是逐日 OISST 示例。请先核对输入、变量名、输出、时间频率和基准期。
+# Relative paths start in the working directory of the CLI or MCP server.
+# 相对路径从启动命令或 MCP 服务的工作目录算起。远程运行建议写服务器上的绝对路径。
+#
 # Commented settings use their defaults; uncomment to change.
 # 注释掉的参数使用默认值，取消注释即生效。
 
@@ -69,6 +74,8 @@ event: both
 
 # Spatial subset: dim -> [min, max] (lon uses [west, east]; auto-matches lat/latitude, lon/longitude, and wraps 180°/0°)
 # 空间子区域：维度 -> [最小值, 最大值]（经度按 [西界, 东界]，自动匹配 lat/latitude、lon/longitude，支持 0–360°/-180–180° 与跨 180°/0° 经线）
+# Paired auxiliary lat/lon keep the grid shape and mask cells outside the box.
+# 使用成对辅助经纬度时，保留原网格形状并屏蔽区域外的格点。
 # region: {lat: [-35.0, -25.0], lon: [145.0, 160.0]}
 
 # Climatology baseline; other kinds in section 3
@@ -412,24 +419,41 @@ memory_limit: auto
 # 输出事件峰值等级场
 # return_event_category_ts: false
 
+# Include per-step anomaly, standardized anomaly, validity, exceedance and accepted-event diagnostic grids
+# 输出逐时步距平、标准化距平、有效性、越阈和事件标记（仅支持格点输出，不支持表格或 MATLAB detectc）
+# return_diagnostics: false
+
 # Print per-tile progress and ETA to stderr (timing breakdown is always recorded in result.metadata["timing_breakdown"])
 # 向 stderr 打印分块进度与 ETA（耗时拆解始终记录在 result.metadata["timing_breakdown"]）
 # progress: false
 
 # File-backed I/O strategy: auto | tile | preread | transpose_spool (time-major local spool + cached strip reads)
 # 文件型输入的 I/O 策略：auto（自动）| tile（逐块直读）| preread（内存单遍预读）| transpose_spool（时间优先落盘转置与顺序缓存，避免重复解压）
+# Aligned chunks can be read directly. With cache_dir, auto uses persistent strips.
+# 分块对齐时可直接读取。设置 cache_dir 后，auto 将使用持久缓存。
 # io_strategy: auto
 
 # Optional directory for temporary transpose_spool files (when null, prefers HPC local scratch $SLURM_TMPDIR/$PBS_JOBFS/$LOCAL_SCRATCH, then $TMPDIR / /tmp with >= 1.15x free space, else out parent dir)
 # 可选：transpose_spool 临时转置目录（留空时优先选空间充足的 HPC 本地高速盘 $SLURM_TMPDIR/$PBS_JOBFS/$LOCAL_SCRATCH 或本地 $TMPDIR//tmp，不足时回退 out 所在目录）
 # spool_dir: null
 
+# Optional persistent uncompressed strips for repeat runs. Use auto or transpose_spool and leave spool_dir unset.
+# 可选的持久化缓存，供多次运行复用。使用 auto 或 transpose_spool，留空 spool_dir。缓存需自行清理。
+# Use a dedicated directory outside the source dataset. A sharded run caches each shard separately.
+# 缓存目录请放在输入数据集之外。分片任务按片单独缓存，所有任务结束后再清理。
+# cache_dir: null
+
 # HPC spatial sharding: null (single machine), "auto" (Slurm/PBS/MPI job array), or "index/count" (0-based, e.g. "0/16")
 # HPC 空间分片：null（单机全量）、"auto"（自动识别 Slurm/PBS/MPI 作业数组）或 "index/count"（0 起始，如 "0/16"）
+# Once complete, query Parquet shards with mx.open_shards("events.shard_*_of_0016.parquet").
+# 分片全部完成后可直接查询 Parquet，也可将同一通配符传给 MCP 的 query_events 或 summarize_result。
+# The same glob works as result_path in MCP query_events and summarize_result.
 # shard: null
 
 # Zarr zero-merge concurrent region write mode (requires shard + pre-initialized .zarr via --init-zarr --shards N)
 # Zarr 零合并并发区域写入模式（需配合 shard 与 --init-zarr --shards N 预初始化的 .zarr 容器）
+# Initialize a fresh output stem once. Use the same config on every worker.
+# 每次新实验用新的输出名，初始化一次，各节点使用同一份配置。
 # zarr_region: false
 
 

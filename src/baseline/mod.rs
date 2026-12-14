@@ -8,9 +8,7 @@ mod window;
 
 pub use detrend::{detrend_pixel_into, DetrendScratch};
 pub use fixed::compute_pixel_climatology_into;
-pub use moving::{
-    build_moving_schedule, compute_moving_pixel_climatologies, MovingSchedule, MovingScratch,
-};
+pub use moving::{build_moving_schedule, compute_moving_pixel_climatologies, MovingSchedule};
 pub use window::build_window_plan;
 
 /// A precomputed sample reference into a 1D pixel time series.

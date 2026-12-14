@@ -369,6 +369,15 @@ def test_sharded_parquet_and_clim_out_bit_exact_parity(tmp_path: Path, baseline_
     merged_pq = tmp_path / f"merged_{baseline_kind}.parquet"
     merged_clim = tmp_path / f"merged_{baseline_kind}_clim.nc"
     glob_pat = str(tmp_path / f"sharded_{baseline_kind}.shard_*_of_0004.parquet")
+    direct = mx.open_shards(sorted(tmp_path.glob("*.shard_*.parquet"), reverse=True))
+    assert not merged_pq.exists() and direct.is_disk_backed
+    np.testing.assert_array_equal(direct.grid_offsets, ref_offsets)
+    pd.testing.assert_frame_equal(direct.to_pandas(), ref_df, check_exact=True)
+    assert direct.summary() == ref_summary
+    pd.testing.assert_frame_equal(direct.isel(lat=2, lon=2), ref_sel_0, check_exact=True)
+    pd.testing.assert_frame_equal(direct.sel(lat=float(da.lat[8]), lon=float(da.lon[2])), ref_sel_1, check_exact=True)
+    np.testing.assert_array_equal(direct.count_map().values.ravel(), np.diff(ref_offsets))
+    assert sum(len(t) for t in direct.iter_chunks(17)) == len(ref_df)
     out_p = merge_shards(glob_pat, merged_pq, clim_out=merged_clim)
     assert out_p == merged_pq
     assert merged_clim.exists()
@@ -635,6 +644,13 @@ def test_merge_shards_validation_errors(tmp_path: Path) -> None:
             shards_a.append(r.out_path)
     with mx.detect(da, event="high", baseline=base_b, out=pq_b, shard="3/4") as r_bad:
         shard_bad_hash = r_bad.out_path
+
+    with pytest.raises(ValueError, match="Missing shard"):
+        mx.open_shards(shards_a[:3])
+    with pytest.raises(ValueError, match="Duplicate shard"):
+        mx.open_shards([*shards_a, shards_a[0]])
+    with pytest.raises(ValueError, match="config hash mismatch"):
+        mx.open_shards([*shards_a[:3], shard_bad_hash])
 
     # 1. Missing shard
     with pytest.raises(ValueError, match="Missing shard"):
@@ -1235,7 +1251,7 @@ def test_zarr_string_coords_reversed_lat_mask_and_cli_slurm_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify Zarr string coords, _coords_equal mixed str dtypes, reversed-lat sharded mask, sparse Slurm, CLI guards."""
-    from marine_extremes.sharding import _coords_equal
+    from marine_extremes.sharding.validation import _coords_equal
 
     # 1. _coords_equal mixed string dtypes (object vs <U)
     assert _coords_equal(np.array(["A", "B"], dtype=object), np.array(["A", "B"], dtype="<U4"))
@@ -1335,7 +1351,7 @@ def test_round2_review_regressions_clim_hijack_cftime_zarr_region_parquet_meta_a
     and bounded-fanin multi-pass csv_entries merge."""
     import cftime
 
-    from marine_extremes import sharding as sharding_mod
+    from marine_extremes.sharding import merge as sharding_mod
 
     da = _make_test_grid(n_lat=4, n_lon=4, seed=1201)
 
@@ -1467,3 +1483,237 @@ def test_round2_review_regressions_clim_hijack_cftime_zarr_region_parquet_meta_a
     monkeypatch.setattr(sharding_mod, "_CSV_MERGE_MAX_FANIN", 2)
     merged_ce5 = merge_shards(ce5_shards, tmp_path / "merged_ce5.csv")
     assert merged_ce5.read_bytes() == ref_ce5.read_bytes()
+
+
+def test_direct_shard_empty_middle_and_cross_boundary(tmp_path: Path) -> None:
+    da = _make_test_grid(n_lat=6, n_lon=4)
+    da.values[:, 2:4, :] = np.nan
+    for i in range(3):
+        with mx.detect(da, event="both", shard=(i, 3), out=tmp_path / "out.parquet"):
+            pass
+    cat = mx.open_shards(tmp_path)
+    assert cat.isel(lat=2, lon=1).empty
+    pos = int(cat.grid_offsets[8])
+    assert 0 < pos < len(cat)
+    pd.testing.assert_frame_equal(
+        cat._slice_rows(pos - 1, pos + 1), cat.to_pandas().iloc[pos - 1:pos + 1].reset_index(drop=True)
+    )
+
+
+def test_persistent_full_spool_rebased_for_zarr_shards(tmp_path: Path) -> None:
+    da = _make_test_grid(n_lat=8, n_lon=5, seed=972)
+    options = dict(event="both", return_valid_count=True, return_intensity_ts=False, return_daily_category_ts=False)
+    path = init_zarr_output(da, tmp_path / "shared.zarr", shard_count=2, **options)
+    with mx.detect(da, **options) as ref, mx.open_spool(da, cache_dir=tmp_path / "cache") as handle:
+        assert len(handle.spool._strips) == 1  # both shards share this strip
+        for i in (1, 0):
+            with mx.detect(handle, shard=(i, 2), out=path, zarr_region=True, **options):
+                pass
+        with xr.open_zarr(path, consolidated=False) as got:
+            for name in ("clim", "thresh_high", "thresh_low", "n_valid"):
+                np.testing.assert_array_equal(got[name].values, getattr(ref, name).values)
+        cat = mx.open_shards(str(tmp_path / "shared.shard_*.parquet"))
+        pd.testing.assert_frame_equal(cat.to_pandas(), ref.events.to_pandas(), check_exact=True)
+        with mx.detect(handle, **options) as again:
+            np.testing.assert_array_equal(again.events.grid_offsets, ref.events.grid_offsets)
+
+
+def test_direct_shards_without_footer_indexes_and_bad_coordinates(tmp_path):
+    import json
+
+    import pyarrow.parquet as pq
+
+    da = _make_test_grid(n_lat=6, n_lon=4)
+    paths = []
+    for i in range(2):
+        with mx.detect(da, shard=(i, 2), out=tmp_path / "out.parquet") as result:
+            path = result.out_path
+        paths.append(path)
+        table = pq.read_table(path)
+        raw = pq.read_metadata(path).metadata[b"marine_extremes_meta"]
+        pq.write_table(table.replace_schema_metadata({b"marine_extremes_meta": raw}), path, row_group_size=7)
+
+    with mx.detect(da) as ref:
+        direct = mx.open_shards(paths[::-1])
+        assert direct.summary(chunk_rows=9) == ref.events.summary()
+        np.testing.assert_array_equal(direct.grid_offsets, ref.events.grid_offsets)
+    meta = json.loads(raw)
+    meta["spatial_shape"][1] += 1
+    pq.write_table(table.replace_schema_metadata({b"marine_extremes_meta": json.dumps(meta).encode()}), path)
+    with pytest.raises(ValueError, match="coordinate shape"):
+        mx.open_shards(paths)
+    with pytest.raises(ValueError, match="coordinate shape"):
+        mx.merge_shards(paths, tmp_path / "merged.parquet")
+
+
+def test_full_cache_external_baseline_and_climatology_shard(tmp_path):
+    da = _make_test_grid(n_lat=6, n_lon=4)
+    climate = da + 0.25
+    with mx.open_spool(climate, cache_dir=tmp_path / "cache") as handle:
+        for source in (climate, handle):
+            base = mx.FixedBaseline("2000-01-01", "2003-12-31", clim_data=source)
+            with mx.detect(da, baseline=base, shard="1/2") as res:
+                if source is climate:
+                    expected = res.events.to_pandas()
+                    curves = res.clim.values.copy()
+                else:
+                    pd.testing.assert_frame_equal(res.events.to_pandas(), expected, check_exact=True)
+                    np.testing.assert_array_equal(res.clim.values, curves)
+            ds = mx.compute_climatology(da, baseline=base, shard="1/2")
+            np.testing.assert_array_equal(ds.seas.values, curves)
+            np.testing.assert_array_equal(ds.lat.values, da.lat.values[3:])
+
+
+def test_zarr_init_rejects_baseline_and_mask_path_collisions(tmp_path: Path) -> None:
+    from marine_extremes.config import init_zarr_from_config
+
+    da = _make_test_grid(n_lat=4, n_lon=2)
+    collision = tmp_path / "baseline.zarr"
+    da.to_dataset().to_zarr(collision)
+    with pytest.raises((ValueError, FileExistsError)):
+        init_zarr_output(
+            da, collision, shard_count=2,
+            baseline=mx.FixedBaseline("2000-01-01", "2003-12-31", clim_data=collision),
+        )
+    with xr.open_zarr(collision) as existing:
+        assert "sst" in existing
+
+    mask_store = tmp_path / "mask.zarr"
+    da.isel(time=0, drop=True).rename("valid").to_dataset().to_zarr(mask_store)
+    input_path = tmp_path / "input.nc"
+    da.to_dataset().to_netcdf(input_path)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "data": str(input_path), "var": "sst", "out": str(mask_store),
+        "event": "high", "baseline": {"kind": "fixed", "start": "2000-01-01", "end": "2003-12-31"},
+        "mask": {"file": str(mask_store), "var": "valid"},
+    }), encoding="utf-8")
+    with pytest.raises((ValueError, FileExistsError)):
+        init_zarr_from_config(cfg, shard_count=2)
+    with xr.open_zarr(mask_store) as existing:
+        assert "valid" in existing
+
+
+def test_zarr_outputs_refuse_overwriting_threshold_source(tmp_path: Path) -> None:
+    da = _make_test_grid(n_lat=4, n_lon=2)
+    source = tmp_path / "threshold.zarr"
+    (da.isel(time=0, drop=True) - 1).rename("limit").to_dataset().to_zarr(source)
+    with xr.open_zarr(source) as ds:
+        original = ds["limit"].values.copy()
+        baseline = mx.FixedThreshold(threshold_high=ds["limit"], climatology=18.0)
+        with pytest.raises((ValueError, FileExistsError)):
+            with mx.detect(da, baseline=baseline, out=source):
+                pass
+    with xr.open_zarr(source) as ds:
+        assert list(ds.data_vars) == ["limit"]
+        np.testing.assert_array_equal(ds["limit"].values, original)
+
+
+def test_bracketed_shard_directory_is_literal_with_plain_sibling(tmp_path: Path) -> None:
+    da = _make_test_grid(n_lat=4, n_lon=2)
+    base = mx.FixedThreshold(threshold_high=24.0, climatology=18.0)
+    literal = tmp_path / "[A]"
+    plain = tmp_path / "A"
+    literal.mkdir()
+    plain.mkdir()
+    paths = []
+    for i in range(2):
+        with mx.detect(da, baseline=base, out=literal / "events.parquet", shard=f"{i}/2") as result:
+            paths.append(result.out_path)
+        mx.detect(da, baseline=mx.FixedThreshold(threshold_high=30.0, climatology=18.0),
+                  out=plain / "events.parquet", shard=f"{i}/2")
+    by_path = mx.open_shards(paths)
+    by_directory = mx.open_shards(literal)
+    assert len(by_path) > 0
+    assert by_directory.summary() == by_path.summary()
+
+
+def test_zarr_reinit_rejects_stale_companion_shards(tmp_path: Path) -> None:
+    da = _make_test_grid(n_lat=4, n_lon=2)
+    base = mx.FixedBaseline("2000-01-01", "2003-12-31")
+    zarr_path = init_zarr_output(da, tmp_path / "stale.zarr", shard_count=2, baseline=base)
+    for i in range(2):
+        with mx.detect(da, baseline=base, out=zarr_path, shard=f"{i}/2", zarr_region=True):
+            pass
+    with pytest.raises((ValueError, FileExistsError)):
+        init_zarr_output(da, zarr_path, shard_count=2, baseline=base)
+
+
+def test_zarr_region_rejects_different_baseline_and_shifted_time(tmp_path: Path) -> None:
+    da = _make_test_grid(n_lat=4, n_lon=2)
+    base = mx.FixedThreshold(threshold_high=24.0, climatology=18.0)
+    zarr_path = init_zarr_output(da, tmp_path / "guards.zarr", shard_count=2, baseline=base)
+    with pytest.raises(ValueError):
+        mx.detect(da, baseline=mx.FixedThreshold(threshold_high=30.0, climatology=18.0),
+                  out=zarr_path, shard="0/2", zarr_region=True)
+    shifted = da.rename(time="valid_time").assign_coords(valid_time=pd.date_range("2010-01-01", periods=da.sizes["time"], freq="D"))
+    with pytest.raises(ValueError):
+        mx.detect(shifted, time_dim="valid_time", baseline=base, out=zarr_path, shard="0/2", zarr_region=True)
+
+
+def test_zarr_init_and_workers_share_science_settings(tmp_path):
+    from marine_extremes.config import init_zarr_from_config
+
+    da = _make_test_grid(n_lat=4, n_lon=2)
+    da.to_netcdf(tmp_path / "data.nc")
+    (da.isel(time=0, drop=True) > 0).rename("keep").to_netcdf(tmp_path / "mask.nc")
+    path = tmp_path / "config.yaml"
+    cfg = {
+        "data": str(tmp_path / "data.nc"), "out": str(tmp_path / "region.zarr"),
+        "mask": {"file": str(tmp_path / "mask.nc"), "var": "keep"},
+        "pctile_high": 95, "min_duration": 7, "working_dtype": "float32", "zarr_region": True,
+    }
+    path.write_text(yaml.safe_dump(cfg))
+    init_zarr_from_config(path, shard_count=2)
+    with mx.run_from_config(path, shard="0/2") as result:
+        assert result.metadata["pctile_high"] == 0.95
+    for change in ({"min_duration": 5}, {"pctile_high": 90}, {"mask": None}):
+        path.write_text(yaml.safe_dump(cfg | change))
+        with pytest.raises(ValueError, match="experiment mismatch"):
+            mx.run_from_config(path, shard="1/2")
+    assert not (tmp_path / "region.shard_0001_of_0002.parquet").exists()
+
+
+def test_spool_rounding_changes_experiment_identity(tmp_path):
+    data = xr.DataArray(
+        np.full((12, 2), 1.0 + 1e-9), dims=("time", "cell"),
+        coords={"time": pd.date_range("2001-01-01", periods=12)},
+    )
+    base = mx.FixedThreshold(threshold_high=1)
+    paths = []
+    for rank, dtype in enumerate(("float32", "float64")):
+        with mx.open_spool(data, working_dtype=dtype, cache_dir=tmp_path / "cache") as spool:
+            with mx.detect(
+                spool, working_dtype="float64", shard=(rank, 2), out=tmp_path / "mixed.parquet", baseline=base,
+            ) as part:
+                assert len(part.events) == rank
+                paths.append(part.out_path)
+    with pytest.raises(ValueError, match="config hash mismatch"):
+        mx.open_shards(paths)
+
+
+def test_zarr_worker_precision_checked_before_writing(tmp_path):
+    data = _make_test_grid(n_lat=4, n_lon=2).astype(np.float32)
+    options = dict(working_dtype="float64", baseline=mx.FixedThreshold(threshold_high=24))
+    out = init_zarr_output(data, tmp_path / "dtype.zarr", shard_count=2, events_dtype="float64", **options)
+    with mx.open_spool(data, working_dtype="float32", cache_dir=tmp_path / "cache") as spool:
+        with pytest.raises(ValueError, match="events_dtype"):
+            mx.detect(spool, out=out, shard=(0, 2), zarr_region=True, events_dtype="float32", **options)
+        assert not list(tmp_path.glob("*.parquet"))
+        for rank in range(2):
+            mx.detect(spool, out=out, shard=(rank, 2), zarr_region=True, **options).close()
+    with mx.detect(data, **options) as expected, mx.open(out) as actual:
+        xr.testing.assert_equal(actual.intensity_ts, expected.intensity_ts)
+
+
+def test_zarr_workers_share_output_config_even_without_climatology(tmp_path):
+    data = _make_test_grid(n_lat=4, n_lon=2)
+    opts = dict(baseline=mx.FixedThreshold(threshold_high=24), zarr_region=True)
+    out = init_zarr_output(data, tmp_path / "shared.zarr", shard_count=2, baseline=opts["baseline"])
+    with pytest.raises(ValueError, match="clim_dtype"):
+        mx.detect(data, **opts, out=out, shard=(0, 2), clim_dtype="float32")
+    assert not list(tmp_path.glob("*.parquet"))
+    for rank in range(2):
+        mx.detect(data, **opts, out=out, shard=(rank, 2), return_clim=bool(rank)).close()
+    with mx.detect(data, baseline=opts["baseline"]) as full:
+        xr.testing.assert_equal(mx.open_shards(tmp_path).count_map(), full.events.count_map())

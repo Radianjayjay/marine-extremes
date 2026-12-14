@@ -144,20 +144,55 @@ fn floor_val(v: f64, lb_opt: Option<f64>, bound_policy: BoundPolicy) -> f64 {
 #[inline]
 fn day_exceeds(v: f64, th: f64, is_high: bool, strict: bool, other_th: f64) -> bool {
     if other_th.is_finite() {
-        let (hi, lo) = if is_high { (th, other_th) } else { (other_th, th) };
+        let (hi, lo) = if is_high {
+            (th, other_th)
+        } else {
+            (other_th, th)
+        };
         if hi < lo - 1e-12 {
             return false;
         }
         if hi <= lo + 1e-12 {
-            return if is_high { v > hi + 1e-12 } else { v < lo - 1e-12 };
+            return if is_high {
+                v > hi + 1e-12
+            } else {
+                v < lo - 1e-12
+            };
         }
     }
     if is_high {
-        if strict { v > th } else { v >= th }
+        if strict {
+            v > th
+        } else {
+            v >= th
+        }
     } else if strict {
         v < th
     } else {
         v <= th
+    }
+}
+
+/// Observed anomalies exclude padded values. Exceedance and event bits follow the actual detector.
+fn observed_anomalies(raw: &[f64], season: &[f64], fields: &mut [f64], bits: &mut [i8]) {
+    let (anomaly, standardized) = fields.split_at_mut(raw.len());
+    let (mut count, mut mean, mut m2) = (0.0, 0.0, 0.0);
+    for t in 0..raw.len() {
+        let value = raw[t] - season[t];
+        if value.is_finite() {
+            bits[t] = 1;
+            anomaly[t] = value;
+            count += 1.0;
+            let delta = value - mean;
+            mean += delta / count;
+            m2 += delta * (value - mean);
+        }
+    }
+    if m2 > 0.0 {
+        let std = (m2 / count).sqrt();
+        for (out, &value) in standardized.iter_mut().zip(anomaly.iter()) {
+            *out = (value - mean) / std;
+        }
     }
 }
 
@@ -176,6 +211,7 @@ pub fn detect_pixel_with_curves(
     mut intensity_low_out: Option<&mut [f64]>,
     mut daily_cat_out: Option<&mut [i8]>,
     mut event_cat_out: Option<&mut [i8]>,
+    fields: Option<(&mut [f64], &mut [i8])>,
     diag: Option<&mut DetectDiagnostics>,
 ) -> Vec<EventRecord> {
     let n = raw_values.len();
@@ -220,7 +256,11 @@ pub fn detect_pixel_with_curves(
     }
     if let Some(ref mut v) = intensity_high_out {
         for t in 0..n {
-            v[t] = if pad_buf[t].is_finite() && seas_t[t].is_finite() { 0.0 } else { f64::NAN };
+            v[t] = if pad_buf[t].is_finite() && seas_t[t].is_finite() {
+                0.0
+            } else {
+                f64::NAN
+            };
         }
     }
     if let Some(ref mut v) = intensity_low_out {
@@ -234,15 +274,27 @@ pub fn detect_pixel_with_curves(
     }
     if let Some(ref mut v) = daily_cat_out {
         for t in 0..n {
-            v[t] = if day_is_active(t) { 0 } else { CATEGORY_MISSING };
+            v[t] = if day_is_active(t) {
+                0
+            } else {
+                CATEGORY_MISSING
+            };
         }
     }
     if let Some(ref mut v) = event_cat_out {
         for t in 0..n {
-            v[t] = if day_is_active(t) { 0 } else { CATEGORY_MISSING };
+            v[t] = if day_is_active(t) {
+                0
+            } else {
+                CATEGORY_MISSING
+            };
         }
     }
 
+    let mut bits = fields.map(|(anomalies, flags)| {
+        observed_anomalies(raw_values, seas_t, anomalies, flags);
+        flags
+    });
     let mut events = Vec::new();
     let check_other = params.event_mode == EventMode::Both;
 
@@ -252,7 +304,11 @@ pub fn detect_pixel_with_curves(
             pad_buf,
             seas_t,
             thresh_high_t,
-            if check_other { Some(thresh_low_t) } else { None },
+            if check_other {
+                Some(thresh_low_t)
+            } else {
+                None
+            },
             true,
             params,
             &mut events,
@@ -260,6 +316,7 @@ pub fn detect_pixel_with_curves(
             intensity_high_out,
             daily_cat_out.as_deref_mut(),
             event_cat_out.as_deref_mut(),
+            bits.as_deref_mut(),
         );
     }
 
@@ -269,7 +326,11 @@ pub fn detect_pixel_with_curves(
             pad_buf,
             seas_t,
             thresh_low_t,
-            if check_other { Some(thresh_high_t) } else { None },
+            if check_other {
+                Some(thresh_high_t)
+            } else {
+                None
+            },
             false,
             params,
             &mut events,
@@ -277,6 +338,7 @@ pub fn detect_pixel_with_curves(
             intensity_low_out,
             daily_cat_out,
             event_cat_out,
+            bits,
         );
     }
 
@@ -302,6 +364,7 @@ fn detect_direction(
     mut dir_intensity_ts: Option<&mut [f64]>,
     mut daily_cat_ts: Option<&mut [i8]>,
     mut event_cat_ts: Option<&mut [i8]>,
+    mut bits: Option<&mut [i8]>,
 ) {
     let n = values.len();
     if n == 0 || params.min_duration == 0 {
@@ -321,7 +384,9 @@ fn detect_direction(
         };
         if is_high {
             if let Some(lb) = params.lower_bound {
-                if bound_policy == BoundPolicy::Mask && (seas_t[t] <= lb + 1e-9 || ot[t] <= lb + 1e-9) {
+                if bound_policy == BoundPolicy::Mask
+                    && (seas_t[t] <= lb + 1e-9 || ot[t] <= lb + 1e-9)
+                {
                     return f64::NAN;
                 }
             }
@@ -343,6 +408,11 @@ fn detect_direction(
             false
         };
 
+        if exceed {
+            if let Some(flags) = &mut bits {
+                flags[t] |= if is_high { 2 } else { 4 };
+            }
+        }
         if exceed && !in_run {
             in_run = true;
             run_start = t;
@@ -385,6 +455,11 @@ fn detect_direction(
     let ddof = params.compat.var_ddof;
 
     for (ev_start, ev_end) in merged {
+        if let Some(flags) = &mut bits {
+            for flag in &mut flags[ev_start..=ev_end] {
+                *flag |= if is_high { 8 } else { 16 };
+            }
+        }
         let dur = ev_end - ev_start + 1;
 
         let mut peak_idx = ev_start;
@@ -582,10 +657,7 @@ fn detect_direction(
                 bound_policy,
             ) {
                 let a_next = v_next - s_next;
-                (
-                    0.5 * (a_ev_end + a_next),
-                    (ev_end - peak_idx) as f64 + 0.5,
-                )
+                (0.5 * (a_ev_end + a_next), (ev_end - peak_idx) as f64 + 0.5)
             } else {
                 let dt = if peak_idx == ev_end {
                     1.0
@@ -644,7 +716,16 @@ mod tests {
 
     #[test]
     fn test_pad_short_gaps() {
-        let v = vec![1.0, f64::NAN, f64::NAN, 4.0, f64::NAN, f64::NAN, f64::NAN, 8.0];
+        let v = vec![
+            1.0,
+            f64::NAN,
+            f64::NAN,
+            4.0,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            8.0,
+        ];
         let mut out = Vec::new();
         pad_short_gaps(&v, 2, &mut out);
         assert!((out[1] - 2.0).abs() < 1e-12);
@@ -699,6 +780,7 @@ mod tests {
             Some(&mut dcat),
             Some(&mut ecat),
             None,
+            None,
         );
         assert_eq!(evs.len(), 1);
         let e = &evs[0];
@@ -741,7 +823,10 @@ mod tests {
             compat: CompatConfig::default(),
         };
         let mut buf = Vec::new();
-        let evs = detect_pixel_with_curves(0, &vals, &seas, &th_h, &th_l, &params, &mut buf, None, None, None, None, None, None);
+        let evs = detect_pixel_with_curves(
+            0, &vals, &seas, &th_h, &th_l, &params, &mut buf, None, None, None, None, None, None,
+            None,
+        );
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].category_max, 1); // safely guarded, never Inf/NaN
         assert!(evs[0].near_lower_bound);
@@ -777,7 +862,20 @@ mod tests {
         let mut buf = Vec::new();
         let mut diag = DetectDiagnostics::default();
         let evs = detect_pixel_with_curves(
-            0, &vals, &seas, &th_h, &th_l, &params, &mut buf, None, None, None, None, None, Some(&mut diag),
+            0,
+            &vals,
+            &seas,
+            &th_h,
+            &th_l,
+            &params,
+            &mut buf,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut diag),
         );
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].event_type, 1);
@@ -815,8 +913,20 @@ mod tests {
         let mut its_hi = vec![f64::NAN; 25];
         let mut its_lo = vec![f64::NAN; 25];
         let evs = detect_pixel_with_curves(
-            0, &vals, &seas, &th_h, &th_l, &params, &mut buf,
-            Some(&mut its), Some(&mut its_hi), Some(&mut its_lo), None, None, None,
+            0,
+            &vals,
+            &seas,
+            &th_h,
+            &th_l,
+            &params,
+            &mut buf,
+            Some(&mut its),
+            Some(&mut its_hi),
+            Some(&mut its_lo),
+            None,
+            None,
+            None,
+            None,
         );
         assert_eq!(evs.len(), 2);
         assert!((its_hi[4] - 3.0).abs() < 1e-12);

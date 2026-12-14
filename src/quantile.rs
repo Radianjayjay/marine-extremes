@@ -63,7 +63,7 @@ pub fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
-/// Compute one or two quantiles from an **unsorted** finite slice in O(n) time via `select_nth_unstable_by`.
+/// Compute one or two quantiles in linear time, with a bounded small-sample sort for two tails.
 ///
 /// Produces bit-for-bit identical results to `sort_finite` followed by `quantile_sorted`.
 #[inline]
@@ -112,10 +112,20 @@ pub fn quantiles_unsorted(
             (f64::NAN, vlo + frac * (vhi - vlo))
         }
         (Some(q_h), Some(q_l)) => {
+            // A three-year window with the default ±5 days has at most 33 samples.
+            // For two tails at this size, one short sort beats two rank selections.
+            if n <= 33 {
+                buf.sort_unstable_by(cmp_finite);
+                return (
+                    quantile_sorted(buf, q_h, method),
+                    quantile_sorted(buf, q_l, method),
+                );
+            }
             let ih = quantile_indices(n, q_h, method);
             let il = quantile_indices(n, q_l, method);
             let swap = il.0 < ih.0;
-            let ((lo_a, hi_a, frac_a), (lo_b, hi_b, frac_b)) = if swap { (il, ih) } else { (ih, il) };
+            let ((lo_a, hi_a, frac_a), (lo_b, hi_b, frac_b)) =
+                if swap { (il, ih) } else { (ih, il) };
 
             let (_, &mut va_lo, right_a) = buf.select_nth_unstable_by(lo_a, cmp_finite);
             let va_hi = if hi_a > lo_a { min_f64(right_a) } else { va_lo };
@@ -123,7 +133,11 @@ pub fn quantiles_unsorted(
 
             let val_b = if lo_b == lo_a {
                 let vb_hi = if hi_b > lo_b {
-                    if hi_a > lo_a { va_hi } else { min_f64(right_a) }
+                    if hi_a > lo_a {
+                        va_hi
+                    } else {
+                        min_f64(right_a)
+                    }
                 } else {
                     va_lo
                 };
@@ -135,7 +149,11 @@ pub fn quantiles_unsorted(
                 vb_lo + frac_b * (vb_hi - vb_lo)
             };
 
-            if swap { (val_b, val_a) } else { (val_a, val_b) }
+            if swap {
+                (val_b, val_a)
+            } else {
+                (val_a, val_b)
+            }
         }
         (None, None) => (f64::NAN, f64::NAN),
     }
@@ -185,11 +203,13 @@ mod tests {
             (None, Some(0.05)),
         ];
         for method in [QuantileMethod::Type7, QuantileMethod::Type5] {
-            for n in [1usize, 2, 3, 5, 11, 30, 121, 330] {
+            for n in [1usize, 2, 3, 5, 11, 30, 32, 33, 34, 121, 330] {
                 let mut seed = 0x9e3779b97f4a7c15u64 ^ (n as u64);
                 let raw: Vec<f64> = (0..n)
                     .map(|i| {
-                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
                         // Include some ties too
                         if i % 7 == 0 {
                             12.5
@@ -205,8 +225,16 @@ mod tests {
                     let (got_h, got_l) = quantiles_unsorted(&mut buf, qh, ql, method);
                     let exp_h = qh.map_or(f64::NAN, |q| quantile_sorted(&sorted, q, method));
                     let exp_l = ql.map_or(f64::NAN, |q| quantile_sorted(&sorted, q, method));
-                    assert_eq!(got_h.to_bits(), exp_h.to_bits(), "high mismatch n={n} method={method:?} qh={qh:?} ql={ql:?}");
-                    assert_eq!(got_l.to_bits(), exp_l.to_bits(), "low mismatch n={n} method={method:?} qh={qh:?} ql={ql:?}");
+                    assert_eq!(
+                        got_h.to_bits(),
+                        exp_h.to_bits(),
+                        "high mismatch n={n} method={method:?} qh={qh:?} ql={ql:?}"
+                    );
+                    assert_eq!(
+                        got_l.to_bits(),
+                        exp_l.to_bits(),
+                        "low mismatch n={n} method={method:?} qh={qh:?} ql={ql:?}"
+                    );
                 }
             }
         }

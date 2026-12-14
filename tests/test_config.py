@@ -285,20 +285,16 @@ def test_config_builder_fields_are_detect_params():
     from marine_extremes.api import detect
 
     html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
-    ids = set(re.findall(r'id="([a-z_0-9-]+)"', html))
+    ids = set(re.findall(r'<(?:input|select|textarea)\b[^>]*\bid="([^"]+)"', html))
+    assert {"data", "var", "event", "out"} <= ids
     params = set(inspect.signature(detect).parameters)
     ui_only = {
-        "main-content", "data", "yaml", "warns", "monthly-note", "dp-sub", "rg-sub", "lb-sub", "fld-mat_layout",
-        "fld-freq", "fld-threshold-method", "fld-pctiles", "fld-pctile-high", "fld-pctile-low",
-        "fld-stds", "fld-std-high", "fld-std-low", "fld-max-gap", "fld-compat", "fld-calendar",
-        "fld-clim-windows", "fld-max-pad",
-        "copy-btn", "dl-btn", "lang-zh", "lang-en", "dp-on", "dp-start", "dp-end", "rg-on",
-        "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on", "lb-val", "bkind", "b-start", "b-end",
-        "b-window", "b-center", "b-boundary", "b-method", "b-deseas", "b-dstart", "b-dend", "b-thi", "b-tlo",
-        "b-tclim", "b-seas", "b-xhi", "b-xlo", "b-fixed", "b-moving", "b-detrended", "b-threshold",
-        "b-external", "mask-mode", "m-aux", "m-values", "m-file", "m-aux-var", "m-aux-file",
-        "m-aux-max", "m-aux-inc", "m-aux-naval", "m-aux-exval", "m-aux-nan", "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1",
-        "m-vr0", "m-vr1", "m-file-path", "m-file-var", "m-invert",
+        "data", "dp-on", "dp-start", "dp-end", "rg-on", "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on",
+        "lb-val", "bkind", "b-start", "b-end", "b-window", "b-center", "b-boundary", "b-method", "b-deseas",
+        "b-dstart", "b-dend", "b-thi", "b-tlo", "b-tclim", "b-seas", "b-xhi", "b-xlo", "mask-mode",
+        "m-aux-var", "m-aux-file", "m-aux-max", "m-aux-inc", "m-aux-naval", "m-aux-exval", "m-aux-nan",
+        "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1", "m-vr0", "m-vr1", "m-file-path",
+        "m-file-var", "m-invert",
     }
     unknown = ids - params - ui_only
     assert not unknown, f"config-builder.html ids not in detect(): {sorted(unknown)}"
@@ -413,12 +409,13 @@ function runScenario(overrides) {
     if (typeof v === "boolean") el.checked = v;
     else el.value = String(v);
   }
-  const { cfg, warns } = ctx.module.exports.buildConfig();
+  const { cfg, warns, blocked } = ctx.module.exports.buildConfig();
   ctx.module.exports.syncVisibility();
   const yamlText = ctx.module.exports.emitYaml(cfg);
   return {
     yamlText,
-    warns,
+    warns, blocked,
+    hints: blocked ? [] : ctx.module.exports.runHints(cfg, false),
     matLayoutHidden: getEl("fld-mat_layout").classList.contains("hidden"),
     compatHidden: getEl("fld-compat").classList.contains("hidden"),
     climWinHidden: getEl("fld-clim-windows").classList.contains("hidden"),
@@ -514,6 +511,10 @@ const results = {
     "m-aux-exval": "Infinity",
     "m-aux-nan": "true",
   }),
+  persistent: runScenario({ cache_dir: "scratch/cache" }),
+  badPersistent: runScenario({ cache_dir: "scratch/cache", io_strategy: "tile" }),
+  cacheConflict: runScenario({ cache_dir: "cache", spool_dir: "tmp" }),
+  shardManualZarr: runScenario({ out: "outputs/res.zarr", shard: "1/4", zarr_region: true }),
   shardAutoZarr: runScenario({ out: "outputs/res.zarr", shard: "auto", zarr_region: true }),
   shardExplicit: runScenario({ out: "outputs/res.parquet", shard: "0/16" }),
   shardBadAndZarrWarn: runScenario({ out: "outputs/res.nc", shard: "16/16", zarr_region: true }),
@@ -593,6 +594,16 @@ process.stdout.write(JSON.stringify(results));
     assert "NaN" not in res["auxMaskBad"]["yamlText"] and "Infinity" not in res["auxMaskBad"]["yamlText"]
 
     # 8. HPC shard and zarr_region controls serialize cleanly and warn on invalid shard / non-zarr output.
+    assert yaml.safe_load(res["persistent"]["yamlText"])["cache_dir"] == "scratch/cache"
+    assert any("cache_dir" in w[1] for w in res["badPersistent"]["warns"])
+    assert res["badPersistent"]["blocked"] and res["cacheConflict"]["blocked"]
+    assert res["shardBadAndZarrWarn"]["blocked"]
+    assert not res["persistent"]["blocked"]
+    assert res["shardManualZarr"]["hints"][0][1].endswith("--init-zarr --shards 4")
+    assert "res.shard_*_of_0004.parquet" in res["shardManualZarr"]["hints"][-1][1]
+    assert res["shardAutoZarr"]["hints"][0][1].endswith("--init-zarr --shards N")
+    assert res["shardExplicit"]["hints"][0][1] == "marine-extremes-run config.yaml"
+    assert "res.shard_*_of_0016.parquet" in res["shardExplicit"]["hints"][-1][1]
     parsed_sz = yaml.safe_load(res["shardAutoZarr"]["yamlText"])
     assert not res["shardAutoZarr"]["warns"]
     assert parsed_sz["shard"] == "auto" and parsed_sz["zarr_region"] is True
@@ -1073,3 +1084,21 @@ def test_run_from_config_shard_and_init_zarr_validation(sample_nc, tmp_path):
         run_cli_main([str(cfg_path), "--init-zarr"])
     with pytest.raises(SystemExit):
         run_cli_main([str(cfg_path), "--init-zarr", "--shards", "0"])
+
+
+def test_external_harmonic_diagnostics_yaml(tmp_path, sample_nc):
+    path, ds = sample_nc
+    seasonal = mx.fit_seasonal(ds.sst)
+    fit = tmp_path / "seasonal.nc"
+    seasonal.to_netcdf(fit)
+    cfg = {
+        "data": str(path), "var": "sst", "out": str(tmp_path / "det.nc"),
+        "event": "both", "return_diagnostics": True,
+        "baseline": {"kind": "external", "seas": str(fit), "thresh_high": str(fit), "thresh_low": str(fit)},
+    }
+    config = tmp_path / "fit.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    reference = mx.detect(ds.sst, baseline=mx.ExternalClimatology.from_dataset(seasonal), event="both", return_diagnostics=True)
+    with run_from_config(config) as result:
+        np.testing.assert_allclose(result.anomaly_ts, reference.anomaly_ts)
+        assert result.events.to_arrow().equals(reference.events.to_arrow())

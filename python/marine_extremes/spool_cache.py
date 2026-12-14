@@ -1,0 +1,187 @@
+"""Content identity and atomic publication of persistent, time-major spool strips."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from marine_extremes import geography
+from marine_extremes.masking import LazyMask
+from marine_extremes.streaming import OpenedInput, _collect_source_paths, _lazy_origin
+
+
+def _files(paths: list[Path]) -> list[tuple[str, int, int, int, int]]:
+    result = []
+    for path in paths:
+        path = path.resolve(strict=True)
+        for f in sorted(path.rglob("*")) if path.is_dir() else [path]:
+            if f.is_file():
+                st = f.stat()
+                result.append((str(f), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return result
+
+
+def _array_key(a: np.ndarray) -> tuple:
+    h = hashlib.sha256()
+    if a.dtype.hasobject:
+        # CFTime values also carry a calendar, which ISO date strings alone would lose.
+        for value in a.flat:
+            h.update(repr(value).encode() + b"\0")
+    elif a.size:
+        for part in np.nditer(a, flags=["external_loop", "buffered"], order="C", buffersize=262144):
+            h.update(part.tobytes())
+    return a.dtype.str, a.shape, h.hexdigest()
+
+
+def _describe(value: Any) -> Any:
+    if isinstance(value, (date, Path)) or type(value).__module__.startswith("cftime"):
+        return str(value)
+    if isinstance(value, (pd.Series, pd.Index)):
+        return _array_key(value.to_numpy())
+    if isinstance(value, np.ndarray):
+        return _array_key(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, slice):
+        return value.start, value.stop, value.step
+    if isinstance(value, LazyMask):
+        return vars(value)
+    if isinstance(value, xr.DataArray):
+        coords = {d: np.asarray(value[d].values) for d in value.dims}
+        if value.chunks is not None:
+            from dask.base import tokenize
+
+            content = tokenize(value.data)
+        elif value.variable._in_memory:
+            content = _array_key(np.asarray(value.values))
+        else:
+            origin = _lazy_origin(value)
+            if origin is None:
+                raise ValueError("Cannot identify original lazy variable. Supply a file-backed or in-memory array.")
+            source, variable, keys = origin
+            decoding = {k: value.encoding[k] for k in ("scale_factor", "add_offset", "_FillValue", "missing_value", "_Unsigned") if k in value.encoding}
+            content = (str(source.resolve()), variable, decoding, keys)
+        return value.name, value.dims, value.dtype.str, coords, content
+    raise ValueError(f"Cannot safely identify input of type {type(value).__name__}")
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, default=_describe, sort_keys=True).encode()).hexdigest()
+
+
+def input_identity(
+    opened: OpenedInput, data: Any, mask: Any, align_time: str, region: Any = None, *, working_dtype: str = "auto",
+) -> str:
+    """Fingerprint the unsplit domain. File identity uses metadata, never a full data scan."""
+    from marine_extremes.masking import unwrap_lazy_mask_spec
+    from marine_extremes.spool import SpoolHandle
+
+    if isinstance(data, SpoolHandle):
+        # Widening a rounded strip cannot recover the original values.
+        if working_dtype == "float64" and data.tile_dtype == np.float32 and not np.can_cast(data.source_dtype, np.float32):
+            return _digest((data.input_hash, "via_float32"))
+        return data.input_hash
+    da = opened.da
+    mask = unwrap_lazy_mask_spec(mask)
+    if opened.closers:
+        content = _files(_collect_source_paths(data))
+    else:
+        content = (da, _files(_collect_source_paths(da, lazy_only=True)))
+    coords = dict(opened.spatial_coords)
+    geo = geography.geographic_coords(da, opened.spatial_dims)
+    for key, coord in geography.named_coords(geo, opened.spatial_dims).items():
+        coords[key] = coord.values if coord.dims == opened.spatial_dims else (coord.dims, coord.values)
+    return _digest((content, da.name, da.dims, da.dtype.str, coords,
+                    np.asarray(da[opened.time_dim].values), mask, _files(_collect_source_paths(mask, lazy_only=True)),
+                    align_time if mask is not None else None, region))
+
+
+def baseline_identity(base: Any) -> str:
+    from marine_extremes.spool import SpoolHandle
+
+    params = vars(base).copy()
+    for key in ("clim_data", "seas", "thresh_high", "thresh_low", "threshold_high", "threshold_low", "climatology"):
+        value = params.get(key)
+        if isinstance(value, SpoolHandle):
+            params[key] = (value.input_hash, str(value.tile_dtype))
+        elif isinstance(value, xr.Dataset):
+            params[key] = (dict(value.data_vars), _files(_collect_source_paths(value, lazy_only=True)))
+        elif isinstance(value, (str, Path, list, tuple)):
+            paths = _collect_source_paths(value, lazy_only=True)
+            if paths:
+                params[key] = _files(paths)
+        elif isinstance(value, xr.DataArray):
+            params[key] = (value, _files(_collect_source_paths(value, lazy_only=True)))
+    return _digest((type(base).__name__, params))
+
+
+def cache_identity(opened: OpenedInput, data: Any, dtype: np.dtype, region: Any, shard: Any) -> dict:
+    da = opened.da
+    paths = _collect_source_paths(data)
+    if opened.closers and paths:
+        source = _files(paths)
+    elif da.variable._in_memory:
+        source = _array_key(np.asarray(da.values))
+    else:
+        raise ValueError("Cannot identify lazy input for cache_dir. Pass the original file path.")
+    if isinstance(opened.mask, xr.DataArray) and opened.mask.chunks is not None:
+        raise ValueError("Cannot identify lazy mask for cache_dir. Supply a file-backed or in-memory mask.")
+    key = {
+        "format": 2,
+        "source": source,
+        "variable": da.name,
+        "dimensions": da.dims,
+        "shape": da.shape,
+        "input_dtype": da.dtype.str,
+        "dtype": dtype.str,
+        "time_dim": opened.time_dim,
+        "time": _array_key(np.asarray(da[opened.time_dim].values)),
+        "coords": {d: _array_key(c) for d, c in opened.spatial_coords.items()},
+        "region": region,
+        "shard": str(shard) if shard is not None else None,
+        "mask": _digest(opened.mask),
+        "auxiliary": _files(_collect_source_paths(opened.mask, lazy_only=True)),
+    }
+    if opened.region_mask is not None:
+        key["region_mask"] = _array_key(opened.region_mask)
+    return json.loads(json.dumps(key, default=_describe, sort_keys=True))
+
+
+def cache_path(root: Path, key: dict) -> Path:
+    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+    return root / f"mx-{digest}"
+
+
+def read_manifest(
+    directory: Path, key: dict, start: int, stop: int, bytes_per_pixel: int
+) -> list[tuple[int, int, Path]]:
+    """Only derive paths from strip numbers. No serialized code or arbitrary paths."""
+    manifest = directory / "manifest.json"
+    if directory.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        raise ValueError(f"Incomplete spool cache in {directory}")
+    doc = json.loads(manifest.read_text())
+    if not isinstance(doc, dict) or doc.get("key") != key or not isinstance(doc.get("ends"), list):
+        raise ValueError(f"Invalid spool manifest in {directory}")
+    strips = []
+    for i, end in enumerate(doc["ends"]):
+        path = directory / f"tile_{i:05d}.bin"
+        if (
+            type(end) is not int
+            or not start < end <= stop
+            or path.is_symlink()
+            or not path.is_file()
+            or path.stat().st_size != (end - start) * bytes_per_pixel
+        ):
+            raise ValueError(f"Invalid or missing spool strip {path}")
+        strips.append((start, end, path))
+        start = end
+    if start != stop:
+        raise ValueError(f"Incomplete spool coverage in {directory}")
+    return strips

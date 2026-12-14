@@ -91,6 +91,12 @@ def test_transpose_spool_cleans_up_on_crash_and_works_via_config(tmp_path: Path,
         assert res.metadata["timing_breakdown"]["io_strategy"] == "transpose_spool"
         assert (tmp_path / "events.parquet").exists()
         assert (tmp_path / "clim.nc").exists()
+    cfg.pop("spool_dir")
+    cfg["cache_dir"] = str(tmp_path / "cache")
+    cfg_path.write_text(yaml.dump(cfg))
+    for expected in (False, True):
+        with mx.run_from_config(cfg_path) as res:
+            assert res.metadata["cache_hit"] is expected
     with xr.open_dataset(tmp_path / "clim.nc") as ds_c:
         assert "seas" in ds_c and "n_valid" in ds_c and ds_c["n_valid"].dtype == np.int32
     assert list(spool_root.glob(".mx_spool_*")) == []
@@ -252,6 +258,8 @@ def test_open_spool_reused_across_fixed_and_moving_baselines(tmp_path: Path, mon
             # Passing mask/region again on SpoolHandle fails explicitly
             with pytest.raises(ValueError, match="already a SpoolHandle"):
                 mx.detect(sp, mask=mask)
+
+
             with pytest.raises(ValueError, match="already a SpoolHandle"):
                 mx.detect(sp, region={"lat": [-2.0, 2.0]})
 
@@ -286,6 +294,35 @@ def test_open_spool_reused_across_fixed_and_moving_baselines(tmp_path: Path, mon
         pd.testing.assert_frame_equal(df_sp_m, df_ref_m)
         with xr.open_dataset(clim_nc) as ds_c:
             assert "seas" in ds_c and "n_valid" in ds_c
+
+
+def test_open_spool_cache_key_includes_lazy_aux_mask_values(tmp_path: Path) -> None:
+    """A cache created with one lazy auxiliary mask must not be reused for another."""
+    from marine_extremes import FixedThreshold
+
+    data = xr.DataArray(
+        np.full((12, 4, 2), 3.0),
+        dims=("time", "lat", "lon"),
+        coords={"time": pd.date_range("2001-01-01", periods=12), "lat": np.arange(4.0), "lon": np.arange(2.0)},
+        name="sst",
+    )
+    aux_path = tmp_path / "aux.nc"
+    xr.Dataset({"qgood": xr.zeros_like(data), "qbad": xr.full_like(data, 10.0)}).to_netcdf(aux_path)
+    cache_dir = tmp_path / "cache"
+
+    counts = []
+    cache_paths = []
+    for field in ("qgood", "qbad"):
+        with xr.open_dataset(aux_path) as ds:
+            mask = mx.build_mask(aux=ds[field].rename("quality"), aux_max=5.0, aux_nan_as_valid=False)
+            with mx.open_spool(data, mask=mask, cache_dir=cache_dir) as spool:
+                cache_paths.append(spool.cache_path)
+                with mx.detect(spool, baseline=FixedThreshold(threshold_high=2.0, climatology=0.0)) as result:
+                    counts.append(len(result.events))
+
+    assert counts[0] > 0
+    assert counts[1] == 0
+    assert cache_paths[0] != cache_paths[1]
 
 
 def test_review_round3_spool_clim_moving_ext_overwrite_gc_and_mcp(tmp_path: Path) -> None:
@@ -509,7 +546,7 @@ def test_spool_fallocate_gate_keep_open_false_cache_and_edge_layouts(
     nt = len(dates)
     raw_3d = rng.normal(18.0, 2.5, (nt, 4, 4)).astype(np.float32)
 
-    # 1. posix_fallocate / posix_fadvise gate: enabled on ext4, skipped on nfs4
+    # 1. Local preallocation, size-dependent cache eviction and network filesystem fallback.
     if hasattr(os, "posix_fallocate"):
         from marine_extremes import _core as core_mod
 
@@ -524,9 +561,12 @@ def test_spool_fallocate_gate_keep_open_false_cache_and_edge_layouts(
         da_small = xr.DataArray(raw_3d, dims=("time", "lat", "lon"), coords={"time": dates})
 
         monkeypatch.setattr(runtime_mod, "filesystem_type_for_path", lambda p: "ext4")
-        with mx.open_spool(da_small, working_dtype="float32", spool_dir=tmp_path):
-            pass
-        assert seen_flags == [(True, True)]
+        with monkeypatch.context() as budget:
+            for available in (raw_3d.nbytes * 3 // 2, raw_3d.nbytes * 3 // 2 - 1):
+                budget.setattr(runtime_mod, "_auto_memory_bytes", lambda n=available: n)
+                with mx.open_spool(da_small, memory_limit="16MB", working_dtype="float32", spool_dir=tmp_path):
+                    pass
+        assert seen_flags == [(True, False), (True, True)]
 
         seen_flags.clear()
         monkeypatch.setattr(runtime_mod, "filesystem_type_for_path", lambda p: "nfs4")
@@ -820,3 +860,183 @@ def test_spool_bounded_strip_cache_streams_oversized_strip(
         empty_store.close()
     finally:
         opened_e.close()
+
+
+def test_persistent_cache_reopen_invalidation_and_corruption(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from marine_extremes import spool
+
+    data = _make_grid(n_years=5, n_lat=4, n_lon=4)
+    path, cache = tmp_path / "data.nc", tmp_path / "cache"
+    data.to_dataset(name="sst").to_netcdf(path)
+    with mx.open_spool(path, cache_dir=cache, var="sst") as sp:
+        assert not sp.cache_hit
+        first = sp.cache_path
+    assert first.is_dir()
+    code = """import sys, marine_extremes as mx
+with mx.open_spool(sys.argv[1], cache_dir=sys.argv[2], var="sst") as sp:
+    assert sp.cache_hit
+    with mx.detect(sp, event="both") as result:
+        assert len(result.events)
+"""
+    subprocess.run([sys.executable, "-c", code, str(path), str(cache)], check=True)
+    with monkeypatch.context() as m:
+        m.setattr(spool, "_load_tile_2d", lambda *a, **kw: pytest.fail("hit read source"))
+        m.setattr(spool, "check_spool_disk_space", lambda *a: pytest.fail("hit checked free space"))
+        with mx.detect(path, cache_dir=cache, baseline=mx.MovingBaseline(window_years=3)) as r, mx.detect(
+            data, baseline=mx.MovingBaseline(window_years=3)
+        ) as ref:
+            assert r.metadata["cache_hit"]
+            pd.testing.assert_frame_equal(r.events.to_pandas(), ref.events.to_pandas(), check_exact=True)
+    with mx.open_spool(path, cache_dir=cache, shard="1/2") as sp:
+        assert sp.cache_path != first and not sp.cache_hit
+    strip = next(first.glob("*.bin"))
+    strip.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="strip"):
+        mx.open_spool(path, cache_dir=cache)
+    strip.unlink()
+    with pytest.raises(ValueError, match="strip"):
+        mx.open_spool(path, cache_dir=cache)
+    (data + 2).to_dataset(name="sst").to_netcdf(path)
+    with mx.open_spool(path, cache_dir=cache) as sp:
+        assert sp.cache_path != first and not sp.cache_hit
+    with pytest.raises(ValueError, match="cache_dir"):
+        mx.detect(path, cache_dir=cache, io_strategy="tile")
+
+
+def test_cache_mask_concurrent_build_and_abort(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from marine_extremes import spool
+
+    data = _make_grid(n_years=4, n_lat=4, n_lon=4)
+    mask = np.ones((4, 4), dtype=bool)
+    def build():
+        with mx.open_spool(data, cache_dir=tmp_path, mask=mask) as handle:
+            return handle.cache_path
+
+    with monkeypatch.context() as m:
+        def fail(*args, **kwargs):
+            raise RuntimeError("interrupted")
+        m.setattr(spool, "_load_tile_2d", fail)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            build()
+    assert not list(tmp_path.iterdir())
+    with monkeypatch.context() as m:
+        barrier = Barrier(2)
+        load = spool._load_tile_2d
+        def concurrent(*args, **kwargs):
+            barrier.wait(timeout=10)
+            return load(*args, **kwargs)
+        m.setattr(spool, "_load_tile_2d", concurrent)
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(lambda _: build(), range(2))
+    assert first == second and list(tmp_path.iterdir()) == [first]
+    mask[0, 0] = False
+    assert build() != first
+    with mx.open_spool(data, mask=mask, cache_dir=tmp_path) as handle:
+        assert handle.cache_hit
+    data.values[20, 2, 1] += 1
+    with mx.open_spool(data, mask=mask, cache_dir=tmp_path) as handle:
+        assert not handle.cache_hit
+
+
+def test_cache_identity_tracks_lazy_auxiliary_and_rules(tmp_path):
+    data = _make_grid(n_years=3, n_lat=4, n_lon=4)
+    source = tmp_path / "aux.nc"
+    data.to_dataset(name="quality").to_netcdf(source)
+
+    def run(limit):
+        with xr.open_dataset(source) as ds:
+            mask = mx.build_mask(aux=ds.quality, aux_max=limit, aux_nan_as_valid=False)
+            with mx.open_spool(data, mask=mask, cache_dir=tmp_path / "cache") as handle:
+                return handle.cache_hit, handle.cache_path
+
+    hit, first = run(20.0)
+    assert not hit
+    assert run(20.0) == (True, first)
+    assert run(15.0)[1] != first
+    (data + 1).to_dataset(name="quality").to_netcdf(source)
+    assert run(20.0)[1] != first
+    with xr.open_dataset(source) as ds, pytest.raises(ValueError, match="lazy input"):
+        mx.open_spool(ds.quality, cache_dir=tmp_path / "cache")
+
+
+def test_persistent_strips_fit_sequential_read_cache(tmp_path, monkeypatch):
+    from marine_extremes import spool
+    from marine_extremes.streaming import iter_spatial_tiles
+
+    data = _make_grid(n_years=3, n_lat=6, n_lon=8)
+    cap = data.sizes["time"] * 4 * 16
+    monkeypatch.setattr(spool, "_MAX_CACHED_STRIP_BYTES", cap)
+    with mx.open_spool(data, cache_dir=tmp_path, working_dtype="float32") as sp:
+        assert all(p.stat().st_size <= cap for _, _, p in sp.spool._strips)
+        reads = []
+        load = sp.spool._read_strip
+
+        def read(path, *args):
+            reads.append(path)
+            return load(path, *args)
+
+        monkeypatch.setattr(sp.spool, "_read_strip", read)
+        pieces = [
+            sp.spool.read_tile(tile, None, dtype=sp.tile_dtype)
+            for tile in iter_spatial_tiles(sp.spatial_dims, sp.spatial_shape, 8)
+        ]
+        assert len(reads) == len(set(reads)) == 3
+        np.testing.assert_array_equal(np.vstack(pieces), data.values.astype("float32").reshape(-1, 48).T)
+
+
+def test_cache_read_only_hit_and_source_change_during_build(tmp_path, monkeypatch):
+    from marine_extremes import spool
+
+    data = _make_grid(n_years=2, n_lat=4, n_lon=4)
+    cache = tmp_path / "cache"
+    with mx.open_spool(data, cache_dir=cache) as sp:
+        first = sp.cache_path
+    with monkeypatch.context() as m:
+        m.setattr(spool.tempfile, "mkdtemp", lambda *a, **kw: pytest.fail("read-only cache hit tried to write"))
+        with mx.open_spool(data, cache_dir=cache) as sp:
+            assert sp.cache_hit
+    with mx.open_spool(data, cache_dir=cache, working_dtype="float64") as sp:
+        assert sp.cache_path != first
+    with mx.open_spool(data, cache_dir=cache, region={"lat": [float(data.lat[0]), float(data.lat[1])]}) as sp:
+        assert sp.cache_path != first
+    before = set(cache.iterdir())
+    load = spool._load_tile_2d
+
+    def mutate(*args, **kwargs):
+        block = load(*args, **kwargs)
+        data.values[0, 1, 1] += 1
+        return block
+
+    monkeypatch.setattr(spool, "_load_tile_2d", mutate)
+    data.values[0, 1, 1] += 1
+    with pytest.raises(ValueError, match="changed during"):
+        mx.open_spool(data, cache_dir=cache)
+    assert set(cache.iterdir()) == before
+
+
+def test_loaded_dataarray_survives_source_removal_and_keeps_overwrite_guard(tmp_path):
+    data = _make_grid(n_years=3, n_lat=4, n_lon=4)
+    source = tmp_path / "loaded.nc"
+    data.rename("sst").to_netcdf(source)
+    loaded = xr.load_dataarray(source)
+    source.unlink()
+
+    with mx.detect(loaded, out=tmp_path / "events.parquet") as result:
+        assert result.out_path.exists()
+    clim = mx.compute_climatology(loaded)
+    assert "seas" in clim
+    with mx.open_spool(loaded, cache_dir=tmp_path / "cache") as spool:
+        spool_clim = mx.compute_climatology(spool)
+        assert "seas" in spool_clim
+
+    # When the original source path still exists, output must not overwrite it.
+    data.rename("sst").to_netcdf(source)
+    guarded = xr.load_dataarray(source)
+    with pytest.raises(ValueError, match="overlaps input dataset"):
+        mx.detect(guarded, out=source)

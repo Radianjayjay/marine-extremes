@@ -25,6 +25,7 @@ from marine_extremes.catalog import (
 from marine_extremes.io.common import (
     ALL_GRID_VAR_NAMES,
     CATEGORY_MISSING,
+    DIAGNOSTIC_NAMES,
     OutputSpec,
     _cleanup_path,
     _common_meta_attrs,
@@ -217,9 +218,10 @@ def _write_zarr_empty_tile(writer: _ZarrWriter | _ZarrRegionWriter, tile: Spatia
     for name, enabled in (
         ("daily_category_ts", writer.spec.write_daily_category_ts),
         ("event_category_ts", writer.spec.write_event_category_ts),
+        *((name, name in writer.spec.diagnostic_names) for name in DIAGNOSTIC_NAMES[2:]),
     ):
         if enabled:
-            miss = np.full((*tile.tile_shape, n_det), CATEGORY_MISSING, dtype=np.int8)
+            miss = np.full((*tile.tile_shape, n_det), 0 if name in DIAGNOSTIC_NAMES else CATEGORY_MISSING, dtype=np.int8)
             writer.write_grid_tile(name, tile, miss, 1)
 
 

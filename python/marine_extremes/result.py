@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from marine_extremes import geography
 from marine_extremes.catalog import EventCatalog
 
 
@@ -31,6 +32,32 @@ class DetectResult:
     metadata: dict[str, Any] = field(default_factory=dict)
     out_path: Path | None = None
     _closers: list[Any] = field(default_factory=list, repr=False, compare=False)
+    anomaly_ts: xr.DataArray | None = None
+    standardized_anomaly_ts: xr.DataArray | None = None
+    valid_ts: xr.DataArray | None = None
+    exceedance_high_ts: xr.DataArray | None = None
+    exceedance_low_ts: xr.DataArray | None = None
+    event_high_ts: xr.DataArray | None = None
+    event_low_ts: xr.DataArray | None = None
+
+    def __post_init__(self) -> None:
+        payload = self.metadata.pop("_geography", None)
+        if payload is None:
+            return
+        dims = tuple(payload["dims"])
+        grids = {k: v for k, v in vars(self).items() if isinstance(v, (xr.DataArray, xr.Dataset))}
+        if self.events is not None:
+            dims, shape = self.events.spatial_dims, self.events.spatial_shape
+        elif grids:
+            grid = next(iter(grids.values()))
+            shape = tuple(grid.sizes[d] for d in dims)
+        else:
+            return
+        geo = geography.unpack(payload, dims, shape)
+        if self.events is not None:
+            self.events.geographic_coords = geo
+        for key, grid in grids.items():
+            setattr(self, key, grid.assign_coords(geography.named_coords(geo, dims)))
 
     def close(self) -> None:
         """Release any open disk file handles held by lazily opened gridded arrays."""
@@ -48,42 +75,17 @@ class DetectResult:
         self.close()
 
     def __repr__(self) -> str:
-        grids = [
-            name
-            for name in (
-                "clim",
-                "thresh_high",
-                "thresh_low",
-                "n_valid",
-                "intensity_ts",
-                "intensity_high_ts",
-                "intensity_low_ts",
-                "daily_category_ts",
-                "event_category_ts",
-                "trend",
-            )
-            if getattr(self, name) is not None
-        ]
+        from marine_extremes.io import CLIM_VAR_NAMES, TS_VAR_NAMES
+
+        grids = [k for k in (*CLIM_VAR_NAMES, *TS_VAR_NAMES, "trend") if getattr(self, k) is not None]
         storage = f"out_path={str(self.out_path)!r}" if self.out_path is not None else "in-memory"
         return f"DetectResult(\n  events={self.events!r},\n  grids={grids},\n  {storage}\n)"
 
     def to_dataset(self) -> xr.Dataset:
         """Bundle all present gridded DataArrays into a single ``xarray.Dataset``."""
-        data_vars: dict[str, xr.DataArray] = {}
-        for name in (
-            "clim",
-            "thresh_high",
-            "thresh_low",
-            "n_valid",
-            "intensity_ts",
-            "intensity_high_ts",
-            "intensity_low_ts",
-            "daily_category_ts",
-            "event_category_ts",
-        ):
-            arr = getattr(self, name)
-            if arr is not None:
-                data_vars[name] = arr
+        from marine_extremes.io import CLIM_VAR_NAMES, TS_VAR_NAMES
+
+        data_vars = {k: arr for k in (*CLIM_VAR_NAMES, *TS_VAR_NAMES) if (arr := getattr(self, k)) is not None}
         if self.trend is not None:
             for k, v in self.trend.data_vars.items():
                 data_vars[f"trend_{k}"] = v
@@ -141,6 +143,7 @@ class DetectResult:
                 return_intensity_ts=n_int_arrays > 0,
                 return_daily_category_ts=spec.write_daily_category_ts,
                 return_event_category_ts=spec.write_event_category_ts,
+                return_diagnostics=bool(spec.diagnostic_names),
                 moving_n_years=int(spec.moving_years.size) if spec.moving_years is not None else 0,
                 year_len=spec.year_len,
                 clim_itemsize=spec.clim_dtype.itemsize,
@@ -190,30 +193,16 @@ class DetectResult:
     @classmethod
     def open(cls, path: str | Path, events_in_memory: bool = False) -> DetectResult:
         """Reopen any self-contained ``marine-extremes`` output."""
-        from marine_extremes.io import TREND_VAR_KEYS, open_single_file
+        from marine_extremes.io import CLIM_VAR_NAMES, TREND_VAR_KEYS, TS_VAR_NAMES, open_single_file
 
         p = Path(path)
         ds, events, metadata, closers = open_single_file(p, events_in_memory=events_in_memory)
 
-        def _get(name: str) -> xr.DataArray | None:
-            return ds[name] if (ds is not None and name in ds) else None
-
-        trend_vars = (
-            {short: ds[full] for short, full in TREND_VAR_KEYS if full in ds}
-            if ds is not None
-            else {}
-        )
+        grids = {} if ds is None else {k: ds[k] for k in (*CLIM_VAR_NAMES, *TS_VAR_NAMES) if k in ds}
+        trend_vars = {} if ds is None else {short: ds[full] for short, full in TREND_VAR_KEYS if full in ds}
         return cls(
             events=events,
-            clim=_get("clim"),
-            thresh_high=_get("thresh_high"),
-            thresh_low=_get("thresh_low"),
-            n_valid=_get("n_valid"),
-            intensity_ts=_get("intensity_ts"),
-            intensity_high_ts=_get("intensity_high_ts"),
-            intensity_low_ts=_get("intensity_low_ts"),
-            daily_category_ts=_get("daily_category_ts"),
-            event_category_ts=_get("event_category_ts"),
+            **grids,
             trend=xr.Dataset(trend_vars) if trend_vars else None,
             metadata=metadata,
             out_path=p,

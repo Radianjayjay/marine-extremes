@@ -281,3 +281,42 @@ def test_fixed_baseline_non_subset_clim_and_rust_bounds_validation() -> None:
         plan.run_tile(None, arr, idx, 1, clim_slice_start=2, clim_slice_stop=10)
     with pytest.raises(ValueError, match="required when clim_data is None"):
         plan.run_tile(None, arr, idx, 1)
+
+
+def test_external_time_labels_must_follow_detection_order():
+    time = pd.date_range("2000-01-01", periods=366)
+    data = xr.DataArray(np.full(366, 2.), dims="time", coords={"time": time})
+    for dim, labels in (("time", time), ("doy", np.arange(1, 367))):
+        sea = xr.DataArray(np.zeros(366), dims=dim, coords={dim: labels})
+        threshold = sea.copy(data=np.repeat([0., 4.], 183))
+        with pytest.raises(ValueError, match="coordinate"):
+            mx.detect(data, baseline=mx.ExternalClimatology(sea, threshold[::-1]))
+    short = data[5:25] - 1
+    with mx.detect(data, detect_period=(time[5], time[24]), baseline=mx.ExternalClimatology(short, short)) as r:
+        assert len(r.events) == 1
+    with pytest.raises(ValueError, match="coordinate"):
+        mx.detect(data, detect_period=(time[6], time[25]), baseline=mx.ExternalClimatology(short, short))
+    for labels in ([2000, 2000], [2000.5], [2000 + 2**32]):
+        years = sea.expand_dims(year=labels)
+        with pytest.raises(ValueError, match="year"):
+            mx.detect(data, baseline=mx.ExternalClimatology(years, years))
+    for labels in ([2000.0], ["2000"]):
+        years = sea.expand_dims(year=labels)
+        with mx.detect(data, baseline=mx.ExternalClimatology(years, years)) as result:
+            assert len(result.events) == 1
+
+
+@pytest.mark.parametrize("encoding", ["integer", "iso", "cf"])
+def test_external_time_labels_use_the_same_decoder_as_input(encoding):
+    dates = pd.date_range("2001-01-01", periods=8)
+    time = {
+        "integer": dates.strftime("%Y%m%d").astype(int),
+        "iso": dates.strftime("%Y-%m-%d"),
+        "cf": xr.Variable("time", np.arange(8), attrs={"units": "days since 2001-01-01"}),
+    }[encoding]
+    data = xr.DataArray(np.full(8, 3.), dims="time", coords={"time": time})
+    with mx.detect(data, baseline=mx.ExternalClimatology(data * 0, data - 1)) as result:
+        assert len(result.events) == 1
+    shifted = data.assign_coords(time=dates + pd.Timedelta(days=1))
+    with pytest.raises(ValueError, match="coordinate"):
+        mx.detect(data, baseline=mx.ExternalClimatology(data, shifted))

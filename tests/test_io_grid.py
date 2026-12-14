@@ -855,3 +855,23 @@ def test_review_round2_mask_overwrite_mcp_clim_out_formats_and_config_squeeze(tm
     with mx.run_from_config(cfg_zlev) as r_z:
         assert r_z.events is not None
         assert "zlev" not in r_z.events.spatial_dims
+
+
+def test_event_catalog_filter_and_iter_filtered_stream_in_source_order(monkeypatch: pytest.MonkeyPatch):
+    from marine_extremes.catalog import EventCatalog
+
+    catalog = mx.detect(_make_io_grid(n_years=3, lat=2, lon=2), event="both").events
+    source = catalog.to_pandas()
+    expected_filter = source[(source["event_type"] == "high") & (source["duration"] >= 5)].reset_index(drop=True)
+    expected_iter = source[source["duration"] >= 5].reset_index(drop=True)
+
+    def _unexpected(*args: object, **kwargs: object) -> object:
+        raise AssertionError("streaming catalog filtering must not load or traverse the full catalog")
+
+    monkeypatch.setattr(EventCatalog, "to_pandas", _unexpected)
+    filtered = catalog.filter(event_type="mhw", min_duration=5)
+    pd.testing.assert_frame_equal(filtered.reset_index(drop=True), expected_filter)
+
+    chunks = list(catalog.iter_filtered(min_duration=5, chunk_rows=2))
+    assert chunks and all(isinstance(chunk, pd.DataFrame) for chunk in chunks)
+    pd.testing.assert_frame_equal(pd.concat(chunks, ignore_index=True), expected_iter)

@@ -61,7 +61,9 @@ pub fn detrend_pixel_into(
             scratch.out.extend_from_slice(values);
             [0.0, 0.0, 0.0]
         }
-        DetrendOrder::Linear => detrend_linear_into(values, fit_mask, n, valid_doys, year_len, scratch),
+        DetrendOrder::Linear => {
+            detrend_linear_into(values, fit_mask, n, valid_doys, year_len, scratch)
+        }
         DetrendOrder::Quadratic => {
             detrend_quadratic_into(values, fit_mask, n, valid_doys, year_len, scratch)
         }
@@ -241,7 +243,8 @@ fn detrend_quadratic_into(
                 scratch.d_my[d] *= inv;
             }
         }
-        let (mut suu, mut suw, mut sww, mut suy, mut swy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut suu, mut suw, mut sww, mut suy, mut swy) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for t in 0..n {
             if fit_mask[t] != 0 && values[t].is_finite() {
                 let d = (d_arr[t] as usize) - 1;
@@ -310,10 +313,8 @@ fn detrend_quadratic_into(
         }
     }
 
-    let Some([a0, a1, a2]) = solve_3x3(
-        [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]],
-        [sy0, sy1, sy2],
-    ) else {
+    let Some([a0, a1, a2]) = solve_3x3([[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]], [sy0, sy1, sy2])
+    else {
         return detrend_linear_into(values, fit_mask, n, None, 0, scratch);
     };
 
@@ -443,15 +444,35 @@ mod tests {
         mask_one[5] = 1;
 
         let quad_vals: Vec<f64> = (0..n)
-            .map(|t| 12.0 + 0.03 * (t as f64) + 2e-4 * (t as f64) * (t as f64) + 3.0 * ((t % 12) as f64))
+            .map(|t| {
+                12.0 + 0.03 * (t as f64) + 2e-4 * (t as f64) * (t as f64) + 3.0 * ((t % 12) as f64)
+            })
             .collect();
         let lin_vals: Vec<f64> = (0..n).map(|t| 20.0 - 0.02 * (t as f64)).collect();
 
         let mut scratch = DetrendScratch::new(n, 60);
         let cases: [(&[f64], &[u8], DetrendOrder, Option<&[u16]>, usize); 5] = [
-            (&quad_vals, &mask_all, DetrendOrder::Quadratic, Some(&doys_rep), 12),
-            (&lin_vals, &mask_all, DetrendOrder::Linear, Some(&doys_unique), 60),
-            (&quad_vals, &mask_one, DetrendOrder::Quadratic, Some(&doys_rep), 12),
+            (
+                &quad_vals,
+                &mask_all,
+                DetrendOrder::Quadratic,
+                Some(&doys_rep),
+                12,
+            ),
+            (
+                &lin_vals,
+                &mask_all,
+                DetrendOrder::Linear,
+                Some(&doys_unique),
+                60,
+            ),
+            (
+                &quad_vals,
+                &mask_one,
+                DetrendOrder::Quadratic,
+                Some(&doys_rep),
+                12,
+            ),
             (&lin_vals, &mask_all, DetrendOrder::None, None, 0),
             (&quad_vals, &mask_all, DetrendOrder::Quadratic, None, 0),
         ];

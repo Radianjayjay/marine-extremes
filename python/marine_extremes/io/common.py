@@ -17,7 +17,7 @@ import numpy as np
 import pyarrow as pa
 import xarray as xr
 
-from marine_extremes import _core
+from marine_extremes import _core, geography
 from marine_extremes.calendar import dates_to_yyyymmdd
 from marine_extremes.catalog import DATE_EVENT_COLS, encode_event_type_codes, is_str_dtype, to_str_list
 from marine_extremes.streaming import SpatialTile
@@ -39,12 +39,22 @@ TREND_VAR_KEYS: tuple[tuple[str, str], ...] = (
     ("quadratic_per_step2", "trend_quadratic_per_step2"),
 )
 CLIM_VAR_NAMES: tuple[str, ...] = ("clim", "thresh_high", "thresh_low", "n_valid")
+DIAGNOSTIC_NAMES: tuple[str, ...] = (
+    "anomaly_ts",
+    "standardized_anomaly_ts",
+    "valid_ts",
+    "exceedance_high_ts",
+    "exceedance_low_ts",
+    "event_high_ts",
+    "event_low_ts",
+)
 TS_VAR_NAMES: tuple[str, ...] = (
     "intensity_ts",
     "intensity_high_ts",
     "intensity_low_ts",
     "daily_category_ts",
     "event_category_ts",
+    *DIAGNOSTIC_NAMES,
 )
 TREND_VAR_NAMES: tuple[str, ...] = tuple(full for _, full in TREND_VAR_KEYS)
 ALL_GRID_VAR_NAMES: frozenset[str] = frozenset((*CLIM_VAR_NAMES, *TS_VAR_NAMES, *TREND_VAR_NAMES))
@@ -95,6 +105,13 @@ _GRID_VAR_META: dict[str, tuple[str, str, bool]] = {
         "Event peak category (+1..+4 high, -1..-4 low) mapped across event span; 0 normal, -128 missing",
         False,
     ),
+    "anomaly_ts": ("Input anomaly", "Input value minus seasonal baseline before event selection.", True),
+    "standardized_anomaly_ts": ("Standardized input anomaly", "Anomaly centered and scaled over finite detection-period samples (ddof=0).", False),
+    "valid_ts": ("Valid input step", "1 when finite input and seasonal value exist before padding; otherwise 0.", False),
+    "exceedance_high_ts": ("High threshold exceedance", "1 where the high threshold is exceeded; otherwise 0.", False),
+    "exceedance_low_ts": ("Low threshold exceedance", "1 where the low threshold is exceeded; otherwise 0.", False),
+    "event_high_ts": ("High event membership", "1 within a high event including merged gaps; otherwise 0.", False),
+    "event_low_ts": ("Low event membership", "1 within a low event including merged gaps; otherwise 0.", False),
     "trend_intercept": (
         "Detrended baseline OLS intercept",
         "Ordinary least-squares intercept fitted per pixel before climatology computation.",
@@ -128,6 +145,8 @@ def grid_var_attrs(name: str, units: str = "") -> dict[str, Any]:
             attrs["units"] = f"{clean_u} step-2"
         else:
             attrs["units"] = clean_u
+    if name in DIAGNOSTIC_NAMES[1:]:
+        attrs["units"] = "1"
     if name in ("daily_category_ts", "event_category_ts"):
         attrs["missing_value_code"] = CATEGORY_MISSING
     return attrs
@@ -189,6 +208,7 @@ class OutputSpec:
     intensity_dtype: np.dtype = field(default_factory=lambda: np.dtype(np.float64))
     write_daily_category_ts: bool = False
     write_event_category_ts: bool = False
+    diagnostic_names: tuple[str, ...] = ()
     write_trend: bool = False
     write_events: bool = True
     events_dtype: np.dtype = field(default_factory=lambda: np.dtype(np.float64))
@@ -215,6 +235,7 @@ class OutputSpec:
             or self.write_intensity_low_ts
             or self.write_daily_category_ts
             or self.write_event_category_ts
+            or bool(self.diagnostic_names)
         ) and self.det_time.size > 0
 
     @property
@@ -268,6 +289,10 @@ class OutputSpec:
                 out.append(("daily_category_ts", self.ts_dims, self.ts_shape, np.dtype(np.int8), np.int8(CATEGORY_MISSING)))
             if self.write_event_category_ts:
                 out.append(("event_category_ts", self.ts_dims, self.ts_shape, np.dtype(np.int8), np.int8(CATEGORY_MISSING)))
+            if self.diagnostic_names:
+                out.extend((name, self.ts_dims, self.ts_shape,
+                    np.dtype(self.intensity_dtype) if i < 2 else np.dtype(np.int8),
+                    np.nan if i < 2 else np.int8(0)) for i, name in enumerate(DIAGNOSTIC_NAMES) if name in self.diagnostic_names)
         if self.write_trend:
             for name in TREND_VAR_NAMES:
                 out.append((name, self.spatial_dims, self.spatial_shape, np.dtype(np.float64), np.nan))
@@ -299,40 +324,20 @@ class OutputSpec:
         """Extract an OutputSpec and ordered (name, DataArray, target_dims) sources from a DetectResult."""
         time_dim = "time"
         det_time = np.array([], dtype="datetime64[ns]")
-        for ts_da in (
-            result.intensity_ts,
-            result.intensity_high_ts,
-            result.intensity_low_ts,
-            result.daily_category_ts,
-            result.event_category_ts,
-        ):
-            if ts_da is not None:
+        ref_da = None
+        for name in (*TS_VAR_NAMES, *CLIM_VAR_NAMES):
+            ref_da = getattr(result, name)
+            if ref_da is None:
+                continue
+            if name in TS_VAR_NAMES:
+                time_dim = ref_da.dims[-1]
                 if result.events is not None:
-                    extra = [d for d in ts_da.dims if d not in result.events.spatial_dims]
-                    time_dim = extra[-1] if extra else ts_da.dims[-1]
-                else:
-                    time_dim = ts_da.dims[-1]
-                det_time = np.asarray(ts_da.coords[time_dim].values)
-                break
+                    extra = [d for d in ref_da.dims if d not in result.events.spatial_dims]
+                    if extra:
+                        time_dim = extra[-1]
+                det_time = np.asarray(ref_da.coords[time_dim].values)
+            break
 
-        ref_da = next(
-            (
-                da
-                for da in (
-                    result.intensity_ts,
-                    result.intensity_high_ts,
-                    result.intensity_low_ts,
-                    result.daily_category_ts,
-                    result.event_category_ts,
-                    result.clim,
-                    result.thresh_high,
-                    result.thresh_low,
-                    result.n_valid,
-                )
-                if da is not None
-            ),
-            None,
-        )
         if result.events is not None:
             spatial_dims = result.events.spatial_dims
             spatial_shape = result.events.spatial_shape
@@ -354,9 +359,13 @@ class OutputSpec:
             else None
         )
         clim_dtype = np.dtype(clim_float_ref.dtype) if clim_float_ref is not None else np.dtype(np.float64)
-        int_ref = next((da for da in (result.intensity_ts, result.intensity_high_ts, result.intensity_low_ts) if da is not None), None)
+        int_ref = next((da for da in (result.intensity_ts, result.intensity_high_ts, result.intensity_low_ts, result.anomaly_ts, result.standardized_anomaly_ts) if da is not None), None)
         int_dtype = np.dtype(int_ref.dtype) if int_ref is not None else np.dtype(np.float64)
         meta_out = {**result.metadata, "out_format": fmt}
+        if result.events is not None:
+            meta_out.update(geography.pack(result.events.geographic_coords, spatial_dims))
+        elif ref_da is not None:
+            meta_out.update(geography.pack(geography.geographic_coords(ref_da, spatial_dims), spatial_dims))
 
         spec = cls(
             spatial_dims=spatial_dims,
@@ -377,25 +386,17 @@ class OutputSpec:
             intensity_dtype=int_dtype,
             write_daily_category_ts=result.daily_category_ts is not None,
             write_event_category_ts=result.event_category_ts is not None,
+            diagnostic_names=tuple(name for name in DIAGNOSTIC_NAMES if getattr(result, name) is not None),
             write_trend=result.trend is not None,
             write_events=result.events is not None,
             attrs=meta_out,
         )
 
         grid_sources: list[tuple[str, xr.DataArray, tuple[str, ...]]] = []
-        for name, da, target_dims in (
-            ("clim", result.clim, spec.clim_dims),
-            ("thresh_high", result.thresh_high, spec.clim_dims),
-            ("thresh_low", result.thresh_low, spec.clim_dims),
-            ("n_valid", result.n_valid, spec.clim_dims),
-            ("intensity_ts", result.intensity_ts, spec.ts_dims),
-            ("intensity_high_ts", result.intensity_high_ts, spec.ts_dims),
-            ("intensity_low_ts", result.intensity_low_ts, spec.ts_dims),
-            ("daily_category_ts", result.daily_category_ts, spec.ts_dims),
-            ("event_category_ts", result.event_category_ts, spec.ts_dims),
-        ):
-            if da is not None:
-                grid_sources.append((name, da, target_dims))
+        for names, dims in ((CLIM_VAR_NAMES, spec.clim_dims), (TS_VAR_NAMES, spec.ts_dims)):
+            for name in names:
+                if (da := getattr(result, name)) is not None:
+                    grid_sources.append((name, da, dims))
         if result.trend is not None:
             for short, full in TREND_VAR_KEYS:
                 if short in result.trend:

@@ -24,6 +24,7 @@ from marine_extremes.catalog import (
 from marine_extremes.io.common import (
     ALL_GRID_VAR_NAMES,
     CATEGORY_MISSING,
+    DIAGNOSTIC_NAMES,
     TREND_VAR_NAMES,
     OutputSpec,
     _cleanup_path,
@@ -193,9 +194,10 @@ class _NetCDFWriter:
         for name, enabled in (
             ("daily_category_ts", self.spec.write_daily_category_ts),
             ("event_category_ts", self.spec.write_event_category_ts),
+            *((name, name in self.spec.diagnostic_names) for name in DIAGNOSTIC_NAMES[2:]),
         ):
             if enabled:
-                miss = np.full((*tile.tile_shape, n_det), CATEGORY_MISSING, dtype=np.int8)
+                miss = np.full((*tile.tile_shape, n_det), 0 if name in DIAGNOSTIC_NAMES else CATEGORY_MISSING, dtype=np.int8)
                 self.write_grid_tile(name, tile, miss, 1)
 
     def write_events_table(self, tbl: pa.Table) -> None:
@@ -457,6 +459,7 @@ class ClimSideWriter:
                     (name, dims, shape, dt, fill, grid_var_attrs(meta_key, units_str))
                     for name, meta_key, dims, shape, dt, fill in var_specs
                 ]
+                clean_attrs["marine_extremes_format"] = "zarr"
                 _create_zarr_grid_shell(self._tmp_path, var_items, coords, clean_attrs)
                 self._group = zarr.open_group(str(self._tmp_path), mode="r+")
         except BaseException:
