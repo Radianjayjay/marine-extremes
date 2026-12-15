@@ -289,6 +289,7 @@ def test_config_builder_fields_are_detect_params():
     assert {"data", "var", "event", "out"} <= ids
     params = set(inspect.signature(detect).parameters)
     ui_only = {
+        "preset", "view-mode", "steps", "cells", "yaml-file",
         "data", "dp-on", "dp-start", "dp-end", "rg-on", "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on",
         "lb-val", "bkind", "b-start", "b-end", "b-window", "b-center", "b-boundary", "b-method", "b-deseas",
         "b-dstart", "b-dend", "b-thi", "b-tlo", "b-tclim", "b-seas", "b-xhi", "b-xlo", "mask-mode",
@@ -335,6 +336,7 @@ def run_page_script():
     scripts = [re.search(r"<script[^>]*>(.*?)</script>", page, re.S).group(1)
                for page in (html, overview.read_text(encoding="utf-8"))]
 
+    scripts.append(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)[1])
     # Extract default form values/checked flags directly from HTML so the stub mirrors the real page.
     defaults: dict[str, dict[str, object]] = {}
     for m in re.finditer(r'<(input|select)\b([^>]*)>', html):
@@ -347,6 +349,7 @@ def run_page_script():
             val_m = re.search(r'\bvalue="([^"]*)"', attrs)
             defaults[fid] = {
                 "value": val_m.group(1) if val_m else "",
+                "type": "checkbox" if 'type="checkbox"' in attrs else "text",
                 "checked": bool(re.search(r'\bchecked\b', attrs)),
             }
         else:
@@ -360,13 +363,16 @@ def run_page_script():
     harness = r"""
 const vm = require("vm");
 const defaults = __DEFAULTS__;
-const [scriptSrc, overviewSrc] = __SCRIPTS__;
+const [scriptSrc, overviewSrc, parserSrc] = __SCRIPTS__;
 
 function makeEl(id) {
   const init = defaults[id] || {};
   const classes = new Set();
   return {
     id,
+    dataset: {},
+    type: init.type,
+    closest: () => null,
     value: init.value ?? "",
     checked: Boolean(init.checked),
     innerHTML: "",
@@ -397,7 +403,7 @@ function loadPage(source = scriptSrc, navigator = { language: "en" }, storage = 
       body: { classList: makeEl("_body").classList },
       getElementById: getEl,
       querySelector: () => null,
-      querySelectorAll: () => [],
+      querySelectorAll: selector => selector.startsWith(".form-col ") ? Object.keys(defaults).map(getEl) : [],
       addEventListener() {},
       createElement: () => makeEl("_tmp"),
     },
@@ -420,6 +426,33 @@ function loadPage(source = scriptSrc, navigator = { language: "en" }, storage = 
         return subprocess.run([node], input=setup + scenarios, capture_output=True, text=True, check=True).stdout
 
     return run
+
+
+def test_builder_import_and_preview(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const { ctx, getEl } = loadPage();
+ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
+const yaml = () => getEl("yaml").textContent;
+const original = yaml();
+ctx.importYaml("data: model.nc\nout: results.csv\nfreq: monthly\nmax_gap: 0\nthreshold_method: percentile\nprogress: false\n");
+assert.match(yaml(), /min_duration: 1/);
+assert.doesNotMatch(yaml(), /1982|sst|threshold_method: std/);
+assert.match(ctx.pythonReader(ctx.buildConfig().cfg), /read_csv/);
+assert.ok(getEl("agent").textContent.includes(yaml()));
+const monthly = yaml();
+for (const extra of ["unknown: 1", "baseline: {kind: fixed, typo: 2}", "out: bad.nc", "mask: ["]) {
+  assert.throws(() => ctx.importYaml(monthly + extra));
+  assert.equal(yaml(), monthly);
+}
+ctx.importYaml(original);
+assert.equal(yaml(), original);
+getEl("b-start").value = "2025";
+assert.ok(ctx.buildConfig().blocked);
+getEl("b-start").value = "1982";
+getEl("pctile_low").value = "95";
+assert.ok(ctx.buildConfig().blocked);
+""")
 
 
 def test_pages_follow_browser_and_share_manual_language(run_page_script):
@@ -548,6 +581,12 @@ const results = {
     "m-aux-exval": "Infinity",
     "m-aux-nan": "true",
   }),
+  missingMask: runScenario({"mask-mode":"file"}),
+  partialMask: runScenario({"mask-mode":"values", "m-exval":"99,abc", "m-vr0":"2"}),
+  missingBound: runScenario({"lb-on":true,"lb-val":""}),
+  badClim: runScenario({clim_out:"clim.csv"}),
+  badCount: runScenario({min_valid_count:-1}),
+  tiny: runScenario({pctile_low:1e-7, "rg-on":true, "rg-lat0":-1e-7}),
   persistent: runScenario({ cache_dir: "scratch/cache" }),
   badPersistent: runScenario({ cache_dir: "scratch/cache", io_strategy: "tile" }),
   cacheConflict: runScenario({ cache_dir: "cache", spool_dir: "tmp" }),
@@ -559,6 +598,12 @@ const results = {
 process.stdout.write(JSON.stringify(results));
 """
     res = json.loads(run_page_script(scenarios))
+
+    for case in ("missingMask", "partialMask", "missingBound", "badClim", "badCount",
+                 "auxMaskOverlap", "auxMaskNoRule", "auxMaskBad"):
+        assert res[case]["blocked"] and not res[case]["hints"], case
+    tiny = yaml.safe_load(res["tiny"]["yamlText"])
+    assert tiny["pctile_low"] == 1e-7 and tiny["region"]["lat"][0] == -1e-7
 
     # 1. Globs starting with '*' / '[' and YAML special float '.nan' stay quoted strings under PyYAML.
     assert yaml.safe_load(res["globStar"]["yamlText"])["data"] == "*.nc"

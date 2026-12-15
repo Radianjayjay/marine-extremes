@@ -1,25 +1,26 @@
-# marine-extremes
+<h1 align="center">marine-extremes</h1>
 
-## [Project overview ↗](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html)　·　[Config builder ↗](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)
+<p align="center">Detect marine heatwaves and cold spells in station records and global grids.</p>
 
-Explore the detection workflow and benchmarks, or choose settings and download `config.yaml` in your browser. Both pages follow your browser’s language preferences. You can switch between English and Chinese on either page.
+<p align="center">
+  <a href="https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/overview-en.svg" alt="Overview" width="136" height="40"></a>
+  &nbsp;
+  <a href="https://radianjayjay.github.io/marine-extremes/docs/config-builder.html"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/builder-en.svg" alt="Config builder" width="136" height="40"></a>
+</p>
 
-[![CI](https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml/badge.svg)](https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/marine-extremes.svg)](https://pypi.org/project/marine-extremes/)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24579203.svg)](https://doi.org/10.5281/zenodo.24579203)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/Radianjayjay/marine-extremes/blob/main/LICENSE)
-[![Python >= 3.11](https://img.shields.io/badge/Python-%3E%3D3.11-3776AB.svg)](pyproject.toml)
-[![Rust Core](https://img.shields.io/badge/Core-Rust%20%2B%20Rayon-DEA584.svg)](https://github.com/Radianjayjay/marine-extremes/blob/main/Cargo.toml)
+<p align="center">
+  <a href="https://pypi.org/project/marine-extremes/"><img src="https://img.shields.io/pypi/v/marine-extremes.svg" alt="PyPI"></a>
+  <a href="https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml"><img src="https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://doi.org/10.5281/zenodo.24579203"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.24579203.svg" alt="DOI"></a>
+</p>
 
-**English** | [简体中文](https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md)
-
-`marine-extremes` finds **marine heatwaves and cold spells** in ocean temperature records using Python and Rust. Find out when a station warmed up, how long it stayed warm, or how often events occurred in each grid cell. The same detector works with salinity, pH, dissolved oxygen, pCO₂ and chlorophyll.
+<p align="center"><a href="https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md">简体中文</a></p>
 
 <a id="prompts"></a>
 
-## First time here? Copy this prompt into your AI assistant
+## Run your first detection with an AI assistant
 
-**Have a temperature file but unsure what to enter?** Replace `/data/sst.nc` with your path. Start with one file. If you have no data yet, try the [self-contained example](#demo).
+**Have a temperature file but unsure what to enter?** Replace `/data/sst.nc` with the path to one file and send the prompt below to your assistant. If you have no data yet, try the [self-contained example](#demo).
 
 ```text
 I want to find marine heatwaves and cold spells with marine-extremes in /data/sst.nc.
@@ -44,7 +45,7 @@ An assistant needs access to the machine holding your data to run the job. With 
 
 [Choose settings in a browser](#builder) · [SSH and file transfer only](#remote) · [Analyze existing results](#results) · [Set up Skill or MCP](#agent-setup) · [Use Python](#demo)
 
-> **0.2.1** — [Install or upgrade](#install) for persistent caching, spatial sharding, per-step diagnostics and compound event analysis. See the [changelog](CHANGELOG.md).
+> **0.2.2** — [Install or upgrade](#install) for persistent caching, spatial sharding, per-step diagnostics and compound event analysis. See the [changelog](CHANGELOG.md).
 
 For offline use, download the [overview HTML](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/marine_extremes_overview.html) or [builder HTML](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html) and open it in a browser.
 
@@ -128,10 +129,10 @@ with mx.open("outputs/oisst_mhw.nc") as saved:
 
 ## Installation
 
-Use a Python 3.11+ virtual environment. To install or upgrade to 0.2.1 with NetCDF, Zarr and MATLAB support, run the following command.
+Use a Python 3.11+ virtual environment. To install or upgrade to 0.2.2 with NetCDF, Zarr and MATLAB support, run the following command.
 
 ```bash
-python -m pip install --upgrade "marine-extremes[io]==0.2.1"
+python -m pip install --upgrade "marine-extremes[io]==0.2.2"
 ```
 
 For the core package, omit `[io]`. To include the MCP server and plotting, replace `[io]` with `[io,mcp,plot]`.
@@ -163,6 +164,8 @@ Optional dependency groups in [pyproject.toml](pyproject.toml):
 <a id="builder"></a>
 
 ### Choose the settings yourself in a browser
+
+Explore examples and benchmarks in the [project overview](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html) or download `config.yaml` from the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Both pages follow your browser language and let you switch between English and Chinese.
 
 ```text
 Help me find marine heatwaves and cold spells in data/sst_*.nc with marine-extremes.
@@ -224,7 +227,7 @@ One anomaly affecting ten grid cells can contribute ten event records. Duration 
 You can use the prompts above with a chat assistant that writes commands. The optional **Skill** guides coding assistants through the workflow. **MCP** gives compatible clients five tools running in your Python environment.
 
 - **Skill** — Copy [SKILL.md](skills/marine-extremes/SKILL.md) from this checkout to your assistant’s skills directory, for example `~/.codex/skills/marine-extremes/SKILL.md` or `~/.claude/skills/marine-extremes/SKILL.md`. Reload skills and ask the assistant to explain a marine-extremes configuration.
-- **MCP** — Run `python -m pip install "marine-extremes[io,mcp]==0.2.1"`. If your client uses `mcpServers`, add this server entry to its existing configuration. Replace the example path with the output of `python -c "import sys; print(sys.executable)"` in your environment.
+- **MCP** — Run `python -m pip install "marine-extremes[io,mcp]==0.2.2"`. If your client uses `mcpServers`, add this server entry to its existing configuration. Replace the example path with the output of `python -c "import sys; print(sys.executable)"` in your environment.
 
 ```json
 {
@@ -255,6 +258,8 @@ For example, pass these arguments to `query_events` for the five strongest cold 
 For long jobs run `marine-extremes-run config.yaml` in the background or through a scheduler to avoid MCP timeouts. See [sharding and cluster usage](docs/reference.md#standalone-and-hpc-cluster-sharding).
 
 ## What it does
+
+`marine-extremes` finds **marine heatwaves and cold spells** in ocean temperature records using Python and Rust. Find out when a station warmed up, how long it stayed warm, or how often events occurred in each grid cell. The same detector works with salinity, pH, dissolved oxygen, pCO₂ and chlorophyll.
 
 - **Rust parallel core (Rayon):** Releases the Python GIL (`py.detach()`), indexes active ocean rows in Rust without compaction copies, skips all-NaN land pixels automatically, applies Rayon single-pass in-place masking (`apply_mask_inplace`), accumulates tile summaries inline inside Rust, and defaults to compact `float32` input tiles (`working_dtype="auto"`) with internal `f64` accumulation, roughly halving memory use without losing precision. Under HPC schedulers or containers, the Rayon thread pool automatically caps to `$SLURM_CPUS_PER_TASK`, `$PBS_NP`, `$NCPUS`, or Linux CPU affinity unless `RAYON_NUM_THREADS` is set.
 - **High and low events in one pass:** With `event="both"`, climatology is computed once and both tails are scanned together across temperature (MHW / MCS), salinity, `pCO2`, pH, and dissolved oxygen.
@@ -467,13 +472,13 @@ Send pull requests for bug fixes, calendar or I/O adapters, parity tests, or doc
 
 If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.2) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.1},
+  version   = {0.2.2},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

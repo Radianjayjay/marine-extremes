@@ -2,6 +2,13 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.2.2] - 2026-12-15
+
+- Both READMEs now have dedicated overview and config builder buttons.
+- The bilingual overview now shows daily OISST results, a local 0.2.1 benchmark, a no-file demo and examples for annual statistics, compound events and cluster workflows.
+- The offline config builder adds beginner and expert views, temperature presets, local YAML import, consistency checks, size estimates, Python readback examples and an assistant prompt. Detection algorithms are unchanged.
+- The builder blocks incomplete mask and bound settings and preserves small numbers in YAML read by Python.
+
 ## [0.2.1] - 2026-12-14
 
 - Both READMEs now link directly to the live overview and config builder immediately below the project title.

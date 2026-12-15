@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="136" height="40" viewBox="0 0 136 40">
+  <title>项目总览</title>
+  <rect width="136" height="40" rx="11" fill="#115fc0"/>
+  <g transform="translate(19 10)" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round">
+    <path d="M1 6q2-4 6-1t7 0q2-2 5-1M1 12q2-4 6-1t7 0q2-2 5-1M1 18q2-4 6-1t7 0q2-2 5-1"/>
+  </g>
+  <text x="49" y="26" fill="white" font-family="Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="bold">项目总览</text>
+</svg>
