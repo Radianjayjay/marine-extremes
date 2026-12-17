@@ -1,4 +1,7 @@
-<h1 align="center">marine-extremes</h1>
+<h1 align="center">
+  <img src="docs/figures/marine-extremes.png" width="96" height="96" alt=""><br>
+  marine-extremes
+</h1>
 
 <p align="center">从单站到全球网格，用 Python 一次检测海洋热浪与冷事件。</p>
 

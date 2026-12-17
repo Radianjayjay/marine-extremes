@@ -1,4 +1,7 @@
-<h1 align="center">marine-extremes</h1>
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/marine-extremes.png" width="96" height="96" alt=""><br>
+  marine-extremes
+</h1>
 
 <p align="center">Detect marine heatwaves and cold spells in one Python call, from stations to global grids.</p>
 
