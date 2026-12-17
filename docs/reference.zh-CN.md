@@ -4,7 +4,7 @@
 
 这里整理了 `mx.detect()`、`mx.compute_climatology()`、`mx.open_spool()`、`mx.open_shards()`、`mx.build_mask()`、`mx.merge_shards()`、`mx.init_zarr_output()` 的全部输入写法、参数选项、基线类、`compat` 兼容预设和输出字段定义。不想手写代码或 YAML 的话，直接打开 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，就能边对照这份说明边点出 `config.yaml`；习惯改文本也可以直接编辑根目录自带双语注释的 [config.yaml](../config.yaml)。
 
-**0.2.2**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。
+**0.2.3**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。
 
 - [支持的输入类型](#支持的输入类型)
 - [检测参数说明](#检测参数说明)
@@ -134,7 +134,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `DetrendedBaseline(method="linear", start=None, end=None, fit_period=None, deseasonalize=True)` | 在 `fit_period`（默认全时段，忽略 `NaN`）上逐像元拟合线性或二次 OLS 趋势。默认 `deseasonalize=True` 时与各 DOY 季节均值联合拟合，避免非整年时段和海冰掩膜引起斜率偏差；保留均值并减去趋势项后再按 `(start, end)` 求气候态与事件，回归系数保存在 `res.trend`。 |
 | `MovingBaseline(window_years=31, center=True, boundary="clamp", clim_data=None, clim_time=None, clim_var=None)` | 多年滑动窗口气候态（如 11 年或 31 年）。在每个格点，起止年份相同的窗口共用一次计算结果。各窗口沿用固定基线算法，直接选取分位数对应的秩。当同时计算高低阈值且有效样本不超过 33 个时，只需一次小数组排序就能得到两个阈值。`center=True` 使用对称中心窗，`center=False` 使用向后滑动窗；`boundary="clamp"` 在序列首尾保持固定 `window_years` 年宽，`"shrink"` 会随可用年份收缩窗口；同样支持外接 `clim_data`、`clim_time`、`clim_var`。 |
 | `FixedThreshold(threshold_high=None, threshold_low=None, climatology=0.0)` | 直接指定标量或空间网格阈值（`float`、`numpy.ndarray` 或 `xr.DataArray`）及基准 `climatology`，适合珊瑚白化温度、盐度、pH、`pCO2` 或低氧固定阈值检测。 |
-| `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | 复用内存数组或 NetCDF/Zarr 文件中已算好的季节气候态 `seas` 与高低阈值（支持 `doy`、`(year, doy)` 或 `time` 维度布局），可直接用 `ExternalClimatology.from_dataset(clim_ds)` 从 `mx.compute_climatology(...)` 构造。带标签的时间轴须与完整输入或检测期的日期和顺序一致。`doy` 标签从 1 或 0 开始连续递增，年份标签必须是互不重复的整数。 |
+| `ExternalClimatology(seas, thresh_high=None, thresh_low=None)` | 每个检测方向都需要对应的阈值。双向检测的上下阈值可指向同一文件。复用内存数组或 NetCDF/Zarr 文件中已算好的季节气候态 `seas` 与高低阈值（支持 `doy`、`(year, doy)` 或 `time` 维度布局），可直接用 `ExternalClimatology.from_dataset(clim_ds)` 从 `mx.compute_climatology(...)` 构造。带标签的时间轴须与完整输入或检测期的日期和顺序一致。`doy` 标签从 1 或 0 开始连续递增，年份标签必须是互不重复的整数。 |
 
 ## 跨工具兼容预设
 

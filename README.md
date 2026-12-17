@@ -1,11 +1,11 @@
 <h1 align="center">marine-extremes</h1>
 
-<p align="center">Detect marine heatwaves and cold spells in station records and global grids.</p>
+<p align="center">Detect marine heatwaves and cold spells in one Python call, from stations to global grids.</p>
 
 <p align="center">
-  <a href="https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/overview-en.svg" alt="Overview" width="136" height="40"></a>
+  <a href="https://radianjayjay.github.io/marine-extremes/"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/overview-en.svg" alt="Portal & Interactive Demo" width="136" height="40"></a>
   &nbsp;
-  <a href="https://radianjayjay.github.io/marine-extremes/docs/config-builder.html"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/builder-en.svg" alt="Config builder" width="136" height="40"></a>
+  <a href="https://radianjayjay.github.io/marine-extremes/docs/config-builder.html"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/builder-en.svg" alt="Config Builder" width="136" height="40"></a>
 </p>
 
 <p align="center">
@@ -14,55 +14,87 @@
   <a href="https://doi.org/10.5281/zenodo.24579203"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.24579203.svg" alt="DOI"></a>
 </p>
 
-<p align="center"><a href="https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md">简体中文</a></p>
+<p align="center">
+  <a href="https://radianjayjay.github.io/marine-extremes/#workbench">Live demo</a> ·
+  <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md">API docs</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md">简体中文</a>
+</p>
 
-<a id="prompts"></a>
+<p align="center">
+  <a href="https://radianjayjay.github.io/marine-extremes/#workbench">
+    <img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/hero-overview-en.png" alt="marine-extremes: single-cell detection curve and global 1-degree OISST 2024 heatwave map" width="100%">
+  </a>
+</p>
 
-## Run your first detection with an AI assistant
+<a id="benchmarks-and-verification"></a>
 
-**Have a temperature file but unsure what to enter?** Replace `/data/sst.nc` with the path to one file and send the prompt below to your assistant. If you have no data yet, try the [self-contained example](#demo).
+## Global OISST benchmarks
 
-```text
-I want to find marine heatwaves and cold spells with marine-extremes in /data/sst.nc.
-I'm new to Python and don't know the variable name. Please inspect only this file's metadata and coordinates.
-Tell me which variable holds temperature, its units, the dates covered and whether the data are daily or monthly.
-Suggest which years to use as a reference for normal conditions and when to look for events. Explain why in plain language.
-Flag anything you cannot tell. Don't run detection or change the file yet.
-If you can't access it, give me one command I can run on the computer that holds the data.
+**44 years of daily ocean temperatures in 44.97 seconds, with 1.74 GiB peak memory.** Using 8 threads, version 0.2.3 detected **7,554,464** heatwaves and cold spells across the 1° global grid. Time is the median of three runs including input, detection and output.
+
+On the **0.25° global grid**, version 0.1.7 streamed **123,147,189** events to Parquet in **18.0 minutes** with **5.13 GiB** peak memory.
+
+![On the same server, marine-extremes 0.1.7, heatwave3 and MATLAB m_mhw took 46.99, 227.86 and 889.55 seconds, with peak PSS of 1.44, 16.18 and 40.23 GiB respectively](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/performance-en.svg)
+
+The chart compares three workflows on the same server. `marine-extremes` detected both tails in one pass and wrote Parquet. The other tools ran high and low detection separately. Output formats and event definitions vary by tool.
+
+<details>
+<summary>All three runs, seven-tool comparison, accuracy checks and reproduction command</summary>
+
+**Local runs with 0.2.3** · Intel Core i9-10920X, 8 Rayon threads, `memory_limit="4GB"`. The input was NOAA OISST v2.1 for 1982–2025 with a fixed 1982–2011 baseline. Each run built temporary input strips and wrote Parquet events plus NetCDF climatology with valid counts. Daily intensity and category grids were disabled.
+
+| Run | Elapsed time | Input preparation | Peak RSS |
+|---|---:|---:|---:|
+| 1 | 66.25 s | 46.79 s | 1.74 GiB |
+| 2 | 33.43 s | 13.56 s | 1.72 GiB |
+| 3 | 44.97 s | 25.45 s | 1.72 GiB |
+
+Each run returned 7,554,464 events. Event columns, grid offsets, climatology and thresholds matched the archived 0.2.1 output. The OS file cache was left intact between runs. Storage speed and cache state affect elapsed time.
+
+From the repository root, supply a 1° file with `sst` and a singleton `zlev` axis. Use a fresh output directory for each run.
+
+```bash
+RAYON_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 python benchmarks/bench_oisst_shards.py single OISST_1982_2025_r360x180.nc results-1deg --memory 4GB
 ```
 
-**Once you agree with the settings**, follow up with this prompt. A small trial lets you check the results before running a whole grid.
+**Historical comparison** · Version 0.1.7, dual Intel Xeon Gold 6132, 28 physical cores, 220 GiB RAM. Each tool ran in an isolated process. Peak proportional set size (PSS) divides shared memory among processes. The 0.25° Parquet run used the same server with a 16 GB tiling budget.
 
-```text
-I agree with the settings above. Create a config.yaml for marine-extremes.
-Confirm who runs the job and where. For gridded data, ask me to pick an ocean location and test only a small area around it.
-Save the trial to a new file under outputs/ and keep existing files intact.
-Report the actual area, the count for each event type and one example of each with dates, duration and intensity.
-Tell me if you find no events or see any warnings. Don't run the whole grid yet.
-```
+![Seven tools compared on runtime, memory and scaling](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)
 
-An assistant needs access to the machine holding your data to run the job. With a chat-only assistant, run its commands there and paste back the output. Keep passwords and keys private.
+**Accuracy check** · With `compat="m_mhw"`, all 70,852 events across 619 Tasman Sea ocean cells matched MATLAB `detectc.m`. The largest climatology difference was 2.1 × 10⁻¹⁴ °C.
 
-[Choose settings in a browser](#builder) · [SSH and file transfer only](#remote) · [Analyze existing results](#results) · [Set up Skill or MCP](#agent-setup) · [Use Python](#demo)
+![Climatology differences and event agreement across tools](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_en.png)
 
-> **0.2.2** — [Install or upgrade](#install) for persistent caching, spatial sharding, per-step diagnostics and compound event analysis. See the [changelog](CHANGELOG.md).
+[Single-run result for 0.2.1 and historical comparisons](https://radianjayjay.github.io/marine-extremes/#bench)
 
-For offline use, download the [overview HTML](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/marine_extremes_overview.html) or [builder HTML](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/config-builder.html) and open it in a browser.
+</details>
 
 <a id="demo"></a>
 
 ## Quick start
 
-**No Python setup or files yet?** Ask your assistant to walk you through a simulation.
+| I want to… | Start here |
+|---|---|
+| Explore real sea temperatures without installing anything | [Compare sites, baselines and thresholds](https://radianjayjay.github.io/marine-extremes/#workbench) |
+| Analyze my file with minimal code | [Build a config](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [Run YAML](#run-yaml) |
+| Check my Python installation | [Try 13 days of simulated SST](#python-example) |
+| Get help from an AI assistant | [Copy a prompt](#ai-assistants) |
+| Process a global grid or submit cluster jobs | [Moving baselines, compound events and Slurm](#advanced-examples) |
 
-```text
-Help me try marine-extremes (https://github.com/Radianjayjay/marine-extremes).
-I have no temperature file. Check for a working environment or show me how to set up an isolated one.
-Use 13 days of simulated temperatures to show one heatwave and one cold spell. Explain each output column.
-Don't download real data. If you can't execute commands, give me step-by-step instructions.
+**Recent changes** · 0.2.3 adds a three-site demo and field status in the builder. 0.2.2 improved offline validation. 0.2.1 added browser language detection. [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md)
+
+<a id="install"></a>
+
+### Python example
+
+Install once for both the Python examples and the YAML command line. Requires Python 3.11 or later.
+
+```bash
+python -m pip install -U "marine-extremes[io]"
 ```
 
-[Install the package](#install), then try 13 days of synthetic temperature data with no file I/O. For easy checking, this demo assumes a normal temperature of 20 °C and uses illustrative thresholds above 23 °C and below 17 °C.
+No data download needed. These fixed thresholds are illustrative values for this simulated record.
 
 ```python
 import pandas as pd
@@ -73,412 +105,206 @@ sst = pd.Series(
     index=pd.date_range("2001-01-01", periods=13),
 )
 rule = mx.FixedThreshold(threshold_high=23, threshold_low=17, climatology=20)
-with mx.detect(sst, event="both", baseline=rule) as result:
-    print(result.events.to_pandas()[["event_type", "date_start", "date_end", "duration"]])
+with mx.detect(sst, event="both", baseline=rule) as res:
+    print(res.events.to_pandas()[["event_type", "date_start", "date_end", "duration"]])
 ```
 
-Expect two rows. The heatwave (`high`) runs January 2–6 and the cold spell (`low`) January 8–12. Each lasts five days.
+Expected output. The heatwave (`high`) and cold spell (`low`) each last five days, counting both endpoints.
 
-With the `io` extra installed, run `python examples/quickstart.py` from the checkout to detect, save and query events on a synthetic grid.
-
-<details>
-<summary>Advanced example · Use a 31-year moving baseline on your own OISST grid</summary>
-
-Use daily SST in °C with at least 31 years of data and a singleton `zlev` dimension. Adjust the paths and choose a fresh output name. A global grid can require substantial disk space.
-
-```python
-import marine_extremes as mx
-
-res = mx.detect(
-    "data/OISST_1982_2025_r360x180.nc",
-    var="sst",
-    squeeze_singleton="zlev",        # drop singleton depth dims (e.g., OISST zlev=1)
-    event="both",                    # "high" | "low" | "both" (aliases: "mhw" | "mcs")
-    baseline=mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
-    lower_bound=-1.8,
-    bound_policy="flag",
-    working_dtype="auto",            # auto-uses compact float32 tiles for float32/int16 NetCDF
-    clim_dtype="float32",            # halves 4D MovingBaseline clim/thresh RAM, disk size & write time
-    intensity_dtype="float32",       # halves intensity_ts / intensity_high_ts / intensity_low_ts RAM and disk size
-    events_dtype="float32",          # cuts Parquet event metrics by ~40-50% (default "float64")
-    memory_limit="8GB",              # auto also checks source chunk alignment
-    progress=True,                   # per-tile progress & ETA on stderr (also in res.metadata["timing_breakdown"])
-    out="outputs/oisst_mhw.nc",      # .nc | .mat | .zarr | .npz | .parquet | .feather | .csv (add clim_out="clim.nc" for tabular + clim)
-)
-
-# Separate high/low intensity grids sit in res.intensity_high_ts and res.intensity_low_ts
-# O(1) single-grid lookup (lazy disk-backed on .nc / .mat v7.3 / .zarr / .parquet)
-df_point = res.events.sel(lat=-42.5, lon=148.0)
-
-# Spatial event count map from CSR offsets (no table scan)
-counts = res.events.count_map()
-
-# Bounded-chunk run summary (safe on multi-million-row catalogs)
-stats = res.summary()
-
-res.close()
-
-# Reopen the saved result and read one cell
-with mx.open("outputs/oisst_mhw.nc") as saved:
-    print(saved.events.sel(lat=-42.5, lon=148.0).head())
+```text
+  event_type date_start   date_end  duration
+0       high 2001-01-02 2001-01-06         5
+1        low 2001-01-08 2001-01-12         5
 ```
 
-</details>
+### Run YAML
 
-<a id="install"></a>
-
-## Installation
-
-Use a Python 3.11+ virtual environment. To install or upgrade to 0.2.2 with NetCDF, Zarr and MATLAB support, run the following command.
+In the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html), choose a dataset preset. Check the variable, units, frequency and baseline period. Enter the input path and a fresh output path, then download `config.yaml`. On a machine with the package installed and access to the data, run
 
 ```bash
-python -m pip install --upgrade "marine-extremes[io]==0.2.2"
+marine-extremes-run config.yaml
 ```
 
-For the core package, omit `[io]`. To include the MCP server and plotting, replace `[io]` with `[io,mcp,plot]`.
+Relative paths start from the directory where you run the command. The builder works locally in your browser. The CLI runs the detection. [Commented YAML template](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml)
 
-<details>
-<summary>Optional dependencies and older Linux hosts</summary>
+<a id="prompts"></a>
+<a id="use-with-ai-agents-skill-and-mcp"></a>
 
-On older HPC Linux hosts (`glibc < 2.28`, such as CentOS 7), `pyarrow>=21` has no `manylinux2014` wheel and falls back to a slow Arrow C++ source build. Pin `pyarrow<21` with binary wheels only:
+### AI assistants
 
-```bash
-pip install --only-binary=:all: "pyarrow<21" "marine-extremes[io]"
-```
+Copy one prompt into Claude Code, Codex or Cursor. Replace `/data/sst.nc` with your file path when using real data.
 
-Optional dependency groups in [pyproject.toml](pyproject.toml):
-
-- `marine-extremes[netcdf]`: `netCDF4`, `h5netcdf`, `cftime`, `dask`
-- `marine-extremes[mat]`: `h5py` (MATLAB v7.3 `.mat`)
-- `marine-extremes[zarr]`: `zarr>=3.0`, `cftime`, `dask`
-- `marine-extremes[cf]`: `cf-xarray` (optional CF accessor and custom criteria support)
-- `marine-extremes[mcp]`: `mcp` (optional stdio MCP server `marine-extremes-mcp` for AI clients)
-- `marine-extremes[io]`: all I/O backends (`netcdf`, `mat`, `zarr`, `cf`; excludes `mcp`)
-- `marine-extremes[plot]` includes Matplotlib for `mx.plot_diagnostics()`.
-- `marine-extremes[dev]`: `pytest`, `maturin`, `ruff`
-
-</details>
-
-## Use with AI agents (Skill and MCP)
-
-<a id="builder"></a>
-
-### Choose the settings yourself in a browser
-
-Explore examples and benchmarks in the [project overview](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html) or download `config.yaml` from the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Both pages follow your browser language and let you switch between English and Chinese.
+**Try it without data**
 
 ```text
-Help me find marine heatwaves and cold spells in data/sst_*.nc with marine-extremes.
-Ask who will run the job and on which machine, then send me the matching config builder and the paths to paste.
-I'll pick the settings and send back the downloaded config.yaml. Don't search for, open or test my data yet.
-If I can't open the page, walk me through the missing settings with multiple-choice questions.
+Help me install marine-extremes. Simulate 13 days of temperatures with one
+heatwave and one cold spell. Plot the temperatures and thresholds, then explain
+the dates, durations and intensities. Skip real data downloads.
 ```
 
-For offline use, open [docs/config-builder.html](docs/config-builder.html) from your checkout in a browser. Alternatively, use the [hosted builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Paste the input path. Use `*` to match multiple files. The page creates a configuration. The computer running the command performs detection.
-
-| What do I choose? | Example |
-| --- | --- |
-| Which years define normal conditions? | The baseline period determines seasonal averages and thresholds. For data covering 1991–2025, one possible fixed baseline is 1991–2020. |
-| When should I look for events? | The detection period could be just 2021–2025. Include the baseline years in the input or provide separate reference data. |
-| What should I save? | Choose `.parquet` for the event table. To investigate why a particular day qualified, use `.nc` or `.zarr` with `return_diagnostics` enabled. |
-
-**After downloading**, attach the file and send this prompt. For a review only, omit the last sentence.
+**Inspect a NetCDF file**
 
 ```text
-Read the attached config.yaml. Summarize the variable, region, baseline years, detection period and output path.
-Flag missing settings, input/output conflicts or files that could be overwritten before proceeding.
-If everything looks good, run it as agreed and tell me where to check progress and find the results.
+Help me analyze /data/sst.nc with marine-extremes. First read only the metadata.
+Check variables, units, calendar, date range and grid dimensions. Suggest a
+baseline and wait for my approval. Then test a small ocean region, write a new
+file and show me how to check the events. Ask before running the full grid.
 ```
 
-<a id="remote"></a>
-
-### I only have an SSH terminal and a file transfer client
+**Plan a server run**
 
 ```text
-My temperature data are on a server at /work/sst/*.nc. I log in and upload files myself.
-Prepare a marine-extremes config.yaml and commands I can paste. Don't run anything locally.
-First confirm the working directory, Python environment and job submission method. Include setup only if needed.
-Tell me what to upload, where to paste each command, how to check logs and what to download when it finishes.
+Plan a global marine-extremes run for /data/sst.nc. Check available CPU, RAM,
+storage and the scheduler. Estimate resource needs, suggest caching and sharding
+options, and draft config.yaml. Explain how to test and verify the shards.
+Wait for approval before submitting jobs.
 ```
-
-Only the matching Python package needs to be on the server. Relative paths start in the **process working directory**. If the config and virtual environment are in `/work/project`, the following runs on an authorized compute node. On managed clusters put the command in a PBS or Slurm job script.
-
-```bash
-cd /work/project && .venv/bin/marine-extremes-run config.yaml > run.log 2>&1
-```
-
-<a id="results"></a>
-
-### I have results. Which events were strongest?
-
-```text
-Use marine-extremes to analyze outputs/events.parquet directly without rerunning detection.
-Count heatwaves and cold spells separately by start year.
-List the five strongest cold spells by peak intensity, with location, dates, duration and intensity.
-Explain the sign of the intensity and give the unit of duration. If there are fewer than five, show them all.
-```
-
-One anomaly affecting ten grid cells can contribute ten event records. Duration is in days for daily input and months for monthly input. Cold spells have a signed peak anomaly (`int_max`). More negative values indicate stronger cold spells. For overlaps between heat and low oxygen, see the [compound analysis example](examples/analysis_workflow.py).
 
 <a id="agent-setup"></a>
 
-### Do I need the Skill or MCP?
+<details>
+<summary>Optional setup · Agent Skill, SSH workflow and local MCP server</summary>
 
-You can use the prompts above with a chat assistant that writes commands. The optional **Skill** guides coding assistants through the workflow. **MCP** gives compatible clients five tools running in your Python environment.
-
-- **Skill** — Copy [SKILL.md](skills/marine-extremes/SKILL.md) from this checkout to your assistant’s skills directory, for example `~/.codex/skills/marine-extremes/SKILL.md` or `~/.claude/skills/marine-extremes/SKILL.md`. Reload skills and ask the assistant to explain a marine-extremes configuration.
-- **MCP** — Run `python -m pip install "marine-extremes[io,mcp]==0.2.2"`. If your client uses `mcpServers`, add this server entry to its existing configuration. Replace the example path with the output of `python -c "import sys; print(sys.executable)"` in your environment.
-
-```json
-{
-  "mcpServers": {
-    "marine-extremes": {
-      "command": "/path/to/your/env/bin/python",
-      "args": ["-m", "marine_extremes.mcp_server"]
-    }
-  }
-}
-```
-If the client can find `marine-extremes-mcp` on its path, use that as `command` and omit `args`. Use absolute paths accessible **on the MCP server**.
-
-| Tool | When to use it |
-| --- | --- |
-| `inspect_dataset` | Check variables, units, dates and coordinates on request. If `recommended_freq` is `null`, read `notes` and confirm the sampling frequency. |
-| `run_config` | Execute a YAML or JSON job. For review only, read the text directly. |
-| `detect_extremes` | Run a short job with explicit arguments, including `event` and a new output path. `sample_limit` only limits returned examples. |
-| `summarize_result` | Get totals or group by `year`, `season` or `all` using `by` and an optional `region`. |
-| `query_events` | Filter by location or start date and rank by intensity. Use `limit=0` for the matched count alone. |
-
-For example, pass these arguments to `query_events` for the five strongest cold spells across a complete set of Parquet shards. Keep all shards in place and match just one run.
-
-```json
-{"result_path": "outputs/events.shard_*_of_0002.parquet", "event_type": "low", "sort_by": "int_max", "descending": false, "limit": 5}
-```
-
-For long jobs run `marine-extremes-run config.yaml` in the background or through a scheduler to avoid MCP timeouts. See [sharding and cluster usage](docs/reference.md#standalone-and-hpc-cluster-sharding).
-
-## What it does
-
-`marine-extremes` finds **marine heatwaves and cold spells** in ocean temperature records using Python and Rust. Find out when a station warmed up, how long it stayed warm, or how often events occurred in each grid cell. The same detector works with salinity, pH, dissolved oxygen, pCO₂ and chlorophyll.
-
-- **Rust parallel core (Rayon):** Releases the Python GIL (`py.detach()`), indexes active ocean rows in Rust without compaction copies, skips all-NaN land pixels automatically, applies Rayon single-pass in-place masking (`apply_mask_inplace`), accumulates tile summaries inline inside Rust, and defaults to compact `float32` input tiles (`working_dtype="auto"`) with internal `f64` accumulation, roughly halving memory use without losing precision. Under HPC schedulers or containers, the Rayon thread pool automatically caps to `$SLURM_CPUS_PER_TASK`, `$PBS_NP`, `$NCPUS`, or Linux CPU affinity unless `RAYON_NUM_THREADS` is set.
-- **High and low events in one pass:** With `event="both"`, climatology is computed once and both tails are scanned together across temperature (MHW / MCS), salinity, `pCO2`, pH, and dissolved oxygen.
-- **Regional detection.** `region` crops 1D axes and supports depth and longitude wraparound. Paired auxiliary latitude and longitude mask out-of-region cells while preserving the grid. `io_strategy="auto"` reads aligned chunks directly and can choose RAM pre-reading or temporary strips based on memory and disk space. Set `cache_dir` to retain decompressed input for repeated analyses.
-- **Spatial sharding.** Run `marine-extremes-run config.yaml --shard auto` in each Slurm, PBS or MPI task, or specify a zero-based index such as `--shard 0/2`. Query a complete Parquet set with `mx.open_shards()`. Use `marine-extremes-merge` for single-file delivery or pre-initialize Zarr for concurrent region writes.
-- **Single-file output, `clim_out`, compact Parquet, and O(1) summaries:** Passing `out=...` writes one target in `.nc`, `.mat` (HDF5 v7.3 without the 2 GB cap, either struct or `detectc` cell layout), `.zarr`, `.npz`, `.parquet` (`zstd` + `BYTE_STREAM_SPLIT` on float metrics, `262,144`-row coalesced row groups, optional `events_dtype="float32"`, plus cached footer summary metadata for instant `res.summary()`), `.feather`, or `.csv` (plus `out_format="csv_entries"` / `res.events.to_entries()` for chronological `YYYYMMDD-YYYYMMDD` and `5°N, 170°W` rows). Pass `clim_out="clim.nc"` (or `.zarr`) with optional `return_valid_count=True` to stream lightweight climatology + `n_valid` in the same pass alongside tabular outputs, and `progress=True` for stderr tile ETA (structured `result.metadata["timing_breakdown"]` including `prep_sec` is always recorded).
-- **Fast point lookup and summary stats:** `.nc`, `.mat`, `.zarr`, `.npz`, and `.parquet` outputs store events sorted by grid cell alongside `int64` CSR `grid_offsets`, so `res.events.sel(...)` and `isel(...)` read one cell from disk in O(1) and `count_map()` needs no table scan.
-- **Five baseline models:** `FixedBaseline` (including external `clim_data`), `DetrendedBaseline` (linear or quadratic OLS detrending, jointly deseasonalized by default via `deseasonalize=True`), `MovingBaseline` (sliding multi-year window with `clamp` or `shrink` edges, computing each distinct window once per pixel), `FixedThreshold`, and `ExternalClimatology`.
-- **Percentile or standard-deviation thresholds across daily and monthly data:** Supports Gregorian and CMIP6 `cftime` calendars (`standard`, `proleptic_gregorian`, `noleap`/`365_day`, `360_day`, `all_leap`/`366_day`), `freq="monthly"` mode (Jacox et al., 2020), and `threshold_method="std"` (`mean ± k * std` via `std_high` / `std_low`) alongside `threshold_method="percentile"`.
-- **Cross-tool compatibility presets:** Pass `compat="standard"`, `"m_mhw"`, `"m_mhw_python"`, `"oliver"`, or `"heatwaveR"` to match the quantile interpolation rule, threshold inequality, Feb 29 alignment, and variance `ddof` of your reference toolbox.
-- **Missing-data and physical-bound safeguards:** Supports detection-only `max_pad_length` interpolation, `min_valid_fraction` / `min_valid_count` sample filtering (without NaN bleed during circular smoothing), `event="both"` threshold-overlap guards, `truncated_start`/`truncated_end` flags, and `lower_bound` handling (`flag`, `mask`, or `floor` with zero-division guards). All-NaN land pixels are skipped, and sea-ice or QC masking stays opt-in via `mx.build_mask(...)`.
-- **Lazy masking helper:** `mx.build_mask(...)` builds zero-copy `LazyMask` (for plain file-backed NetCDF/Zarr without Dask) or Dask/NumPy `step`/`pixel` masks from boolean arrays, sea-ice/QC variables (`aux_min`/`aux_max`, `aux_inclusive`, no-data `aux_na_value`, forced-exclude `aux_exclude_value`), or value/range rules (`valid_range`/`exclude_value` applied in-memory on loaded tiles without reading primary data twice). Pass `align_time="date"` when SST and auxiliary masks differ in time dim name (`valid_time` vs `time`), time-of-day (`12:00` vs `00:00`), or `float32`/`float64` coordinate precision.
-- **CF-aware variable matching:** Built-in CF metadata resolution (with optional `cf-xarray` support) infers non-`time` axes (`valid_time`, `time_counter`, `ocean_time`), skips `*_bnds`/`grid_mapping`/`ancillary_variables`, matches `standard_name` and marine aliases, and warns if units look Kelvin while `lower_bound` looks Celsius.
-- **AI agent skill and MCP server:** Ships with an Agent Skill ([skills/marine-extremes/SKILL.md](skills/marine-extremes/SKILL.md)) and an optional local stdio MCP server (`marine-extremes-mcp`) providing `inspect_dataset`, `run_config`, `detect_extremes`, `query_events`, and `summarize_result`.
-
-### From temperature anomalies to compound events
-
-`return_diagnostics=True` keeps anomalies, standardized anomalies and validity flags at each step. It distinguishes threshold crossings from events that pass duration and gap rules. For large grids, write diagnostics to NetCDF or Zarr.
-
-This example uses sea temperature `sst` and dissolved oxygen `oxygen` on identical grids and dates. A positive lag of two pairs a high-temperature event today with a low-oxygen event two steps later.
-
-```python
-import marine_extremes as mx
-
-fit = mx.fit_seasonal(sst, period=("1991-01-01", "2020-12-31"))
-hot = mx.detect(sst, baseline=mx.ExternalClimatology.from_dataset(fit),
-                event="high", return_diagnostics=True)
-low = mx.detect(oxygen, baseline=("1991-01-01", "2020-12-31"),
-                event="low", return_diagnostics=True)
-joint = mx.compound_events(hot, low, lag=2)
-print(joint[["n_overlap", "n_joint_valid"]])
-```
-
-`hot.events.sel(lat=-42.5, lon=148.0)` supports spherical nearest-cell lookup on unstructured and curvilinear grids. For layered data include the depth coordinate, for example `depth=10`. With the plot extra, use `mx.plot_diagnostics(hot, y=10, x=20)` with dimension names and integer indices. See the [runnable example](examples/analysis_workflow.py) and [reference](docs/reference.md).
-
-## Benchmarks and verification
-
-![marine-extremes pure full-global 7-tool speed, peak memory, and scalability](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)
-
-![marine-extremes cross-tool numerical accuracy and event parity](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_en.png)
-
-These historical benchmarks used `marine-extremes 0.1.7`. All tools ran in isolated subprocesses on full, uncropped global NOAA OISST v2.1 SST (`1982-2025`, Dual Xeon Gold 6132, 28 cores, 220 GiB RAM). On the `1°` grid (`16,071 x 181 x 360`, `42,602` ocean cells plus `22,558` all-NaN land cells skipped in `0 ms`), a single-pass MHW+MCS run finishes in `28.94 s` (`3.66 GiB` in-RAM) or `46.99 s` (`1.44 GiB` `.parquet` streaming), compared with `227.86 s` (`16.18 GiB`) for two-pass `heatwave3` and `889.55 s` (`40.23 GiB`) for MATLAB `m_mhw1.0`. On the native `0.25°` global grid (`16,071 x 720 x 1440`, `691,150` ocean cells, `123,147,189` events), bounded streaming finishes in `18.0 min` at `5.13 GiB` PSS (`.parquet`) or `17.1 min` detect at `15.00 GiB` PSS (`.nc`), whereas `heatwave3` (`~267 GiB` reorder) and `m_mhw1.0` (`>620 GiB`) ask for more memory than the 220 GiB compute node has.
-
-Across 635 Tasman Sea ocean cells with `compat` presets enabled, `marine-extremes` reproduces `100%` of events to within `~1e-14 °C` against MATLAB `m_mhw1.0`, `marineHeatWaves.py`, and `mhw-detect`. Against `heatwave3` and `xmhw`, climatologies match to `0.0 °C` on 290-300 days of the year, with `<= 0.008 °C` differences limited to the `±15`-day smoothing boundary around Jan 1 and Feb 29. Detailed workload breakdowns, feature tables, and methods sit on the [overview page benchmark section](https://radianjayjay.github.io/marine-extremes/docs/marine_extremes_overview.html#bench); run `python benchmarks/bench_oisst_global.py <your_oisst_file.nc>` to time your own hardware.
-
-**0.2.0 pre-release check.** All 7,554,464 events, grid indexes and climatology on global 1° OISST matched 0.1.18. With eight threads, a 4 GB budget, input and strips on tmpfs and output on local disk, temporary runs averaged 26.76 s for 0.1.18 and 25.68 s for the development build (two runs each). Building a persistent cache took 25.25 s end to end. A second process reused it in 20.05 s (one run each). Shared storage performance depends on load.
-
-At 0.25°, direct reads of two existing Parquet shards matched all 123,147,177 events from 0.1.18 column by column. Rounding during threshold smoothing changed borderline days, accounting for the net difference of 12 events from 0.1.7 above.
-
-A separate 0.25° detection check covered seven cells (four ocean, three all missing) over all 16,071 days. All 29 columns of the 687 events and both thresholds matched 0.1.18. This rerun covered the seven sampled cells only.
-
-## Inputs, parameters, and outputs
-
-`mx.detect()`, `mx.compute_climatology()`, and `mx.open_spool()` accept NetCDF files, multi-file globs, Zarr stores, `xarray` objects, `pandas.Series`, and `numpy.ndarray` across Gregorian and CMIP6 `cftime` calendars. They support five baseline models (`FixedBaseline`, `DetrendedBaseline`, `MovingBaseline`, `FixedThreshold`, `ExternalClimatology`), percentile or standard-deviation thresholds (`threshold_method="percentile" | "std"`), 1D `region` cropping with alias matching and longitude wraparound, five cross-tool `compat` presets, opt-in lazy masking via `mx.build_mask(...)` (with optional `align_time="date"`), single-pass `clim_out` + `return_valid_count`, `events_dtype`, single-target output across `.nc`, `.mat` (v7.3 / `detectc`), `.zarr`, `.npz`, `.parquet`, `.feather`, `.csv`, and `csv_entries`, plus native HPC spatial sharding (`marine-extremes-run --shard auto`, `marine-extremes-merge`, and Zarr `--init-zarr --shards N` / `--zarr-region`).
-
-Full tables and schema definitions live in [docs/reference.md](docs/reference.md):
-
-- [Supported inputs and time coordinates](docs/reference.md#supported-inputs)
-- [Detection parameters and `mx.build_mask`](docs/reference.md#detection-parameters)
-- [Baselines](docs/reference.md#baselines) and [cross-tool compatibility profiles](docs/reference.md#cross-tool-compatibility-profiles)
-- [Output formats, gridded variables, and event catalog columns](docs/reference.md#output-formats)
-- [Standalone and HPC cluster sharding](docs/reference.md#standalone-and-hpc-cluster-sharding) (Slurm, PBS, `marine-extremes-merge`, and Zarr concurrent region writes)
-
-You can also open those exact tables inside the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) reference modal (with section tabs, full-text search, and field jump links) or edit the commented [config.yaml](config.yaml) template.
-
-### Reuse input and query shards directly
-
-Assume `sst.nc` has a variable `sst` with dimensions `time, lat, lon`. Use one full-grid cache for two spatial shards. Subsequent runs can reuse that cache.
-
-```python
-import marine_extremes as mx
-
-with mx.open_spool("sst.nc", var="sst", cache_dir="cache") as sp:
-    print(sp.cache_hit)
-    for i in range(2):
-        with mx.detect(sp, event="both", shard=(i, 2), out="events.parquet") as result:
-            print(result.metadata["io_reason"])
-
-events = mx.open_shards("events.shard_*_of_0002.parquet")
-print(events.summary())
-print(events.aggregate("year", min_duration=7))
-print(events.isel(lat=0, lon=0))
-```
-
-YAML and MCP runs with `cache_dir` cache each shard separately. Select `auto` or `transpose_spool` and omit `spool_dir`. Check `io_reason` in the detection metadata and `cache_hit` when using persistent storage. Only clear caches after all readers finish. Keep source shards for direct queries.
-
-Use `events.iter_filtered(min_duration=7)` to stream matches. `events.aggregate("season")` groups events by start season and separates high and low extremes. For Zarr region writes, choose a fresh output stem and use the same configuration for initialization and every worker. New shards validate inputs, masks and science settings. Rebuild older caches.
-
-## Project structure
-
-```text
-marine-extremes/
-├── Cargo.toml                        # Rust crate config (PyO3 0.30, rust-numpy 0.30, Rayon 1.12)
-├── pyproject.toml                    # Python packaging & maturin build config
-├── config.yaml                       # Single user config file (bilingual comments, all detect() settings)
-├── LICENSE                           # MIT License
-├── CITATION.cff                      # Citation metadata (GitHub & Zenodo)
-├── README.md                         # English documentation (default)
-├── README.zh-CN.md                   # Simplified Chinese documentation
-├── src/                              # Rust parallel core
-│   ├── lib.rs                        # PyO3 module entry point & Rayon thread configuration
-│   ├── py_plans.rs                   # PyO3 bindings for fixed, moving and curve plans
-│   ├── py_plans/                     # Shared parallel executor and event packing
-│   ├── array_ops.rs                  # Active-row indexing and blocked transpose
-│   ├── mask.rs                       # In-place masks and auxiliary checks
-│   ├── spool_io.rs                   # Background double-buffered SpoolWriter (posix_fadvise) & fused read_spool_strip_into
-│   ├── baseline/                     # OLS detrending, WindowPlan, MovingSchedule & circular smoothing modules
-│   ├── compat.rs                     # Compatibility enums & kernel options
-│   ├── quantile.rs                   # Type-7 & Type-5 (Hazen) quantiles
-│   └── detect.rs                     # Padding, threshold scan, transitive gap merge, metrics & categories
-├── python/marine_extremes/           # Python orchestration & persistence modules
-│   ├── __init__.py                   # Public exports (detect, compute_climatology, open_spool, open_shards, merge_shards, init_zarr_output, build_mask, open, baselines)
-│   ├── analysis.py                  # Harmonic baselines, compound events and diagnostic plots
-│   ├── api.py                        # Public entry points (detect, compute_climatology, open_spool)
-│   ├── execution.py                  # I/O strategy, output setup and tile loop
-│   ├── baselines.py                  # Baseline specifications & PreparedBaseline adapters
-│   ├── calendar.py                   # Unified Gregorian/cftime encoding, period slicing & date/CF-time codecs
-│   ├── catalog.py                    # Canonical EventSchema, EventStore seam & CSR grid-indexed EventCatalog
-│   ├── cf.py                         # Built-in lightweight CF resolver & optional cf-xarray support
-│   ├── compat.py                     # Cross-tool compatibility presets
-│   ├── config.py                     # YAML/JSON config loader & marine-extremes-run CLI (--shard, --init-zarr, --zarr-region)
-│   ├── geography.py                 # Paired geographic coordinates and spherical queries
-│   ├── io/                           # Single-file persistence subpackage (OutputSpec, ResultSink, ClimSideWriter & format adapters)
-│   ├── masking.py                    # Explicit lazy boolean mask builder (build_mask, align_time="date") & input mask normalization
-│   ├── mcp_server.py                 # Optional stdio MCP server (5 tools for AI clients)
-│   ├── parameters.py                 # Effective science parameters and experiment metadata
-│   ├── result.py                     # DetectResult container (save, to_mat, open, to_dataset)
-│   ├── runtime.py                    # Scheduler/cgroup memory budget, Rayon CPU quota capping, mount probing & local scratch selection
-│   ├── sharding/                     # Partitioning, validation, direct catalogs, merge CLI and Zarr regions
-│   ├── spool.py                      # Temporary and persistent strips, reusable SpoolHandle
-│   ├── spool_cache.py                # Input fingerprints and cache manifest validation
-│   └── streaming.py                  # Multi-file glob reader, singleton squeeze, region slicing & memory tiling
-├── skills/marine-extremes/SKILL.md   # Agent Skill guide for Claude Code / Codex / Cursor / etc.
-├── tests/                            # Domain-organized test suite (detect, baselines, calendars, masking, I/O, sharding, spool, CF, MCP, stress)
-├── examples/
-│   ├── analysis_workflow.py         # Temperature and dissolved oxygen example
-│   └── quickstart.py                 # Standalone runnable quickstart
-├── benchmarks/
-│   ├── bench_moving.py               # Single- and double-tail timing and event checks across window sizes
-│   ├── bench_oisst_shards.py         # OISST single-run, two-shard and cross-version parity
-│   ├── bench_oisst_global.py         # Reproduces the marine-extremes full-global OISST benchmark rows
-│   └── bench_global_scale.py         # Synthetic global-scale throughput benchmark
-├── docs/
-│   ├── figures/                      # Bilingual README speed & accuracy figures
-│   ├── marine_extremes_overview.html # Self-contained illustrated overview with recorded benchmarks (offline)
-│   ├── config-builder.html           # Static bilingual config.yaml generator (offline)
-│   ├── reference.md                  # Full input, parameter, baseline, compat & output reference (EN)
-│   └── reference.zh-CN.md            # Full input, parameter, baseline, compat & output reference (ZH)
-└── .github/workflows/                # Multi-Python CI & cross-platform PyPI release workflows
-```
-
-## Scope
-
-`marine-extremes` runs point-wise 1D-4D extreme event detection and writes individual files or spatial shards. All-NaN land pixels are skipped automatically, and finite ocean cells stay untouched unless you build a sea-ice, QC, or region mask with `mx.build_mask(...)` and pass it via `mask=`. Spatial connected-component tracking across 3D/4D volumes, vertical ocean heat content integration, and vertical subtype classification are outside what this package does.
-
-## Development and testing
-
-Run `pytest -q tests/test_stability.py` for the cross-path checks. Five baselines run on daily Gregorian, no-leap and 360-day data and on monthly Gregorian data. Each case compares masked tile reads with preloading, a saved grid and two Parquet shards from a fresh and a reused cache. A separate interval algorithm checks strict and inclusive thresholds, event dates, durations and gaps on reproducible random inputs.
-
-For release verification, run the full suite and the OISST comparison below against an isolated reference build. Check every event column, grid offset and climatology field. Investigate any difference before accepting a changed reference. Record the build hash, source grid, time span and whether each run used the full grid or a sample.
+With Node.js installed, add the global Skill to give your assistant the data and configuration guide.
 
 ```bash
-# Rust unit tests
-cargo test --lib
-
-# Build release extension and install optional dependencies
-maturin develop --release --extras io,mcp,dev
-
-# Full Python test suite (includes MATLAB R2025b checks when installed)
-pytest -v
-
-# Synthetic scale benchmark
-python benchmarks/bench_global_scale.py
-
-# Save a reference with the old build, then switch builds on the same host.
-# A changed event digest or a median slowdown over 5% fails the comparison.
-RAYON_NUM_THREADS=4 python benchmarks/bench_moving.py > baseline.json
-RAYON_NUM_THREADS=4 python benchmarks/bench_moving.py --compare baseline.json
-
-# Use a fresh directory. Optionally pass --reference OLD_RUN_DIR to verify for a cross-version check.
-for mode in single part0 part1 direct verify zinit z0 z1 zverify; do
-    python benchmarks/bench_oisst_shards.py "$mode" OISST_1982_2025_r360x180.nc oisst-check --cache-dir oisst-cache || break
-done
-
-# Reproduce the full-global OISST benchmark rows (needs the ~8 GB OISST file)
-python benchmarks/bench_oisst_global.py OISST_1982_2025_r360x180.nc
+npx skills add Radianjayjay/marine-extremes --skill marine-extremes --global
 ```
 
-## Issues
+For MCP, install the server in the same Python environment and add the entry below to your client configuration.
 
-Different extreme-event tools disagree in tiny ways because they pick slightly different defaults: Hazen Type-5 vs. Type-7 quantiles, `>=` vs. `>` threshold checks, Feb 29 leap-day placement, `ddof=0` vs. `1` variance, and year-boundary window wrapping. That covers MATLAB `m_mhw1.0`, Python `marineHeatWaves` / `xmhw`, R `heatwaveR`, and C++ `heatwave3`. Pass `compat="m_mhw"`, `"oliver"`, `"heatwaveR"`, or `"standard"` to match the implementation your project expects (see [Cross-tool compatibility profiles](docs/reference.md#cross-tool-compatibility-profiles) and [Benchmarks and verification](#benchmarks-and-verification)).
+```bash
+python -m pip install "marine-extremes[io,mcp]"
+```
 
-Hit a bug, a weird calendar edge case, or an I/O snag? Open an issue on [GitHub Issues](https://github.com/Radianjayjay/marine-extremes/issues) with your `marine-extremes` version, Python and OS versions, and a minimal reproducer.
+```json
+{ "mcpServers": { "marine-extremes": { "command": "marine-extremes-mcp" } } }
+```
 
-## Contributing
+[Skill and SSH guide](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md) · [MCP reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#mcp-inspection-and-execution)
 
-Send pull requests for bug fixes, calendar or I/O adapters, parity tests, or doc fixes:
+</details>
 
-1. Fork the repository and branch from `main`.
-2. Run both the Rust and Python tests locally before opening a pull request:
-   ```bash
-   cargo test --lib
-   maturin develop --release --extras io,mcp,dev
-   pytest -v
-   ```
-3. Add unit or regression tests under `tests/` for behavioral changes or bug fixes.
-4. Open a pull request or start a discussion on [GitHub Issues](https://github.com/Radianjayjay/marine-extremes/issues).
+## Choosing a baseline
+
+How many heatwave days occurred at 20°N, 115°E in the South China Sea in 2024? At P90 the answer is **161 days** with the 1982–2011 fixed baseline, **56** with a 31-year moving baseline and **12** after detrending. [Compare these baselines in the demo](https://radianjayjay.github.io/marine-extremes/#workbench)
+
+| Research question | Suggested baseline |
+|---|---|
+| How have extremes changed relative to one historical period? | `FixedBaseline` |
+| Which events stand out relative to the climate of their time? | `MovingBaseline` |
+| Which anomalies remain after removing a long-term trend? | `DetrendedBaseline` |
+| When does temperature or oxygen cross an ecological limit? | `FixedThreshold` |
+| How do I reuse existing climatology and threshold files? | `ExternalClimatology` |
+
+[Baseline parameters](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#baselines) · [Compatibility profiles](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#cross-tool-compatibility-profiles)
+
+## Advanced examples
+
+<details>
+<summary>Global OISST · 31-year moving baseline and single-cell lookup</summary>
+
+Supply the 1° OISST file at the path below. Check that `sst` is in °C, `zlev` has length one, and the output directory is writable with both filenames available.
+
+```python
+from pathlib import Path
+import marine_extremes as mx
+
+Path("outputs").mkdir(exist_ok=True)
+
+with mx.detect(
+    "data/OISST_1982_2025_r360x180.nc",
+    var="sst",
+    squeeze_singleton="zlev",
+    event="both",
+    baseline=mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
+    lower_bound=-1.8,
+    bound_policy="flag",
+    working_dtype="auto",
+    clim_dtype="float32",
+    events_dtype="float32",
+    memory_limit="8GB",
+    progress=True,
+    out="outputs/oisst_mhw.parquet",
+    clim_out="outputs/oisst_clim.nc",
+) as res:
+    print(res.summary())
+    print(res.events.sel(lat=-42.0, lon=150.0).head())
+    print(res.events.count_map().shape)
+```
+
+</details>
+
+<details>
+<summary>Compound events · Do heat and low oxygen coincide? No files needed</summary>
+
+Both daily series share a time axis. Temperature exceeds 29 °C on January 4–8 and dissolved oxygen drops below 2 mg/L on January 6–10. For real data, time and spatial coordinates must match exactly.
+
+```python
+import marine_extremes as mx
+import pandas as pd
+import xarray as xr
+
+time = pd.date_range("2001-01-01", periods=15)
+sst = xr.DataArray([26] * 3 + [31] * 5 + [26] * 7, coords={"time": time})
+oxygen = xr.DataArray([6] * 5 + [1] * 5 + [6] * 5, coords={"time": time})
+
+hot = mx.FixedThreshold(threshold_high=29, climatology=26)
+hypoxic = mx.FixedThreshold(threshold_low=2, climatology=6)
+with (
+    mx.detect(sst, event="high", baseline=hot, return_diagnostics=True) as heat,
+    mx.detect(oxygen, event="low", baseline=hypoxic, return_diagnostics=True) as low,
+):
+    for lag in (0, 2):
+        joint = mx.compound_events(heat, low, lag=lag)
+        print(lag, joint.n_overlap.item())
+```
+
+The output is `0 3` and `2 5`. Three days overlap on the same date. Pair each temperature observation with oxygen two days later and all five days match.
+
+</details>
+
+<details>
+<summary>Slurm · Submit 16 spatial shards and merge the results</summary>
+
+Set `out: outputs/oisst.parquet` in `config.yaml`, then submit the array.
+
+```bash
+sbatch --array=0-15 --wrap="marine-extremes-run config.yaml --shard auto"
+```
+
+After all 16 tasks succeed, run the merge once.
+
+```bash
+marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.parquet
+```
+
+</details>
+
+## Core capabilities
+
+`marine-extremes` uses Rust and Rayon to process scalar records such as SST, salinity, pCO₂, pH and dissolved oxygen. With `event="both"`, high and low detection share a single climatology.
+
+- **Time and thresholds** · Daily or monthly data, percentiles or mean ± k·σ, including `360_day` and `noleap` calendars.
+- **Masks and compound events** · Apply sea ice and QC masks with `mx.build_mask`. Enable `return_diagnostics=True` to study overlap and lags.
+- **Compatibility** · `standard`, `m_mhw`, `m_mhw_python`, `oliver` and `heatwaveR` profiles control quantiles, comparisons and leap days.
+- **Storage and queries** · NetCDF, Zarr, MAT, NPZ, Parquet, Feather and CSV. Query Parquet shards directly with `mx.open_shards()` before merging.
+
+**Documentation**: [Official Portal](https://radianjayjay.github.io/marine-extremes/) · [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [Full Reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md) · [Example YAML](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) · [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) · [Issues](https://github.com/Radianjayjay/marine-extremes/issues) · [Contributing](https://github.com/Radianjayjay/marine-extremes/blob/main/CONTRIBUTING.md)
+
+---
 
 ## Citation
 
-If you use `marine-extremes` in research or operational work, cite the package alongside the underlying methodology papers (for example Hobday et al., 2016; Hobday et al., 2018; Schlegel et al., 2021):
+If you use `marine-extremes` in research or operational workflows, please cite it alongside the underlying methodology papers (e.g., Hobday et al., 2016, 2018; Jacox et al., 2020; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.2) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24579203
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.3) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.2},
+  version   = {0.2.3},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},
@@ -486,26 +312,32 @@ If you use `marine-extremes` in research or operational work, cite the package a
 }
 ```
 
-## References
+<details>
+<summary>Key methodology references &amp; author</summary>
 
-- Hobday, A. J., Alexander, L. V., Perkins, S. E., Smale, D. A., Straub, S. C., Oliver, E. C. J., Benthuysen, J. A., Burrows, M. T., Donat, M. G., Feng, M., Holbrook, N. J., Moore, P. J., Scannell, H. A., Sen Gupta, A., & Wernberg, T. (2016). A hierarchical approach to defining marine heatwaves. *Progress in Oceanography*, 141, 227-238.
-- Schlegel, R. W., Oliver, E. C. J., Wernberg, T., & Smit, A. J. (2017). Nearshore and offshore co-occurrences of marine heatwaves and cold-spells. *Progress in Oceanography*, 151, 189-205.
-- Hobday, A. J., Oliver, E. C. J., Sen Gupta, A., Benthuysen, J. A., Burrows, M. T., Donat, M. G., Holbrook, N. J., Moore, P. J., Thomsen, M. S., Wernberg, T., & Smale, D. A. (2018). Categorizing and naming marine heatwaves. *Oceanography*, 31(2), 162-173.
-- Schlegel, R. W., & Smit, A. J. (2018). heatwaveR: A central algorithm for the detection of heatwaves and cold-spells. *Journal of Open Source Software*, 3(27), 821.
-- Oliver, E. C. J., Lago, V., Hobday, A. J., Holbrook, N. J., Ling, S. D., & Mundy, C. N. (2018). Marine heatwaves off eastern Tasmania: Trends, interannual variability, and predictability. *Progress in Oceanography*, 161, 116-130.
-- Zhao, Z., & Marin, M. (2019). A MATLAB toolbox to detect and analyze marine heatwaves. *Journal of Open Source Software*, 4(33), 1124.
-- Jacox, M. G., Alexander, M. A., Bograd, S. J., & Scott, J. D. (2020). Thermal displacement by marine heatwaves. *Nature*, 584, 82-86.
-- Schlegel, R. W., Darmaraki, S., Benthuysen, J. A., Filbee-Dexter, K., & Oliver, E. C. J. (2021). Marine cold-spells. *Progress in Oceanography*, 198, 102684.
-- Reynolds, R. W., Smith, T. M., Liu, C., Chelton, D. B., Casey, K. S., & Schlax, M. G. (2007). Daily high-resolution-blended analyses for sea surface temperature. *Journal of Climate*, 20(22), 5473-5496.
+- Hobday et al. (2016), *Prog. Oceanogr.*, 141, 227–238 · Hobday et al. (2018), *Oceanography*, 31(2), 162–173.
+- Schlegel et al. (2017), *Prog. Oceanogr.*, 151, 189–205 · Schlegel & Smit (2018), *JOSS*, 3(27), 821 · Schlegel et al. (2021), *Prog. Oceanogr.*, 198, 102684.
+- Oliver et al. (2018), *Prog. Oceanogr.*, 161, 116–130 · Zhao & Marin (2019), *JOSS*, 4(33), 1124 · Jacox et al. (2020), *Nature*, 584, 82–86 · Reynolds et al. (2007), *J. Clim.*, 20(22), 5473–5496.
+- **Author**: Jie Ren, South China Sea Institute of Oceanology, CAS / UCAS (`renjie22@mails.ucas.ac.cn` · [ORCID](https://orcid.org/0009-0000-2806-6771) · [ResearchGate](https://www.researchgate.net/profile/Jie-Ren-126)).
 
-## Author
+</details>
 
-Jie Ren, South China Sea Institute of Oceanology, Chinese Academy of Sciences / University of Chinese Academy of Sciences.
-
-- Email: `renjie22@mails.ucas.ac.cn`
-- ORCID: [0009-0000-2806-6771](https://orcid.org/0009-0000-2806-6771)
-- ResearchGate: [Jie Ren](https://www.researchgate.net/profile/Jie-Ren-126)
+<p align="center">
+  <a href="https://github.com/Radianjayjay/marine-extremes">
+    <img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/star-wave-en.svg" width="560" alt="Star marine-extremes on GitHub">
+  </a>
+</p>
 
 ## License
 
 MIT License. See [LICENSE](https://github.com/Radianjayjay/marine-extremes/blob/main/LICENSE).
+
+<details>
+<summary>Agent Guide · Compact operational contract for coding &amp; research agents</summary>
+
+1. **Inspect before detecting**: Read NetCDF/Zarr metadata first (variable name, units, calendar, date coverage, singleton dims such as `zlev=1`) before choosing a baseline or writing output.
+2. **Prevent silent errors**: Warn if Kelvin data is paired with Celsius `lower_bound=-1.8`; pass `align_time="date"` if auxiliary masks have time-of-day offsets; keep `min_duration=5` for daily and `min_duration=1` for `freq="monthly"`.
+3. **Trial first on large grids**: Test a small `region` box under `outputs/` before running global grids; use `working_dtype="auto"`, `out="*.parquet"` (with optional `clim_out="*.nc"`), `cache_dir` for repeated baselines, and `--shard auto` on Slurm/PBS.
+4. **Canonical full skill**: Read [`skills/marine-extremes/SKILL.md`](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/skills/marine-extremes/SKILL.md) for the complete parameter, MCP, and HPC workflow.
+
+</details>

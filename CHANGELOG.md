@@ -2,6 +2,12 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.2.3] - 2026-12-17
+
+- The bilingual homepage compares three OISST sites across three baselines and two percentile pairs. Existing overview links redirect to the homepage.
+- The offline builder distinguishes example paths from confirmed inputs and tracks required fields before export.
+- Both READMEs link to the interactive examples and separate Slurm submission from the final merge. Detection algorithms are unchanged.
+
 ## [0.2.2] - 2026-12-15
 
 - Both READMEs now have dedicated overview and config builder buttons.

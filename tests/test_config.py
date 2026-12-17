@@ -332,7 +332,7 @@ def run_page_script():
         pytest.skip("node not available in PATH")
 
     html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
-    overview = Path(__file__).resolve().parents[1] / "docs" / "marine_extremes_overview.html"
+    overview = Path(__file__).resolve().parents[1] / "index.html"
     scripts = [re.search(r"<script[^>]*>(.*?)</script>", page, re.S).group(1)
                for page in (html, overview.read_text(encoding="utf-8"))]
 
@@ -453,6 +453,87 @@ getEl("b-start").value = "1982";
 getEl("pctile_low").value = "95";
 assert.ok(ctx.buildConfig().blocked);
 """)
+
+
+def test_builder_requires_confirmed_paths_and_marks_invalid_fields(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const {ctx, getEl} = loadPage();
+ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
+const check = blocked => {
+  ctx.render();
+  for (const id of ["dl-btn", "copy-btn"]) assert.equal(getEl(id).disabled, blocked);
+  assert.equal(getEl("agent-box").classList.contains("hidden"), blocked);
+};
+check(true);
+getEl("preset").value = "era5";
+getEl("preset").change();
+check(true);
+getEl("confirm-paths").click();
+check(false);
+getEl("min_duration").value = "0";
+check(true);
+assert.ok(ctx.buildConfig().invalid.has("min_duration"));
+getEl("min_duration").value = "5";
+getEl("out").value = getEl("data").value;
+check(true);
+assert.ok(ctx.buildConfig().invalid.has("out"));
+getEl("out").value = "events.nc";
+getEl("bkind").value = "external";
+getEl("b-seas").value = "clim.nc";
+check(true);
+assert.ok(ctx.buildConfig().invalid.has("b-xhi"));
+assert.ok(ctx.buildConfig().invalid.has("b-xlo"));
+getEl("b-xhi").value = "clim.nc";
+check(true);
+getEl("event").value = "high";
+check(false);
+getEl("event").value = "low";
+check(true);
+getEl("b-xlo").value = "clim.nc";
+getEl("event").value = "both";
+check(false);
+ctx.importYaml("data: ocean.nc\nout: events.nc\n");
+check(false);
+""")
+
+
+def test_portal_workbench_redirect_and_readme_links():
+    """Root portal embeds real 3-site workbench data; legacy overview redirects; README is PyPI-safe."""
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    portal = (root / "index.html").read_text(encoding="utf-8")
+    m = re.search(r"const WB_DATA = (\{.*?\});\n", portal)
+    assert m, "index.html must embed WB_DATA"
+    wb = json.loads(m.group(1))
+    assert [s["id"] for s in wb["sites"]] == ["nepac", "tasman", "scs"]
+    expected_combos = {"fixed_p90", "fixed_p95", "moving_p90", "moving_p95", "detrended_p90", "detrended_p95"}
+    assert [(s["lat"], s["lon"], s["year"]) for s in wb["sites"]] == [
+        (46, 215, 2019), (-42, 150, 2016), (20, 115, 2024)
+    ]
+    for site in wb["sites"]:
+        assert set(site["combos"].keys()) == expected_combos
+        assert len(site["sst"]) == site["n"]
+        for c in site["combos"].values():
+            assert len(c["h"]) == site["n"] and len(c["l"]) == site["n"]
+            for flag, key in [(1, "h"), (0, "l")]:
+                events = [event for event in c["ev"] if event[0] == flag]
+                assert len(events) == c["m"][key + "n"]
+                assert sum(event[2] - event[1] + 1 for event in events) == c["m"][key + "d"]
+            assert max((event[5] for event in c["ev"]), default=0) == c["m"]["md"]
+    assert 'href="docs/config-builder.html"' in portal
+
+    redirect = (root / "docs" / "marine_extremes_overview.html").read_text(encoding="utf-8")
+    assert "../index.html" in redirect and "window.location.hash" in redirect
+
+    builder = (root / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    assert 'href="../index.html"' in builder
+
+    readme_en = (root / "README.md").read_text(encoding="utf-8")
+    assert "https://radianjayjay.github.io/marine-extremes/" in readme_en
+    assert "https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/hero-overview-en.png" in readme_en
+    assert 'src="docs/' not in readme_en, "PyPI README.md must use absolute raw image URLs"
 
 
 def test_pages_follow_browser_and_share_manual_language(run_page_script):
