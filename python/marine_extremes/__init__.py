@@ -21,7 +21,7 @@ from marine_extremes.spool import SpoolHandle
 # Top-level convenience alias for reopening any self-contained marine-extremes output.
 open = DetectResult.open
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 __all__ = [
     "__version__",

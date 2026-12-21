@@ -85,7 +85,7 @@ RAYON_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 python benchmarks/bench_oisst_shards.
 | Get help from an AI assistant | [Copy a prompt](#ai-assistants) |
 | Process a global grid or submit cluster jobs | [Moving baselines, compound events and Slurm](#advanced-examples) |
 
-**Recent changes** · 0.2.3 adds a three-site demo and field status in the builder. 0.2.2 improved offline validation. 0.2.1 added browser language detection. [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md)
+**Recent changes** · 0.2.4 adopts MITNC-1.0 and updates the project icons. [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md)
 
 <a id="install"></a>
 
@@ -301,13 +301,13 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 If you use `marine-extremes` in research or operational workflows, please cite it alongside the underlying methodology papers (e.g., Hobday et al., 2016, 2018; Jacox et al., 2020; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.3) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.4) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.3},
+  version   = {0.2.4},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},
@@ -333,7 +333,9 @@ If you use `marine-extremes` in research or operational workflows, please cite i
 
 ## License
 
-MIT License. See [LICENSE](https://github.com/Radianjayjay/marine-extremes/blob/main/LICENSE).
+This source tree uses the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/Radianjayjay/marine-extremes/blob/main/LICENSE). Section 2 excludes Anthropic and related parties. Independent users may choose their own tools for their own non-Anthropic purposes.
+
+Release [v0.2.3](https://github.com/Radianjayjay/marine-extremes/blob/v0.2.3/LICENSE) remains available under MIT.
 
 <details>
 <summary>Agent Guide · Compact operational contract for coding &amp; research agents</summary>

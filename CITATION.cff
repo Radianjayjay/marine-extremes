@@ -29,9 +29,9 @@ keywords:
   - rust
   - xarray
   - netcdf
-license: MIT
-version: "0.2.3"
-date-released: "2026-12-17"
+license-url: https://github.com/Radianjayjay/marine-extremes/blob/v0.2.4/LICENSE
+version: "0.2.4"
+date-released: "2026-12-21"
 contact:
   - family-names: "Ren"
     given-names: "Jie"

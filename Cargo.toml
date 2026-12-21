@@ -1,9 +1,9 @@
 [package]
 name = "marine-extremes"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 authors = ["Jie Ren <renjie22@mails.ucas.ac.cn>"]
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/Radianjayjay/marine-extremes"
 description = "Rust-accelerated core for marine heatwave, marine cold spell, and general marine extreme event detection."
 

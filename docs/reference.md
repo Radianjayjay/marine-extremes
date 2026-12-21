@@ -4,7 +4,7 @@
 
 Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.open_shards()`, `mx.build_mask()`, `mx.merge_shards()`, `mx.init_zarr_output()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
 
-**0.2.3** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup).
+**0.2.4** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup).
 
 - [Supported inputs](#supported-inputs)
 - [Detection parameters](#detection-parameters)

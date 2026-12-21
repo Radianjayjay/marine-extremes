@@ -1,0 +1,24 @@
+{
+  "title": "marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Ren, Jie",
+      "affiliation": "South China Sea Institute of Oceanology, Chinese Academy of Sciences; University of Chinese Academy of Sciences",
+      "orcid": "0009-0000-2806-6771"
+    }
+  ],
+  "description": "Rust-accelerated Python package for detecting marine heatwaves (MHWs), marine cold spells (MCSs), and general scalar marine extremes across 1D-4D gridded and multi-calendar ocean datasets.<p>Licensed under the <a href=\"https://github.com/Radianjayjay/marine-extremes/blob/v0.2.4/LICENSE\">MIT + NO CLAUDE License (MITNC-1.0)</a>. See LICENSE in the archived source for the exact terms.</p>",
+  "keywords": [
+    "oceanography",
+    "marine heatwaves",
+    "marine cold spells",
+    "climate extremes",
+    "python",
+    "rust",
+    "xarray",
+    "netcdf"
+  ],
+  "license": "other-closed",
+  "access_right": "open"
+}

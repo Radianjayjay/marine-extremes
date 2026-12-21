@@ -85,7 +85,7 @@ RAYON_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 python benchmarks/bench_oisst_shards.
 | 让 AI 助手带我操作 | [复制提示词](#ai-助手) |
 | 处理全球网格或提交集群任务 | [滑动基线、复合事件与 Slurm](#进阶示例) |
 
-**最近更新** · 0.2.3 新增三站点交互演示和配置填写状态。0.2.2 改进离线配置校验，0.2.1 增加浏览器语言适配。[更新日志](CHANGELOG.md)
+**最近更新** · 0.2.4 改用 MITNC-1.0 许可证并更新项目图标。[更新日志](CHANGELOG.md)
 
 <a id="install"></a>
 
@@ -298,13 +298,13 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016, 2018；Jacox et al., 2020；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.3) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.4) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.3},
+  version   = {0.2.4},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},
@@ -330,7 +330,9 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 ## 许可证
 
-MIT License，详见 [LICENSE](LICENSE)。
+当前源码采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。第 2 条将 Anthropic 及条款所列相关方排除在授权范围外。独立用户为自身目的、且不为 Anthropic 服务时，仍可自行选择工具。
+
+已发布的 [v0.2.3](https://github.com/Radianjayjay/marine-extremes/blob/v0.2.3/LICENSE) 仍采用 MIT 许可证。
 
 <details>
 <summary>Agent Guide · 供 AI 编程/科研助手速查的操作约定</summary>

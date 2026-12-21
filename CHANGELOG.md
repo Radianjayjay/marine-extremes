@@ -2,6 +2,12 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.2.4] - 2026-12-21
+
+- The project now uses the MIT + NO CLAUDE License (MITNC-1.0). Section 2 excludes Anthropic and related parties and applies to redistributions. Independent users may choose their own tools for their own non-Anthropic purposes. Previously released v0.2.3 remains under MIT.
+- The bilingual READMEs, homepage and configuration builder use new project icons.
+- Detection algorithms, public APIs and configuration formats are unchanged.
+
 ## [0.2.3] - 2026-12-17
 
 - The bilingual homepage compares three OISST sites across three baselines and two percentile pairs. Existing overview links redirect to the homepage.
