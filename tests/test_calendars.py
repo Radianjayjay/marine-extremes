@@ -192,7 +192,8 @@ def test_r2_validations_5digit_year_julian_monthly_clim_active_and_parquet_csr(t
     c_ext = mx.compute_climatology(da, baseline=mx.FixedBaseline("2000-01-01", "2002-12-31", clim_data=da_alt))
     assert float(c_ext["seas"].mean().values) > 25.0
 
-    # Parquet filtered externally with stale marine_extremes_csr falls back safely to pixel_idx
+    # Stale/corrupt marine_extremes_csr footer is rejected at the CSR trust boundary;
+    # legacy Parquet files without a CSR footer still rebuild offsets safely from pixel_idx.
     import pyarrow.parquet as pq
 
     pq_orig = tmp_path / "orig.parquet"
@@ -205,9 +206,16 @@ def test_r2_validations_5digit_year_julian_monthly_clim_active_and_parquet_csr(t
     with pq.ParquetWriter(pq_stale, filtered.schema) as pw:
         pw.write_table(filtered)
         pw.add_key_value_metadata(pf.metadata.metadata)  # stale CSR claiming > 1 rows!
-    cat_stale = mx.EventCatalog.open(pq_stale)
-    assert len(cat_stale) == 1
-    assert int(cat_stale.grid_offsets[-1]) == 1
+    with pytest.raises(ValueError, match="does not match event count"):
+        mx.EventCatalog.open(pq_stale)
+    pq_legacy = tmp_path / "legacy_no_csr.parquet"
+    legacy_meta = {k: v for k, v in (pf.metadata.metadata or {}).items() if k != b"marine_extremes_csr"}
+    with pq.ParquetWriter(pq_legacy, filtered.schema) as pw:
+        pw.write_table(filtered)
+        pw.add_key_value_metadata(legacy_meta)
+    cat_legacy = mx.EventCatalog.open(pq_legacy)
+    assert len(cat_legacy) == 1
+    assert int(cat_legacy.grid_offsets[-1]) == 1
 
 
 def test_multi_agency_timestamps_and_daily_dedup(tmp_path: Path) -> None:
