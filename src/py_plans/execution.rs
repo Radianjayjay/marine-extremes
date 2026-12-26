@@ -1,5 +1,6 @@
 //! Parallel tile execution and output buffers.
 use super::events::{pack_events, packed_to_pydict, summary_to_pydict, PackedEvents, TileSummary};
+use crate::baseline::ClimatologyScratch;
 use crate::compat::EventMode;
 use crate::detect::{DetectDiagnostics, EventRecord, CATEGORY_MISSING};
 use numpy::ndarray::{Array2, Array3};
@@ -76,21 +77,14 @@ impl TileFlags {
         event_cat: bool,
         diagnostics: bool,
     ) -> Self {
-        let is_both = intensity && matches!(event_mode, EventMode::Both);
         Self {
-            event_mode,
             clim_stride,
             clim: return_clim,
             hi: return_clim && matches!(event_mode, EventMode::High | EventMode::Both),
             lo: return_clim && matches!(event_mode, EventMode::Low | EventMode::Both),
             n_valid: return_valid_count,
             trend,
-            intensity,
-            intensity_high: is_both,
-            intensity_low: is_both,
-            daily_cat,
-            event_cat,
-            diagnostics,
+            ..Self::ts_only(event_mode, intensity, daily_cat, event_cat, diagnostics)
         }
     }
 }
@@ -107,6 +101,27 @@ pub(super) struct PixelOuts<'a> {
     pub(super) daily_cat: Option<&'a mut [i8]>,
     pub(super) event_cat: Option<&'a mut [i8]>,
     pub(super) fields: Option<(&'a mut [f64], &'a mut [i8])>,
+}
+
+pub(super) fn copy_clim_window(
+    outs: &mut PixelOuts<'_>,
+    offset: usize,
+    year_len: usize,
+    sc: &ClimatologyScratch,
+) {
+    let range = offset..offset + year_len;
+    if let Some(dst) = &mut outs.clim {
+        dst[range.clone()].copy_from_slice(&sc.seas);
+    }
+    if let Some(dst) = &mut outs.hi {
+        dst[range.clone()].copy_from_slice(&sc.thresh_high);
+    }
+    if let Some(dst) = &mut outs.lo {
+        dst[range.clone()].copy_from_slice(&sc.thresh_low);
+    }
+    if let Some(dst) = &mut outs.n_valid {
+        dst[range].copy_from_slice(&sc.n_valid);
+    }
 }
 
 pub(super) struct TileOutBufs {
@@ -145,56 +160,26 @@ where
     I: Fn() -> S + Sync + Send,
     F: Fn(&mut S, usize, PixelOuts<'_>, &mut DetectDiagnostics) -> Vec<EventRecord> + Sync + Send,
 {
-    let mut clim = if flags.clim {
-        vec![f64::NAN; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut hi = if flags.hi {
-        vec![f64::NAN; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut lo = if flags.lo {
-        vec![f64::NAN; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut n_valid = if flags.n_valid {
-        vec![0i32; n_active * flags.clim_stride]
-    } else {
-        Vec::new()
-    };
-    let mut trend = if flags.trend {
-        vec![f64::NAN; n_active * 3]
-    } else {
-        Vec::new()
-    };
-    let mut intensity = if flags.intensity {
-        vec![f64::NAN; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut intensity_high = if flags.intensity_high {
-        vec![f64::NAN; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut intensity_low = if flags.intensity_low {
-        vec![f64::NAN; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut daily_cat = if flags.daily_cat {
-        vec![CATEGORY_MISSING; n_active * n_det]
-    } else {
-        Vec::new()
-    };
-    let mut event_cat = if flags.event_cat {
-        vec![CATEGORY_MISSING; n_active * n_det]
-    } else {
-        Vec::new()
-    };
+    fn optional_buf<T: Clone>(enabled: bool, len: usize, value: T) -> Vec<T> {
+        if enabled {
+            vec![value; len]
+        } else {
+            Vec::new()
+        }
+    }
+
+    let clim_len = n_active * flags.clim_stride;
+    let det_len = n_active * n_det;
+    let mut clim = optional_buf(flags.clim, clim_len, f64::NAN);
+    let mut hi = optional_buf(flags.hi, clim_len, f64::NAN);
+    let mut lo = optional_buf(flags.lo, clim_len, f64::NAN);
+    let mut n_valid = optional_buf(flags.n_valid, clim_len, 0i32);
+    let mut trend = optional_buf(flags.trend, n_active * 3, f64::NAN);
+    let mut intensity = optional_buf(flags.intensity, det_len, f64::NAN);
+    let mut intensity_high = optional_buf(flags.intensity_high, det_len, f64::NAN);
+    let mut intensity_low = optional_buf(flags.intensity_low, det_len, f64::NAN);
+    let mut daily_cat = optional_buf(flags.daily_cat, det_len, CATEGORY_MISSING);
+    let mut event_cat = optional_buf(flags.event_cat, det_len, CATEGORY_MISSING);
     let diagnostics_len = if flags.diagnostics {
         n_active * n_det
     } else {

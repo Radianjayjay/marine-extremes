@@ -33,45 +33,51 @@ pub fn build_window_plan(
             let interp_feb29_after = effective_mode == Feb29Mode::Interp5961;
             let mut runs = vec![Vec::new(); year_len];
             let mut expected = vec![0usize; year_len];
-            let mut included = vec![false; n];
+            let mut positions = vec![Vec::new(); year_len];
+            for t in 0..n {
+                if clim_in_period[t] != 0 {
+                    let d = clim_doys[t] as usize;
+                    if (1..=year_len).contains(&d) {
+                        positions[d - 1].push(t);
+                    }
+                }
+            }
 
             for d_zero in 0..year_len {
                 let d_one = (d_zero + 1) as u16;
                 if interp_feb29_after && d_one == 60 {
                     continue;
                 }
-                included.fill(false);
-                let mut any_match = false;
-                for t in 0..n {
-                    if clim_in_period[t] != 0 && clim_doys[t] == d_one {
-                        any_match = true;
-                        let lo = t.saturating_sub(window_half_width);
-                        let hi = t.saturating_add(window_half_width).min(n.saturating_sub(1));
-                        included[lo..=hi].fill(true);
-                    }
-                }
-                if any_match {
+                let matches = &positions[d_zero];
+                if !matches.is_empty() {
                     let mut list: Vec<(u32, u16)> = Vec::new();
                     let mut total = 0usize;
-                    let mut k = 0usize;
-                    while k < n {
-                        if included[k] {
-                            let start = k;
-                            while k < n && included[k] {
-                                k += 1;
-                            }
-                            let mut cur = start;
-                            let mut rem = k - start;
-                            total += rem;
-                            while rem > 0 {
-                                let chunk = rem.min(u16::MAX as usize);
-                                list.push((cur as u32, chunk as u16));
-                                cur += chunk;
-                                rem -= chunk;
-                            }
-                        } else {
-                            k += 1;
+                    let mut emit = |start: usize, end: usize| {
+                        total += end - start;
+                        let mut cur = start;
+                        let mut rem = end - start;
+                        while rem > 0 {
+                            let chunk = rem.min(u16::MAX as usize);
+                            list.push((cur as u32, chunk as u16));
+                            cur += chunk;
+                            rem -= chunk;
                         }
+                    };
+                    let mut merged: Option<(usize, usize)> = None;
+                    for &t in matches {
+                        let lo = t.saturating_sub(window_half_width);
+                        let hi = t.saturating_add(window_half_width).min(n - 1) + 1;
+                        match &mut merged {
+                            Some((_, end)) if lo <= *end => *end = (*end).max(hi),
+                            Some(_) => {
+                                let (start, end) = merged.replace((lo, hi)).unwrap();
+                                emit(start, end);
+                            }
+                            None => merged = Some((lo, hi)),
+                        }
+                    }
+                    if let Some((start, end)) = merged {
+                        emit(start, end);
                     }
                     runs[d_zero] = list;
                     expected[d_zero] = total;
