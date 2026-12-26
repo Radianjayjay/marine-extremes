@@ -2,6 +2,31 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [0.2.5] - 2026-12-26
+
+Major reliability, multi-file I/O throughput, shard-merge, formal-invariant, and codebase-quality release validated across 7 ocean datasets on a multi-node HPC cluster with 0-diff event parity against `v0.2.4`.
+
+### Performance
+- **Single-pass lazy multi-file opening (`streaming.py`)**: Replaced eager `xr.open_mfdataset(combine="by_coords")` with a direct `netCDF4.Dataset` header + bounded-memory static-hash probe (with thread-safe `spawn` parallelism for large file collections and automatic `xarray` fallback for non-standard encodings) backed by `_LazyMultiFileArray(BackendArray)`. On 17,106 daily 0.05° C3S SST files, cold open dropped from `4,060.3 s` (`9.53 GiB` RSS) to **`230.2 s` (`0.33 GiB` RSS, 17.6× faster, 28.9× lower RAM, 11 open FDs)**, and warm re-open runs in **`9.32 s` (435.7× faster)**.
+- **Multi-process direct NetCDF4 spooling & Dask chunk alignment (`spool.py`)**: Added a multi-process direct NetCDF4 → Rust `SpoolWriter` fast path for multi-file spools and budget-capped Dask time-batch alignment. On 372 monthly-split daily GLORYS12V1 files (31 yr South China Sea surface), end-to-end detection dropped from `7,229.7 s` (`55.1 GiB` RSS) to **`702.3 s` (`12.57 GiB` RSS, 10.3× faster, 4.3× lower RAM)**; 50-layer GLORYS `open_spool` improved from `901.4 s` to `321.4 s` cold (`2.8×`) and `5.63 s` warm (`197.7 MiB/s`).
+- **Chunk-aligned N-D shard merging (`sharding/merge.py`)**: Sub-tiles large gridded shard merges along target `(c0, c1, ...)` NetCDF4/Zarr chunk boundaries within a bounded slab budget (`<= 64 MiB`) with automatic local `$TMPDIR` staging and atomic publish. Merging three 56 GiB global 0.05° OSTIA climatology shards (`3600 × 7200 × 366`) moved from `>3.7 h` timeout failure in `v0.2.4` to reliable completion in **`4,665.9 s` (`77.8 min`)** at **`283 MB` peak child RSS**.
+- **Async non-HDF5 writer pipeline (`execution.py`, `io/sinks.py`)**: Overlaps bounded tile writes for Parquet/Feather/CSV/Zarr/NPZ outputs with Rust compute (strictly keeping HDF5-backed NetCDF4/MATLAB sinks synchronous to guarantee libhdf5 thread safety), saving ~50–60 s on global 0.25° ERA5 44-year detrended and moving-baseline runs while preserving 0-diff event counts.
+- **Rust moving-window plan caching (`src/py_plans/`, `src/baseline/moving.rs`)**: Reuses deduplicated moving-window plans across repeated queries (`1.18×–1.71×` wall-time speedup on `benchmarks/bench_moving.py` with bit-exact SHA256 event parity).
+
+### Fixed
+- **Multi-file 4D OOM & optional CF time-bounds tolerance (`streaming.py`)**: Eliminated `open_mfdataset(combine="by_coords")` 153 GiB `MemoryError` on 372-file 75-layer ORAS5 collections (opening all 372 mixed `CONS`/`OPER` files in **`3.41 s` / `125 MB` RSS** and completing 75-layer SCS detection in **`235.3 s` / `0.68 GiB` peak RSS**, `1,370,766` events 0-diff). Optional 1-D MOM time-averaging (`average_T1/T2/DT`) and 2-D CF time-bounds (`time_bnds`, `time_counter_bnds`) that vary across operational/consolidated files now stay on the lazy multi-file fast path while stripping dangling `bounds` metadata, and heterogeneous fallbacks pass `chunks={}` when Dask is available.
+- **CF time-auxiliary variable selection (`cf.py`)**: `select_dataset_var(..., var=None)` and `inspect_dataset` now consistently classify MOM/GFDL/CF time-auxiliary variables (`average_T1`, `average_T2`, `average_DT`, `Time_bounds`, `time_bnds`) as auxiliary so datasets like BRAN2023 auto-select `temp` cleanly without raising `Multiple data variables found`.
+- **CSR trust-boundary enforcement (`catalog.py`, `sharding/validation.py`)**: Enforced full CSR axioms (`offsets[0] == 0`, monotonic non-decreasing, integer `dtype.kind in ("i", "u")`, `<= INT64_MAX`, exact terminal row match) with O(1) Parquet metadata row counts and pre-rebase validation of global shard offsets before subtraction.
+- **Overflow-safe quantile interpolation (`src/quantile.rs`)**: Added `lerp_finite` across sorted and unsorted Type 5/Type 7 quantile paths with explicit `frac == 0.0` / `frac == 1.0` guards so opposite-sign extreme finite inputs never overflow `b - a` to `±inf` or `NaN`.
+- **Multi-file spool cache identity (`spool_cache.py`)**: Included backend variable name and indexing keys in multi-file cache fingerprints so renamed variables or sliced selections never collide in persistent spool caches.
+
+### Added
+- **Formal invariants & property-based test suite (`docs/invariants.md`, `src/proptests.rs`, `tests/property/`)**: Documented numerical, detection, CSR, sharding, calendar, and I/O invariants plus explicit counterexamples (`F1`–`F4`), backed by Rust `proptest` (39 Rust library tests) and Python `hypothesis` (33 parameterized property tests under `@pytest.mark.property`, 464+ total Python tests).
+- **Benchmark & CI infrastructure (`benchmarks/common/`, `.github/workflows/ci.yml`, `pyproject.toml`)**: Added shared `benchmarks/common/{synth,runner}.py`, registered `pytest` `--strict-markers` (`unit`, `integration`, `property`, `slow`, `hpc`), added `cargo fmt --check` and Python 3.14 to CI, and populated `benchmarks/README.md` with full multi-dataset HPC cluster comparisons.
+
+### Changed
+- **Modularization & slimming**: Split monolithic `src/py_plans.rs` into `src/py_plans/{mod,parsing,events,execution}.rs` and `src/py_plans/plans/{mod,fixed,moving,curves}.rs`, deduplicated `MaskFloat`/`SpoolFloat` macros, and removed ~625 net redundant LOC across `python/marine_extremes/` with zero public API changes.
+
 ## [0.2.4] - 2026-12-21
 
 - The project now uses the MIT + NO CLAUDE License (MITNC-1.0). Section 2 excludes Anthropic and related parties and applies to redistributions. Independent users may choose their own tools for their own non-Anthropic purposes. Previously released v0.2.3 remains under MIT.

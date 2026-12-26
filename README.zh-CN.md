@@ -85,7 +85,7 @@ RAYON_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 python benchmarks/bench_oisst_shards.
 | 让 AI 助手带我操作 | [复制提示词](#ai-助手) |
 | 处理全球网格或提交集群任务 | [滑动基线、复合事件与 Slurm](#进阶示例) |
 
-**最近更新** · 0.2.4 改用 MITNC-1.0 许可证并更新项目图标。[更新日志](CHANGELOG.md)
+**最近更新** · 0.2.5 实现多文件打开与 spool 10×–18× 加速、按 chunk 对齐的超大网格分片合并、形式化不变量证明（`docs/invariants.md`）与属性测试套件。[更新日志](CHANGELOG.md) · [集群基准实测](benchmarks/README.md)
 
 <a id="install"></a>
 
@@ -298,13 +298,13 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016, 2018；Jacox et al., 2020；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.4) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.5) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.4},
+  version   = {0.2.5},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

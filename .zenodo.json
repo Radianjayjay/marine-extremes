@@ -8,7 +8,7 @@
       "orcid": "0009-0000-2806-6771"
     }
   ],
-  "description": "Rust-accelerated Python package for detecting marine heatwaves (MHWs), marine cold spells (MCSs), and general scalar marine extremes across 1D-4D gridded and multi-calendar ocean datasets.<p>Licensed under the <a href=\"https://github.com/Radianjayjay/marine-extremes/blob/v0.2.4/LICENSE\">MIT + NO CLAUDE License (MITNC-1.0)</a>. See LICENSE in the archived source for the exact terms.</p>",
+  "description": "Rust-accelerated Python package for detecting marine heatwaves (MHWs), marine cold spells (MCSs), and general scalar marine extremes across 1D-4D gridded and multi-calendar ocean datasets.<p>Licensed under the <a href=\"https://github.com/Radianjayjay/marine-extremes/blob/v0.2.5/LICENSE\">MIT + NO CLAUDE License (MITNC-1.0)</a>. See LICENSE in the archived source for the exact terms.</p>",
   "keywords": [
     "oceanography",
     "marine heatwaves",
