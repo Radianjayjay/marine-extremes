@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
+import os
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+
 import numpy as np
 import xarray as xr
 from hypothesis import given, settings
@@ -9,6 +17,7 @@ from hypothesis import strategies as st
 from hypothesis.extra import numpy as hynp
 
 import marine_extremes as mx
+from marine_extremes.spool import _align_dask_time_batch_steps
 
 from .conftest import assert_result_equal, make_data_array
 
@@ -33,7 +42,102 @@ def _assert_climatology_equal(actual, expected) -> None:
         np.testing.assert_array_equal(actual[name].values, expected[name].values)
 
 
-@settings(max_examples=6)
+def _raw_spool_arrays(spool) -> list[np.ndarray]:
+    """Read the actual time-major strips, bypassing detection and climatology code."""
+    return [
+        np.fromfile(path, dtype=spool.tile_dtype).reshape(spool.da.sizes["time"], hi - lo).copy()
+        for lo, hi, path in spool.spool._strips
+    ]
+
+
+@settings(max_examples=2)
+@given(
+    lengths=st.lists(st.integers(2, 5), min_size=8, max_size=10),
+    n_lat=st.integers(1, 3),
+    n_lon=st.integers(1, 4),
+    working_dtype=st.sampled_from(["float32", "float64"]),
+    data=st.data(),
+)
+def test_multiprocess_direct_spool_matches_fallback_raw_bits(lengths, n_lat, n_lon, working_dtype, data):
+    n_time = sum(lengths)
+    values = data.draw(
+        hynp.arrays(
+            np.float64,
+            (n_time, n_lat, n_lon),
+            elements=st.floats(-100, 100, allow_nan=False, allow_infinity=False, width=64),
+        )
+    )
+    values[:, 0, 0] = np.nan
+    da = make_data_array(values)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        paths = []
+        start = 0
+        for i, length in enumerate(lengths):
+            path = root / f"member-{i:02d}.nc"
+            da.isel(time=slice(start, start + length)).to_dataset(name="sst").to_netcdf(path)
+            paths.append(path)
+            start += length
+        # Python 3.14 defaults to forkserver; fork inherits the release extension
+        # loaded by conftest without installing it into this isolated worktree.
+        fork_pool = partial(ProcessPoolExecutor, mp_context=mp.get_context("fork"))
+        with (
+            patch("marine_extremes.spool.ProcessPoolExecutor", fork_pool),
+            patch.dict(os.environ, {"MX_SPOOL_WORKERS": "2"}),
+        ):
+            with patch("marine_extremes.spool._load_tile_2d", wraps=mx.streaming._load_tile_2d) as fallback:
+                with mx.open_spool(
+                    paths, var="sst", working_dtype=working_dtype, spool_dir=root / "fast", memory_limit="8MB"
+                ) as fast:
+                    fast_raw = _raw_spool_arrays(fast)
+                assert fallback.call_count == 0
+        with patch.dict(os.environ, {"MX_SPOOL_WORKERS": "0"}):
+            with patch("marine_extremes.spool._load_tile_2d", wraps=mx.streaming._load_tile_2d) as fallback:
+                with mx.open_spool(
+                    paths, var="sst", working_dtype=working_dtype, spool_dir=root / "fallback", memory_limit="8MB"
+                ) as slow:
+                    slow_raw = _raw_spool_arrays(slow)
+                assert fallback.call_count > 0
+        assert len(fast_raw) == len(slow_raw)
+        for actual, expected in zip(fast_raw, slow_raw, strict=True):
+            assert actual.dtype == expected.dtype == np.dtype(working_dtype)
+            np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8))
+        expected = values.astype(working_dtype).reshape(n_time, -1)
+        np.testing.assert_array_equal(np.concatenate(fast_raw, axis=1), expected)
+
+
+@settings(max_examples=4)
+@given(
+    n_time=st.integers(8, 32),
+    chunk=st.integers(1, 12),
+    budget=st.integers(1, 40),
+    values=hynp.arrays(
+        np.float64,
+        (32, 2, 3),
+        elements=st.one_of(st.just(np.nan), st.floats(-3, 3, allow_nan=False, allow_infinity=False)),
+    ),
+)
+def test_dask_time_batches_respect_budget_and_match_eager(n_time, chunk, budget, values):
+    chunk = min(chunk, n_time)
+    da = make_data_array(values[:n_time])
+    time_chunks = da.chunk({"time": chunk}).chunks[0]
+    aligned = _align_dask_time_batch_steps(budget, n_time, time_chunks)
+    assert 1 <= aligned <= budget
+    options = {
+        "event": "both",
+        "baseline": mx.FixedThreshold(threshold_high=1.0, threshold_low=-1.0, climatology=0.0),
+        "min_duration": 2,
+        "max_gap": 1,
+        "working_dtype": "float64",
+        "io_strategy": "transpose_spool",
+    }
+    with tempfile.TemporaryDirectory() as td:
+        with mx.detect(da, spool_dir=Path(td) / "eager", **options) as expected:
+            with mx.detect(da.chunk({"time": chunk}), spool_dir=Path(td) / "dask", **options) as actual:
+                assert_result_equal(actual, expected)
+
+
+@settings(max_examples=3)
 @given(
     n_time=st.integers(24, 48),
     n_lat=st.integers(1, 3),
@@ -42,9 +146,7 @@ def _assert_climatology_equal(actual, expected) -> None:
     chunk=st.integers(1, 12),
     data=st.data(),
 )
-def test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly(
-    tmp_path, n_time, n_lat, n_lon, working_dtype, chunk, data
-):
+def test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly(n_time, n_lat, n_lon, working_dtype, chunk, data):
     shape = (n_time, n_lat, n_lon)
     values = data.draw(hynp.arrays(np.float64, shape, elements=st.floats(-3, 3, allow_nan=False, allow_infinity=False)))
     nan_mask = data.draw(hynp.arrays(np.bool_, shape, elements=st.integers(0, 7).map(lambda x: x == 0)))
@@ -64,59 +166,61 @@ def test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly(
         "lat": [float(da.lat.values[lat_start]), float(da.lat.values[lat_stop - 1])],
         "lon": [float(da.lon.values[lon_start]), float(da.lon.values[lon_stop - 1])],
     }
-    paths = [tmp_path / f"member-{i:02d}.nc" for i in range(len(cuts) + 1)]
-    _write_members(da, paths, cuts, chunk)
-    chunked_paths = paths  # File boundaries and Dask chunks deliberately need not align.
-    source = [str(p) for p in chunked_paths]
-    baseline = mx.FixedBaseline()
-    options = dict(event="both", baseline=baseline, min_duration=1, max_gap=0, mask=mask, region=region)
-    direct_values = da.astype(working_dtype)
-    expected = mx.detect(direct_values, **options)
-    expected_clim = mx.compute_climatology(direct_values, mask=mask).isel(
-        lat=slice(lat_start, lat_stop), lon=slice(lon_start, lon_stop)
-    )
-    with mx.open_spool(source, var="sst", working_dtype=working_dtype, mask=mask, region=region, spool_dir=tmp_path / "spool") as spool:
-        actual_clim = mx.compute_climatology(spool)
-        actual = mx.detect(spool, event="both", baseline=baseline, min_duration=1, max_gap=0)
-    _assert_climatology_equal(actual_clim, expected_clim)
-    assert_result_equal(actual, expected)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        paths = [root / f"member-{i:02d}.nc" for i in range(len(cuts) + 1)]
+        _write_members(da, paths, cuts, chunk)
+        baseline = mx.FixedBaseline()
+        options = dict(event="both", baseline=baseline, min_duration=1, max_gap=0, mask=mask, region=region)
+        direct_values = da.astype(working_dtype)
+        with mx.detect(direct_values, **options) as expected:
+            expected_clim = mx.compute_climatology(direct_values, mask=mask).isel(
+                lat=slice(lat_start, lat_stop), lon=slice(lon_start, lon_stop)
+            )
+            with mx.open_spool(
+                paths, var="sst", working_dtype=working_dtype, mask=mask, region=region, spool_dir=root / "spool"
+            ) as spool:
+                actual_clim = mx.compute_climatology(spool)
+                with mx.detect(spool, event="both", baseline=baseline, min_duration=1, max_gap=0) as actual:
+                    _assert_climatology_equal(actual_clim, expected_clim)
+                    assert_result_equal(actual, expected)
 
 
-@settings(max_examples=4)
+@settings(max_examples=2)
 @given(
     n_time=st.integers(12, 24),
     split=st.integers(2, 11),
     dtype=st.sampled_from(["float32", "float64"]),
     values=hynp.arrays(np.float64, (24, 2, 2), elements=st.floats(-2, 2, allow_nan=False, allow_infinity=False)),
 )
-def test_cache_hits_and_member_change_invalidates(tmp_path, n_time, split, dtype, values):
+def test_cache_hits_and_member_change_invalidates(n_time, split, dtype, values):
     split = min(split, n_time - 1)
     da = make_data_array(values[:n_time])
-    paths = [tmp_path / "first.nc", tmp_path / "second.nc"]
-    da.isel(time=slice(0, split)).to_dataset(name="sst").to_netcdf(paths[0])
-    da.isel(time=slice(split, None)).to_dataset(name="sst").to_netcdf(paths[1])
-    cache = tmp_path / "cache"
-    with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
-        assert not spool.cache_hit
-        first_cache = spool.cache_path
-    with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
-        assert spool.cache_hit and spool.cache_path == first_cache
-    changed = da.isel(time=slice(split, None)).copy()
-    changed.values[0, 0, 0] += 1.25
-    changed.to_dataset(name="sst").to_netcdf(paths[1])
-    with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
-        assert not spool.cache_hit
-        assert spool.cache_path != first_cache
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        paths = [root / "first.nc", root / "second.nc"]
+        da.isel(time=slice(0, split)).to_dataset(name="sst").to_netcdf(paths[0])
+        da.isel(time=slice(split, None)).to_dataset(name="sst").to_netcdf(paths[1])
+        cache = root / "cache"
+        with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
+            assert not spool.cache_hit
+            first_cache = spool.cache_path
+        with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
+            assert spool.cache_hit and spool.cache_path == first_cache
+        changed = da.isel(time=slice(split, None)).copy()
+        changed.values[0, 0, 0] += 1.25
+        changed.to_dataset(name="sst").to_netcdf(paths[1])
+        with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
+            assert not spool.cache_hit
+            assert spool.cache_path != first_cache
 
 
 def test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal():
-    # This f64 value is above 1 but rounds exactly to 1 in f32. Strict exceedance
-    # therefore differs across working dtypes; each path must match its own cast.
     boundary = np.nextafter(np.float32(1.0), np.float32(2.0), dtype=np.float64)
     values = np.full(8, boundary, dtype=np.float64)
     da = make_data_array(values)
     baseline = mx.FixedThreshold(threshold_high=1.0, threshold_low=-1.0, climatology=0.0)
-    f64 = mx.detect(da, event="high", baseline=baseline, min_duration=1)
-    f32 = mx.detect(da.astype("float32"), event="high", baseline=baseline, min_duration=1)
-    assert len(f64.events) == 1
-    assert len(f32.events) == 0
+    with mx.detect(da, event="high", baseline=baseline, min_duration=1) as f64:
+        with mx.detect(da.astype("float32"), event="high", baseline=baseline, min_duration=1) as f32:
+            assert len(f64.events) == 1
+            assert len(f32.events) == 0

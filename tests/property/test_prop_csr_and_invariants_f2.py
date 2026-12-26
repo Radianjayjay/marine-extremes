@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -14,35 +15,88 @@ from hypothesis import strategies as st
 
 import marine_extremes as mx
 from marine_extremes.calendar import cf_days_to_time, encode_time_axis, time_to_cf_days
-from marine_extremes.catalog import EventCatalog, validate_csr_offsets
+from marine_extremes.catalog import EventCatalog
 from marine_extremes.sharding.partition import ShardSpec, compute_shard_spatial_bounds
 from marine_extremes.sharding.region import _shard_aligned_zarr_chunks
+from marine_extremes.sharding.validation import _extract_shard_csr_slice, _ShardInfo
 
 from .conftest import make_data_array
 
 
-def _malformed_offsets(case: str) -> np.ndarray:
-    return {
-        "nonzero_start": np.array([1, 1, 0], dtype=np.int64),
-        "negative": np.array([0, -1, 0], dtype=np.int64),
-        "decreasing": np.array([0, 1, 0], dtype=np.int64),
-        "terminal": np.array([0, 0, 1], dtype=np.int64),
-        "float": np.array([0.0, 0.0, 0.0]),
-        "bool": np.array([False, False, False]),
-        "timedelta": np.array([0, 0, 0], dtype="timedelta64[D]"),
-        "uint64_overflow": np.array([0, 0, np.iinfo(np.uint64).max], dtype=np.uint64),
-    }[case]
-
-
-@settings(max_examples=50)
-@given(case=st.sampled_from(["nonzero_start", "negative", "decreasing", "terminal", "float", "bool", "timedelta", "uint64_overflow"]))
-def test_f2_every_malformed_csr_is_rejected_at_both_boundaries(case):
-    offsets = _malformed_offsets(case)
-    table = pa.table({"pixel": pa.array([], type=pa.int64())})
+@settings(max_examples=60)
+@given(
+    case=st.sampled_from(
+        [
+            "nonzero_start",
+            "negative",
+            "decreasing",
+            "terminal",
+            "pre_rebase_inside",
+            "pre_rebase_outside",
+            "float",
+            "bool",
+            "timedelta",
+            "uint64_overflow",
+        ]
+    ),
+    global_layout=st.booleans(),
+    data=st.data(),
+)
+def test_f2_every_malformed_csr_is_rejected_at_both_boundaries(case, global_layout, data):
+    if case.startswith("pre_rebase"):
+        offsets = np.array([0, -1, -1, 0, 0], dtype=np.int64)
+        total_pixels = 4
+        flat_start = 2 if case == "pre_rebase_outside" and global_layout else 0
+        n_pixels = total_pixels - flat_start if global_layout else total_pixels
+        n_events = 0
+    else:
+        n_pixels = data.draw(st.integers(2, 7))
+        flat_start = data.draw(st.integers(0, 3)) if global_layout else 0
+        trailing = data.draw(st.integers(0, 3)) if global_layout else 0
+        total_pixels = flat_start + n_pixels + trailing
+        counts = data.draw(st.lists(st.integers(0, 4), min_size=total_pixels, max_size=total_pixels))
+        offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
+        n_events = int(offsets[-1])
+        if case == "nonzero_start":
+            offsets[0] = 1
+        elif case == "negative":
+            offsets[data.draw(st.integers(1, len(offsets) - 2))] = -1
+        elif case == "decreasing":
+            index = data.draw(st.integers(1, len(offsets) - 2))
+            offsets[index] = n_events + 1
+        elif case == "terminal":
+            offsets[-1] += 1
+        elif case == "uint64_overflow":
+            offsets = offsets.astype(np.uint64)
+            offsets[-1] = np.iinfo(np.uint64).max
+        elif case == "timedelta":
+            offsets = offsets.astype("timedelta64[D]")
+        elif case == "float":
+            offsets = offsets.astype(np.float64)
+        elif case == "bool":
+            offsets = offsets.astype(np.bool_)
+    spatial_shape = (total_pixels if global_layout else n_pixels,)
+    table = pa.table({"pixel": pa.array(np.zeros(n_events, dtype=np.int64), type=pa.int64())})
     with pytest.raises(ValueError):
-        EventCatalog(table, offsets, ("cell",), (2,), {"cell": np.arange(2)})
+        EventCatalog(table, offsets, ("cell",), spatial_shape, {"cell": np.arange(spatial_shape[0])})
+    inf = _ShardInfo(
+        path=Path("randomized-invalid.nc"),
+        index=0,
+        count=1,
+        flat_start=flat_start,
+        flat_end=flat_start + n_pixels,
+        total_pixels=total_pixels,
+        outer_start=None,
+        outer_end=None,
+        spatial_dims=("cell",),
+        full_spatial_shape=(total_pixels,),
+        shard_spatial_shape=(n_pixels,),
+        spatial_coords={"cell": np.arange(n_pixels)},
+        config_hash="property",
+        metadata={},
+    )
     with pytest.raises(ValueError):
-        validate_csr_offsets(offsets, 2, 0)
+        _extract_shard_csr_slice(offsets, inf, total_pixels, n_events, "property")
 
 
 @settings(max_examples=50)
@@ -133,6 +187,6 @@ def test_f3_crossed_external_curves_suppress_both_on_every_day(values, high, low
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        result = mx.detect(da, event="both", baseline=baseline, min_duration=1)
-    assert len(result.events) == 0
-    assert result.metadata["crossed_threshold_steps"] == len(values)
+        with mx.detect(da, event="both", baseline=baseline, min_duration=1) as result:
+            assert len(result.events) == 0
+            assert result.metadata["crossed_threshold_steps"] == len(values)

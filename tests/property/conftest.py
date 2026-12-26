@@ -44,11 +44,18 @@ settings.register_profile(
     max_examples=25,
     deadline=None,
     verbosity=Verbosity.normal,
-    suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
+    suppress_health_check=[HealthCheck.too_slow],
     print_blob=True,
 )
 settings.register_profile("pure", parent=settings.get_profile("default"), max_examples=50)
 settings.load_profile("default")
+
+
+def pytest_collection_modifyitems(items: list) -> None:
+    """Mark every property test so ``-m property`` works with strict markers."""
+    for item in items:
+        if Path(str(item.fspath)).is_relative_to(Path(__file__).parent):
+            item.add_marker("property")
 
 
 def make_data_array(values: np.ndarray, *, start: str = "2000-01-01") -> xr.DataArray:

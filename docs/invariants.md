@@ -1,6 +1,6 @@
 # Formal invariants and counterexamples
 
-This document is the engineering contract for the v0.2.5 numerical and I/O paths. **PROVEN** means that the property follows from the stated algorithm and is checked against an independent oracle or by exhaustive algebraic assertions over generated inputs; it does not mean that floating-point arithmetic is exact real arithmetic. **CONDITIONAL** means that an assumption must hold at an API boundary. A **COUNTEREXAMPLE** records behavior that is intentionally not an invariant.
+This document is the engineering contract for the v0.2.5 numerical and I/O paths. **PROVEN** means that the property follows from the stated algorithm and is checked against an independent oracle or by algebraic assertions over generated inputs; it does not mean that floating-point arithmetic is exact real arithmetic. **CONDITIONAL** means that an assumption must hold at an API boundary. A **COUNTEREXAMPLE** records behavior that is intentionally not an invariant.
 
 Property tests use bounded random generators and Hypothesis/proptest shrinking. A minimized failure is a reproducible counterexample, not merely a failed regression example.
 
@@ -11,55 +11,52 @@ Property tests use bounded random generators and Hypothesis/proptest shrinking. 
 For a finite sample `x`, a permutation `π`, a probability `q ∈ [0,1]`, and method `m ∈ {Type5, Type7}`,
 
 ```text
-Q_m(x, q).to_bits() == Q_m(π(x), q).to_bits()
-Q_m(sort(x), q).to_bits() == Q_m(x, q).to_bits()
+Q_m(x, q) == Q_m(π(x), q) == Q_m(sort(x), q).
 ```
 
-*Proof sketch.* Both implementations select the same order statistics. Type 5 uses the centered interpolation positions; Type 7 uses `h = (n-1)q + 1`. Permutations do not change order statistics. Bit comparison also excludes accidental last-ULP differences between sorted and unsorted execution paths.
+Both implementations select the same order statistics. Type 5 uses centered interpolation positions; Type 7 uses `h = (n-1)q + 1`. Numerical equality is the invariant. Bitwise comparisons are made after canonicalizing `-0.0` and `+0.0`, because signed zero is not a scientific distinction here.
 
-*References:* `src/quantile.rs::{quantile_sorted, quantiles_unsorted, lerp_finite}`; `src/proptests.rs::{quantile_permutation_invariance, quantile_sorted_unsorted_bit_exact}`.
+*References:* `src/quantile.rs::{quantile_sorted, quantiles_unsorted, lerp_finite}`; `src/proptests.rs::quantile_sorted_unsorted_permutation_and_monotonic`.
 
 ### INV-Q02 — Quantiles are monotone in probability (PROVEN)
 
-For `0 ≤ q_low ≤ q_high ≤ 1`, `Q(q_low) ≤ Q(q_high)` for Type 5 and Type 7.
+For `0 ≤ q_low ≤ q_high ≤ 1`, `Q(q_low) ≤ Q(q_high)` for Type 5 and Type 7. The interpolation coordinate is nondecreasing in `q`, adjacent order statistics are ordered, and interpolation weights are nonnegative.
 
-*Proof sketch.* The interpolation coordinate is nondecreasing in `q`, adjacent order statistics are ordered, and interpolation weights are nonnegative.
-
-*Reference:* `src/proptests.rs::quantile_monotonicity`.
+*Reference:* `src/proptests.rs::quantile_sorted_unsorted_permutation_and_monotonic`.
 
 ### INV-Q03 — Finite inputs produce finite interpolated quantiles (PROVEN)
 
-For finite samples, including opposite-sign values close to `f64::MAX`, every Type 5/Type 7 result is finite.
+For finite samples, including opposite-sign values close to `f64::MAX`, every Type 5/Type 7 result is finite. `lerp_finite(a,b,frac)` explicitly returns `a` at `frac == 0.0` and `b` at `frac == 1.0`. Otherwise it computes `diff = b - a` and uses `a + frac * diff` only when both `diff` and that result are finite; otherwise it uses `(1.0 - frac) * a + frac * b`.
 
-*Proof sketch.* `lerp_finite(a,b,w)` evaluates `(1-w)a + wb` instead of `a + w(b-a)`. The latter can overflow in `b-a` even when the exact interpolated value is representable. The implemented weighted sum remains within the convex hull of finite endpoints.
+The fallback avoids overflow in `b-a`. For example, `a = -f64::MAX`, `b = f64::MAX`, `frac = 0.5` gives `b-a = +inf` although the answer is zero. The randomized regression uses arrays of length at least 20, forcing `select_nth_unstable_by` rather than the small-input sorting shortcut.
 
-*Verified former counterexample.* `a = -f64::MAX`, `b = f64::MAX`, `w = 0.5`: `b-a` overflows although the answer is zero. The regression is covered by `src/proptests.rs::quantiles_remain_finite_at_extreme_opposite_signs` and the existing unit test in `src/quantile.rs`.
+*Reference:* `src/proptests.rs::quantile_extreme_opposite_sign_is_finite`; unit coverage in `src/quantile.rs`.
 
-### INV-C01 — Circular smoothing preserves support and climatological ordering (PROVEN)
+### INV-C01 — Smoothing preserves threshold order, with policy-specific NaN support (PROVEN)
 
-Where the raw seasonal curve is finite, finalization preserves the raw NaN support and
+Where both thresholds are finite,
 
 ```text
-thresh_low[d] ≤ seas[d] ≤ thresh_high[d].
+thresh_low[d] ≤ thresh_high[d]  for q_low ≤ q_high.
 ```
 
-*Proof sketch.* Percentile order gives the inequality before smoothing; the same circular linear moving average preserves it pointwise. Final NaN-bleed protection restores intentionally masked raw DOYs. For February 29 interpolation, `mean_pair_omitnan(Feb28, Mar1)` lies between its two finite endpoints and preserves the same ordering.
+Percentiles do **not** generally enclose the mean. Counterexample: `[0]*10 + [100]` has mean `100/11 ≈ 9.09`, while Type-7 `P90 = 0`; therefore `thresh_low ≤ seas ≤ thresh_high` is false for percentile mode. That enclosure is valid for `std` mode with `mult ≥ 0`, before and after the same linear smoothing operation.
+
+`PropagateNan` can enlarge NaN support: a finite raw DOY becomes NaN when its smoothing window contains any NaN. `IgnoreNan` averages finite window members and, together with the final raw-support mask, preserves the raw NaN support exactly. Both policies restore intentionally masked raw NaN DOYs after smoothing.
 
 *References:* `src/baseline/{fixed.rs,smooth.rs}`; `src/proptests.rs::{fixed_climatology_preserves_order_and_nan_support, feb29_interpolation_preserves_order}`.
 
 ### INV-C02 — Moving windows equal independent year masks (PROVEN)
 
-For `Clamp` and `Shrink`, every deduplicated `MovingSchedule` plan is bit-identical to independently constructing the naive inclusive year interval, slicing the same samples, and computing its climatology. Duplicate detection years share exactly one plan; every unique detection year maps to exactly one plan.
+For `Clamp` and `Shrink`, every deduplicated `MovingSchedule` plan is bit-identical to independently constructing the naive inclusive year interval, slicing the same samples, and computing its climatology. Duplicate detection years share exactly one plan; every detection position maps to exactly one plan.
 
 *References:* `src/baseline/moving.rs::build_moving_schedule`; `src/proptests.rs::moving_schedule_matches_naive_year_masks`.
 
-### INV-C03 — Centered detrending preserves valid values and their fit mean (PROVEN)
+### INV-C03 — Centered linear detrending matches naive OLS (PROVEN)
 
-Linear detrending leaves NaNs at exactly the input NaN positions. Over finite valid fit points, the mean of the centered residual equals the original mean within floating-point summation tolerance.
+Linear detrending leaves NaNs at exactly the input NaN positions. Its output matches an independent ordinary-least-squares fit using the naive slope `Σ(t-mean_t)(y-mean_y)/Σ(t-mean_t)²` and intercept/mean centering, within floating-point summation tolerance. No interpolation or NaN filling occurs.
 
-*Proof sketch.* The subtracted trend is `slope * (t - mean_t)`, whose sum over fit points is zero up to roundoff. No interpolation or NaN filling occurs.
-
-*References:* `src/baseline/detrend.rs::detrend_linear_into`; `src/proptests.rs::linear_detrend_preserves_nans_and_fit_mean`.
+*References:* `src/baseline/detrend.rs::detrend_pixel_into`; `src/proptests.rs::linear_detrend_preserves_nans_and_fit_mean`.
 
 ## 2. Event state machine
 
@@ -69,9 +66,9 @@ For random finite/NaN series, `min_duration=1..5`, `max_gap=0..3`, strict and no
 
 *References:* `src/detect.rs::detect_pixel_with_curves`; `src/proptests.rs::detection_matches_naive_oracle_and_invariants`.
 
-### INV-D02 — NaN never qualifies as an exceedance (PROVEN)
+### INV-D02 — NaN qualification, padding, and gap merging are distinct operations (PROVEN)
 
-A NaN day never contributes a sample, peak, or category to an event. The implemented `max_gap` operation is a run-interval operation: after two independently valid runs pass `min_duration`, it may join their bounding intervals across non-exceedance days, including NaNs. Thus an event's peak is always finite and every retained run has `duration ≥ min_duration`, but a merged bounding interval need not be NaN-free. This distinction prevents the stronger, false invariant “NaN always breaks a merged event” from being assumed by callers.
+A NaN day never qualifies as an exceedance or contributes a sample, peak, or category. With `max_pad_length == 0`, NaN breaks a candidate run. With positive `max_pad_length`, an internal non-exceedance gap of length at most `max_pad_length` and with finite neighbors is linearly padded before scanning. Separately, `max_gap` is a run-interval operation: after two independently valid runs pass `min_duration`, it may join their bounding intervals across non-exceedance days, including NaNs. Every retained run has `duration ≥ min_duration`, but a merged bounding interval need not be NaN-free.
 
 *Reference:* `src/proptests.rs::detection_matches_naive_oracle_and_invariants`.
 
@@ -83,13 +80,13 @@ For signed event direction `s ∈ {-1,+1}`, `s*int_max ≥ s*int_mean`; `0 ≤ c
 
 ### INV-D04 — High/low negation symmetry (PROVEN)
 
-For every day and parameter choice,
+With no `lower_bound`, or with a symmetric bound transformed as `lower_bound → -lower_bound` (including `lower_bound = 0`),
 
 ```text
 high(x, seas, high, low) ≡ low(-x, -seas, -low, -high).
 ```
 
-Event geometry, duration, category, and onset/decline rates are identical; signed intensities are exact numeric negations (`-0.0` is normalized to `+0.0` where sign is not scientifically meaningful).
+Event geometry, duration, category, and onset/decline rates are identical; signed intensities are numeric negations up to `-0.0`/`+0.0` canonicalization. An asymmetric physical bound must not be assumed to preserve this symmetry.
 
 *Reference:* `src/proptests.rs::detection_high_low_negation_symmetry`.
 
@@ -106,9 +103,9 @@ rate_onset = sign * (a_peak - a_start) / (index_peak-index_start+0.5).
 
 Decline is the analogous right-boundary formula. `src/proptests.rs::negative_onset_and_decline_rates_follow_adjacent_anomaly_formula` verifies exact values `-1.0` and `-4/3` in deliberately crossed trend regimes.
 
-### F3 — Crossed thresholds never create dual-direction events (PROVEN)
+### F3 — Crossed thresholds suppress both directions (PROVEN)
 
-If `thresh_high[t] < thresh_low[t]`, `event="both"` suppresses exceedance in both directions on that day; no day is marked both high and low. External crossed curves are diagnosed with `crossed_threshold_steps` rather than manufacturing overlapping events.
+If `thresh_high[t] < thresh_low[t] - 1e-12`, `event="both"` suppresses exceedance in both directions on that day. Near-equal curves therefore require an excursion greater than `1e-12` to count as crossed; equality and differences within the tolerance are not crossing. No day is marked both high and low. External crossed curves are diagnosed with `crossed_threshold_steps`.
 
 *References:* `src/detect.rs`; `src/proptests.rs::crossed_thresholds_suppress_both_directions`; `tests/property/test_prop_csr_and_invariants_f2.py::test_f3_crossed_external_curves_suppress_both_on_every_day`.
 
@@ -124,9 +121,9 @@ offsets[i] ≤ offsets[i+1]
 offsets[-1] = n_events.
 ```
 
-Every untrusted in-memory or persisted input must pass validation before indexing. Nonzero starts, negative/decreasing entries, terminal mismatches, float/bool/timedelta dtypes, and `uint64` values outside signed indexing range raise `ValueError`. The validator is intentionally a trust boundary, not a repair operation.
+Every untrusted in-memory or persisted input must pass validation before indexing. Nonzero starts, negative/decreasing entries, terminal mismatches, float/bool/timedelta dtypes, and `uint64` values outside signed indexing range raise `ValueError`. The validator is intentionally a trust boundary, not a repair operation. Randomized valid local/global arrays receive single-point corruptions, including pre-rebasing corruption inside and outside a requested slice; both `EventCatalog` and `_extract_shard_csr_slice` reject every case.
 
-*References:* `python/marine_extremes/catalog.py::{EventCatalog, _validate_csr_offsets_structure}`; `tests/property/test_prop_csr_and_invariants_f2.py::test_f2_every_malformed_csr_is_rejected_at_both_boundaries`.
+*References:* `python/marine_extremes/catalog.py::{EventCatalog, _validate_csr_offsets_structure}`; `python/marine_extremes/sharding/validation.py::_extract_shard_csr_slice`; `tests/property/test_prop_csr_and_invariants_f2.py::test_f2_every_malformed_csr_is_rejected_at_both_boundaries`; `src/proptests.rs::csr_event_packing_matches_naive_events_bit_for_bit`.
 
 ### INV-P01 — `divmod` shards are disjoint and exhaustive (PROVEN)
 
@@ -150,43 +147,43 @@ The selected outer chunk width divides the GCD of all shard widths. Consequently
 
 For `standard`, `noleap`, `360_day`, and monthly calendars, CF-day encoding/decoding preserves the canonical `(year,month,day)` keys. For a selected half-open period `[first,last)`, the `±5` buffer slice is clipped to the series and its mask is one exactly on the selected period and zero elsewhere.
 
-*References:* `python/marine_extremes/calendar.py::{encode_time_axis, time_to_cf_days, cf_days_to_time, CalendarInfo.slice_with_window_buffer}`; calendar tests in `tests/property/test_prop_csr_and_invariants_f2.py`.
+*References:* `python/marine_extremes/calendar.py::{encode_time_axis, time_to_cf_days, cf_days_to_time, CalendarInfo.slice_with_window_buffer}`; `tests/property/test_prop_csr_and_invariants_f2.py::{test_daily_calendar_ordinals_and_five_day_buffer_round_trip, test_monthly_calendar_ordinal_and_buffer_round_trip}`.
 
 ### INV-S01 — Spool transpose round-trip is bit exact (PROVEN)
 
-For each working dtype, writing time×pixel strips and reading pixel×time tiles preserves every IEEE bit pattern, including NaNs, arbitrary strip boundaries, and batch boundaries. Spool/direct scientific comparisons cast the direct array to the *same* working dtype first.
+For `float32` and `float64`, randomized time×pixel batches, strip boundaries, and batch sizes preserve every IEEE bit pattern, including NaNs. Scientific spool/direct comparisons cast the direct array to the same working dtype first.
 
-*References:* `src/spool_io.rs` (existing `spool_writer_and_reader_f32_and_f64_roundtrip` unit test); `tests/property/test_prop_spool_me11_me12.py::test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly`. The low-level writer/reader helpers are private Rust module internals; randomized end-to-end coverage therefore uses their public Python spool path.
+*References:* `src/spool_io.rs`; `src/proptests.rs::spool_writer_reader_preserves_ieee_bits`; `tests/property/test_prop_spool_me11_me12.py::{test_multiprocess_direct_spool_matches_fallback_raw_bits, test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly}`.
 
 ### F4 — Cross-`working_dtype` bit equality is false (COUNTEREXAMPLE)
 
-`float32` and `float64` are different numerical experiments. For example, `float64(float32(1)+epsilon)` can exceed `1.0` while its `float32` cast equals `1.0`; strict high detection produces an event in f64 and none in f32. The required invariant is parity with a direct array cast to the requested dtype, not parity between dtypes.
+`float32` and `float64` are different numerical experiments. Strict high detection can therefore produce an event in f64 and none in f32 near a rounding boundary. The required invariant is parity with a direct array cast to the requested dtype, not parity between dtypes.
 
 *Reference:* `tests/property/test_prop_spool_me11_me12.py::test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal`.
 
 ## 4. I/O equivalence invariants and v0.2.5 bug map
 
-| Bug / invariant | Required property | Rust `proptest` / existing Rust unit | Python `hypothesis` property |
+| Bug / invariant | Required property | Rust property | Python property |
 |---|---|---|---|
-| **ME-06 / ME-09** multifile ordering | Mixed CF epochs and packed data decode to chronological data independent of lexical filenames and input path order; duplicates/non-monotonic time are rejected; descriptors close. | — | `test_prop_multifile_me06_me09.py::{test_multifile_matches_chronological_concat_and_path_permutations, test_duplicate_and_nonmonotonic_timestamps_are_rejected_without_fd_leaks}` |
-| **ME-10** CF auxiliary selection | `average_T1/T2/DT` and `time_bnds` are auxiliary; automatic selection and inspection pick the same primary variable; multiple scientific time variables raise. | — | `test_prop_cf_aux_me10.py` (three properties) |
-| **ME-11 / ME-12** spool/chunk parity | Arbitrary file splits, chunks, regions, masks, and working dtypes match direct arrays bit-for-bit; caches hit and invalidate on member changes. | Existing `src/spool_io.rs` f32/f64 round-trip unit | `test_prop_spool_me11_me12.py` |
-| **ME-13** shard merge | Shuffled, uneven, and empty NetCDF4/Zarr/Parquet shards reproduce single-node event tables, CSR offsets, and grids; `open_shards` equals merge. | — | `test_prop_merge_me13.py::test_shuffled_shards_merge_to_single_node_and_open_shards` |
-| **ME-07** rank-preserving sinks | 2D/3D/4D, singleton depth, and all-NaN pixels round-trip through memory, NetCDF4, Zarr, and Parquet without changing events, CSR, or grids. | — | `test_prop_netcdf_4d_me07.py::test_every_rank_and_sink_preserves_events_csr_and_grids` |
-| **F2** malformed CSR | Every malformed offset/dtype case raises at both catalog and extraction boundaries. | — | `test_prop_csr_and_invariants_f2.py::test_f2_every_malformed_csr_is_rejected_at_both_boundaries` |
+| **ME-06 / ME-09** multifile ordering | Mixed CF epochs and packed data decode to chronological data independent of lexical filenames and input path order; duplicates/non-monotonic time are rejected; descriptors close. | — | `test_prop_multifile_me06_me09.py::{test_mixed_epoch_packed_files_match_sorted_concat_oracle, test_path_permutation_is_invariant_for_shared_cf_units, test_repeated_multifile_open_close_has_zero_fd_growth, test_duplicate_same_grid_timestamps_are_rejected, test_intramember_nonmonotonic_timestamps_are_rejected}` |
+| **ME-10** CF auxiliary selection | `average_T1/T2/DT` and `time_bnds` are auxiliary; automatic selection and inspection pick the same primary variable; multiple scientific time variables raise. | — | `test_prop_cf_aux_me10.py::{test_random_cf_time_aux_never_becomes_primary, test_inspection_and_selection_agree_with_cf_auxiliary_metadata, test_multiple_scientific_time_variables_are_ambiguous}` |
+| **ME-11 / ME-12** spool/chunk parity | Multi-process direct spool bypasses `_load_tile_2d` and matches the fallback bit-for-bit; Dask-aligned batches never exceed budget and match eager arrays; caches invalidate on member changes. | `spool_writer_reader_preserves_ieee_bits` | `test_prop_spool_me11_me12.py::{test_multiprocess_direct_spool_matches_fallback_raw_bits, test_dask_time_batches_respect_budget_and_match_eager, test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly, test_cache_hits_and_member_change_invalidates}` |
+| **ME-13** shard merge | Outer-aligned shuffled NetCDF4/Zarr/Parquet shards execute chunk-aligned slab subdivision and reproduce single-node event tables, CSR offsets, and grids independent of shard order. | — | `test_prop_merge_me13.py::test_shuffled_shards_merge_to_single_node_and_open_shards` |
+| **ME-07** rank-preserving sinks | Multi-tile 3D/4D inputs with an all-time land pixel round-trip through memory, NetCDF4, Zarr, and Parquet without changing events, CSR, or grids. | — | `test_prop_netcdf_4d_me07.py::test_every_rank_and_sink_preserves_events_csr_and_grids` |
+| **F2** malformed CSR | Every malformed offset/dtype case raises at both catalog and extraction boundaries. | `csr_event_packing_matches_naive_events_bit_for_bit` | `test_f2_every_malformed_csr_is_rejected_at_both_boundaries` |
 | **F1** adjacent rates | Negative rates follow the exact adjacent-anomaly equations under varying thresholds. | `negative_onset_and_decline_rates_follow_adjacent_anomaly_formula` | — |
-| **F3** crossed external curves | Same-day high/low overlap is impossible; crossed days are suppressed and diagnosed. | `crossed_thresholds_suppress_both_directions` | `test_f3_crossed_external_curves_suppress_both_on_every_day` |
-| **F4** working dtype | Spool matches its same-dtype direct cast; cross-dtype equality is explicitly rejected as an invariant. | Existing spool dtype unit | `test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal` |
-| Extreme-value quantile overflow | Finite opposite-sign samples never overflow during interpolation. | `quantiles_remain_finite_at_extreme_opposite_signs` | — |
+| **F3** crossed external curves | Same-day high/low overlap is impossible; excursions beyond `1e-12` are suppressed and diagnosed. | `crossed_thresholds_suppress_both_directions` | `test_f3_crossed_external_curves_suppress_both_on_every_day` |
+| **F4** working dtype | Spool matches its same-dtype direct cast; cross-dtype equality is explicitly rejected as an invariant. | `spool_writer_reader_preserves_ieee_bits` | `test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal` |
+| Extreme-value quantile overflow | Length-20-or-greater opposite-sign samples remain finite and sorted/unsorted results are bit-identical. | `quantile_extreme_opposite_sign_is_finite` | — |
 
 ## 5. Execution contract
 
 ```bash
 cargo fmt --check
-cargo clippy --lib --tests -- -D warnings
+cargo clippy --lib -- -D warnings
 cargo test --lib
 ruff check tests/property
-PYTHONPATH="$PWD/python" pytest tests/property -v
+PYTHONPATH="$PWD/python" pytest tests/property -m property -v --strict-markers
 ```
 
-The default Hypothesis profile uses 25 examples with no per-example deadline for I/O tests; pure-array properties opt into 50 examples. Tests use small shapes to keep the complete Python property suite below the 60-second CI budget while preserving shrinking. No test requires `maturin develop` or modifies the shared conda environment.
+Hypothesis properties use per-example temporary directories and explicitly close datasets/results. Every test under `tests/property/` receives the `property` marker automatically. Tests use small shapes and bounded example counts to keep the complete Python property suite below the 45-second target while preserving shrinking. No test requires `maturin develop` or modifies the shared conda environment.

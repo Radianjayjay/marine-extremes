@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 import numpy as np
 import xarray as xr
 from hypothesis import given, settings
@@ -52,11 +55,12 @@ def test_random_cf_time_aux_never_becomes_primary(shape, selected):
     shape=st.tuples(st.integers(2, 5), st.integers(1, 2), st.integers(1, 3)),
     selected=st.lists(st.sampled_from(_NAMES), min_size=1, max_size=4, unique=True),
 )
-def test_inspection_and_selection_agree_with_cf_auxiliary_metadata(tmp_path, shape, selected):
-    path = tmp_path / "auxiliary.nc"
+def test_inspection_and_selection_agree_with_cf_auxiliary_metadata(shape, selected):
     ds = _dataset(shape, tuple(selected))
-    ds.to_netcdf(path)
-    info = inspect_dataset(str(path))
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "auxiliary.nc"
+        ds.to_netcdf(path)
+        info = inspect_dataset(str(path))
     assert info["recommended_var"] == "temp"
     assert select_dataset_var(ds, var=None).name == info["recommended_var"]
     assert "temp" in {item["name"] for item in info["data_vars"]}

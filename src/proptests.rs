@@ -8,11 +8,15 @@ use crate::baseline::{
     ClimatologyScratch, DetrendScratch,
 };
 use crate::compat::{
-    BoundPolicy, CompatConfig, DetrendOrder, EventMode, Feb29Mode, MovingBoundary, ThresholdMethod,
+    BoundPolicy, CompatConfig, DetrendOrder, EventMode, Feb29Mode, MovingBoundary, SmoothNanPolicy,
+    ThresholdMethod,
 };
 use crate::detect::{detect_pixel_with_curves, DetectDiagnostics, DetectParams, EventRecord};
 use crate::quantile::{quantile_sorted, quantiles_unsorted, QuantileMethod};
+use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1, ToPyArray};
 use proptest::prelude::*;
+use pyo3::types::{PyAnyMethods, PyModule};
+use pyo3::{Bound, PyAny, Python};
 
 fn finite_values(max_len: usize) -> impl Strategy<Value = Vec<f64>> {
     prop::collection::vec(-1.0e6f64..1.0e6, 1..=max_len)
@@ -236,7 +240,7 @@ fn naive_direction(
 
 fn assert_close(actual: f64, expected: f64) -> Result<(), TestCaseError> {
     if expected.is_nan() {
-        prop_assert!(actual.is_nan());
+        prop_assert!(actual.is_nan(), "expected NaN, got {actual}");
     } else {
         let tolerance = 2e-11 * (1.0 + expected.abs());
         prop_assert!(
@@ -245,6 +249,70 @@ fn assert_close(actual: f64, expected: f64) -> Result<(), TestCaseError> {
         );
     }
     Ok(())
+}
+
+fn naive_circular_smooth(raw: &[f64], width: usize, ignore_nan: bool) -> Vec<f64> {
+    let n = raw.len();
+    let h = width / 2;
+    (0..n)
+        .map(|d| {
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            let mut nan = false;
+            for k in 0..width {
+                let v = raw[(d + n + k - h) % n];
+                if v.is_nan() {
+                    nan = true;
+                } else {
+                    sum += v;
+                    count += 1;
+                }
+            }
+            if !raw[d].is_finite() || (!ignore_nan && nan) || count == 0 {
+                f64::NAN
+            } else {
+                sum / count as f64
+            }
+        })
+        .collect()
+}
+
+fn naive_linear_ols(values: &[f64], fit_mask: &[u8]) -> (Vec<f64>, [f64; 3]) {
+    let valid: Vec<usize> = (0..values.len())
+        .filter(|&i| fit_mask[i] != 0 && values[i].is_finite())
+        .collect();
+    let mean_t = valid.iter().map(|&i| i as f64).sum::<f64>() / valid.len() as f64;
+    let mean_y = valid.iter().map(|&i| values[i]).sum::<f64>() / valid.len() as f64;
+    let s_tt = valid
+        .iter()
+        .map(|&i| {
+            let dt = i as f64 - mean_t;
+            dt * dt
+        })
+        .sum::<f64>();
+    let slope = if s_tt > 1.0e-18 {
+        valid
+            .iter()
+            .map(|&i| (i as f64 - mean_t) * (values[i] - mean_y))
+            .sum::<f64>()
+            / s_tt
+    } else {
+        0.0
+    };
+    let out = values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if v.is_nan() {
+                f64::NAN
+            } else if s_tt > 1.0e-18 {
+                v - slope * (i as f64 - mean_t)
+            } else {
+                v
+            }
+        })
+        .collect();
+    (out, [mean_y, slope, 0.0])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,6 +393,135 @@ fn compare_with_naive(
     Ok(())
 }
 
+fn py_array_vec<T: numpy::Element + Copy>(owner: &Bound<'_, PyAny>, key: &str) -> Vec<T> {
+    owner
+        .get_item(key)
+        .unwrap()
+        .extract::<PyReadonlyArray1<'_, T>>()
+        .unwrap()
+        .as_slice()
+        .unwrap()
+        .to_vec()
+}
+
+trait SpoolBits: numpy::Element + Copy {
+    fn spool_bits(self) -> u64;
+}
+
+impl SpoolBits for f32 {
+    fn spool_bits(self) -> u64 {
+        u64::from(self.to_bits())
+    }
+}
+
+impl SpoolBits for f64 {
+    fn spool_bits(self) -> u64 {
+        self.to_bits()
+    }
+}
+
+fn initialize_python_with_numpy() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let output = std::process::Command::new("python")
+            .args(["-c", "import numpy; print(numpy.__path__[0])"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "NumPy is required for Python-bound Rust properties"
+        );
+        let numpy_path =
+            std::path::PathBuf::from(std::str::from_utf8(&output.stdout).unwrap().trim());
+        let site_packages = numpy_path.parent().unwrap().to_path_buf();
+        Python::initialize();
+        Python::attach(|py| {
+            py.import("sys")
+                .unwrap()
+                .getattr("path")
+                .unwrap()
+                .call_method1("insert", (0, site_packages.to_string_lossy().to_string()))
+                .unwrap();
+            py.import("numpy").unwrap();
+        });
+    });
+}
+
+fn check_spool_roundtrip<T: SpoolBits>(
+    values: &[T],
+    n_time: usize,
+    n_pixels: usize,
+    batch: usize,
+    split: usize,
+) -> Result<(), TestCaseError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "marine-extremes-spool-prop-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let _guard = TempDirGuard(root.clone());
+    let paths = vec![
+        root.join("left.spool").to_string_lossy().into_owned(),
+        root.join("right.spool").to_string_lossy().into_owned(),
+    ];
+    let bounds = vec![(0, split), (split, n_pixels)];
+    initialize_python_with_numpy();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "_core").unwrap();
+        crate::_core(&module).unwrap();
+        let writer = module
+            .getattr("SpoolWriter")
+            .unwrap()
+            .call1((
+                paths.clone(),
+                bounds.clone(),
+                n_time,
+                std::mem::size_of::<T>(),
+            ))
+            .unwrap();
+        for start in (0..n_time).step_by(batch) {
+            let stop = (start + batch).min(n_time);
+            let rows = stop - start;
+            let batch_values = values[start * n_pixels..stop * n_pixels].to_vec();
+            let array = numpy::ndarray::Array2::from_shape_vec((rows, n_pixels), batch_values)
+                .unwrap()
+                .to_pyarray(py);
+            writer.call_method1("submit_batch", (array,)).unwrap();
+        }
+        writer.call_method0("finish").unwrap();
+        let dst = unsafe { PyArray2::<T>::new(py, [n_pixels, n_time], false) };
+        let read = module.getattr("read_spool_strip_into").unwrap();
+        for (path, &(c0, c1)) in paths.iter().zip(&bounds) {
+            let width = c1 - c0;
+            read.call1((path, n_time, width, &dst, c0, 0, width, 0, n_time))
+                .unwrap();
+        }
+        let actual = dst.readonly();
+        let actual = actual.as_slice().unwrap();
+        for p in 0..n_pixels {
+            for t in 0..n_time {
+                prop_assert_eq!(
+                    actual[p * n_time + t].spool_bits(),
+                    values[t * n_pixels + p].spool_bits()
+                );
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(40))]
 
@@ -364,50 +561,72 @@ proptest! {
     fn quantile_extreme_opposite_sign_is_finite(
         q in 0.0f64..=1.0,
         method in prop::sample::select(vec![QuantileMethod::Type5, QuantileMethod::Type7]),
-        extra in prop::collection::vec(-1.0e300f64..1.0e300, 0..8),
+        extra in prop::collection::vec(
+            prop_oneof![
+                -f64::MAX..=(-0.6 * f64::MAX),
+                (0.6 * f64::MAX)..=f64::MAX,
+            ],
+            18..=62,
+        ),
     ) {
-        let scale = f64::MAX / 4.0;
-        let mut values = vec![-scale, scale];
+        // Both extrema make b - a overflow. n >= 20 forces the selection path,
+        // rather than the small-input full-sort shortcut in quantiles_unsorted.
+        let mut values = vec![-f64::MAX, f64::MAX];
         values.extend(extra);
         let mut sorted = values.clone();
         sorted.sort_by(f64::total_cmp);
         let expected = quantile_sorted(&sorted, q, method);
         let got = quantiles_unsorted(&mut values, Some(q), Some(q), method);
         prop_assert!(expected.is_finite());
+        prop_assert!(got.0.is_finite());
+        prop_assert!(got.1.is_finite());
         prop_assert_eq!(expected.to_bits(), got.0.to_bits());
         prop_assert_eq!(expected.to_bits(), got.1.to_bits());
     }
 
     #[test]
     fn detection_matches_naive_oracle_and_invariants(
-        values in prop::collection::vec(prop::option::weighted(0.18, -8.0f64..8.0), 1..70),
-        seas in prop::collection::vec(-2.0f64..2.0, 1..70),
-        high_offsets in prop::collection::vec(0.2f64..3.0, 1..70),
-        low_offsets in prop::collection::vec(0.2f64..3.0, 1..70),
+        values in prop::collection::vec(prop::option::weighted(0.82, -8.0f64..8.0), 12..70),
+        seas in prop::collection::vec(-2.0f64..2.0, 12..70),
+        high_offsets in prop::collection::vec(0.2f64..3.0, 12..70),
+        low_offsets in prop::collection::vec(0.2f64..3.0, 12..70),
         min_duration in 1usize..=5,
         max_gap in 0usize..=3,
         strict in any::<bool>(),
         mode in prop::sample::select(vec![EventMode::High, EventMode::Low, EventMode::Both]),
     ) {
         let n = values.len().min(seas.len()).min(high_offsets.len()).min(low_offsets.len());
-        let values: Vec<f64> = values[..n].iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+        let mut values: Vec<f64> = values[..n].iter().map(|v| v.unwrap_or(f64::NAN)).collect();
         let seas = &seas[..n];
         let high: Vec<f64> = seas.iter().zip(&high_offsets).map(|(s, d)| s + d).collect();
         let low: Vec<f64> = seas.iter().zip(&low_offsets).map(|(s, d)| s - d).collect();
+        // Ensure rich catalogs even after shrinking: qualifying hot/cold runs,
+        // a bridgeable NaN gap, and a near-threshold tie accompany random data.
+        let hot_len = min_duration;
+        values[..hot_len].fill(8.0);
+        if max_gap > 0 && 2 * hot_len + 1 < n / 2 {
+            values[hot_len] = f64::NAN;
+            values[hot_len + 1..=2 * hot_len].fill(8.0);
+        }
+        let cold_start = n / 2;
+        let cold_end = (cold_start + min_duration.max(2)).min(n);
+        values[cold_start..cold_end].fill(-8.0);
+        values[n - 1] = high[n - 1] + 1.0e-12;
         compare_with_naive(&values, seas, &high, &low, mode, min_duration, max_gap, strict)?;
     }
 
     #[test]
     fn detection_high_low_negation_symmetry(
-        values in prop::collection::vec(prop::option::weighted(0.12, -8.0f64..8.0), 1..60),
-        high_offsets in prop::collection::vec(0.2f64..3.0, 1..60),
-        low_offsets in prop::collection::vec(0.2f64..3.0, 1..60),
+        values in prop::collection::vec(prop::option::weighted(0.82, -8.0f64..8.0), 12..60),
+        high_offsets in prop::collection::vec(0.2f64..3.0, 12..60),
+        low_offsets in prop::collection::vec(0.2f64..3.0, 12..60),
         min_duration in 1usize..=5,
         max_gap in 0usize..=3,
         strict in any::<bool>(),
     ) {
         let n = values.len().min(high_offsets.len()).min(low_offsets.len());
-        let values: Vec<f64> = values[..n].iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+        let mut values: Vec<f64> = values[..n].iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+        values[..min_duration.max(2)].fill(8.0);
         let seas = vec![0.25; n];
         let high: Vec<f64> = high_offsets[..n].to_vec();
         let low: Vec<f64> = low_offsets[..n].iter().map(|v| -v).collect();
@@ -459,14 +678,28 @@ proptest! {
         let doys: Vec<u16> = (0..years_n).flat_map(|_| 1..=year_len as u16).collect();
         let plan = build_window_plan(&years, &doys, &vec![1; n], year_len, 0, Feb29Mode::WindowDirect);
         let mut scratch = ClimatologyScratch::new(year_len);
-        compute_pixel_climatology_into(&values, &plan, 0.9, 0.1, ThresholdMethod::Percentile, smooth_width, 0.0, 0, &CompatConfig::default(), &mut scratch);
-        for d in 0..year_len {
-            prop_assert_eq!(scratch.seas[d].is_nan(), scratch.raw_seas[d].is_nan());
-            prop_assert_eq!(scratch.thresh_high[d].is_nan(), scratch.raw_high[d].is_nan());
-            prop_assert_eq!(scratch.thresh_low[d].is_nan(), scratch.raw_low[d].is_nan());
-            if scratch.seas[d].is_finite() {
-                prop_assert!(scratch.thresh_low[d] <= scratch.seas[d]);
-                prop_assert!(scratch.seas[d] <= scratch.thresh_high[d]);
+        for smooth_nan_policy in [SmoothNanPolicy::PropagateNan, SmoothNanPolicy::OmitNan] {
+            let compat = CompatConfig { smooth_nan_policy, ..CompatConfig::default() };
+            compute_pixel_climatology_into(&values, &plan, 0.9, 0.1, ThresholdMethod::Percentile, smooth_width, 0.0, 0, &compat, &mut scratch);
+            let ignore_nan = smooth_nan_policy == SmoothNanPolicy::OmitNan;
+            for (raw, smoothed) in [
+                (&scratch.raw_seas, &scratch.seas),
+                (&scratch.raw_high, &scratch.thresh_high),
+                (&scratch.raw_low, &scratch.thresh_low),
+            ] {
+                let expected = naive_circular_smooth(raw, smooth_width, ignore_nan);
+                for (d, (&actual, &reference)) in smoothed.iter().zip(&expected).enumerate() {
+                    if reference.is_nan() {
+                        prop_assert!(actual.is_nan(), "DOY {d}: raw={} actual={actual}", raw[d]);
+                    } else {
+                        assert_close(actual, reference)?;
+                    }
+                }
+            }
+            for d in 0..year_len {
+                if scratch.thresh_low[d].is_finite() && scratch.thresh_high[d].is_finite() {
+                    prop_assert!(scratch.thresh_low[d] <= scratch.thresh_high[d]);
+                }
             }
         }
     }
@@ -480,13 +713,17 @@ proptest! {
         let plan = build_window_plan(&years, &doys, &vec![1; 732], 366, 0, Feb29Mode::Interp5961);
         let mut scratch = ClimatologyScratch::new(366);
         compute_pixel_climatology_into(&values, &plan, 0.9, 0.1, ThresholdMethod::Percentile, 1, 0.0, 0, &CompatConfig::default(), &mut scratch);
-        for curve in [&scratch.seas, &scratch.thresh_high, &scratch.thresh_low] {
-            let mid = curve[59];
-            prop_assert!(mid >= curve[58].min(curve[60]));
-            prop_assert!(mid <= curve[58].max(curve[60]));
+        for (curve, raw) in [
+            (&scratch.seas, &scratch.raw_seas),
+            (&scratch.thresh_high, &scratch.raw_high),
+            (&scratch.thresh_low, &scratch.raw_low),
+        ] {
+            let expected = 0.5 * (raw[58] + raw[60]);
+            prop_assert_eq!(curve[59].to_bits(), expected.to_bits());
+            prop_assert!(curve[59] >= curve[58].min(curve[60]));
+            prop_assert!(curve[59] <= curve[58].max(curve[60]));
         }
-        prop_assert!(scratch.thresh_low[59] <= scratch.seas[59]);
-        prop_assert!(scratch.seas[59] <= scratch.thresh_high[59]);
+        prop_assert!(scratch.thresh_low[59] <= scratch.thresh_high[59]);
     }
 
     #[test]
@@ -526,6 +763,11 @@ proptest! {
             let matching: Vec<usize> = schedule.window_output_years.iter().enumerate().filter_map(|(w, ys)| ys.contains(&yi).then_some(w)).collect();
             prop_assert_eq!(matching.len(), 1);
             let w = matching[0];
+            for (det_i, &det_year) in det_years.iter().enumerate() {
+                if det_year == year {
+                    prop_assert!(schedule.window_det_positions[w].contains(&det_i));
+                }
+            }
             let mask: Vec<u8> = clim_years.iter().map(|y| u8::from(*y >= ws && *y <= we)).collect();
             let plan = build_window_plan(&clim_years, &clim_doys, &mask, year_len, 0, Feb29Mode::WindowDirect);
             compute_pixel_climatology_into(&values, &plan, 0.9, 0.1, ThresholdMethod::Percentile, 3, 0.0, 0, &CompatConfig::default(), &mut expected_sc);
@@ -550,12 +792,158 @@ proptest! {
         prop_assume!((0..n).filter(|i| fit_mask[*i] != 0 && values[*i].is_finite()).count() >= 3);
         let mut scratch = DetrendScratch::new(n, 0);
         detrend_pixel_into(&values, &fit_mask, DetrendOrder::Linear, None, 0, false, &mut scratch);
-        let original_mean = (0..n).filter(|i| fit_mask[*i] != 0 && values[*i].is_finite()).map(|i| values[i]).sum::<f64>() / (0..n).filter(|i| fit_mask[*i] != 0 && values[*i].is_finite()).count() as f64;
-        let residual_mean = (0..n).filter(|i| fit_mask[*i] != 0 && values[*i].is_finite()).map(|i| scratch.out[i]).sum::<f64>() / (0..n).filter(|i| fit_mask[*i] != 0 && values[*i].is_finite()).count() as f64;
+        let (expected, [expected_intercept, expected_slope, _]) = naive_linear_ols(&values, &fit_mask);
+        prop_assert!(expected_intercept.is_finite());
+        prop_assert!(expected_slope.is_finite());
         for i in 0..n {
             prop_assert_eq!(scratch.out[i].is_nan(), values[i].is_nan());
+            assert_close(scratch.out[i], expected[i])?;
         }
-        prop_assert!((residual_mean - original_mean).abs() <= 1e-9 * (1.0 + original_mean.abs()));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn csr_event_packing_matches_naive_events_bit_for_bit(
+        rows in prop::collection::vec(
+            prop::collection::vec(prop::option::weighted(0.9, -4.0f64..4.0), 8..=32),
+            1..=8,
+        ),
+        thresholds in prop::collection::vec(
+            prop::collection::vec(0.5f64..2.0, 8..=32),
+            1..=8,
+        ),
+        mut active in prop::collection::vec(any::<bool>(), 1..=8),
+        min_duration in 1usize..=4,
+        max_gap in 0usize..=2,
+    ) {
+        let n_pixels = rows.len().min(thresholds.len()).min(active.len());
+        let n_time = (0..n_pixels)
+            .map(|p| rows[p].len().min(thresholds[p].len()))
+            .min()
+            .unwrap();
+        active.truncate(n_pixels);
+        active[0] = true;
+        let active_indices: Vec<i64> = (0..n_pixels)
+            .filter(|&p| active[p])
+            .map(|p| p as i64)
+            .collect();
+        let mut det_values = Vec::new();
+        let mut seas_values = Vec::new();
+        let mut high_values = Vec::new();
+        let mut low_values = Vec::new();
+        let mut expected = Vec::new();
+        let mut expected_pixels = Vec::new();
+        let mut expected_counts = Vec::new();
+        for &global in &active_indices {
+            let p = global as usize;
+            let mut values: Vec<f64> = rows[p][..n_time]
+                .iter()
+                .map(|v| v.unwrap_or(f64::NAN))
+                .collect();
+            values[..min_duration.max(2)].fill(8.0);
+            let seas = vec![0.0; n_time];
+            let high = thresholds[p][..n_time].to_vec();
+            let low: Vec<f64> = high.iter().map(|v| -v).collect();
+            let pixel_events = naive_direction(
+                &values, &seas, &high, &low, true, min_duration, max_gap, true,
+            );
+            prop_assert!(!pixel_events.is_empty());
+            expected_counts.push(pixel_events.len());
+            expected_pixels.extend(std::iter::repeat_n(global, pixel_events.len()));
+            expected.extend(pixel_events);
+            det_values.extend(values);
+            seas_values.extend(seas);
+            high_values.extend(high);
+            low_values.extend(low);
+        }
+        let n_active = active_indices.len();
+        initialize_python_with_numpy();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_core").unwrap();
+            crate::_core(&module).unwrap();
+            let plan = module
+                .getattr("CurvesPlan")
+                .unwrap()
+                .call1(("high", min_duration, max_gap, 0, py.None(), "flag", true, 1))
+                .unwrap();
+            let det = numpy::ndarray::Array2::from_shape_vec((n_active, n_time), det_values)
+                .unwrap()
+                .to_pyarray(py);
+            let seas = numpy::ndarray::Array2::from_shape_vec((n_active, n_time), seas_values)
+                .unwrap()
+                .to_pyarray(py);
+            let to_array = |values: Vec<f64>| {
+                numpy::ndarray::Array2::from_shape_vec((n_active, n_time), values)
+                    .unwrap()
+                    .to_pyarray(py)
+            };
+            let high = to_array(high_values);
+            let low = to_array(low_values);
+            let active_array = active_indices.to_pyarray(py);
+            let output = plan
+                .call_method1(
+                    "run_curves",
+                    (det, seas, high, low, active_array, n_pixels),
+                )
+                .unwrap();
+            let events = output.get_item("events").unwrap();
+            prop_assert_eq!(py_array_vec::<i64>(&events, "pixel_idx"), expected_pixels);
+            prop_assert_eq!(py_array_vec::<i8>(&events, "event_type"), vec![1i8; expected.len()]);
+            let starts = py_array_vec::<i32>(&events, "index_start");
+            let peaks = py_array_vec::<i32>(&events, "index_peak");
+            let ends = py_array_vec::<i32>(&events, "index_end");
+            let durations = py_array_vec::<i32>(&events, "duration");
+            let int_max = py_array_vec::<f64>(&events, "int_max");
+            let int_mean = py_array_vec::<f64>(&events, "int_mean");
+            let onset = py_array_vec::<f64>(&events, "rate_onset");
+            let decline = py_array_vec::<f64>(&events, "rate_decline");
+            let categories = py_array_vec::<i8>(&events, "category_max");
+            for (i, reference) in expected.iter().enumerate() {
+                prop_assert_eq!(starts[i] as usize, reference.start);
+                prop_assert_eq!(peaks[i] as usize, reference.peak);
+                prop_assert_eq!(ends[i] as usize, reference.end);
+                prop_assert_eq!(durations[i] as usize, reference.end - reference.start + 1);
+                prop_assert_eq!(int_max[i].to_bits(), reference.int_max.to_bits());
+                prop_assert_eq!(int_mean[i].to_bits(), reference.int_mean.to_bits());
+                prop_assert_eq!(onset[i].to_bits(), reference.rate_onset.to_bits());
+                prop_assert_eq!(decline[i].to_bits(), reference.rate_decline.to_bits());
+                prop_assert_eq!(categories[i], reference.category_max);
+            }
+            let offsets = py_array_vec::<i64>(&events, "grid_offsets");
+            let mut expected_offsets = vec![0i64];
+            let mut count = 0i64;
+            let mut active_pos = 0usize;
+            for g in 0..n_pixels {
+                if active_pos < active_indices.len() && active_indices[active_pos] as usize == g {
+                    count += expected_counts[active_pos] as i64;
+                    active_pos += 1;
+                }
+                expected_offsets.push(count);
+            }
+            prop_assert_eq!(offsets, expected_offsets);
+            Ok::<(), TestCaseError>(())
+        })?;
+    }
+
+    #[test]
+    fn spool_writer_reader_preserves_ieee_bits(
+        n_time in 1usize..=20,
+        n_pixels in 2usize..=12,
+        batch in 1usize..=8,
+        split_seed in any::<usize>(),
+        bits64 in prop::collection::vec(any::<u64>(), 2..=240),
+        bits32 in prop::collection::vec(any::<u32>(), 2..=240),
+    ) {
+        let len = n_time * n_pixels;
+        prop_assume!(bits64.len() >= len && bits32.len() >= len);
+        let values64: Vec<f64> = bits64[..len].iter().map(|&b| f64::from_bits(b)).collect();
+        let values32: Vec<f32> = bits32[..len].iter().map(|&b| f32::from_bits(b)).collect();
+        let split = 1 + split_seed % (n_pixels - 1);
+        check_spool_roundtrip(&values64, n_time, n_pixels, batch, split)?;
+        check_spool_roundtrip(&values32, n_time, n_pixels, batch, split)?;
     }
 }
 

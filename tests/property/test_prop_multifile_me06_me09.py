@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -79,8 +80,6 @@ def _write_case(
     for i, (length, epoch, scale, offset) in enumerate(
         zip(lengths, epoch_kinds, scales, offsets, strict=True)
     ):
-        # Distinct packing schemas force the CF-decoding multi-file route; a raw
-        # zero-copy route must never reinterpret unlike epochs as one unit system.
         member_scale = scale * (1.0 + 0.125 * i)
         member = _member(raw[first : first + length], first, epoch, member_scale, offset)
         path = root / f"{chr(122 - i)}-chronologically-{i:02d}.nc"
@@ -88,8 +87,6 @@ def _write_case(
         paths.append(path)
         members.append(member)
         first += length
-    # Members are generated chronologically; their raw numeric epochs are not
-    # mutually comparable until decoded, so do not sort the undecoded values.
     oracle = xr.concat(members, dim="time")["sst"]
     time = xr.date_range("2000-01-01", periods=sum(lengths), freq="D", use_cftime=False)
     direct = make_data_array(oracle.values)
@@ -112,44 +109,53 @@ def _detect_options() -> dict:
     lengths=st.lists(st.integers(3, 6), min_size=2, max_size=6),
     data=st.data(),
 )
-def test_mixed_epoch_packed_files_match_sorted_concat_oracle(tmp_path, lengths, data):
+def test_mixed_epoch_packed_files_match_sorted_concat_oracle(lengths, data):
     epoch_kinds = data.draw(st.lists(st.sampled_from(_EPOCHS), min_size=len(lengths), max_size=len(lengths)))
     scales = data.draw(st.lists(st.sampled_from([0.01, 0.02, 0.1]), min_size=len(lengths), max_size=len(lengths)))
     offsets = data.draw(st.lists(st.sampled_from([-5.0, 0.0, 10.0]), min_size=len(lengths), max_size=len(lengths)))
-    paths, direct = _write_case(tmp_path, lengths, epoch_kinds, scales, offsets)
-    permutation = data.draw(st.permutations(paths))
-    expected = mx.detect(direct, **_detect_options())
-    members = [xr.open_dataset(path).load() for path in permutation]
-    try:
-        opened = xr.concat(members, dim="time").sortby("time")
-        np.testing.assert_array_equal(opened.time.values, direct.time.values)
-        actual = mx.detect(opened["sst"], **_detect_options())
-    finally:
-        for member in members:
-            member.close()
-    assert_result_equal(actual, expected)
+    with tempfile.TemporaryDirectory() as td:
+        paths, direct = _write_case(Path(td), lengths, epoch_kinds, scales, offsets)
+        permutation = data.draw(st.permutations(paths))
+        members = [xr.open_dataset(path) for path in permutation]
+        try:
+            expected = xr.concat(members, dim="time").sortby("time").load()
+            opened, _ = open_path_dataset(permutation)
+            try:
+                np.testing.assert_array_equal(opened.time.values, expected.time.values)
+                np.testing.assert_array_equal(opened["sst"].values, expected["sst"].values)
+                np.testing.assert_array_equal(opened.time.values, direct.time.values)
+                normalized = opened["sst"].load().copy()
+            finally:
+                opened.close()
+        finally:
+            for member in members:
+                member.close()
+        with mx.detect(direct, **_detect_options()) as expected_result:
+            with mx.detect(normalized, **_detect_options()) as actual:
+                assert_result_equal(actual, expected_result)
 
 
 @settings(max_examples=4)
 @given(lengths=st.lists(st.integers(3, 6), min_size=2, max_size=6), data=st.data())
-def test_path_permutation_is_invariant_for_shared_cf_units(tmp_path, lengths, data):
-    paths, direct = _write_case(
-        tmp_path,
-        lengths,
-        ["days"] * len(lengths),
-        [0.01] * len(lengths),
-        [10.0] * len(lengths),
-    )
-    permutation = data.draw(st.permutations(paths))
-    expected = mx.detect(direct, **_detect_options())
-    opened, _ = open_path_dataset(permutation)
-    try:
-        np.testing.assert_array_equal(opened.time.values, direct.time.values)
-        normalized = opened["sst"].load().copy()
-        actual = mx.detect(normalized, **_detect_options())
-    finally:
-        opened.close()
-    assert_result_equal(actual, expected)
+def test_path_permutation_is_invariant_for_shared_cf_units(lengths, data):
+    with tempfile.TemporaryDirectory() as td:
+        paths, direct = _write_case(
+            Path(td),
+            lengths,
+            ["days"] * len(lengths),
+            [0.01] * len(lengths),
+            [10.0] * len(lengths),
+        )
+        permutation = data.draw(st.permutations(paths))
+        opened, _ = open_path_dataset(permutation)
+        try:
+            np.testing.assert_array_equal(opened.time.values, direct.time.values)
+            normalized = opened["sst"].load().copy()
+        finally:
+            opened.close()
+        with mx.detect(direct, **_detect_options()) as expected:
+            with mx.detect(normalized, **_detect_options()) as actual:
+                assert_result_equal(actual, expected)
 
 
 def _fd_count() -> int:
@@ -170,27 +176,57 @@ def test_repeated_multifile_open_close_has_zero_fd_growth(tmp_path):
     assert _fd_count() <= before + 1
 
 
-def test_duplicate_same_grid_timestamps_are_rejected(tmp_path):
-    paths, _ = _write_case(tmp_path, [3, 3], ["days", "hours"], [0.01, 0.01], [10.0, 10.0])
-    # Replace the second member's time with the first member's exact timestamps.
-    with xr.open_dataset(paths[0]) as first:
-        duplicate_time = first.time.values.copy()
-        duplicate_encoding = dict(first.time.encoding)
-    with xr.open_dataset(paths[1]) as second:
-        duplicate = second.load()
-    duplicate = duplicate.assign_coords(time=duplicate_time)
-    duplicate.time.encoding = duplicate_encoding
-    duplicate.to_netcdf(paths[1], engine="netcdf4")
-    with pytest.raises(ValueError, match="duplicate|overlap|monotonic"):
-        mx.open_spool(paths, var="sst", spool_dir=tmp_path / "spool")
+@settings(max_examples=6)
+@given(
+    left=st.lists(st.integers(-50, 50), min_size=2, max_size=5, unique=True),
+    right=st.lists(st.integers(-50, 50), min_size=2, max_size=5, unique=True),
+    data=st.data(),
+)
+def test_duplicate_same_grid_timestamps_are_rejected(left, right, data):
+    left = sorted(left)
+    right = sorted(right)
+    source = data.draw(st.sampled_from(["left", "right"]))
+    target = data.draw(st.integers(0, len(right) - 1 if source == "left" else len(left) - 1))
+    if source == "left":
+        right[target] = data.draw(st.sampled_from(left))
+    else:
+        left[target] = data.draw(st.sampled_from(right))
+    raw = np.arange(12 * (len(left) + len(right)), dtype=np.int16).reshape(-1, 3, 4) % 300 - 150
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        paths = []
+        for name, times, values in (("a.nc", left, raw[: len(left)]), ("b.nc", right, raw[len(left) :])):
+            member = _member(values, 0, "days", 0.01, 10.0)
+            member = member.assign_coords(time=np.asarray(times, dtype=np.float64))
+            member.time.encoding = {"units": "days since 2000-01-01", "calendar": "standard"}
+            path = root / name
+            member.to_netcdf(path, engine="netcdf4")
+            paths.append(path)
+        permutation = data.draw(st.permutations(paths))
+        with pytest.raises(ValueError, match="duplicate|overlap|monotonic|increasing"):
+            opened, _ = open_path_dataset(permutation)
+            opened.close()
 
 
-def test_intramember_nonmonotonic_timestamps_are_rejected(tmp_path):
-    paths, _ = _write_case(tmp_path, [4], ["days"], [0.01], [10.0])
-    with xr.open_dataset(paths[0]) as source:
-        broken = source.load()
-    broken = broken.assign_coords(time=np.array([0.0, 2.0, 1.0, 3.0]))
-    broken.time.encoding = {"units": "days since 2000-01-01", "calendar": "standard"}
-    broken.to_netcdf(paths[0], engine="netcdf4")
-    with pytest.raises(ValueError, match="monotonic|increasing|order"):
-        mx.open_spool(paths, var="sst", spool_dir=tmp_path / "spool")
+@settings(max_examples=6)
+@given(
+    times=st.lists(st.integers(-50, 50), min_size=3, max_size=7, unique=True),
+    first=st.integers(0, 6),
+    second=st.integers(0, 6),
+)
+def test_intramember_nonmonotonic_timestamps_are_rejected(times, first, second):
+    times = sorted(times)
+    first %= len(times)
+    second %= len(times)
+    if first == second:
+        second = (second + 1) % len(times)
+    times[first], times[second] = times[second], times[first]
+    raw = np.arange(12 * len(times), dtype=np.int16).reshape(len(times), 3, 4) % 300 - 150
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "broken.nc"
+        member = _member(raw, 0, "days", 0.01, 10.0).assign_coords(time=np.asarray(times, dtype=np.float64))
+        member.time.encoding = {"units": "days since 2000-01-01", "calendar": "standard"}
+        member.to_netcdf(path, engine="netcdf4")
+        with pytest.raises(ValueError, match="monotonic|increasing|order"):
+            opened, _ = open_path_dataset([path])
+            opened.close()
