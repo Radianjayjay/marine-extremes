@@ -875,3 +875,143 @@ def test_event_catalog_filter_and_iter_filtered_stream_in_source_order(monkeypat
     chunks = list(catalog.iter_filtered(min_duration=5, chunk_rows=2))
     assert chunks and all(isinstance(chunk, pd.DataFrame) for chunk in chunks)
     pd.testing.assert_frame_equal(pd.concat(chunks, ignore_index=True), expected_iter)
+
+
+def test_me07_4d_grid_sinks_nc_zarr_parity_with_multiple_tiles(tmp_path: Path) -> None:
+    """ME-07: chunk-aligned 4D NetCDF4/Zarr sinks survive multi-tile streaming bit-exactly."""
+    da = _make_io_grid(n_years=3, lat=3, lon=4)
+    da4 = xr.concat([da, da - 1.5], dim=xr.DataArray([10.0, 100.0], dims=["depth"], name="depth")).transpose(
+        "time", "depth", "lat", "lon"
+    )
+    base = DetrendedBaseline(method="linear", start="2010-01-01", end="2015-12-31")
+    nc_path = tmp_path / "grid4d.nc"
+    zarr_path = tmp_path / "grid4d.zarr"
+    with mx.detect(
+        da4,
+        event="both",
+        baseline=base,
+        memory_limit="200KB",
+        return_clim=True,
+        return_valid_count=True,
+        return_intensity_ts=True,
+        return_daily_category_ts=True,
+        out=nc_path,
+    ) as r_nc:
+        nc_df = r_nc.events.to_pandas()
+        nc_offsets = r_nc.events.grid_offsets.copy()
+    with mx.detect(
+        da4,
+        event="both",
+        baseline=base,
+        memory_limit="200KB",
+        return_clim=True,
+        return_valid_count=True,
+        return_intensity_ts=True,
+        return_daily_category_ts=True,
+        out=zarr_path,
+    ) as r_z:
+        z_df = r_z.events.to_pandas()
+        z_offsets = r_z.events.grid_offsets.copy()
+    pd.testing.assert_frame_equal(z_df, nc_df, check_exact=True)
+    np.testing.assert_array_equal(z_offsets, nc_offsets)
+    with mx.open(nc_path) as a, mx.open(zarr_path) as b:
+        assert a.clim.dims == ("depth", "lat", "lon", "doy")
+        assert b.clim.dims == ("depth", "lat", "lon", "doy")
+        for attr in ("clim", "thresh_high", "thresh_low", "n_valid", "intensity_ts", "daily_category_ts"):
+            va = getattr(a, attr).values
+            vb = getattr(b, attr).values
+            assert va.dtype == vb.dtype and va.shape == vb.shape
+            np.testing.assert_array_equal(va, vb)
+
+
+def test_me07_bounded_chunks_align_spatial_chunk_extents() -> None:
+    # 4D (depth, lat, lon, time) / (lat, lon, time): spatial first axes align to tiles.
+    c = _compute_bounded_chunks((50, 180, 360, 15000), 8, spatial_ndim=3)
+    assert int(np.prod(c)) * 8 <= 4 * 1024 * 1024
+    assert c[0] == 1
+    assert c[1] <= 16 and c[2] <= 64
+    c2 = _compute_bounded_chunks((180, 360, 366), 8, spatial_ndim=2)
+    assert c2[0] <= 16 and c2[1] <= 64
+
+
+def test_async_writer_overlap_order_exception_and_netcdf_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time as time_mod
+    from types import SimpleNamespace
+
+    from marine_extremes.execution import _can_overlap_writes, run_tiles
+    from marine_extremes.streaming import iter_spatial_tiles
+
+    class _Sink:
+        fmt = "zarr"
+
+        def __init__(self, fail_on: int | None = None):
+            self.order: list[int] = []
+            self.fail_on = fail_on
+            self.first_write_started = threading.Event()
+            self.second_compute_entered = threading.Event()
+            self.overlap: list[bool] = []
+
+        def record_tile(self, tile, active_local, cal_det, **kwargs):
+            idx = len(self.order)
+            if idx == 0:
+                self.first_write_started.set()
+                self.overlap.append(self.second_compute_entered.wait(timeout=2.0))
+            if self.fail_on == idx:
+                raise RuntimeError("sink boom")
+            if idx == 0:
+                time_mod.sleep(0.01)
+            self.order.append(tile.flat_start)
+
+    class _Prepared:
+        def __init__(self, opened, sink: _Sink):
+            self.ctx = SimpleNamespace(
+                opened=opened, cal_det="cal", return_diagnostics=False
+            )
+            self.last_tile_io_sec = 0.01
+            self.last_tile_prep_sec = 0.02
+            self.last_tile_compute_sec = 0.03
+            self._i = 0
+            self._sink = sink
+
+        def run_tile(self, tile):
+            if self._i == 1:
+                self._sink.first_write_started.wait(timeout=2.0)
+                self._sink.second_compute_entered.set()
+            self._i += 1
+            return np.zeros(tile.n_pixels, dtype=np.int32), None
+
+    opened = SimpleNamespace(spool=None, owns_spool=False)
+    tiles = list(iter_spatial_tiles(("lat", "lon"), (4, 4), 4))
+    assert len(tiles) == 4
+    sink = _Sink()
+    prepared = _Prepared(opened, sink)
+    logs: list[str] = []
+    io_s, prep_s, comp_s, write_s = run_tiles(
+        prepared, tiles, sink, None, {}, time_mod.perf_counter(), logs.append
+    )
+    assert sink.order == [t.flat_start for t in tiles]
+    assert sink.overlap == [True], f"expected overlapping async write, got {sink.overlap}"
+    assert write_s >= 0.0 and io_s > 0.0 and prep_s > 0.0 and comp_s > 0.0
+    assert logs and all("write=" in line for line in logs)
+    assert not [t for t in threading.enumerate() if t.name.startswith("mx-writer")]
+
+    # Writer exception must propagate cleanly and join the writer thread.
+    bad_sink = _Sink(fail_on=1)
+    bad_prepared = _Prepared(opened, bad_sink)
+    with pytest.raises(RuntimeError, match="sink boom"):
+        run_tiles(bad_prepared, tiles, bad_sink, None, {}, time_mod.perf_counter(), lambda _s: None)
+    assert not [t for t in threading.enumerate() if t.name.startswith("mx-writer")]
+
+    # NetCDF/HDF5 writer is never overlapped unless input reads Rust spool strips.
+    nc_sink = SimpleNamespace(fmt="netcdf")
+    assert not _can_overlap_writes(nc_sink, None, opened)
+    assert _can_overlap_writes(nc_sink, None, SimpleNamespace(spool=object()))
+    assert _can_overlap_writes(SimpleNamespace(fmt="zarr"), None, opened)
+    assert _can_overlap_writes(SimpleNamespace(fmt="parquet"), None, opened)
+    # NetCDF clim side-writer is also gated on spool-backed input.
+    nc_clim = SimpleNamespace(_fmt="netcdf")
+    assert not _can_overlap_writes(SimpleNamespace(fmt="parquet"), nc_clim, opened)
+    assert _can_overlap_writes(SimpleNamespace(fmt="parquet"), nc_clim, SimpleNamespace(spool=object()))
+    monkeypatch.setenv("MX_ASYNC_WRITE", "0")
+    assert not _can_overlap_writes(SimpleNamespace(fmt="zarr"), None, opened)

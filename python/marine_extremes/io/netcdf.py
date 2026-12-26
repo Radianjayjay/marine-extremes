@@ -53,6 +53,32 @@ def _set_nc_attrs(ds: Any, attrs: dict[str, Any], *, skip_existing: bool = False
         )
 
 
+def _netcdf_complevel() -> int:
+    """Return the zlib compression level for NetCDF4 variables (default 1)."""
+    raw = os.environ.get("MX_NETCDF_COMPLEVEL")
+    if raw is None:
+        return 1
+    try:
+        level = int(raw.strip())
+    except (TypeError, ValueError):
+        return 1
+    return max(0, min(9, level))
+
+
+def _netcdf_compress_kwargs() -> dict[str, Any]:
+    level = _netcdf_complevel()
+    return {"zlib": True, "complevel": level} if level > 0 else {}
+
+
+def _is_identity_local(active_local: np.ndarray, n_pixels: int) -> bool:
+    if active_local.size != n_pixels:
+        return False
+    if n_pixels <= 1:
+        return True
+    arr = np.asarray(active_local)
+    return int(arr[0]) == 0 and int(arr[-1]) == n_pixels - 1 and bool(np.all(arr[1:] == arr[:-1] + 1))
+
+
 def _write_nc_spatial_coords(
     ds: Any,
     spatial_dims: tuple[str, ...],
@@ -123,8 +149,8 @@ class _NetCDFWriter:
 
             units_str = str(spec.attrs.get("units", "")).strip()
             for name, dims, shape, dt, fill in spec.grid_var_specs():
-                chunks = _compute_bounded_chunks(shape, dt.itemsize) if dims else None
-                kw: dict[str, Any] = {"zlib": True, "complevel": 1} if dims else {}
+                chunks = _compute_bounded_chunks(shape, dt.itemsize, spatial_ndim=len(spec.spatial_dims)) if dims else None
+                kw: dict[str, Any] = _netcdf_compress_kwargs() if dims else {}
                 if chunks:
                     kw["chunksizes"] = chunks
                 if dt == np.dtype(np.int8):
@@ -150,33 +176,36 @@ class _NetCDFWriter:
         for fld in schema:
             name = fld.name
             if name == "event_type":
-                v = grp.createVariable(name, "i1", ("event",), zlib=True, complevel=1)
+                v = grp.createVariable(name, "i1", ("event",), **_netcdf_compress_kwargs())
                 v.description = "+1 = high (MHW), -1 = low (MCS)"
             elif name in DATE_EVENT_COLS:
-                v = grp.createVariable(name, "i4", ("event",), zlib=True, complevel=1)
+                v = grp.createVariable(name, "i4", ("event",), **_netcdf_compress_kwargs())
                 v.format = "YYYYMMDD"
             elif pa.types.is_boolean(fld.type):
-                grp.createVariable(name, "i1", ("event",), zlib=True, complevel=1)
+                grp.createVariable(name, "i1", ("event",), **_netcdf_compress_kwargs())
             elif pa.types.is_string(fld.type) or pa.types.is_large_string(fld.type):
                 max_b = self._str_coord_max_bytes.get(name, 256)
                 self._ev_str_max_bytes[name] = max_b
                 sdim = f"{name}_ev_strlen"
                 grp.createDimension(sdim, max_b)
-                v = grp.createVariable(name, "S1", ("event", sdim), zlib=True, complevel=1)
+                v = grp.createVariable(name, "S1", ("event", sdim), **_netcdf_compress_kwargs())
                 v._Encoding = "utf-8"
             else:
-                grp.createVariable(name, fld.type.to_pandas_dtype(), ("event",), zlib=True, complevel=1)
+                grp.createVariable(name, fld.type.to_pandas_dtype(), ("event",), **_netcdf_compress_kwargs())
 
     def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
         assert self._ds is not None
         v = self._ds.variables[name]
+        arr = np.asarray(data)
+        if arr.dtype != v.dtype:
+            arr = arr.astype(v.dtype, copy=False)
         if self.spec.spatial_dims:
             idx = tuple(tile.isel_dict[d] for d in self.spec.spatial_dims) + (slice(None),) * extra_ndims
-            v[idx] = data
+            v[idx] = arr
         elif extra_ndims == 0:
-            v.assignValue(float(np.asarray(data).reshape(())))
+            v.assignValue(float(arr.reshape(())))
         else:
-            v[:] = data
+            v[:] = arr
 
     def write_empty_tile(self, tile: SpatialTile) -> None:
         # NetCDF int8 category vars and int32 n_valid omit _FillValue; fill pure-land tiles explicitly here.
@@ -228,7 +257,7 @@ class _NetCDFWriter:
                 self._init_events_group(schema)
             if self._ev_grp is not None:
                 self._ev_grp.createDimension("grid_offsets", int(grid_offsets.shape[0]))
-                self._ev_grp.createVariable("grid_offsets", "i8", ("grid_offsets",), zlib=True, complevel=1)[:] = grid_offsets
+                self._ev_grp.createVariable("grid_offsets", "i8", ("grid_offsets",), **_netcdf_compress_kwargs())[:] = grid_offsets
         self._ds.setncattr("marine_extremes_metadata_json", json.dumps(self.spec.attrs, default=str))
         _set_nc_attrs(self._ds, self.spec.attrs, skip_existing=True)
         self._ds.close()
@@ -432,8 +461,8 @@ class ClimSideWriter:
                     ds.createDimension("year", int(moving_years.shape[0]))
                     ds.createVariable("year", "i4", ("year",))[:] = moving_years.astype(np.int32)
                 for name, meta_key, dims, shape, dt, fill in var_specs:
-                    chunks = _compute_bounded_chunks(shape, dt.itemsize) if dims else None
-                    kw: dict[str, Any] = {"zlib": True, "complevel": 1} if dims else {}
+                    chunks = _compute_bounded_chunks(shape, dt.itemsize, spatial_ndim=len(spatial_dims)) if dims else None
+                    kw: dict[str, Any] = _netcdf_compress_kwargs() if dims else {}
                     if chunks:
                         kw["chunksizes"] = chunks
                     if dt == np.dtype(np.int32):
@@ -460,7 +489,7 @@ class ClimSideWriter:
                     for name, meta_key, dims, shape, dt, fill in var_specs
                 ]
                 clean_attrs["marine_extremes_format"] = "zarr"
-                _create_zarr_grid_shell(self._tmp_path, var_items, coords, clean_attrs)
+                _create_zarr_grid_shell(self._tmp_path, var_items, coords, clean_attrs, spatial_ndim=len(spatial_dims))
                 self._group = zarr.open_group(str(self._tmp_path), mode="r+")
         except BaseException:
             self.close()
@@ -470,13 +499,16 @@ class ClimSideWriter:
         if self._fmt == "netcdf":
             assert self._ds is not None
             v = self._ds.variables[name]
+            arr = np.asarray(data)
+            if arr.dtype != v.dtype:
+                arr = arr.astype(v.dtype, copy=False)
             if self._spatial_dims:
                 idx = tuple(tile.isel_dict[d] for d in self._spatial_dims) + (slice(None),) * extra_ndims
-                v[idx] = data
+                v[idx] = arr
             elif extra_ndims == 0:
-                v.assignValue(float(np.asarray(data).reshape(())))
+                v.assignValue(float(arr.reshape(())))
             else:
-                v[:] = data
+                v[:] = arr
         else:
             assert self._group is not None
             arr = self._group[name]
@@ -505,11 +537,21 @@ class ClimSideWriter:
                 self._write_var("n_valid", tile, np.zeros((*tile.tile_shape, *extra), dtype=np.int32), len(extra))
             return
 
+        identity_active = _is_identity_local(active_local, tile.n_pixels)
+
         def _scatter(name: str, val: np.ndarray | None, enabled: bool, extra_shape: tuple[int, ...], dt: Any, fill: Any) -> None:
             if not enabled or val is None:
                 return
-            full = np.full((tile.n_pixels, *extra_shape), fill, dtype=dt)
-            full[active_local] = val.astype(dt, copy=False) if val.dtype != np.dtype(dt) else val
+            target_dt = np.dtype(dt)
+            vals = np.asarray(val)
+            if vals.dtype != target_dt:
+                vals = vals.astype(target_dt, copy=False)
+            if identity_active and vals.shape[0] == tile.n_pixels:
+                data = vals.reshape((*tile.tile_shape, *extra_shape))
+                self._write_var(name, tile, data, len(extra_shape))
+                return
+            full = np.full((tile.n_pixels, *extra_shape), fill, dtype=target_dt)
+            full[active_local] = vals
             self._write_var(name, tile, full.reshape((*tile.tile_shape, *extra_shape)), len(extra_shape))
 
         _scatter("seas", clim, True, extra, self._clim_dtype, np.nan)

@@ -1092,3 +1092,136 @@ def test_multifile_spool_cache_identity_invalidation_and_overwrite_guard(tmp_pat
             assert sp_other.cache_path != p_sst
     finally:
         ds2.close()
+
+
+@pytest.mark.parametrize("case", ["3d_netcdf_direct", "4d_xarray_squeeze", "3d_transposed_packed_desc_lat_mask"])
+def test_multiprocess_direct_spool_fastpath_bit_exact_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """ME-12: multiprocess direct NetCDF4 spool fast path matches _load_tile_2d bit-for-bit."""
+    from marine_extremes import spool as spool_mod
+    from marine_extremes import streaming as streaming_mod
+
+    streaming_mod._PROBE_CACHE.clear()
+    rng = np.random.default_rng(7 if case == "3d_netcdf_direct" else 8 if case == "4d_xarray_squeeze" else 9)
+    n_files = 8
+    t_per_file = 5
+    n_time = n_files * t_per_file
+    times = pd.date_range("2001-01-01", periods=n_time, freq="D")
+    paths: list[Path] = []
+    if case == "3d_netcdf_direct":
+        values = rng.normal(20.0, 1.5, size=(n_time, 5, 6)).astype(np.float32)
+        values[3:5, 1, 1] = np.nan
+        da = xr.DataArray(
+            values,
+            dims=("time", "lat", "lon"),
+            coords={"time": times, "lat": np.arange(5.0), "lon": np.arange(6.0)},
+            name="sst",
+            attrs={"units": "degC"},
+        )
+        encoding: dict[str, dict] = {"sst": {"_FillValue": None}}
+    elif case == "3d_transposed_packed_desc_lat_mask":
+        # Actual non-leading time axis (lat, time, lon), descending lat coords, packed int16, and static mask.
+        values = rng.normal(18.0, 2.0, size=(5, n_time, 6)).astype(np.float64)
+        values[2, 4:7, 3] = np.nan
+        da = xr.DataArray(
+            values,
+            dims=("lat", "time", "lon"),
+            coords={"lat": np.arange(5.0, 0.0, -1.0), "time": times, "lon": np.arange(6.0)},
+            name="sst",
+            attrs={"units": "degC"},
+        )
+        encoding = {"sst": {"dtype": "int16", "scale_factor": 0.01, "add_offset": 18.0, "_FillValue": -32768}}
+    else:
+        values = rng.normal(20.0, 1.5, size=(n_time, 5, 6, 1)).astype(np.float32)
+        values[4:6, 2, 3, 0] = np.nan
+        da = xr.DataArray(
+            values,
+            dims=("time", "lat", "lon", "depth"),
+            coords={
+                "time": times,
+                "lat": np.arange(5.0),
+                "lon": np.arange(6.0),
+                "depth": [0.0],
+            },
+            name="sst",
+            attrs={"units": "degC"},
+        )
+        encoding = {}
+
+    for i in range(n_files):
+        p = tmp_path / f"part_{i}.nc"
+        da.isel(time=slice(i * t_per_file, (i + 1) * t_per_file)).to_dataset(name="sst").to_netcdf(
+            p, encoding=encoding
+        )
+        paths.append(p)
+
+    ds, _ = streaming_mod.open_path_dataset(paths)
+    try:
+        data = ds["sst"].isel(lat=slice(1, 4), lon=slice(1, 5))
+        if case == "4d_xarray_squeeze":
+            data = data.transpose("time", "lat", "lon", "depth")
+
+        static_mask = None
+        if case == "3d_transposed_packed_desc_lat_mask":
+            static_mask = xr.DataArray(
+                np.array([[True, True, False, True], [True, False, True, True], [False, True, True, True]]),
+                dims=("lat", "lon"),
+                coords={"lat": data["lat"].values, "lon": data["lon"].values},
+            )
+
+        calls = {"n": 0}
+        orig_load = spool_mod._load_tile_2d
+
+        def counting_load(*args, **kwargs):
+            calls["n"] += 1
+            return orig_load(*args, **kwargs)
+
+        monkeypatch.setattr(spool_mod, "_load_tile_2d", counting_load)
+
+        monkeypatch.setenv("MX_SPOOL_WORKERS", "2")
+        kwargs: dict = {"squeeze_singleton": True} if case == "4d_xarray_squeeze" else {}
+        if static_mask is not None:
+            kwargs["mask"] = static_mask
+        with mx.open_spool(data, working_dtype="float32", **kwargs) as fast_spool:
+            assert calls["n"] == 0, "fast path silently fell back to _load_tile_2d"
+            tile0 = next(streaming_mod.iter_spatial_tiles(fast_spool.spatial_dims, fast_spool.spatial_shape, 1000))
+            fast_arr = fast_spool.spool.read_tile(tile0, slice(None), dtype=np.float32)
+            fast_clim = mx.compute_climatology(fast_spool)
+
+        calls["n"] = 0
+        monkeypatch.setenv("MX_SPOOL_WORKERS", "0")
+        with mx.open_spool(data, working_dtype="float32", **kwargs) as slow_spool:
+            assert calls["n"] > 0
+            tile0 = next(streaming_mod.iter_spatial_tiles(slow_spool.spatial_dims, slow_spool.spatial_shape, 1000))
+            slow_arr = slow_spool.spool.read_tile(tile0, slice(None), dtype=np.float32)
+            slow_clim = mx.compute_climatology(slow_spool)
+
+        np.testing.assert_array_equal(fast_arr, slow_arr)
+        xr.testing.assert_identical(fast_clim, slow_clim)
+    finally:
+        ds.close()
+
+
+def test_me11_dask_time_chunk_alignment_and_fine_chunks_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ME-11: time chunk alignment avoids tiny Dask batches and never exceeds memory budget."""
+    from marine_extremes.spool import _align_dask_time_batch_steps
+
+    assert _align_dask_time_batch_steps(32, 100, (1,) * 100) == 32
+    assert _align_dask_time_batch_steps(32, 100, (10,) * 10) == 30
+    assert _align_dask_time_batch_steps(5, 100, (10,) * 10) == 5
+    assert _align_dask_time_batch_steps(2, 365, (365,)) == 2
+    assert _align_dask_time_batch_steps(32, 100, (25, 25, 25, 25)) == 25
+    assert _align_dask_time_batch_steps(32, 100, None) == 32
+
+    da = _make_grid(n_years=2, n_lat=3, n_lon=3)
+    chunked = da.chunk({"time": 1})
+    with mx.open_spool(chunked, working_dtype="float32") as sp:
+        clim_chunked = mx.compute_climatology(sp)
+    with mx.open_spool(da, working_dtype="float32") as sp2:
+        clim_eager = mx.compute_climatology(sp2)
+    assert set(clim_chunked.data_vars) == set(clim_eager.data_vars)
+    for name in clim_chunked.data_vars:
+        xr.testing.assert_identical(clim_chunked[name], clim_eager[name])

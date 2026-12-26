@@ -359,11 +359,33 @@ class FileResultSink(_BaseResultSink):
             (int(spec.moving_years.shape[0]), spec.year_len) if spec.moving_years is not None else (spec.year_len,)
         )
 
+        n_pixels = tile.n_pixels
+        if active_local.size == n_pixels:
+            if n_pixels <= 1:
+                identity_active = True
+            else:
+                act_arr = np.asarray(active_local)
+                identity_active = (
+                    int(act_arr[0]) == 0
+                    and int(act_arr[-1]) == n_pixels - 1
+                    and bool(np.all(act_arr[1:] == act_arr[:-1] + 1))
+                )
+        else:
+            identity_active = False
+
         def _scatter_write(name: str, val: np.ndarray | None, enabled: bool, extra_shape: tuple[int, ...], dtype: Any, fill: Any) -> None:
             if not enabled or val is None:
                 return
-            full = np.full((tile.n_pixels, *extra_shape), fill, dtype=dtype)
-            full[active_local] = val.astype(dtype, copy=False) if val.dtype != np.dtype(dtype) else val
+            target_dt = np.dtype(dtype)
+            vals = np.asarray(val)
+            if vals.dtype != target_dt:
+                vals = vals.astype(target_dt, copy=False)
+            if identity_active and vals.shape[0] == n_pixels:
+                assert self._writer is not None
+                self._writer.write_grid_tile(name, tile, vals.reshape((*tile.tile_shape, *extra_shape)), len(extra_shape))
+                return
+            full = np.full((n_pixels, *extra_shape), fill, dtype=target_dt)
+            full[active_local] = vals
             assert self._writer is not None
             self._writer.write_grid_tile(name, tile, full.reshape((*tile.tile_shape, *extra_shape)), len(extra_shape))
             del full

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import errno
 import heapq
 import json
 import math
@@ -43,7 +44,7 @@ from marine_extremes.io.common import (
 from marine_extremes.io.netcdf import _set_nc_attrs, _write_nc_spatial_coords
 from marine_extremes.io.tabular import _PARQUET_ROW_GROUP_ROWS, _parquet_writer_kwargs
 from marine_extremes.io.zarr import _create_zarr_grid_shell
-from marine_extremes.streaming import _paths_overlap, iter_shard_tiles, iter_spatial_tiles, validate_output_path
+from marine_extremes.streaming import _paths_overlap, iter_shard_tiles, validate_output_path
 
 from .catalog import _merge_parquet_summaries, parquet_index
 from .partition import SHARD_META_KEYS, ShardSpec
@@ -59,7 +60,46 @@ from .validation import (
 
 _SHARD_FILENAME_RE = re.compile(r"\.shard_(\d+)_of_(\d+)(?:\.[^.]+)?$")
 _MERGE_SLAB_BYTES = 64 * 1024 * 1024
+_MERGE_LOCAL_STAGE_MIN_BYTES = 64 * 1024 * 1024
 _CSV_MERGE_MAX_FANIN = 256
+
+
+def _select_netcdf_staging_path(out_path: Path, paths: list[Path]) -> Path:
+    """Choose a staging path, optionally in TMPDIR when it is on a different/faster local fs.
+
+    Only stages locally when the local temp filesystem has at least 2x the total input
+    bytes free, so a large output (e.g. 56 GiB merged OSTIA file) can never exhaust /tmp.
+    MX_MERGE_LOCAL_STAGE can force-disable (0/false) or explicitly enable (1/true) the
+    local staging attempt (safety checks still apply).
+    """
+    default = _staging_path(out_path, object())
+    env = os.environ.get("MX_MERGE_LOCAL_STAGE")
+    enabled: bool | None = None
+    if env is not None:
+        v = env.strip().lower()
+        if v in ("0", "false", "no", "off", ""):
+            enabled = False
+        elif v in ("1", "true", "yes", "on"):
+            enabled = True
+    if enabled is False:
+        return default
+    try:
+        total_bytes = sum(int(p.stat().st_size) for p in paths)
+    except OSError:
+        total_bytes = 0
+    if enabled is None and total_bytes < _MERGE_LOCAL_STAGE_MIN_BYTES:
+        return default
+    try:
+        tmpdir = Path(tempfile.gettempdir())
+        if not tmpdir.is_dir():
+            return default
+        if os.stat(tmpdir).st_dev == os.stat(out_path.parent).st_dev:
+            return default
+        if int(shutil.disk_usage(tmpdir).free) < 2 * max(0, total_bytes):
+            return default
+    except OSError:
+        return default
+    return _staging_path(tmpdir / out_path.name, object())
 
 
 def _validate_grid_shard_schemas(
@@ -84,6 +124,33 @@ def _validate_grid_shard_schemas(
                 raise ValueError(f"Coordinate '{ck}' mismatch between '{paths[0]}' and '{paths[i]}'.")
 
 
+def _dst_chunk_shape(dv: Any) -> tuple[int, ...] | None:
+    """Best-effort target chunk shape for netCDF4 and Zarr variables."""
+    chunks: tuple[int, ...] | None = None
+    chunking = getattr(dv, "chunking", None)
+    if callable(chunking):
+        try:
+            res = chunking()
+        except Exception:
+            res = None
+        if isinstance(res, (tuple, list)):
+            chunks = tuple(int(x) for x in res)
+    if chunks is None:
+        ch = getattr(dv, "chunks", None)
+        if callable(ch):
+            try:
+                ch = ch()
+            except Exception:
+                ch = None
+        if isinstance(ch, (tuple, list)):
+            chunks = tuple(int(x) for x in ch)
+        elif isinstance(ch, (int, np.integer)):
+            chunks = (int(ch),)
+    if chunks is None or any(c <= 0 for c in chunks):
+        return None
+    return chunks
+
+
 def _copy_grid_var_shard(
     sv: Any,
     dv: Any,
@@ -103,30 +170,94 @@ def _copy_grid_var_shard(
     if is_outer:
         assert inf.outer_start is not None and inf.outer_end is not None
         n_rows = inf.outer_end - inf.outer_start
+        ndim = len(sv.shape)
         itemsize = max(1, int(np.dtype(sv.dtype).itemsize))
-        bytes_per_row = (int(math.prod(sv.shape[1:])) if len(sv.shape) > 1 else 1) * itemsize
-        if bytes_per_row <= _MERGE_SLAB_BYTES or len(spatial_dims) <= 1:
-            row_step = max(1, min(n_rows, 64, _MERGE_SLAB_BYTES // max(1, bytes_per_row)))
-            for r0 in range(0, n_rows, row_step):
-                r1 = min(n_rows, r0 + row_step)
-                dv[inf.outer_start + r0 : inf.outer_start + r1, ...] = sv[r0:r1, ...]
+        bytes_per_row = (int(math.prod(sv.shape[1:])) if ndim > 1 else 1) * itemsize
+        dst_chunks = _dst_chunk_shape(dv)
+        c0 = 1
+        if dst_chunks and len(dst_chunks) >= 1 and dst_chunks[0] > 1:
+            c0 = int(dst_chunks[0])
+        slab_budget = max(1, int(_MERGE_SLAB_BYTES))
+        n_sp = min(len(spatial_dims), ndim)
+        trailing_all = (slice(None),) * (ndim - 1)
+        sub_tile = n_sp >= 2 and c0 * bytes_per_row > slab_budget
+        inner_steps: list[int] = []
+        if sub_tile:
+            import itertools
+
+            trailing_bytes = (int(math.prod(sv.shape[n_sp:])) if ndim > n_sp else 1) * itemsize
+            inner_steps = [int(sv.shape[ax]) for ax in range(1, n_sp)]
+            inner_chunks = [
+                int(dst_chunks[ax]) if (dst_chunks and len(dst_chunks) > ax and dst_chunks[ax] > 1) else 1
+                for ax in range(1, n_sp)
+            ]
+            # Shrink inner spatial axes outermost-first along target chunk multiples so
+            # every N-D slab fits inside slab_budget with zero HDF5 chunk RMW.
+            for idx_k in range(len(inner_steps)):
+                cur_bytes = c0 * int(math.prod(inner_steps)) * trailing_bytes
+                if cur_bytes <= slab_budget:
+                    break
+                other_elems = int(math.prod(inner_steps[j] for j in range(len(inner_steps)) if j != idx_k))
+                ck = inner_chunks[idx_k]
+                max_k = slab_budget // max(1, c0 * other_elems * trailing_bytes)
+                if max_k >= ck:
+                    inner_steps[idx_k] = min(inner_steps[idx_k], max(ck, (max_k // ck) * ck))
+                elif idx_k < len(inner_steps) - 1:
+                    # Clamp this axis to one chunk and let deeper spatial axes subdivide further.
+                    inner_steps[idx_k] = min(inner_steps[idx_k], ck)
+                else:
+                    inner_steps[idx_k] = min(inner_steps[idx_k], max(1, max_k))
+
+        def _write_outer_rows(r0: int, r1: int) -> None:
+            if not sub_tile:
+                dst_rows = slice(inf.outer_start + r0, inf.outer_start + r1)
+                dv[(dst_rows, *trailing_all)] = np.ascontiguousarray(sv[r0:r1, ...])
+                return
+            trailing_rest = (slice(None),) * (ndim - n_sp)
+            dst_rows = slice(inf.outer_start + r0, inf.outer_start + r1)
+            src_rows = slice(r0, r1)
+            ranges = [range(0, int(sv.shape[ax]), inner_steps[ax - 1]) for ax in range(1, n_sp)]
+            for starts in itertools.product(*ranges):
+                inner_slices = tuple(
+                    slice(s, min(int(sv.shape[ax]), s + inner_steps[ax - 1]))
+                    for ax, s in enumerate(starts, start=1)
+                )
+                dv[(dst_rows, *inner_slices, *trailing_rest)] = np.ascontiguousarray(
+                    sv[(src_rows, *inner_slices, *trailing_rest)]
+                )
+
+        local_start = 0
+        # Align the first write to a target outer chunk boundary so every later
+        # write starts on an exact c0 boundary (no HDF5 chunk read-modify-write).
+        if c0 > 1 and (inf.outer_start % c0) != 0:
+            lead = min(n_rows, c0 - (inf.outer_start % c0))
+            if lead > 0:
+                _write_outer_rows(0, lead)
+                local_start = lead
+
+        if sub_tile:
+            # OSTIA-scale case: even a single outer chunk row-block exceeds the
+            # RAM budget. Keep outer step exactly c0 and sub-tile inner axis 1 in
+            # c1-aligned slabs so each (c0, c1, ...) target chunk is written once.
+            for r0 in range(local_start, n_rows, c0):
+                r1 = min(n_rows, r0 + c0)
+                _write_outer_rows(r0, r1)
+            return
+
+        if c0 > 1 and c0 * bytes_per_row <= 2 * slab_budget:
+            # Exact positive multiple of the outer chunk size.
+            factor = max(1, slab_budget // max(1, c0 * bytes_per_row))
+            row_step = max(c0, factor * c0)
         else:
-            # Single outer row exceeds 64 MiB (e.g. 4D depth x lat x lon x time): sub-tile inner spatial dims per row.
-            inner_dims = spatial_dims[1:]
-            inner_shape = full_spatial_shape[1:]
-            extra_shape = tuple(int(s) for s in sv.shape[len(spatial_dims) :])
-            elem_per_pix = max(1, int(math.prod(extra_shape))) if extra_shape else 1
-            max_inner_pix = max(1, _MERGE_SLAB_BYTES // (elem_per_pix * itemsize))
-            trailing = (slice(None),) * len(extra_shape)
-            for r in range(n_rows):
-                dst_r = inf.outer_start + r
-                for tile in iter_spatial_tiles(inner_dims, inner_shape, max_inner_pix):
-                    inner_idx = tuple(tile.isel_dict[d] for d in inner_dims)
-                    dv[(dst_r, *inner_idx, *trailing)] = sv[(r, *inner_idx, *trailing)]
+            # Single spatial dimension (or tiny/unusable chunks): bound by bytes_per_row.
+            row_step = max(1, min(64, slab_budget // max(1, bytes_per_row)))
+        for r0 in range(local_start, n_rows, row_step):
+            r1 = min(n_rows, r0 + row_step)
+            _write_outer_rows(r0, r1)
         return
     if not spatial_dims:
         if inf.flat_start == 0 and inf.flat_end == 1:
-            dv[:] = sv[:]
+            dv[:] = np.ascontiguousarray(sv[:])
         return
     # Flat-split shard: decompose [flat_start, flat_end) into disjoint hyper-rectangular tiles
     # so only this shard's pixels are read and written (never loading full sv[:] or dv[:]).
@@ -136,7 +267,7 @@ def _copy_grid_var_shard(
     max_tile_pix = max(1, _MERGE_SLAB_BYTES // (elem_per_pix * itemsize))
     for tile in iter_shard_tiles(spatial_dims, full_spatial_shape, max_tile_pix, inf.flat_start, inf.flat_end):
         idx = tuple(tile.isel_dict[d] for d in spatial_dims) + (slice(None),) * len(extra_shape)
-        dv[idx] = sv[idx]
+        dv[idx] = np.ascontiguousarray(sv[idx])
 
 
 def _merge_metadata_dicts(ordered: list[_ShardInfo], *, clim_out_path: Path | None = None) -> dict[str, Any]:
@@ -338,7 +469,7 @@ def _merge_netcdf_shards(
     has_events = has_events_list[0]
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = _staging_path(out_path, object())
+    tmp_path = _select_netcdf_staging_path(out_path, paths)
     dst: Any = None
     try:
         with nc4.Dataset(str(ref.path), "r") as src0:
@@ -882,8 +1013,24 @@ def _stage_merge(
 def _commit_staged(tmp_path: Path, dst_path: Path, fmt: str) -> None:
     if fmt == "zarr":
         _replace_directory(tmp_path, dst_path)
-    else:
+        return
+    try:
         os.replace(tmp_path, dst_path)
+        return
+    except OSError as exc:
+        if getattr(exc, "errno", None) != errno.EXDEV:
+            raise
+    # Local TMPDIR staging on a different filesystem: copy to a same-fs sibling first,
+    # then atomically replace the destination (never leave a partially written target).
+    sibling = _staging_path(dst_path, object())
+    try:
+        with open(tmp_path, "rb") as src, open(sibling, "wb") as dst_f:
+            shutil.copyfileobj(src, dst_f, length=16 * 1024 * 1024)
+        os.replace(sibling, dst_path)
+    except BaseException:
+        _cleanup_path(sibling)
+        raise
+    _cleanup_path(tmp_path)
 
 
 def merge_shards(

@@ -47,11 +47,16 @@ def _create_zarr_grid_shell(
     *,
     chunk_fn: Callable[[tuple[int, ...], int], tuple[int, ...]] | None = None,
     precreate_chunk_dirs: bool = False,
+    spatial_ndim: int = 0,
 ) -> None:
     """Create a metadata-only Zarr v3 store shell via ``to_zarr(..., compute=False)``."""
     import dask.array as da_mod
 
-    resolve_chunks = _compute_bounded_chunks if chunk_fn is None else chunk_fn
+    if chunk_fn is None:
+        def resolve_chunks(shp: tuple[int, ...], isz: int) -> tuple[int, ...]:
+            return _compute_bounded_chunks(shp, isz, spatial_ndim=spatial_ndim)
+    else:
+        resolve_chunks = chunk_fn
     data_vars: dict[str, xr.DataArray] = {}
     for name, dims, shape, dt, fill, vattrs in var_items:
         chunks = resolve_chunks(shape, dt.itemsize) if shape else ()
@@ -109,7 +114,7 @@ class _ZarrWriter:
                     (name, dims, shape, dt, fill, grid_var_attrs(name, units_str))
                     for name, dims, shape, dt, fill in spec.grid_var_specs()
                 ]
-                _create_zarr_grid_shell(self._tmp_path, var_items, coords, safe_attrs)
+                _create_zarr_grid_shell(self._tmp_path, var_items, coords, safe_attrs, spatial_ndim=len(spec.spatial_dims))
                 self._group: Any = zarr.open_group(str(self._tmp_path), mode="r+")
             else:
                 self._group = zarr.open_group(str(self._tmp_path), mode="w")
@@ -141,13 +146,14 @@ class _ZarrWriter:
 
     def write_grid_tile(self, name: str, tile: SpatialTile, data: np.ndarray, extra_ndims: int) -> None:
         arr = self._group[name]
+        vals = np.asarray(data)
         if self.spec.spatial_dims:
             idx = tuple(tile.isel_dict[d] for d in self.spec.spatial_dims) + (slice(None),) * extra_ndims
-            arr[idx] = data
+            arr[idx] = vals
         elif extra_ndims == 0:
-            arr[()] = float(np.asarray(data).reshape(()))
+            arr[()] = float(vals.reshape(()))
         else:
-            arr[:] = data
+            arr[:] = vals
 
     def write_empty_tile(self, tile: SpatialTile) -> None:
         _write_zarr_empty_tile(self, tile)
