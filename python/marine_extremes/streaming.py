@@ -2686,7 +2686,11 @@ def _apply_region(
         for key in axes:
             dim = resolve_region_dim(opened.da, key, time_dim=opened.time_dim)
             if dim not in da.dims:
-                opened.squeezed_coords[dim] = opened.spatial_coords[dim].copy()
+                # The same region key can resolve to different source axes
+                # (e.g. depth and lev) on the detection and baseline grids.
+                selected = opened.spatial_coords[dim].copy()
+                opened.squeezed_coords[dim] = selected
+                opened.squeezed_coords[key] = selected
         if opened.region_mask is not None:
             dropped = tuple(i for i, d in enumerate(opened.spatial_dims) if d not in da.dims)
             opened.region_mask = np.squeeze(opened.region_mask, axis=dropped)

@@ -443,6 +443,25 @@ def test_external_baseline_checks_selected_depth_before_squeeze(tmp_path, spoole
             mx.detect(primary, baseline=mx.FixedBaseline(clim_data=other.isel(depth=0)), **kwargs)
 
 
+@pytest.mark.parametrize("spooled", [False, True])
+def test_external_baseline_compares_aliased_squeezed_depth(tmp_path, spooled):
+    from contextlib import nullcontext
+
+    data = _grid(True).expand_dims(depth=[0.5, 5], axis=1)
+    baseline = data.rename(depth="lev")
+    opts = dict(region={"depth": [0, 1]}, squeeze_singleton=True)
+
+    def source(da):
+        return mx.open_spool(da, spool_dir=tmp_path, **opts) if spooled else nullcontext(da)
+
+    with source(data) as primary, source(baseline) as same, source(baseline.assign_coords(lev=[1, 5])) as other:
+        kwargs = {} if spooled else opts
+        with mx.detect(primary, baseline=mx.FixedBaseline(clim_data=same), **kwargs) as matched:
+            assert matched.clim.dims == ("j", "i", "doy")
+        with pytest.raises(ValueError, match="Baseline coordinate 'depth' does not match"):
+            mx.detect(primary, baseline=mx.FixedBaseline(clim_data=other), **kwargs)
+
+
 def test_preselected_wrapped_longitude_external_baseline():
     data = xr.DataArray(
         np.arange(12 * 36, dtype=float).reshape(12, 36), dims=("time", "lon"),
