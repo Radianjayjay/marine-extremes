@@ -614,7 +614,7 @@ def _merge_netcdf_shards(
         def _read_events(src: Any) -> tuple[np.ndarray, int]:
             src_ev = src.groups["events"]
             return (
-                np.asarray(src_ev.variables["grid_offsets"][:], dtype=np.int64),
+                src_ev.variables["grid_offsets"][:],
                 int(src_ev.dimensions["event"].size),
             )
 
@@ -877,7 +877,31 @@ def _merge_zarr_shards(
                 vsig[k] = (extra_sh, str(arr.dtype))
         has_grids = any(v in root for v in ALL_GRID_VAR_NAMES) or bool(vsig)
         non_sp = {c: np.asarray(root[c][:]) for c in ("doy", "year", time_dim) if c in root and c not in sp_set}
-        has_ev = "events" in root and "grid_offsets" in root["events"]
+        has_ev = "events" in root
+        if has_ev and "shard_index" in meta:
+            events = root["events"]
+            names = set(events.array_keys()) - {"grid_offsets"}
+            columns = events.attrs.get("event_columns", list(names))
+            if (
+                "grid_offsets" not in events or "pixel_idx" not in names or not isinstance(columns, list)
+                or not all(isinstance(c, str) for c in columns) or len(columns) != len(names) or set(columns) != names
+            ):
+                raise ValueError(f"Invalid Zarr event columns in '{p}'")
+            offsets = events["grid_offsets"]
+            lo, hi = int(meta["shard_flat_start"]), int(meta["shard_flat_end"])
+            if offsets.ndim != 1 or offsets.dtype.kind not in "iu":
+                raise ValueError(f"Invalid Zarr grid_offsets in '{p}'")
+            if offsets.size == hi - lo + 1:
+                n_events = int(offsets[-1])
+            elif offsets.size == int(meta["shard_total_pixels"]) + 1 and 0 <= lo < hi < offsets.size:
+                n_events = int(offsets[hi]) - int(offsets[lo])
+            else:
+                raise ValueError(f"Invalid Zarr grid_offsets length in '{p}'")
+            for name in columns:
+                col = events[name]
+                if col.shape != (n_events,):
+                    raise ValueError(f"Invalid Zarr event column '{name}' shape {col.shape} in '{p}', expected ({n_events},)")
+                vsig[f"events/{name}"] = ((), str(col.dtype))
         return meta, is_det, sp_dims, sp_shape, sp_coords, vsig, non_sp, has_ev, has_grids
 
     infos, is_detect_flags, has_events, extras = _scan_grid_shards(paths, _scan_one, "Zarr")
@@ -972,7 +996,7 @@ def _merge_zarr_shards(
         def _read_events(sr: Any) -> tuple[np.ndarray, int]:
             s_ev = sr["events"]
             n_ev = int(s_ev[ev_cols[0]].shape[0]) if ev_cols else 0
-            return np.asarray(s_ev["grid_offsets"][:], dtype=np.int64), n_ev
+            return s_ev["grid_offsets"][...], n_ev
 
         def _write_chunk(sr: Any, c0: int, c1: int, ev_cursor: int) -> None:
             s_ev = sr["events"]
@@ -1036,27 +1060,25 @@ def _stage_merge(
     ordered_infos, tmp = _merge_zarr_shards(paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered)
     return ordered_infos, [inf.path for inf in ordered_infos], tmp
 
-def _commit_staged(tmp_path: Path, dst_path: Path, fmt: str) -> None:
-    if fmt == "zarr":
-        _replace_directory(tmp_path, dst_path)
-        return
-    try:
-        os.replace(tmp_path, dst_path)
-        return
-    except OSError as exc:
-        if getattr(exc, "errno", None) != errno.EXDEV:
-            raise
-    # Local TMPDIR staging on a different filesystem: copy to a same-fs sibling first,
-    # then atomically replace the destination (never leave a partially written target).
+def _destination_stage(tmp_path: Path, dst_path: Path) -> Path:
+    """Finish cross-filesystem copies before publishing either output."""
+    if tmp_path.parent == dst_path.parent:
+        return tmp_path
     sibling = _staging_path(dst_path, object())
     try:
-        with open(tmp_path, "rb") as src, open(sibling, "wb") as dst_f:
-            shutil.copyfileobj(src, dst_f, length=16 * 1024 * 1024)
-        os.replace(sibling, dst_path)
-    except BaseException:
-        _cleanup_path(sibling)
-        raise
-    _cleanup_path(tmp_path)
+        os.replace(tmp_path, sibling)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        try:
+            with open(tmp_path, "rb") as src, open(sibling, "wb") as dst_f:
+                shutil.copyfileobj(src, dst_f, length=16 * 1024 * 1024)
+        except BaseException:
+            _cleanup_path(sibling)
+            raise
+        _cleanup_path(tmp_path)
+    return sibling
+
 
 def merge_shards(
     inputs: str | Path | Sequence[str | Path],
@@ -1166,13 +1188,35 @@ def merge_shards(
                         f"(config_hash {c0.config_hash[:12]} vs {p0.config_hash[:12]}, "
                         f"grid {c0.spatial_dims}={c0.full_spatial_shape} vs {p0.spatial_dims}={p0.full_spatial_shape})."
                     )
-        # Commit clim_out before primary out so primary metadata never points at an uncommitted clim_out.
+        primary_tmp = _destination_stage(primary_tmp, out_path)
+        backup = None
         if clim_out_path is not None and clim_tmp is not None:
-            assert clim_fmt is not None
-            _commit_staged(clim_tmp, clim_out_path, clim_fmt)
-            clim_tmp = None
-        _commit_staged(primary_tmp, out_path, fmt)
-        primary_tmp = None
+            clim_tmp = _destination_stage(clim_tmp, clim_out_path)
+            if clim_out_path.exists():
+                backup = _staging_path(clim_out_path, object())
+                if clim_out_path.is_dir():
+                    os.replace(clim_out_path, backup)
+                else:
+                    os.link(clim_out_path, backup)
+        try:
+            if clim_out_path is not None and clim_tmp is not None:
+                os.replace(clim_tmp, clim_out_path)
+                clim_tmp = None
+            if fmt == "zarr":
+                _replace_directory(primary_tmp, out_path)
+            else:
+                os.replace(primary_tmp, out_path)
+        except BaseException:
+            if clim_out_path is not None:
+                if clim_tmp is None and (backup is None or clim_out_path.is_dir()):
+                    _cleanup_path(clim_out_path)
+                if backup is not None:
+                    if clim_tmp is not None and clim_out_path.exists():
+                        _cleanup_path(backup)
+                    else:
+                        os.replace(backup, clim_out_path)
+            raise
+        _cleanup_path(backup)
     except BaseException:
         _cleanup_path(clim_tmp)
         _cleanup_path(primary_tmp)

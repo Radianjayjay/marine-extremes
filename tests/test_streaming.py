@@ -875,18 +875,29 @@ def test_numeric_and_cf_fractional_time_are_preserved_and_strictly_increasing(
         ds_cf.close()
 
 
-def test_empty_sparse_selection_corrupt_error_and_parallel_32plus_probe(tmp_path: Path) -> None:
+def test_empty_sparse_selection_corrupt_error_and_parallel_probe(tmp_path, monkeypatch) -> None:
+    pool_calls = []
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "2")
+
+    class Pool(streaming_mod.concurrent.futures.ProcessPoolExecutor):
+        def map(self, *args, **kwargs):
+            results = list(super().map(*args, **kwargs))
+            pool_calls.append((self._max_workers, len(results)))
+            return results
+
+    monkeypatch.setattr(streaming_mod.concurrent.futures, "ProcessPoolExecutor", Pool)
     paths = []
-    for i in range(36):
+    for i in range(65):
         paths.append(_write_mf_grid(tmp_path / f"p{i:02d}.nc", [i], values=np.full((1, 2, 2), float(i))))
     streaming_mod._PROBE_CACHE.clear()
     ds, _ = streaming_mod.open_path_dataset(paths)
     try:
-        assert ds.sizes["time"] == 36
+        assert pool_calls == [(2, 64)]
+        assert ds.sizes["time"] == 65
         np.testing.assert_array_equal(ds["sst"].isel(time=[0, 35, 10]).values[:, 0, 0], [0.0, 35.0, 10.0])
         empty = ds["sst"].isel(time=np.array([], dtype=int)).values
         assert empty.shape == (0, 2, 2)
-        all_false = ds["sst"].isel(time=np.zeros(36, dtype=bool)).values
+        all_false = ds["sst"].isel(time=np.zeros(65, dtype=bool)).values
         assert all_false.shape == (0, 2, 2)
     finally:
         ds.close()
@@ -913,17 +924,22 @@ def test_empty_sparse_selection_corrupt_error_and_parallel_32plus_probe(tmp_path
 
 
 def test_pool_spawn_failure_falls_back_to_serial_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    paths = [_write_mf_grid(tmp_path / f"s{i:02d}.nc", [i], values=np.full((1, 2, 2), float(i))) for i in range(32)]
+    paths = [_write_mf_grid(tmp_path / f"s{i:02d}.nc", [i], values=np.full((1, 2, 2), float(i))) for i in range(65)]
     streaming_mod._PROBE_CACHE.clear()
+
+    pool_calls = []
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "2")
 
     class _BrokenPool:
         def __init__(self, *args, **kwargs):
+            pool_calls.append(kwargs["max_workers"])
             raise OSError("spawn failed")
 
     monkeypatch.setattr(streaming_mod.concurrent.futures, "ProcessPoolExecutor", _BrokenPool)
     ds, _ = streaming_mod.open_path_dataset(paths)
     try:
-        assert ds.sizes["time"] == 32
+        assert ds.sizes["time"] == 65
+        assert pool_calls == [2]
         np.testing.assert_array_equal(ds["sst"].isel(time=[0, 31]).values[:, 0, 0], [0.0, 31.0])
     finally:
         ds.close()
@@ -1122,6 +1138,7 @@ def test_fast_netcdf4_probe_edge_cases_match_xarray_and_reject_unsafe_aux(tmp_pa
     assert not streaming_mod._is_optional_cf_time_aux("average_T1", ("time", "lat", "lon"), "time")
     assert not streaming_mod._is_optional_cf_time_aux("time_temperature_bounds", ("time", "lat", "lon", "nv"), "time")
     assert streaming_mod._is_optional_cf_time_aux("time_counter_bnds", ("time_counter", "bnds"), "time_counter")
+    assert not streaming_mod._is_optional_cf_time_aux("time_bounds", ("time", "lat"), "time")
     assert streaming_mod._is_optional_cf_time_aux("average_DT", ("Time",), "Time")
 
     # 4. Dropped template time_bnds also strips dangling time.attrs['bounds'].
@@ -1181,3 +1198,115 @@ def test_sparse_lazy_mask_skips_empty_tile_and_crops_auxiliary(monkeypatch, tmp_
         np.testing.assert_array_equal((out.T if time_first else out).reshape(3, 8, 2),
                                       np.repeat(expected[..., None], 2, axis=-1))
     assert sorted(reads) == [(name, slice(4, 6), slice(2, 5)) for name in ("primary", "quality")]
+
+
+def test_mixed_precision_auto_events_are_order_independent(tmp_path):
+    a = _write_custom_mf_file(tmp_path / "a.nc", [0], np.ones(4), var_dtype="f4")
+    b = _write_custom_mf_file(tmp_path / "b.nc", range(1, 7), np.full(24, 1.00000001))
+    for paths in ([a, b], [b, a]):
+        with mx.detect(paths, working_dtype="auto", baseline=mx.FixedThreshold(1.0)) as result:
+            assert len(result.events) == 4
+
+
+def test_temperature_unit_aliases_and_mismatch(tmp_path):
+    a, b, c = [
+        _write_custom_mf_file(tmp_path / f"{i}.nc", [i], np.ones(4), var_attrs={"units": units})
+        for i, units in enumerate(["°C", "degrees_Celsius", "K"])
+    ]
+    with streaming_mod.open_path_dataset([a, b])[0] as ds:
+        assert ds.sizes["time"] == 2
+    with pytest.raises(ValueError, match="units.*sst"):
+        streaming_mod.open_path_dataset([a, c])
+
+
+def test_spatial_cf_axis_cannot_be_dropped_as_optional_bounds(tmp_path):
+    paths = [tmp_path / "a.nc", tmp_path / "b.nc"]
+    ds = xr.Dataset({"sst": (("time", "row"), np.ones((1, 2)))}, coords={"time": [0], "row": [1, 2]})
+    ds.row.attrs["axis"] = "Y"
+    ds.to_netcdf(paths[0])
+    ds["time_bounds"] = ds.sst
+    ds.assign_coords(time=[1]).to_netcdf(paths[1])
+    for order in (paths, paths[::-1]):
+        assert streaming_mod._open_time_concatenated(order, mask_and_scale=True) is None
+
+
+def test_equal_sized_longitude_mosaic(tmp_path):
+    paths = [_write_mf_grid(tmp_path / f"{i}.nc", [0], lon=np.arange(i, i + 4)) for i in (0, 4)]
+    with streaming_mod.open_path_dataset(paths)[0] as ds:
+        np.testing.assert_array_equal(ds.lon, np.arange(8))
+
+
+def test_wrapped_selection_reads_only_requested_runs(tmp_path, monkeypatch):
+    paths = [_write_mf_grid(tmp_path / f"{i}.nc", [i], lon=np.arange(360),
+                            values=np.tile(np.arange(360), (1, 2, 1))) for i in range(2)]
+    reads = []
+    read = streaming_mod._LazyMultiFileArray._read_file_raw
+
+    def record(self, path, key, file_i):
+        reads.append((file_i, list(range(360)[key[-1]])))
+        return read(self, path, key, file_i)
+
+    monkeypatch.setattr(streaming_mod._LazyMultiFileArray, "_read_file_raw", record)
+    with streaming_mod.open_path_dataset(paths)[0] as ds:
+        cropped = streaming_mod.slice_region(ds.sst, {"lon": [350, 10]}, time_dim="time")
+        assert not reads
+        np.testing.assert_array_equal(cropped.isel(time=1, lat=0, lon=slice(8, 12)), [358, 359, 0, 1])
+        assert sorted(reads) == [(1, [0, 1]), (1, [358, 359])]
+
+
+def test_native_read_holds_xarray_lock_and_fallback_releases_it(tmp_path, monkeypatch):
+    from xarray.backends.locks import HDF5_LOCK
+
+    path = _write_mf_grid(tmp_path / "a.nc", [0])
+    locked = []
+
+    class FailingReader:
+        @staticmethod
+        def Dataset(*args):
+            locked.append(HDF5_LOCK.locked())
+            raise RuntimeError("use fallback")
+
+    with streaming_mod.open_path_dataset([path])[0] as ds:
+        monkeypatch.setattr(streaming_mod, "_netCDF4", FailingReader)
+        np.testing.assert_array_equal(ds.sst.values, np.ones((1, 2, 2)))
+    assert locked == [True]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_integer_fill_and_packed_range_in_both_readers(tmp_path, monkeypatch, packed):
+    from marine_extremes.spool import _spool_direct_worker
+
+    attrs = {"valid_range": np.array([0, 10], "i2"), "scale_factor": 0.5, "add_offset": 20.0} if packed else {}
+    path = _write_custom_mf_file(tmp_path / "data.nc", [0], [-32767, 0, 10, 11], var_dtype="i2", var_attrs=attrs)
+    expected = [np.nan, 20, 25, np.nan] if packed else [-32767, 0, 10, 11]
+    with streaming_mod.open_path_dataset([path])[0] as ds:
+        if packed:
+            monkeypatch.setattr(streaming_mod, "_netCDF4", None)
+        np.testing.assert_array_equal(ds.sst.values.ravel(), expected)
+        task = (str(path), "sst", True, "netcdf_range" if packed else "netcdf",
+                ((0, 1), (0, 2), (0, 2)), 0, 0, 1, (0, 1, 2), ds.sst.dtype, "f8", 4)
+        np.testing.assert_array_equal(_spool_direct_worker(task).ravel(), expected)
+
+
+def test_unguarded_script_runs_once(tmp_path):
+    import subprocess
+    import sys
+
+    for i in range(65):
+        _write_mf_grid(tmp_path / f"{i}.nc", [i])
+    script = tmp_path / "caller.py"
+    script.write_text("""
+from pathlib import Path
+import marine_extremes as mx
+from marine_extremes.streaming import open_path_dataset
+with open("runs", "a") as f:
+    f.write("x")
+paths = sorted(Path(".").glob("*.nc"))
+with open_path_dataset(paths)[0] as ds, mx.open_spool(ds.sst) as handle:
+    assert ds.sizes["time"] == 65
+""")
+    proc = subprocess.run([sys.executable, "-Wdefault", script], cwd=tmp_path, timeout=90, check=True,
+                          env=dict(os.environ, MX_SPOOL_WORKERS="2", SLURM_CPUS_PER_TASK="2"),
+                          capture_output=True, text=True)
+    assert "fork()" not in proc.stderr
+    assert (tmp_path / "runs").read_text() == "x"

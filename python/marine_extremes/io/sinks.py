@@ -26,6 +26,7 @@ from marine_extremes.io.common import (
     OutputSpec,
     _FileWriter,
     _fmt_bytes,
+    _is_identity_local,
     grid_var_attrs,
 )
 from marine_extremes.io.tabular import _CsvAdapter, _CsvEntriesWriter, _TabularWriter
@@ -360,18 +361,7 @@ class FileResultSink(_BaseResultSink):
         )
 
         n_pixels = tile.n_pixels
-        if active_local.size == n_pixels:
-            if n_pixels <= 1:
-                identity_active = True
-            else:
-                act_arr = np.asarray(active_local)
-                identity_active = (
-                    int(act_arr[0]) == 0
-                    and int(act_arr[-1]) == n_pixels - 1
-                    and bool(np.all(act_arr[1:] == act_arr[:-1] + 1))
-                )
-        else:
-            identity_active = False
+        identity_active = _is_identity_local(active_local, n_pixels)
 
         def _scatter_write(name: str, val: np.ndarray | None, enabled: bool, extra_shape: tuple[int, ...], dtype: Any, fill: Any) -> None:
             if not enabled or val is None:

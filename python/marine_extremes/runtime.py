@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import math
+import multiprocessing as mp
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -163,6 +166,10 @@ def resolve_thread_count() -> int | None:
     """
     if os.environ.get("RAYON_NUM_THREADS", "").strip():
         return None
+    return _cpu_quota()
+
+
+def _cpu_quota() -> int | None:
     aff: int | None = None
     if hasattr(os, "sched_getaffinity"):
         try:
@@ -181,6 +188,33 @@ def resolve_thread_count() -> int | None:
     if aff is not None and 0 < aff < total:
         return aff
     return None
+
+
+def pool_cpu_count() -> int:
+    """Spawn imports the caller again. Only use pools from a guarded entry point."""
+    cpus = _cpu_quota() or os.cpu_count() or 1
+    if cpus < 2 or mp.current_process().name != "MainProcess":
+        return 1
+    main = sys.modules["__main__"]
+    if getattr(getattr(main, "__spec__", None), "name", "").endswith(".__main__"):
+        return cpus  # multiprocessing skips package entry points
+    path = getattr(main, "__file__", None)
+    if not path:
+        return 1
+    frame = sys._getframe()
+    while frame and (frame.f_globals is not vars(main) or frame.f_code.co_name != "<module>"):
+        frame = frame.f_back
+    if frame is None:
+        return 1
+    try:
+        body = ast.parse(Path(path).read_bytes()).body
+    except (OSError, SyntaxError, ValueError):
+        return 1
+    for stmt in body:
+        if isinstance(stmt, ast.If) and stmt.body[0].lineno <= frame.f_lineno <= stmt.body[-1].end_lineno:
+            if ast.unparse(stmt.test) in ("__name__ == '__main__'", "'__main__' == __name__"):
+                return cpus
+    return 1
 
 
 def configure_runtime_threads() -> int | None:

@@ -31,6 +31,7 @@ from marine_extremes.streaming import (
     _full_spatial_tile,
     _LazyMultiFileArray,
     _load_tile_2d,
+    _read_netcdf_slice,
     _scatter_box,
     _static_tile_selection,
     iter_shard_tiles,
@@ -339,27 +340,6 @@ def _static_keep_mask(
     return (None if keep is None else keep.reshape(total_pixels)), True
 
 
-def _worker_apply_valid_range(values: np.ndarray, attrs: dict[str, Any]) -> np.ndarray:
-    lower = upper = None
-    lower_keys = {str(k).lower(): k for k in attrs}
-    if "valid_range" in lower_keys:
-        rng = np.asarray(attrs[lower_keys["valid_range"]]).reshape(-1)
-        if rng.size >= 2:
-            lower, upper = rng[0], rng[1]
-    if "valid_min" in lower_keys:
-        lower = attrs[lower_keys["valid_min"]]
-    if "valid_max" in lower_keys:
-        upper = attrs[lower_keys["valid_max"]]
-    if lower is None and upper is None:
-        return values
-    invalid = np.zeros(values.shape, dtype=bool)
-    if lower is not None:
-        invalid |= values < lower
-    if upper is not None:
-        invalid |= values > upper
-    return np.where(invalid, np.nan, values)
-
-
 def _spool_direct_worker(task: tuple[Any, ...]) -> np.ndarray:
     """Read one exact file hyperslab and return contiguous ``(t_local, spooled_pixels)``."""
     (
@@ -386,39 +366,7 @@ def _spool_direct_worker(task: tuple[Any, ...]) -> np.ndarray:
             key_list.append(slice(int(s0), int(s1), 1))
     key = tuple(key_list)
 
-    def _read_xarray_fallback() -> np.ndarray:
-        import xarray as _xr
-
-        with _xr.open_dataset(path_str, mask_and_scale=mask_and_scale) as fds:
-            var = fds[variable_name]
-            sel = {dim: k for dim, k in zip(var.dims, key, strict=True)}
-            values = np.asarray(var.isel(sel).values)
-            if mask_and_scale and mode == "netcdf_range":
-                values = _worker_apply_valid_range(values, dict(var.attrs))
-            return values
-
-    if mode == "xarray":
-        arr = _read_xarray_fallback()
-    else:
-        try:
-            import netCDF4 as _nc4
-
-            with _nc4.Dataset(path_str, "r") as nc:
-                var = nc.variables[variable_name]
-                var.set_auto_maskandscale(mask_and_scale)
-                raw = var[key]
-                if np.ma.isMaskedArray(raw):
-                    data = np.ma.getdata(raw)
-                    mask = np.ma.getmaskarray(raw)
-                    if np.any(mask):
-                        data = np.where(mask, np.nan, data) if mask_and_scale else np.asarray(data)
-                    raw = data
-                arr = np.asarray(raw)
-        except OSError:
-            raise
-        except Exception:
-            arr = _read_xarray_fallback()
-
+    arr = _read_netcdf_slice(path_str, variable_name, key, mask_and_scale, mode)
     if arr.dtype != leaf_dtype:
         arr = arr.astype(leaf_dtype, copy=False)
     arr = np.transpose(arr, perm)
@@ -604,7 +552,7 @@ class TileSpoolStore:
             fast_done = False
             fast_committed = False
             skip_fast = env_workers is not None and env_workers <= 0
-            if not skip_fast:
+            if keep_open and not skip_fast:
                 plan = _plan_direct_multifile(opened, spooled_pixels, self._dtype)
                 if plan is not None:
                     keep, static_mask = _static_keep_mask(opened, full_tile, total_pixels)
@@ -614,8 +562,8 @@ class TileSpoolStore:
                     if box:
                         selectors = list(plan["selectors"])
                         for axis, sl in zip(plan["perm"][1:], box, strict=False):
-                            start = selectors[axis][0]
-                            selectors[axis] = (start + sl.start, start + sl.stop)
+                            axis_start = selectors[axis][0]
+                            selectors[axis] = (axis_start + sl.start, axis_start + sl.stop)
                         plan["selectors"] = tuple(selectors)
                         read_pixels = math.prod(sl.stop - sl.start for sl in box)
                     if static_mask and box is not None and (
@@ -636,18 +584,9 @@ class TileSpoolStore:
                             per_task_t = min(max_local_span, max_task_t)
                             per_file_slab_bytes = bytes_per_step * max(1, per_task_t)
                             mem_cap = (mem_eff // 3) // max(1, per_file_slab_bytes)
-                            desired = (
-                                int(env_workers)
-                                if env_override and env_workers is not None
-                                else min(
-                                    _SPOOL_FAST_MAX_WORKERS,
-                                    max(2, (os.cpu_count() or 4) // 2),
-                                )
-                            )
-                            if mem_cap >= 1:
-                                workers = min(desired, int(mem_cap))
-                            else:
-                                workers = 0
+                            cpus = runtime.pool_cpu_count()
+                            desired = env_workers if env_workers is not None else min(_SPOOL_FAST_MAX_WORKERS, max(2, cpus // 2))
+                            workers = min(desired, cpus, mem_cap) if cpus >= 2 else 0
                             if not env_override and workers < 2:
                                 workers = 0
                             if workers >= 1:

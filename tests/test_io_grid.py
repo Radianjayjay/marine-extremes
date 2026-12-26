@@ -1016,3 +1016,27 @@ def test_async_writer_overlap_order_exception_and_netcdf_guard(monkeypatch: pyte
     assert not _can_overlap_writes(SimpleNamespace(fmt="parquet"), nc_clim, SimpleNamespace(spool=object()))
     monkeypatch.setenv("MX_ASYNC_WRITE", "0")
     assert not _can_overlap_writes(SimpleNamespace(fmt="zarr"), None, opened)
+
+
+def test_completed_tile_arrays_released_before_next_compute():
+    import time
+    import weakref
+    from types import SimpleNamespace
+
+    from marine_extremes.execution import run_tiles
+    from marine_extremes.streaming import iter_spatial_tiles
+
+    refs = []
+
+    def compute(tile):
+        assert all(ref() is None for ref in refs)
+        arrays = dict(events={}, anomalies=np.ones((2, 2)), diagnostic_bits=np.ones(2, "u1"), clim=np.ones(2))
+        refs.extend(weakref.ref(a) for a in list(arrays.values())[1:])
+        return np.arange(tile.n_pixels), arrays
+
+    prepared = SimpleNamespace(
+        ctx=SimpleNamespace(opened=SimpleNamespace(spool=None), cal_det=None, return_diagnostics=True),
+        run_tile=compute, last_tile_io_sec=0, last_tile_prep_sec=0, last_tile_compute_sec=0,
+    )
+    sink = SimpleNamespace(fmt="netcdf", record_tile=lambda *args, **kwargs: None)
+    run_tiles(prepared, list(iter_spatial_tiles(("x",), (2,), 1)), sink, None, {}, time.perf_counter(), print)

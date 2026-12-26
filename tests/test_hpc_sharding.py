@@ -2041,3 +2041,108 @@ def test_codex_m2b_staging_inside_tmpdir_4d_slab_budget_and_hdf5_async_guard(tmp
     fake = _Fake4D()
     merge_mod._copy_grid_var_shard(fake, fake, inf, ("depth", "lat", "lon"), (8, 3600, 7200), True)
     assert 0 < max_bytes <= merge_mod._MERGE_SLAB_BYTES
+
+
+@pytest.mark.parametrize("ext", ["nc", "zarr", "npz", "mat"])
+def test_float_csr_rejected_on_open_and_merge(tmp_path, ext):
+    data = xr.DataArray(np.ones((10, 2)), dims=("time", "x"), coords={"time": pd.date_range("2001", periods=10)})
+    mergeable = ext in ("nc", "zarr")
+    with mx.detect(data, baseline=mx.FixedThreshold(0.5), out=tmp_path / f"data.{ext}",
+                   shard=(0, 1) if mergeable else None) as result:
+        path = result.out_path
+        assert len(result.events) == 2
+    offsets = np.array([0.0, 0.9, 2.0])
+    if ext == "zarr":
+        import zarr
+
+        zarr.open_group(path, mode="r+")["events"].create_array("grid_offsets", data=offsets, overwrite=True)
+    elif ext == "npz":
+        with np.load(path) as f:
+            payload = dict(f)
+        payload["grid_offsets"] = offsets
+        np.savez(path, **payload)
+    elif ext == "mat":
+        import h5py
+
+        with h5py.File(path, "r+") as f:
+            del f["grid_offsets"]
+            f["grid_offsets"] = offsets[None, :]
+    else:
+        import netCDF4
+
+        with netCDF4.Dataset(path, "r+") as ds:
+            group = ds.groups["events"]
+            group.renameVariable("grid_offsets", "old_offsets")
+            group.createVariable("grid_offsets", "f8", ("grid_offsets",))[:] = offsets
+        import h5py
+
+        with h5py.File(path, "r+") as f:
+            del f["events/old_offsets"]
+    with pytest.raises(ValueError, match="grid_offsets"):
+        mx.open(path)
+    if mergeable:
+        with pytest.raises(ValueError, match="grid_offsets"):
+            mx.merge_shards([path], tmp_path / f"merged.{ext}")
+
+
+@pytest.mark.parametrize("all_columns", [False, True])
+def test_zarr_merge_rejects_truncated_event_column_before_append(tmp_path, monkeypatch, all_columns):
+    import zarr
+
+    data = _make_test_grid(n_lat=4, n_lon=2)
+    paths = []
+    for rank in range(2):
+        with mx.detect(data, out=tmp_path / "data.zarr", shard=(rank, 2)) as result:
+            paths.append(result.out_path)
+    events = zarr.open_group(paths[1], mode="r+")["events"]
+    for name in events.attrs["event_columns"] if all_columns else ["duration"]:
+        column = events[name]
+        column.resize((column.shape[0] - 1,))
+    monkeypatch.setattr(zarr.Array, "append", lambda *a, **kw: pytest.fail("appended before validation"))
+    with pytest.raises(ValueError, match="event|grid_offsets"):
+        mx.merge_shards(paths, tmp_path / "merged.zarr")
+
+
+@pytest.mark.parametrize("failure", ["copy", "replace", "companion"])
+def test_merge_pair_stages_before_publication_and_rolls_back(tmp_path, monkeypatch, failure):
+    import errno
+
+    from marine_extremes.sharding import merge
+
+    out, clim = tmp_path / "result.nc", tmp_path / "clim.nc"
+    with mx.detect(_make_test_grid(n_lat=2, n_lon=2), out=out, clim_out=clim, shard=(0, 1)) as result:
+        shard = result.out_path
+    out.write_bytes(b"primary")
+    clim.write_bytes(b"companion")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(merge, "_select_netcdf_staging_path", lambda path, inputs: scratch / path.name)
+    replace, copy = merge.os.replace, merge.shutil.copyfileobj
+
+    def checked_replace(src, dst):
+        if Path(src).parent == scratch:
+            raise OSError(errno.EXDEV, "cross-device")
+        if (dst == out and failure == "replace") or (dst == clim and failure == "companion"):
+            raise OSError("publish failed")
+        return replace(src, dst)
+
+    def checked_copy(src, dst, **kwargs):
+        assert out.read_bytes() == b"primary" and clim.read_bytes() == b"companion"
+        if failure == "copy" and Path(src.name).name == out.name:
+            raise OSError("copy failed")
+        return copy(src, dst, **kwargs)
+
+    monkeypatch.setattr(merge.os, "replace", checked_replace)
+    monkeypatch.setattr(merge.shutil, "copyfileobj", checked_copy)
+    with pytest.raises(OSError, match="failed"):
+        mx.merge_shards([shard], out, clim_out=clim)
+    assert out.read_bytes() == b"primary" and clim.read_bytes() == b"companion"
+    assert not list(scratch.iterdir()) and not list(tmp_path.glob(".*.tmp.*"))
+
+
+def test_zarr_merge_requires_shard_metadata(tmp_path):
+    path = tmp_path / "events.zarr"
+    with mx.detect(_make_test_grid(n_lat=2, n_lon=2), out=path):
+        pass
+    with pytest.raises(ValueError, match="missing shard metadata"):
+        mx.merge_shards([path], tmp_path / "merged.zarr")

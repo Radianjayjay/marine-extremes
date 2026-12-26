@@ -1271,3 +1271,76 @@ def test_direct_spool_sparse_hyperslabs_and_pool_fallback(tmp_path, monkeypatch,
         np.testing.assert_array_equal(actual.reshape(values.shape), expected)
     assert starts == ["spawn"]
     assert [task[1:] for task in tasks] == ([] if fail_pool else [((1, 3), (1, 4), (2, 5))] * 2)
+
+
+@pytest.fixture
+def lazy_files(tmp_path):
+    paths = [tmp_path / f"{i}.nc" for i in range(2)]
+    data = _make_grid(n_years=1, n_lat=4, n_lon=5)
+    for i, path in enumerate(paths):
+        data.isel(time=slice(i * 3, i * 3 + 3)).to_netcdf(path)
+    return paths
+
+
+@pytest.mark.parametrize("load", [True, False])
+def test_multifile_protects_all_sources_after_load_or_chunk(lazy_files, load):
+    from marine_extremes.streaming import open_path_dataset
+
+    with open_path_dataset(lazy_files)[0] as ds:
+        da = ds.sst.load() if load else ds.sst.chunk(time=2)
+        with pytest.raises(ValueError, match="overlaps input dataset"):
+            mx.detect(da, out=lazy_files[1])
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_cache_distinguishes_mask_and_scale(tmp_path, lazy_files, first):
+    from marine_extremes.streaming import open_path_dataset
+
+    for path in lazy_files:
+        with xr.open_dataset(path) as ds:
+            data = ds.sst.load().fillna(0)
+        data.attrs["scale_factor"] = np.float32(2)
+        data.to_netcdf(path)
+    for decode in (first, not first):
+        with open_path_dataset(lazy_files, mask_and_scale=decode)[0] as ds:
+            with mx.open_spool(ds.sst, cache_dir=tmp_path / "cache") as handle:
+                assert not handle.cache_hit
+                np.testing.assert_array_equal(np.fromfile(handle.spool._strips[0][2], handle.tile_dtype),
+                                              ds.sst.values.ravel())
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_cropped_masked_cache_reuse(tmp_path, lazy_files, transpose):
+    from marine_extremes.streaming import open_path_dataset
+
+    with open_path_dataset(lazy_files)[0] as ds:
+        data = ds.sst.isel(lat=slice(1, 4), lon=slice(1, 4))
+        if transpose:
+            data = data.transpose("lon", "lat", "time")
+        mask = np.eye(3, dtype=bool)
+        mask[0] = False
+        for hit in (False, True):
+            with mx.open_spool(data, mask=mask, cache_dir=tmp_path / "cache") as handle:
+                assert handle.cache_hit == hit
+                actual = np.fromfile(handle.spool._strips[0][2], handle.tile_dtype)
+                np.testing.assert_array_equal(actual, np.where(mask, data.transpose("time", ...), np.nan).ravel())
+
+
+@pytest.mark.parametrize("limit", ["handles", "cpus", "child"])
+def test_serial_spool_limits(lazy_files, monkeypatch, limit):
+    import multiprocessing
+
+    from marine_extremes import spool
+
+    monkeypatch.setenv("MX_SPOOL_WORKERS", "2")
+    if limit == "handles":
+        monkeypatch.setattr(runtime_mod, "_max_open_spool_handles", lambda: 1)
+        monkeypatch.setattr(api_mod, "estimate_max_tile_pixels", lambda *args, **kwargs: 5)
+    elif limit == "cpus":
+        monkeypatch.setenv("SLURM_CPUS_PER_TASK", "1")
+        monkeypatch.setenv("RAYON_NUM_THREADS", "4")
+    else:
+        monkeypatch.setattr(multiprocessing.current_process(), "name", "SpawnProcess-1")
+    monkeypatch.setattr(spool, "ProcessPoolExecutor", lambda **kwargs: pytest.fail("expected batched reader"))
+    with mx.open_spool(lazy_files) as handle:
+        assert handle.spool._strips
