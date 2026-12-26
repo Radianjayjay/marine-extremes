@@ -10,6 +10,9 @@ mod py_plans;
 mod quantile;
 mod spool_io;
 
+#[cfg(test)]
+mod proptests;
+
 use pyo3::prelude::*;
 
 use array_ops::{find_active_rows, transpose_into};
