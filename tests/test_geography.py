@@ -260,3 +260,143 @@ def test_auxiliary_coordinates_take_priority_over_index_names(tmp_path):
             np.testing.assert_array_equal(r.valid_ts.aux_lon, data.longitude_aux)
             assert r.events.sel(lat=1, lon=173, method="exact").pixel_idx.tolist() == [1]
             assert r.events.count_map(region={"lon": [0, 1]}).sum() == 0
+
+
+@pytest.mark.parametrize("squeeze", [True, "depth", ["depth"]])
+@pytest.mark.parametrize("kind", ["numpy", "labeled", "lazy"])
+def test_region_then_squeeze_depth(tmp_path, request, squeeze, kind):
+    data = _grid(True).expand_dims(depth=[0.5, 5, 10], axis=1).copy()
+    data[:, 1:] = 0
+    keep = xr.ones_like(data.isel(time=0, drop=True), dtype=bool)
+    keep[0, 0, 1] = False
+    if kind == "lazy":
+        keep.rename("keep").to_netcdf(tmp_path / "mask.nc")
+        source = xr.open_dataarray(tmp_path / "mask.nc")
+        request.addfinalizer(source.close)
+        mask = mx.build_mask(mask=source)
+    else:
+        mask = keep.values if kind == "numpy" else keep
+    opts = dict(region={"depth": [0, 1], "lat": [-2, 2]}, squeeze_singleton=squeeze, mask=mask)
+    with _detect(data, **opts) as result:
+        np.testing.assert_array_equal(result.events.count_map(), [[1, 0], [0, 0]])
+    with mx.open_spool(data, spool_dir=tmp_path, **opts) as spool:
+        assert spool.spatial_dims == ("j", "i")
+        with _detect(spool) as result:
+            np.testing.assert_array_equal(result.events.count_map(), [[1, 0], [0, 0]])
+        with mx.detect(spool, baseline=mx.FixedBaseline(clim_data=data), return_valid_count=True) as result:
+            np.testing.assert_array_equal(result.n_valid.values.any(-1), [[True, False], [False, False]])
+    baseline = mx.FixedBaseline(clim_data=data)
+    expected = mx.compute_climatology(data, baseline=baseline, return_valid_count=True, **opts)
+    assert expected.seas.dims == ("j", "i", "doy")
+    with mx.detect(data, baseline=baseline, return_valid_count=True, **opts) as result:
+        np.testing.assert_array_equal(result.n_valid, expected.n_valid)
+        np.testing.assert_array_equal(result.clim, expected.seas)
+        np.testing.assert_array_equal(result.n_valid.values.any(-1), [[True, False], [False, False]])
+
+
+def test_region_squeeze_config_and_strict_validation(tmp_path):
+    data = _grid(True).expand_dims(depth=[0.5, 5, 10], axis=1)
+    with pytest.raises(ValueError, match="Cannot squeeze dim 'depth' of size 2 != 1"):
+        _detect(data, region={"depth": [0, 6]}, squeeze_singleton="depth")
+    ds = data.to_dataset(name="sst")
+    ds["ice"] = xr.zeros_like(data)
+    ds["ice"][:, 0, 0, 0] = 1
+    ds.to_netcdf(tmp_path / "depth.nc")
+    cfg = tmp_path / "depth.yaml"
+    cfg.write_text(
+        f"data: {tmp_path / 'depth.nc'}\nvar: sst\nsqueeze_singleton: depth\n"
+        "region: {depth: [0, 1], lat: [-2, 2]}\n"
+        "baseline: {kind: threshold, threshold_high: 1}\n"
+        "mask: {aux: ice, aux_max: 0.15, aux_nan_as_valid: false}\n"
+    )
+    with mx.run_from_config(cfg) as result:
+        np.testing.assert_array_equal(result.events.count_map(), [[0, 1], [0, 0]])
+
+
+@pytest.mark.parametrize("strategy", ["tile", "preread", "transpose_spool"])
+def test_sparse_curved_backend_reads_and_parity(tmp_path, monkeypatch, strategy):
+    from marine_extremes import api, streaming
+
+    y, x = np.indices((6, 8))
+    data = xr.DataArray(
+        np.random.default_rng(15).normal(size=(48, 6, 8)), dims=("time", "y", "x"),
+        coords={"time": pd.date_range("2000", periods=48, freq="MS"),
+                "nav_lat": (("y", "x"), y + 0.01 * x), "nav_lon": (("y", "x"), x + 0.01 * y)},
+        name="sst",
+    )
+    paths = [tmp_path / f"{i}.nc" for i in range(2)]
+    for i, path in enumerate(paths):
+        data.isel(time=slice(i * 24, (i + 1) * 24)).to_netcdf(path)
+    keep = np.zeros((6, 8), bool)
+    keep[2:4, 2:6] = True
+    keep[2, 3] = False
+    keep[0, 0] = True
+    opts = dict(freq="monthly", return_valid_count=True, return_diagnostics=True)
+    expected = mx.detect(data.where(keep & (y > 0)), **opts)
+    reads = []
+    original = streaming._LazyMultiFileArray._read_file_indexed
+
+    def spy(self, path, key, file_i):
+        if self.variable_name == "sst":
+            reads.append(key[1:])
+        return original(self, path, key, file_i)
+
+    monkeypatch.setattr(streaming._LazyMultiFileArray, "_read_file_indexed", spy)
+    monkeypatch.setattr(api, "estimate_max_tile_pixels", lambda *a, **kw: 16)
+    monkeypatch.setenv("MX_SPOOL_WORKERS", "0")
+    with expected, mx.detect(
+        paths, var="sst", mask=keep, region={"lat": [1, 5], "lon": [1, 7]},
+        io_strategy=strategy, spool_dir=tmp_path, **opts,
+    ) as actual:
+        assert reads == [(slice(2, 4, 1), slice(2, 6, 1))] * 2
+        pd.testing.assert_frame_equal(actual.events.to_pandas(), expected.events.to_pandas(), check_exact=True)
+        np.testing.assert_array_equal(actual.events.grid_offsets, expected.events.grid_offsets)
+        np.testing.assert_array_equal(actual.events.count_map(), expected.events.count_map())
+        for name in ("clim", "n_valid", "valid_ts"):
+            np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+
+
+@pytest.mark.parametrize("lat", [[-1, 2], [30, 40]])
+def test_pixel_mask_region_limits_time_collapse(monkeypatch, tmp_path, request, lat):
+    data = _grid(True).expand_dims(depth=[1, 2], axis=1)
+    aux = xr.zeros_like(data.isel(depth=0, drop=True)).rename("ice")
+    aux[:, 0, 0] = 1
+    aux.to_netcdf(tmp_path / "ice.nc")
+    source = xr.open_dataarray(tmp_path / "ice.nc")
+    request.addfinalizer(source.close)
+    mask = mx.build_mask(aux=source, aux_max=0.15, aux_nan_as_valid=False, scope="pixel")
+    original = xr.DataArray.isel
+    reads = []
+
+    def spy(self, indexers=None, **kwargs):
+        if self.name == "ice" and indexers and "j" in indexers:
+            reads.append(indexers["j"])
+        return original(self, indexers, **kwargs)
+
+    monkeypatch.setattr(xr.DataArray, "isel", spy)
+    with _detect(data, region={"lat": lat}, mask=mask) as result:
+        expected = [[0, 1], [0, 0]] if lat[0] < 0 else [[0, 0], [0, 0]]
+        np.testing.assert_array_equal(result.events.count_map(), [expected, expected])
+    if lat[0] < 0:
+        assert reads and all(sl == slice(0, 1) for sl in reads)
+    else:
+        assert not reads
+
+
+def test_horizontal_region_keeps_one_row_unless_named():
+    data = xr.DataArray(
+        np.ones((24, 3, 4, 5)), dims=("time", "depth", "lat", "lon"),
+        coords={"time": pd.date_range("2001", periods=24, freq="MS"),
+                "depth": [0.5, 5, 10], "lat": np.arange(4), "lon": np.arange(5)},
+    )
+    region = {"depth": [0, 1], "lat": [2, 2], "lon": [1, 3]}
+    selected = data.isel(depth=0, lat=slice(2, 3), lon=slice(1, 4))
+    for source in (data, selected):
+        with mx.detect(
+            data, region=region, squeeze_singleton=True,
+            baseline=mx.FixedBaseline(clim_data=source), freq="monthly",
+        ) as result:
+            assert result.clim.dims == ("lat", "lon", "doy")
+            assert result.clim.shape == (1, 3, 12)
+    clim = mx.compute_climatology(data, region=region, squeeze_singleton=["depth", "lat"], freq="monthly")
+    assert clim.seas.dims == ("lon", "doy")

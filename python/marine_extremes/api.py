@@ -222,12 +222,15 @@ def open_spool(
     if mask is not None:
         source_paths.extend(_collect_source_paths(mask))
     mem_bytes = parse_memory_limit(memory_limit)
-    opened = open_data_input(data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton)
+    opened = open_data_input(
+        data, var=var, time=time, time_dim=time_dim,
+        squeeze_singleton=False if region is not None else squeeze_singleton,
+    )
     spool: TileSpoolStore | None = None
     try:
         input_hash = input_identity(opened, data, mask, align_time, region)
         if region is not None:
-            mask = _apply_region(opened, region, mask)
+            mask = _apply_region(opened, region, mask, squeeze_singleton)
         full_spatial_coords = dict(opened.spatial_coords) if shard_spec is not None else None
         shard_bounds, mask = _partition_input(opened, data, shard_spec, mask)
         opened.mask = normalize_mask(
@@ -303,6 +306,7 @@ def open_spool(
             spool=spool, n_bytes=arr_mem_bytes, preread_sec=preread_sec, input_hash=input_hash,
             source_dtype=opened.da.dtype, source_paths=source_paths, shard_bounds=shard_bounds,
             full_spatial_coords=full_spatial_coords, spatial_selection=opened.spatial_selection(),
+            region_axes=opened.region_axes, region_squeeze=opened.region_squeeze,
         )
         spool = None
         return handle
@@ -319,7 +323,10 @@ def _open_and_prepare_input(
     mem_bytes: int, shard_spec: ShardSpec | None, region: dict[str, list[float]] | None = None, spool_src: Any = None,
     compute_hash: bool = False, lower_bound: float | None = None, warn_units: bool = False,
 ) -> tuple[OpenedInput, str | None, ShardBounds | None, np.dtype, dict[str, np.ndarray]]:
-    opened = open_data_input(data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton)
+    opened = open_data_input(
+        data, var=var, time=time, time_dim=time_dim,
+        squeeze_singleton=False if region is not None else squeeze_singleton,
+    )
     try:
         src = data if spool_src is None else spool_src
         input_hash = (
@@ -337,7 +344,7 @@ def _open_and_prepare_input(
                     "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
                 )
         if region is not None:
-            mask = _apply_region(opened, region, mask)
+            mask = _apply_region(opened, region, mask, squeeze_singleton)
         full_spatial_coords = dict(opened.spatial_coords)
         if isinstance(data, SpoolHandle) and data.full_spatial_coords is not None:
             full_spatial_coords = data.full_spatial_coords
@@ -371,6 +378,7 @@ def compute_climatology(
     threshold_method: Literal["percentile", "std"] = "percentile", std_high: float | None = 1.0,
     std_low: float | None = 1.0, freq: Literal["daily", "monthly"] = "daily", window_half_width: int | None = None,
     smooth_width: int | None = None, min_valid_fraction: float = 0.0, min_valid_count: int = 0,
+    region: dict[str, list[float]] | None = None,
     return_valid_count: bool = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
     align_time: Literal["exact", "date"] = "exact", compat: str | CompatProfile = "standard",
     calendar: str | None = None, working_dtype: Literal["auto", "float32", "float64"] = "auto",
@@ -397,7 +405,7 @@ def compute_climatology(
         base.clim_data if use_clim else data, var=(base.clim_var or var) if use_clim else var,
         time=base.clim_time if use_clim else time, time_dim=time_dim, squeeze_singleton=squeeze_singleton,
         mask=mask, align_time=align_time, working_dtype=working_dtype, mem_bytes=mem_bytes, shard_spec=shard_spec,
-        spool_src=base.clim_data if use_clim else data, compute_hash=True,
+        spool_src=base.clim_data if use_clim else data, compute_hash=True, region=region,
     )
     try:
         cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
@@ -640,7 +648,7 @@ def detect(
                     cache_key=(lambda: cache_identity(opened, data, tile_dtype, region, shard_spec))
                     if cache_dir is not None else None,
                 )
-                opened.mask = opened.region_mask = None
+                opened.finish_preload()
                 preread_sec = time_mod.perf_counter() - t_pre
                 active_io_strategy = "transpose_spool"
                 if opened.spool.cache_path is not None:

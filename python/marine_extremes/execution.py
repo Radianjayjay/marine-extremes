@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import xarray as xr
 
 from marine_extremes.baselines import PreparedBaseline
 from marine_extremes.io import (
@@ -30,6 +31,7 @@ from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
     _paths_overlap,
+    _static_tile_selection,
     detect_compressed_fullframe_netcdf,
     validate_output_path,
 )
@@ -272,6 +274,10 @@ def run_tiles(
 ) -> tuple[float, float, float, float]:
     opened, cal_det = prepared.ctx.opened, prepared.ctx.cal_det
     n_tiles = len(tiles)
+    # Compound lazy rules are evaluated by the reader, including any static operand.
+    region_mask = getattr(opened, "region_mask", None)
+    mask = getattr(opened, "mask", None)
+    static_mask = mask if isinstance(mask, xr.DataArray) and mask._in_memory else None
     # 3. Stream contiguous spatial tiles through Rust and assemble results.
     crossed_steps = 0
     degenerate_steps = 0
@@ -300,10 +306,16 @@ def run_tiles(
 
     try:
         for tile_i, tile in enumerate(tiles, 1):
-            active_local, res_core = prepared.run_tile(tile)
-            io_sec += prepared.last_tile_io_sec
-            prep_sec += prepared.last_tile_prep_sec
-            compute_sec += prepared.last_tile_compute_sec
+            keep = None
+            if region_mask is not None or static_mask is not None:
+                keep = _static_tile_selection(tile, opened.spatial_dims, opened.time_dim, static_mask, region_mask)
+            if keep is not None and not keep.any():
+                active_local, res_core = np.empty(0, dtype=np.int64), None
+            else:
+                active_local, res_core = prepared.run_tile(tile)
+                io_sec += prepared.last_tile_io_sec
+                prep_sec += prepared.last_tile_prep_sec
+                compute_sec += prepared.last_tile_compute_sec
             if opened.spool is not None and opened.owns_spool:
                 opened.spool.release_tile(tile.flat_start)
 

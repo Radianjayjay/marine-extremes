@@ -1150,3 +1150,34 @@ def test_fast_netcdf4_probe_edge_cases_match_xarray_and_reject_unsafe_aux(tmp_pa
         assert "bounds" not in ds_b["time"].encoding
     finally:
         ds_b.close()
+
+
+@pytest.mark.parametrize("time_first", [False, True])
+def test_sparse_lazy_mask_skips_empty_tile_and_crops_auxiliary(monkeypatch, tmp_path, request, time_first):
+    data = xr.DataArray(np.ones((4, 6, 8)), dims=("time", "y", "x"), name="primary")
+    aux = data.copy().rename("quality")
+    aux[:, 4, 3] = 2
+    aux.to_netcdf(tmp_path / "quality.nc")
+    source = xr.open_dataarray(tmp_path / "quality.nc")
+    request.addfinalizer(source.close)
+    mask = mx.build_mask(aux=source, aux_max=1, aux_nan_as_valid=False)
+    keep = np.zeros((6, 8), bool)
+    keep[4:6, 2:5] = True
+    reads = []
+    original = xr.DataArray.isel
+
+    def spy(self, indexers=None, **kwargs):
+        if self.name in ("primary", "quality"):
+            reads.append((self.name, indexers["y"], indexers["x"]))
+        return original(self, indexers, **kwargs)
+
+    monkeypatch.setattr(xr.DataArray, "isel", spy)
+    tiles = streaming_mod.iter_spatial_tiles(("y", "x"), (6, 8), 24)
+    for tile in tiles:
+        out = streaming_mod._load_tile_2d(
+            data, tile, "time", slice(1, 3), np.float64, mask, time_first=time_first, region_mask=keep,
+        )
+        expected = np.where(keep & (aux.values[0] <= 1), 1.0, np.nan)[tile.isel_dict["y"]]
+        np.testing.assert_array_equal((out.T if time_first else out).reshape(3, 8, 2),
+                                      np.repeat(expected[..., None], 2, axis=-1))
+    assert sorted(reads) == [(name, slice(4, 6), slice(2, 5)) for name in ("primary", "quality")]

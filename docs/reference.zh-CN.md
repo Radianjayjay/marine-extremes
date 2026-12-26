@@ -31,6 +31,12 @@
 
 时间戳支持 `numpy.datetime64`（`[D]`、`[s]`、`[ms]`、`[us]`、`[ns]`）、带时区的 `pandas.DatetimeIndex` 或 Python `datetime`（自动换算成无时区 UTC）、`xarray.CFTimeIndex`、`cftime.datetime`、带 `<unit> since ...` 属性的未解码 CF 数值坐标、8 位整数 `YYYYMMDD`、ISO 日期字符串以及 Python `datetime.date` / `datetime.datetime`。时间戳必须严格递增且不能有 `NaT`；`freq="daily"` 不允许同一天出现多条次日内记录，高频数据请先重采样到逐日。
 
+### 运行提示
+
+- **旧版 Linux 集群**。先在计算节点运行 `ldd --version`。本项目在 CentOS 6 集群上使用的运行环境为 glibc 2.17、`manylinux2014_x86_64` ABI3 wheel 和 `numpy<2.3`。若系统自带的 glibc 低于 2.17，请使用兼容的运行环境或容器。
+- **日尺度基线**。预先裁剪数据或单独提供 `clim_data` 时，默认在基线期前后各保留 5 天，基线起止日期仍填写原值。若调整了 `window_half_width`，两端各保留相应天数，以便边界处的窗口取到完整样本。
+- **月尺度输出**。`freq="monthly"` 时，`doy` 的 1–12 依次表示 1 月至 12 月。`mx.compute_climatology()` 和 `clim_out` 中的 `seas` 是各日历月的气候平均值，对应检测结果中的 `res.clim`。
+
 ## 检测参数说明
 
 下面列出 `mx.detect(data, **kwargs)` 的全量参数。`mx.compute_climatology(...)` 接收输入筛选、`baseline`、阈值参数（`threshold_method`、分位数或 `std_high`/`std_low`）、平滑窗、`mask`、`compat`、`calendar`、`working_dtype`、`memory_limit` 和 `shard`，只输出气候态数据集，不做事件检测（`mx.open_spool(...)` 同样支持 `shard`）。
@@ -43,7 +49,7 @@
 | `var` | `None` | 精确变量名（如 `sst`、`thetao`、`so`、`ph`、`o2`、`spco2`）、CF `standard_name` 或常用海洋别名（`"sst"`、`"temp"`、`"salinity"`、`"chlorophyll"`、`"oxygen"`、`"ph"`、`"pco2"` / `"co2"`）。单科学变量文件可省略；多变量文件（如含 `sst`、`anom`、`err`、`ice` 的 OISST）必须指定。 |
 | `time` | `None` | 一维时间坐标数组。传入原始 `numpy.ndarray` 时必填；传入 `pandas.Series` 时可用它替换默认索引。 |
 | `time_dim` | `"auto"` | 时间维度名。`"auto"` 依次检查 CF `axis="T"`、`cartesian_axis="T"`、`standard_name="time"`、CF 时间单位、`datetime` 类型及常见名（`time`、`valid_time`、`time_counter`、`ocean_time`、`t`、`date`、`dates`）。 |
-| `squeeze_singleton` | `False` | 压缩长度为 1 的非时间维：`False` 保留全部维度；`True` 压缩所有长度为 1 的非时间维；传入维度名（如 `"zlev"`）或名称列表仅压缩指定维度（长度不为 1 时报错）。 |
+| `squeeze_singleton` | `False` | `False` 保留全部维度。`True` 在按 `region` 裁剪后压缩长度为 1 的非时间维，但保留因裁剪而只剩一行或一列的水平维。传入维度名（如 `"depth"`）或名称列表可显式压缩指定维度，裁剪后长度不为 1 时报错。 |
 | `calendar` | `None` | 显式指定日历（`"standard"`、`"gregorian"`、`"proleptic_gregorian"`、`"noleap"`、`"365_day"`、`"360_day"`、`"all_leap"`、`"366_day"`、`"julian"`）。设为 `None` 时自动读 `cftime` 日历，`datetime64` 默认按公历处理。 |
 | `freq` | `"daily"` | 时间步长尺度。`"daily"` 对应 Hobday (2016) 逐日默认参数（`window_half_width=5`、`smooth_width=31`、`min_duration=5`、`max_gap=2`）；`"monthly"` 对应 Jacox (2020) 逐月默认参数（`window_half_width=0`、`smooth_width=1`、`min_duration=1`、`max_gap=0`）。 |
 | `detect_period` | `None` | 传入 `(start, end)`（日期字符串、整数年份或 `None` 表示不设上限）限定输出事件与格点时间序列的连续时段，只控制输出窗口，与气候态基准期互不影响；`None` 对全时段检测。 |

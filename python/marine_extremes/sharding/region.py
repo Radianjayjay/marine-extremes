@@ -133,12 +133,15 @@ def init_zarr_output(
     int_out_dtype = _resolve_float_dtype(intensity_dtype, "intensity_dtype")
     ev_out_dtype = _resolve_float_dtype(events_dtype, "events_dtype")
 
-    opened = open_data_input(data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton)
+    opened = open_data_input(
+        data, var=var, time=time, time_dim=time_dim,
+        squeeze_singleton=False if region is not None else squeeze_singleton,
+    )
     tmp_path = _staging_path(out_path, object())
     try:
         input_hash = input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
         if region is not None:
-            _apply_region(opened, region, None)
+            _apply_region(opened, region, None, squeeze_singleton)
         if not opened.spatial_dims or opened.spatial_shape[0] < shard_count:
             raise ValueError(
                 f"init_zarr_output requires outer spatial dimension size >= shard_count ({shard_count}); "

@@ -1225,3 +1225,49 @@ def test_me11_dask_time_chunk_alignment_and_fine_chunks_parity(
     assert set(clim_chunked.data_vars) == set(clim_eager.data_vars)
     for name in clim_chunked.data_vars:
         xr.testing.assert_identical(clim_chunked[name], clim_eager[name])
+
+
+@pytest.mark.parametrize("fail_pool", [False, True])
+def test_direct_spool_sparse_hyperslabs_and_pool_fallback(tmp_path, monkeypatch, fail_pool):
+    from marine_extremes import spool as spool_mod
+
+    y, x = np.indices((5, 7))
+    values = np.arange(12 * 3 * 5 * 7, dtype=np.float32).reshape(12, 3, 5, 7)
+    data = xr.DataArray(
+        values, dims=("time", "depth", "y", "x"), name="sst",
+        coords={"time": pd.date_range("2001", periods=12), "depth": [0.5, 5, 10],
+                "nav_lat": (("y", "x"), y), "nav_lon": (("y", "x"), x)},
+    )
+    paths = [tmp_path / f"{i}.nc" for i in range(2)]
+    for i, path in enumerate(paths):
+        data.isel(time=slice(i * 6, (i + 1) * 6)).to_netcdf(path)
+    tasks = []
+    starts = []
+
+    class Pool(spool_mod.ProcessPoolExecutor):
+        def __init__(self, **kwargs):
+            starts.append(kwargs["mp_context"].get_start_method())
+            if fail_pool:
+                raise OSError("pool unavailable")
+            super().__init__(**kwargs)
+
+        def submit(self, fn, task):
+            tasks.append(task[4])
+            return super().submit(fn, task)
+
+    monkeypatch.setenv("MX_SPOOL_WORKERS", "2")
+    monkeypatch.setattr(spool_mod, "ProcessPoolExecutor", Pool)
+    mask = np.zeros((3, 5, 7), bool)
+    mask[1:, 1:4, 2:6] = True
+    mask[1, 2, 3] = False
+    with mx.open_spool(
+        paths, var="sst", region={"lat": [1, 3], "lon": [2, 4]}, mask=mask, spool_dir=tmp_path,
+    ) as handle:
+        actual = np.concatenate([
+            np.fromfile(path, dtype=handle.tile_dtype).reshape(12, hi - lo)
+            for lo, hi, path in handle.spool._strips
+        ], axis=1)
+        expected = np.where(mask & (x <= 4), values, np.nan)
+        np.testing.assert_array_equal(actual.reshape(values.shape), expected)
+    assert starts == ["spawn"]
+    assert [task[1:] for task in tasks] == ([] if fail_pool else [((1, 3), (1, 4), (2, 5))] * 2)

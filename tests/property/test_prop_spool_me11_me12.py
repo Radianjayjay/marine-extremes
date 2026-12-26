@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import multiprocessing as mp
 import os
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
-from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,7 +32,7 @@ def _write_members(da: xr.DataArray, paths, cuts: list[int], chunk: int | None =
         encoding = None
         if chunk is not None:
             encoding = {"sst": {"chunksizes": (min(chunk, member.sizes["time"]), *member.shape[1:])}}
-        member.to_dataset(name="sst").to_netcdf(path, encoding=encoding)
+        member.to_dataset(name="sst").to_netcdf(path, encoding=encoding, engine="h5netcdf")
 
 
 def _assert_climatology_equal(actual, expected) -> None:
@@ -76,14 +74,11 @@ def test_multiprocess_direct_spool_matches_fallback_raw_bits(lengths, n_lat, n_l
         start = 0
         for i, length in enumerate(lengths):
             path = root / f"member-{i:02d}.nc"
-            da.isel(time=slice(start, start + length)).to_dataset(name="sst").to_netcdf(path)
+            da.isel(time=slice(start, start + length)).to_dataset(name="sst").to_netcdf(path, engine="h5netcdf")
             paths.append(path)
             start += length
-        # Python 3.14 defaults to forkserver; fork inherits the release extension
-        # loaded by conftest without installing it into this isolated worktree.
-        fork_pool = partial(ProcessPoolExecutor, mp_context=mp.get_context("fork"))
         with (
-            patch("marine_extremes.spool.ProcessPoolExecutor", fork_pool),
+            patch("marine_extremes.spool.ProcessPoolExecutor", wraps=ProcessPoolExecutor) as pool,
             patch.dict(os.environ, {"MX_SPOOL_WORKERS": "2"}),
         ):
             with patch("marine_extremes.spool._load_tile_2d", wraps=mx.streaming._load_tile_2d) as fallback:
@@ -92,6 +87,7 @@ def test_multiprocess_direct_spool_matches_fallback_raw_bits(lengths, n_lat, n_l
                 ) as fast:
                     fast_raw = _raw_spool_arrays(fast)
                 assert fallback.call_count == 0
+                assert pool.call_args.kwargs["mp_context"].get_start_method() == "spawn"
         with patch.dict(os.environ, {"MX_SPOOL_WORKERS": "0"}):
             with patch("marine_extremes.spool._load_tile_2d", wraps=mx.streaming._load_tile_2d) as fallback:
                 with mx.open_spool(
@@ -213,8 +209,8 @@ def test_cache_hits_and_member_change_invalidates(n_time, split, dtype, values):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         paths = [root / "first.nc", root / "second.nc"]
-        da.isel(time=slice(0, split)).to_dataset(name="sst").to_netcdf(paths[0])
-        da.isel(time=slice(split, None)).to_dataset(name="sst").to_netcdf(paths[1])
+        da.isel(time=slice(0, split)).to_dataset(name="sst").to_netcdf(paths[0], engine="h5netcdf")
+        da.isel(time=slice(split, None)).to_dataset(name="sst").to_netcdf(paths[1], engine="h5netcdf")
         cache = root / "cache"
         with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
             assert not spool.cache_hit
@@ -223,7 +219,7 @@ def test_cache_hits_and_member_change_invalidates(n_time, split, dtype, values):
             assert spool.cache_hit and spool.cache_path == first_cache
         changed = da.isel(time=slice(split, None)).copy()
         changed.values[0, 0, 0] += 1.25
-        changed.to_dataset(name="sst").to_netcdf(paths[1])
+        changed.to_dataset(name="sst").to_netcdf(paths[1], engine="h5netcdf")
         with mx.open_spool(paths, var="sst", cache_dir=cache, working_dtype=dtype) as spool:
             assert not spool.cache_hit
             assert spool.cache_path != first_cache

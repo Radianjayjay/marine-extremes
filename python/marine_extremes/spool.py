@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import multiprocessing as mp
 import os
 import shutil
 import tempfile
@@ -25,11 +26,13 @@ from marine_extremes.spool_cache import cache_path, read_manifest
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
+    _active_box,
     _compute_time_batch_steps,
-    _extract_tile_mask,
     _full_spatial_tile,
     _LazyMultiFileArray,
     _load_tile_2d,
+    _scatter_box,
+    _static_tile_selection,
     iter_shard_tiles,
 )
 
@@ -328,68 +331,12 @@ def _static_keep_mask(
 ) -> tuple[np.ndarray | None, bool]:
     """Return ``(keep_flat_mask_or_None, static)``; static=False forces fallback."""
     mask = opened.mask
-    keep: np.ndarray | None = None
-    if mask is not None:
-        if hasattr(mask, "eval_tile_for_rust_inplace"):
-            if getattr(mask, "scope", None) != "pixel" or getattr(mask, "has_data_rules", False):
-                return None, False
-            for arr in (getattr(mask, "_mask_arr", None), getattr(mask, "_aux_arr", None)):
-                if arr is not None and hasattr(arr, "dims") and opened.time_dim in arr.dims:
-                    return None, False
-            try:
-                all_excl, m_flat, _aux = mask.eval_tile_for_rust_inplace(
-                    full_tile,
-                    tuple(opened.spatial_dims),
-                    opened.time_dim,
-                    None,
-                    1,
-                    time_first=True,
-                    allow_rust_aux=False,
-                )
-            except Exception:
-                return None, False
-            if all_excl:
-                keep = np.zeros(total_pixels, dtype=bool)
-            elif m_flat is not None:
-                arr = np.asarray(m_flat, dtype=bool)
-                if arr.size != total_pixels:
-                    return None, False
-                keep = arr.reshape(total_pixels).copy()
-            else:
-                keep = np.ones(total_pixels, dtype=bool)
-        elif hasattr(mask, "dims"):
-            if opened.time_dim in getattr(mask, "dims", ()):
-                return None, False
-            try:
-                m = _extract_tile_mask(
-                    mask,
-                    full_tile,
-                    tuple(opened.spatial_dims),
-                    opened.time_dim,
-                    None,
-                    1,
-                    time_first=True,
-                )
-            except Exception:
-                return None, False
-            arr = np.asarray(m, dtype=bool)
-            if arr.size != total_pixels:
-                return None, False
-            keep = arr.reshape(total_pixels).copy()
-        else:
-            return None, False
-
-    region = opened.region_mask
-    if region is not None:
-        try:
-            sel = tuple(full_tile.isel_dict[d] for d in opened.spatial_dims)
-            r = np.asarray(region[sel], dtype=bool).reshape(-1)
-        except Exception:
-            return None, False
-        if r.size != total_pixels:
-            return None, False
-        keep = r.copy() if keep is None else np.logical_and(keep, r)
-    return keep, True
+    if mask is not None and (
+        not isinstance(mask, xr.DataArray) or opened.time_dim in mask.dims or not mask._in_memory
+    ):
+        return None, False
+    keep = _static_tile_selection(full_tile, opened.spatial_dims, opened.time_dim, mask, opened.region_mask)
+    return (None if keep is None else keep.reshape(total_pixels)), True
 
 
 def _worker_apply_valid_range(values: np.ndarray, attrs: dict[str, Any]) -> np.ndarray:
@@ -662,7 +609,16 @@ class TileSpoolStore:
                 if plan is not None:
                     keep, static_mask = _static_keep_mask(opened, full_tile, total_pixels)
                     keep_all = keep is None or bool(keep.all())
-                    if static_mask and (
+                    box = () if keep_all else _active_box(keep.reshape(opened.spatial_shape))
+                    read_pixels = spooled_pixels
+                    if box:
+                        selectors = list(plan["selectors"])
+                        for axis, sl in zip(plan["perm"][1:], box, strict=False):
+                            start = selectors[axis][0]
+                            selectors[axis] = (start + sl.start, start + sl.stop)
+                        plan["selectors"] = tuple(selectors)
+                        read_pixels = math.prod(sl.stop - sl.start for sl in box)
+                    if static_mask and box is not None and (
                         keep_all or np.issubdtype(self._dtype, np.floating)
                     ):
                         intersecting = plan["intersecting"]
@@ -713,14 +669,14 @@ class TileSpoolStore:
                                             plan["perm"],
                                             str(plan["leaf_dtype"]),
                                             str(plan["out_dtype"]),
-                                            int(spooled_pixels),
+                                            int(read_pixels),
                                         )
                                         specs.append((task, int(s0 + cur + step)))
                                         cur += step
                                 if specs:
                                     pool: ProcessPoolExecutor | None = None
                                     try:
-                                        pool = ProcessPoolExecutor(max_workers=workers)
+                                        pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"))
                                         pending: deque[tuple[Any, int]] = deque()
                                         next_idx = 0
                                         max_inflight = max(1, workers * 2)
@@ -742,6 +698,8 @@ class TileSpoolStore:
                                                     next_idx += 1
                                                 fut, done_t = pending.popleft()
                                                 slab = fut.result()
+                                                if read_pixels < spooled_pixels:
+                                                    slab = _scatter_box(slab, opened.spatial_shape, box, time_first=True)
                                                 if keep is not None and not keep_all:
                                                     slab[:, ~keep] = np.nan
                                                 writer.submit_batch(slab)
@@ -991,6 +949,8 @@ class SpoolHandle:
         shard_bounds: Any | None = None,
         full_spatial_coords: dict[str, np.ndarray] | None = None,
         spatial_selection: np.ndarray | None = None,
+        region_axes: dict[str, list[float]] | None = None,
+        region_squeeze: bool | str | Sequence[str] = False,
     ) -> None:
         self.da = da_meta
         self.time_dim = time_dim
@@ -1008,6 +968,8 @@ class SpoolHandle:
         self.source_paths: tuple[Path, ...] = tuple(Path(p) for p in source_paths)
         self.shard_bounds: Any | None = shard_bounds
         self.spatial_selection = spatial_selection
+        self.region_axes = copy.deepcopy(region_axes)
+        self.region_squeeze = copy.copy(region_squeeze)
         self.full_spatial_coords: dict[str, np.ndarray] | None = (
             {k: np.asarray(v) for k, v in full_spatial_coords.items()} if full_spatial_coords is not None else None
         )
@@ -1031,6 +993,8 @@ class SpoolHandle:
             spool=self.spool,
             owns_spool=False,
             region_mask=self.spatial_selection,
+            region_axes=self.region_axes,
+            region_squeeze=self.region_squeeze,
         )
 
     def close(self) -> None:

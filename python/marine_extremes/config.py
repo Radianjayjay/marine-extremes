@@ -389,12 +389,12 @@ def _parse_mask(
                 data_is_primary = False
 
     mask_tdim = raw.get("time_dim", time_dim if time_dim is not None else "auto")
-    mask_arr = _squeeze_da_for_config(mask_arr, squeeze_singleton, mask_tdim)
-    aux = _squeeze_da_for_config(aux, squeeze_singleton, mask_tdim)
-    data = _squeeze_da_for_config(data, squeeze_singleton, mask_tdim)
     mask_arr = _slice_da_for_region(mask_arr, region, mask_tdim)
     aux = _slice_da_for_region(aux, region, mask_tdim)
     data = _slice_da_for_region(data, region, mask_tdim)
+    mask_arr = _squeeze_da_for_config(mask_arr, squeeze_singleton, mask_tdim)
+    aux = _squeeze_da_for_config(aux, squeeze_singleton, mask_tdim)
+    data = _squeeze_da_for_config(data, squeeze_singleton, mask_tdim)
 
     built = build_mask(
         data=data,
@@ -500,7 +500,6 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None):
             if mask_region:
                 time_dim = detect_kwargs.get("time_dim", "auto")
                 target = select_dataset_var(ds, var, time_dim=time_dim)
-                target = _squeeze_da_for_config(target, detect_kwargs.get("squeeze_singleton", False), time_dim)
                 time_axis = resolve_time_dim(target, time_dim)
                 geo = geography.geographic_variables(target, tuple(d for d in target.dims if d != time_axis))
                 mask_region, _ = split_region(mask_region, geo)

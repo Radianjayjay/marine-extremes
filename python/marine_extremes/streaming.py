@@ -247,14 +247,33 @@ class OpenedInput:
     owns_spool: bool = True
     region_mask: np.ndarray | None = None
     multifile_manifest: MultiFileManifest | None = None
+    region_axes: dict[str, list[float]] | None = None
+    region_squeeze: bool | str | Sequence[str] = False
 
     def spatial_selection(self) -> np.ndarray | None:
         """Keep spatial exclusions for an external baseline, never time-varying masks."""
         if self.mask is None or self.time_dim in self.mask.dims:
             return self.region_mask
+        mask = self.mask
         shape = dict(zip(self.spatial_dims, self.spatial_shape, strict=True))
-        keep = xr.Variable(self.mask.dims, self.mask.values.copy()).set_dims(shape).values
-        return keep if self.region_mask is None else keep & self.region_mask
+        if self.region_mask is None:
+            return xr.Variable(mask.dims, mask.values.copy()).set_dims(shape).values
+        box = _active_box(self.region_mask)
+        if box is None:
+            return self.region_mask
+        indexers = dict(zip(self.spatial_dims, box, strict=True))
+        subset = mask.isel({d: indexers[d] for d in mask.dims})
+        sizes = {d: sl.stop - sl.start for d, sl in indexers.items()}
+        keep = self.region_mask.copy()
+        keep[box] &= xr.Variable(subset.dims, subset.values).set_dims(sizes).values
+        return keep
+
+    def finish_preload(self) -> None:
+        """Retain cheap spatial exclusions so empty strips need never be read back."""
+        self.region_mask = _static_tile_selection(
+            _full_spatial_tile(self), self.spatial_dims, self.time_dim, self.mask, self.region_mask
+        )
+        self.mask = None
 
     def slice_outer(self, outer: slice) -> None:
         """Apply a contiguous outer shard to the data, its coordinates and any full cache."""
@@ -2208,6 +2227,50 @@ def _extract_tile_mask(
     )
 
 
+def _static_tile_selection(
+    tile: SpatialTile, spatial_dims: tuple[str, ...], time_dim: str, mask: Any, region_mask: np.ndarray | None,
+) -> np.ndarray | None:
+    """Intersect exclusions known without touching a lazy array."""
+    keep = None if region_mask is None else region_mask[tuple(tile.isel_dict[d] for d in spatial_dims)]
+    if keep is not None and not keep.any():
+        return keep
+    operand = getattr(mask, "_mask_arr", mask)
+    if isinstance(operand, xr.DataArray) and time_dim not in operand.dims and operand._in_memory:
+        m = _extract_tile_mask(operand, tile, spatial_dims, time_dim, None, 1).reshape(tile.tile_shape)
+        if getattr(mask, "_invert_mask", False):
+            m = ~m
+        keep = m if keep is None else keep & m
+    return keep
+
+
+def _active_box(keep: np.ndarray) -> tuple[slice, ...] | None:
+    """Return local bounds, or None for empty support. Avoid per-pixel index arrays."""
+    # Horizontal masks often broadcast across dozens of identical depth layers.
+    view = keep[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in keep.strides)]
+    if not view.any():
+        return None
+    bounds = []
+    for axis, stride in enumerate(keep.strides):
+        if stride == 0:
+            bounds.append(slice(0, keep.shape[axis]))
+            continue
+        indices = np.flatnonzero(view.any(axis=tuple(i for i in range(view.ndim) if i != axis)))
+        bounds.append(slice(int(indices[0]), int(indices[-1]) + 1))
+    return tuple(bounds)
+
+
+def _scatter_box(
+    values: np.ndarray, shape: tuple[int, ...], box: tuple[slice, ...], *, time_first: bool,
+) -> np.ndarray:
+    """Restore the original row-major pixel numbering after a rectangular read."""
+    n_time = values.shape[0 if time_first else 1]
+    out = np.full((n_time, math.prod(shape)) if time_first else (math.prod(shape), n_time), np.nan, values.dtype)
+    grid = out.reshape((n_time, *shape) if time_first else (*shape, n_time))
+    target = grid[(slice(None), *box) if time_first else (*box, slice(None))]
+    target[...] = values.reshape(target.shape)
+    return out
+
+
 def _load_tile_2d(
     da: xr.DataArray,
     tile: SpatialTile,
@@ -2220,6 +2283,33 @@ def _load_tile_2d(
     region_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Read one spatial tile as C-contiguous ``(n_time, n_pixels)`` or ``(n_pixels, n_time)``."""
+    spatial_dims = tuple(d for d in da.dims if d != time_dim)
+    keep = _static_tile_selection(tile, spatial_dims, time_dim, mask, region_mask)
+    if keep is not None and not keep.all():
+        box = _active_box(keep)
+        if box is None:
+            n = da.sizes[time_dim]
+            if isinstance(time_slice, slice):
+                n = len(range(n)[time_slice])
+            elif time_slice is not None:
+                n = np.count_nonzero(time_slice) if time_slice.dtype.kind == "b" else time_slice.size
+            return np.full((n, tile.n_pixels) if time_first else (tile.n_pixels, n), np.nan, dtype)
+        shape = tuple(sl.stop - sl.start for sl in box)
+        if shape != tile.tile_shape:
+            selectors = {}
+            for d, sl in zip(spatial_dims, box, strict=True):
+                start = tile.isel_dict[d].start or 0
+                selectors[d] = slice(start + sl.start, start + sl.stop)
+            inner = SpatialTile(selectors, 0, math.prod(shape), shape)
+            values = _read_tile_2d(da, inner, time_dim, time_slice, dtype, mask, time_first, region_mask)
+            return _scatter_box(values, tile.tile_shape, box, time_first=time_first)
+    return _read_tile_2d(da, tile, time_dim, time_slice, dtype, mask, time_first, region_mask)
+
+
+def _read_tile_2d(
+    da: xr.DataArray, tile: SpatialTile, time_dim: str, time_slice: slice | np.ndarray | None,
+    dtype: np.dtype | type, mask: Any, time_first: bool, region_mask: np.ndarray | None,
+) -> np.ndarray:
     spatial_dims = tuple(d for d in da.dims if d != time_dim)
     sel: dict[str, Any] = dict(tile.isel_dict)
     if time_slice is not None:
@@ -2390,7 +2480,7 @@ def preread_time_batched(
         name=opened.da.name,
         attrs=opened.da.attrs,
     )
-    opened.mask = opened.region_mask = None
+    opened.finish_preload()
     return int(arr_mem.nbytes)
 
 
@@ -2551,12 +2641,19 @@ def _lazy_multifile_paths(data: Any, da: xr.DataArray | None = None) -> list[Pat
     return None
 
 
-def _apply_region(opened: OpenedInput, region: dict[str, list[float]], mask: Any) -> Any:
+def _apply_region(
+    opened: OpenedInput, region: dict[str, list[float]], mask: Any,
+    squeeze_singleton: bool | str | Sequence[str] = False,
+) -> Any:
     """Crop dimension axes first, then mask individual geographic cells on the cropped grid."""
-    from marine_extremes.masking import slice_mask_for_region
+    from marine_extremes.masking import label_numpy_mask, slice_mask_for_region
 
     axes, bounds = split_region(region, geography.geographic_variables(opened.da, opened.spatial_dims))
+    original_sizes = opened.da.sizes
+    opened.region_axes = axes
+    opened.region_squeeze = squeeze_singleton
     if axes:
+        mask = label_numpy_mask(mask, opened)
         opened.da = slice_region(opened.da, axes, time_dim=opened.time_dim)
         if mask is not None:
             targets = {k: str(resolve_region_dim(opened.da, k, time_dim=opened.time_dim)) for k in axes}
@@ -2566,4 +2663,22 @@ def _apply_region(opened: OpenedInput, region: dict[str, list[float]], mask: Any
     if bounds:
         geo = geography.geographic_coords(opened.da, opened.spatial_dims)
         opened.region_mask = geography.region_mask(geo, bounds, opened.spatial_dims, opened.spatial_shape)
+    if squeeze_singleton:
+        mask = label_numpy_mask(mask, opened)
+        if squeeze_singleton is True:
+            # Preserve the established single-row/column grid for horizontal
+            # selections. An explicit axis name always requests its removal.
+            horizontal = LAT_DIM_NAMES | LON_DIM_NAMES | {"x", "y"}
+            squeeze_singleton = tuple(
+                d for d in opened.spatial_dims if opened.da.sizes[d] == 1
+                and (original_sizes[d] == 1 or str(d).lower() not in horizontal)
+            )
+        da = _squeeze_singleton_dims(opened.da, opened.time_dim, squeeze_singleton)
+        if opened.region_mask is not None:
+            dropped = tuple(i for i, d in enumerate(opened.spatial_dims) if d not in da.dims)
+            opened.region_mask = np.squeeze(opened.region_mask, axis=dropped)
+        opened.da = da
+        opened.spatial_dims = tuple(d for d in da.dims if d != opened.time_dim)
+        opened.spatial_shape = tuple(da.sizes[d] for d in opened.spatial_dims)
+        opened.spatial_coords = {d: opened.spatial_coords[d] for d in opened.spatial_dims}
     return mask

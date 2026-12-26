@@ -18,6 +18,7 @@ from marine_extremes.runtime import configure_runtime_threads, parse_memory_limi
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
+    _active_box,
     _squeeze_singleton_dims,
     broadcast_tile_bool,
     detect_compressed_fullframe_netcdf,
@@ -1228,10 +1229,22 @@ class LazyMask:
                 time_dim_name=t_self,
                 reuse_primary_data=reuse_primary,
             )
-            return aligned.materialize_pixel_mask(
-                mem_bytes=mem_bytes,
-                primary_da=opened.da if reuse_primary else None,
-            )
+            primary = opened.da if reuse_primary else None
+            if opened.region_mask is None:
+                return aligned.materialize_pixel_mask(mem_bytes=mem_bytes, primary_da=primary)
+            # Collapse time only inside the geographic bounds, even for masks
+            # that broadcast over one or more of the primary spatial axes.
+            box = _active_box(opened.region_mask)
+            result = np.zeros(aligned.shape, dtype=bool)
+            if box is not None:
+                indexers = dict(zip(opened.spatial_dims, box, strict=True))
+                cropped = aligned.isel(indexers)
+                values = cropped.materialize_pixel_mask(
+                    mem_bytes=mem_bytes, primary_da=primary.isel(indexers) if primary is not None else None,
+                )
+                result[tuple(indexers[d] for d in aligned.dims)] = values.values
+            coords = {d: aligned._full_coords[d] for d in aligned.dims if d in aligned._full_coords}
+            return xr.DataArray(result, dims=aligned.dims, coords=coords)
 
         allowed = (opened.time_dim, *opened.spatial_dims)
         allowed_set = set(allowed)
@@ -1388,6 +1401,18 @@ def unwrap_lazy_mask_spec(mask: Any) -> Any:
         ):
             return spec
     return mask
+
+def label_numpy_mask(mask: Any, opened: OpenedInput) -> Any:
+    """Label full-grid masks for slicing. Already reduced masks align later."""
+    if not isinstance(mask, np.ndarray) or not mask.ndim:
+        return mask
+    shape = opened.spatial_shape
+    n = opened.da.sizes[opened.time_dim]
+    if mask.shape not in (shape, (n, *shape), (*shape, n)):
+        return mask
+    labeled = normalize_mask(mask, opened)
+    return labeled.assign_coords({d: opened.da[d] for d in labeled.dims if d in opened.da.coords})
+
 
 def slice_mask_for_region(
     mask: Any,

@@ -19,11 +19,13 @@ from marine_extremes.compat import CompatProfile
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
+    _apply_region,
     estimate_max_tile_pixels,
     iter_shard_tiles,
     iter_spatial_tiles,
     load_tile_as_pixels_x_time,
     open_data_input,
+    resolve_region_dim,
 )
 
 DateLike = str | int | Any
@@ -272,9 +274,23 @@ def _open_and_validate_clim_source(
         var=clim_var or ctx.var,
         time=clim_time,
         time_dim=ctx.time_dim,
-        squeeze_singleton=ctx.squeeze_singleton,
+        squeeze_singleton=False if ctx.opened.region_axes is not None else ctx.squeeze_singleton,
     )
     try:
+        if ctx.opened.region_axes is not None and ext.spool is None:
+            # Geographic exclusions come from the primary grid after sharding.
+            present = {}
+            for key, bounds in ctx.opened.region_axes.items():
+                try:
+                    resolve_region_dim(ext.da, key, time_dim=ext.time_dim)
+                except ValueError:
+                    continue  # A preselected baseline may already omit the squeezed axis.
+                present[key] = bounds
+            squeeze = ctx.opened.region_squeeze or ctx.squeeze_singleton
+            if squeeze is True:
+                # Keep any singleton rows/columns retained on the detection grid.
+                squeeze = tuple(d for d in ext.spatial_dims if d not in ctx.opened.spatial_dims)
+            _apply_region(ext, present, None, squeeze)
         if ctx.shard_outer_slice is not None and (
             ext.spool is None or (isinstance(clim_data, SpoolHandle) and clim_data.shard_bounds is None)
         ):

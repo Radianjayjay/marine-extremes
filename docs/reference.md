@@ -31,6 +31,12 @@ Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.
 
 Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`), timezone-aware `pandas.DatetimeIndex` or `datetime` objects (normalized to naive UTC), `xarray.CFTimeIndex`, `cftime.datetime`, undecoded numeric CF coordinates with `<unit> since ...` metadata, 8-digit `YYYYMMDD` integers, ISO date strings, and Python `datetime.date` or `datetime.datetime`. Timestamps must be strictly increasing with no duplicates or `NaT`, and `freq="daily"` rejects multiple timestamps falling on the same calendar day (resample sub-daily inputs to daily first).
 
+### Operational notes
+
+- **Older Linux clusters.** Check `ldd --version` on a compute node. The CentOS 6 benchmark environment used glibc 2.17, a `manylinux2014_x86_64` ABI3 wheel and `numpy<2.3`. If the system glibc predates 2.17, use a compatible runtime or container.
+- **Daily baselines.** When pre-slicing input or supplying separate `clim_data`, retain five days on either side of the baseline period and keep the original baseline dates. For a custom `window_half_width`, retain that many days on each side so the first and last windows have all their samples.
+- **Monthly output.** With `freq="monthly"`, `doy` runs from 1 (January) through 12 (December). The `seas` variable in `mx.compute_climatology()` and `clim_out` holds the climatological mean for each calendar month, exposed as `res.clim` in detection results.
+
 ## Detection parameters
 
 `mx.detect(data, **kwargs)` accepts the arguments below. `mx.compute_climatology(...)` accepts the subset covering input selection, `baseline`, threshold rules (`threshold_method`, percentiles, or `std_high`/`std_low`), smoothing, `mask`, `compat`, `calendar`, `working_dtype`, `memory_limit`, and `shard`, and returns an `xr.Dataset` without detecting events (`mx.open_spool(...)` also accepts `shard`).
@@ -43,7 +49,7 @@ Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`
 | `var` | `None` | Exact variable name in the file (for example `sst`, `thetao`, `so`, `ph`, `o2`, `spco2`), CF `standard_name`, or built-in marine alias (`"sst"`, `"temp"`, `"salinity"`, `"chlorophyll"`, `"oxygen"`, `"ph"`, `"pco2"` / `"co2"`). Optional when only one science variable exists; required for multi-variable datasets such as NOAA OISST (`sst`, `anom`, `err`, `ice`). |
 | `time` | `None` | 1D coordinate array of timestamps. Required for raw `numpy.ndarray` inputs and optional override for `pandas.Series`. |
 | `time_dim` | `"auto"` | Name of the time dimension. `"auto"` checks CF `axis="T"`, `cartesian_axis="T"`, `standard_name="time"`, CF time units, datetime dtypes, and common names (`time`, `valid_time`, `time_counter`, `ocean_time`, `t`, `date`, `dates`). |
-| `squeeze_singleton` | `False` | Drop length-1 non-time dimensions before detection: `False` keeps all dims; `True` drops every length-1 non-time dim; a name (such as `"zlev"`) or list of names drops those specific dims and raises `ValueError` if their length is not `1`. |
+| `squeeze_singleton` | `False` | `False` keeps all dimensions. After `region` selection, `True` drops singleton non-time dimensions but preserves horizontal axes narrowed to one row or column. A name (such as `"depth"`) or list explicitly drops those axes and raises `ValueError` if any selected length differs from `1`. |
 | `calendar` | `None` | Override time calendar (`"standard"`, `"gregorian"`, `"proleptic_gregorian"`, `"noleap"`, `"365_day"`, `"360_day"`, `"all_leap"`, `"366_day"`, `"julian"`). `None` reads the `cftime` calendar or assumes Gregorian for `datetime64`. |
 | `freq` | `"daily"` | Time step resolution. `"daily"` sets Hobday (2016) defaults (`window_half_width=5`, `smooth_width=31`, `min_duration=5`, `max_gap=2`); `"monthly"` sets Jacox (2020) defaults (`window_half_width=0`, `smooth_width=1`, `min_duration=1`, `max_gap=0`). |
 | `detect_period` | `None` | Tuple `(start, end)` (date strings, integer years, or `None` for open end) limiting the contiguous period over which events and gridded time series are computed, independent of the climatology period. `None` detects over the full input span. |
