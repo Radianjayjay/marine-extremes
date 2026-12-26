@@ -927,3 +927,42 @@ def test_pool_spawn_failure_falls_back_to_serial_probe(tmp_path: Path, monkeypat
         np.testing.assert_array_equal(ds["sst"].isel(time=[0, 31]).values[:, 0, 0], [0.0, 31.0])
     finally:
         ds.close()
+
+
+def test_duplicate_timestamps_rejected_even_when_template_has_extra_bounds_dim(tmp_path: Path) -> None:
+    p0 = tmp_path / "f0.nc"
+    p1 = tmp_path / "f1.nc"
+    p2 = tmp_path / "f2.nc"
+    p3 = tmp_path / "f3.nc"
+    lat = np.array([0.0, 1.0])
+    lon = np.array([10.0, 11.0])
+    xr.Dataset(
+        {
+            "sst": (("time", "lat", "lon"), np.full((1, 2, 2), 10.0)),
+            "time_bnds": (("time", "nv"), np.array([[-1.5, -0.5]])),
+        },
+        coords={"time": [-1], "lat": lat, "lon": lon},
+    ).to_netcdf(p0)
+    for path, tval, val in ((p1, 0, 11.0), (p2, 0, 12.0), (p3, 1, 13.0)):
+        xr.Dataset(
+            {"sst": (("time", "lat", "lon"), np.full((1, 2, 2), val))},
+            coords={"time": [tval], "lat": lat, "lon": lon},
+        ).to_netcdf(path)
+    streaming_mod._PROBE_CACHE.clear()
+    with pytest.raises(ValueError, match="Overlapping or duplicate timestamps"):
+        streaming_mod.open_path_dataset([p0, p1, p2, p3])
+
+
+def test_hash_variable_bounds_inner_axes_and_preserves_int64_above_2p53() -> None:
+    v_a = xr.Variable(("z", "y", "x"), np.zeros((1, 16, 16), dtype=np.int64))
+    arr_b = np.zeros((1, 16, 16), dtype=np.int64)
+    arr_b[0, 0, 0] = (1 << 53) + 1
+    arr_c = np.zeros((1, 16, 16), dtype=np.int64)
+    arr_c[0, 0, 0] = 1 << 53
+    h_b = streaming_mod._hash_variable(xr.Variable(("z", "y", "x"), arr_b), max_chunk_bytes=256)
+    h_c = streaming_mod._hash_variable(xr.Variable(("z", "y", "x"), arr_c), max_chunk_bytes=256)
+    assert h_b != h_c
+    slices = list(streaming_mod._iter_bounded_slices((1, 4096, 4096), max_elems=131072))
+    assert len(slices) == 128
+    assert all((s[0].stop - s[0].start) * (s[1].stop - s[1].start) * (s[2].stop - s[2].start) <= 131072 for s in slices)
+    assert streaming_mod._hash_variable(v_a, max_chunk_bytes=256) != h_b

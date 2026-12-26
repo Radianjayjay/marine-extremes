@@ -17,7 +17,6 @@ from marine_extremes.masking import LazyMask
 from marine_extremes.streaming import (
     OpenedInput,
     _collect_source_paths,
-    _lazy_multifile_paths,
     _lazy_origin,
 )
 
@@ -146,11 +145,17 @@ def baseline_identity(base: Any) -> str:
 def cache_identity(opened: OpenedInput, data: Any, dtype: np.dtype, region: Any, shard: Any) -> dict:
     da = opened.da
     paths = _collect_source_paths(data)
-    multi_paths = _lazy_multifile_paths(data, da)
+    origin = _lazy_origin(da)
     if opened.closers and paths:
-        source = _files(paths)
-    elif multi_paths is not None:
-        source = _files(multi_paths)
+        source: Any = _files(paths)
+    elif origin is not None and isinstance(origin[0], tuple):
+        raw_src, backend_var, backend_keys = origin
+        src_paths = [Path(p) for p in raw_src]
+        source = {
+            "files": _files(src_paths),
+            "backend_variable": backend_var,
+            "backend_keys": backend_keys,
+        }
     elif da.variable._in_memory:
         source = _array_key(np.asarray(da.values))
     else:

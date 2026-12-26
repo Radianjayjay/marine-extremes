@@ -510,50 +510,86 @@ def _hash_values_chunk(hasher: Any, values: Any) -> None:
     if np.ma.isMaskedArray(values):
         data = np.ma.getdata(values)
         mask = np.ma.getmaskarray(values)
-        if data.dtype.kind in "biufc":
+        if data.dtype.kind in "iu" and not np.any(mask):
+            exact = data.astype(np.int64 if data.dtype.kind == "i" else np.uint64)
+            hasher.update(np.ascontiguousarray(exact).tobytes())
+        elif data.dtype.kind == "b" and not np.any(mask):
+            hasher.update(np.ascontiguousarray(data.astype(np.uint8)).tobytes())
+        elif data.dtype.kind in "biufc":
             f = data.astype(np.float64 if data.dtype.kind != "c" else np.complex128)
             f = np.where(mask, np.nan, f)
             hasher.update(np.ascontiguousarray(f).tobytes())
         else:
             payload = b"|".join(_attr_str(x).encode("utf-8") for x in np.asarray(data).reshape(-1))
             hasher.update(payload)
-    elif arr.dtype.kind in "biufc":
-        f = arr.astype(np.float64 if arr.dtype.kind != "c" else np.complex128)
+    elif arr.dtype.kind in "iu":
+        exact = arr.astype(np.int64 if arr.dtype.kind == "i" else np.uint64)
+        hasher.update(np.ascontiguousarray(exact).tobytes())
+    elif arr.dtype.kind == "b":
+        hasher.update(np.ascontiguousarray(arr.astype(np.uint8)).tobytes())
+    elif arr.dtype.kind in "fc":
+        f = arr.astype(np.float64 if arr.dtype.kind == "f" else np.complex128)
         hasher.update(np.ascontiguousarray(f).tobytes())
     else:
         payload = b"|".join(_attr_str(x).encode("utf-8") for x in arr.reshape(-1))
         hasher.update(payload)
 
 
+def _iter_bounded_slices(shape: tuple[int, ...], max_elems: int) -> Iterator[tuple[slice, ...]]:
+    """Yield N-D slice tuples covering `shape` where each tile has at most `max_elems` elements."""
+    if not shape:
+        yield ()
+        return
+    steps = [1] * len(shape)
+    rem = max(1, int(max_elems))
+    for axis in range(len(shape) - 1, -1, -1):
+        size = shape[axis]
+        if size <= rem:
+            steps[axis] = size
+            rem //= max(1, size)
+        else:
+            steps[axis] = max(1, rem)
+            rem = 1
+    ranges = [range(0, size, step) for size, step in zip(shape, steps, strict=True)]
+    import itertools
+
+    for starts in itertools.product(*ranges):
+        yield tuple(slice(s, min(sz, s + st)) for s, sz, st in zip(starts, shape, steps, strict=True))
+
+
 def _hash_variable(var: xr.Variable, *, max_chunk_bytes: int = 1024 * 1024) -> str:
-    """Hash a variable in bounded-memory outer-axis chunks without materializing it whole."""
+    """Hash a variable in bounded-memory N-D chunks without materializing it whole."""
     shape = tuple(int(s) for s in var.shape)
     dtype = np.dtype(var.dtype)
     numeric = dtype.kind in "biufc"
-    tag = "numeric" if numeric else "other"
+    kind_tag = (
+        "int" if dtype.kind == "i"
+        else "uint" if dtype.kind == "u"
+        else "bool" if dtype.kind == "b"
+        else "complex" if dtype.kind == "c"
+        else "float" if dtype.kind == "f"
+        else "other"
+    )
     h = hashlib.blake2b(digest_size=16)
-    h.update(f"{shape}|{tag}|".encode())
+    h.update(f"{shape}|{kind_tag}|".encode())
     if 0 in shape:
         return h.hexdigest()
     if var.ndim == 0:
         _hash_values_chunk(h, var.values)
         return h.hexdigest()
-    outer = shape[0]
-    rest_elems = int(math.prod(shape[1:])) if len(shape) > 1 else 1
     bytes_per_elem = 16 if dtype.kind == "c" else 8 if numeric else max(1, dtype.itemsize)
-    chunk_elems = max(1, max_chunk_bytes // max(1, bytes_per_elem * max(1, rest_elems)))
-    for start in range(0, outer, chunk_elems):
-        stop = min(outer, start + chunk_elems)
-        chunk = var.isel({var.dims[0]: slice(start, stop)}).values
-        # For ragged/string data preserve the separator semantics without changing
-        # chunk boundaries; numeric data is concatenated raw.
+    max_elems = max(1, max_chunk_bytes // max(1, bytes_per_elem))
+    first = True
+    for sl in _iter_bounded_slices(shape, max_elems):
+        chunk = var.isel({dim: s for dim, s in zip(var.dims, sl, strict=True)}).values
         if numeric or np.ma.isMaskedArray(chunk):
             _hash_values_chunk(h, chunk)
         else:
+            if not first:
+                h.update(b"|")
             arr = np.asarray(chunk)
             h.update(b"|".join(_attr_str(x).encode("utf-8") for x in arr.reshape(-1)))
-            if stop < outer:
-                h.update(b"|")
+        first = False
     return h.hexdigest()
 
 
@@ -1207,21 +1243,44 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
                 f"Incompatible CF calendars across files for time dimension '{time_dim}': {calendars}. "
                 "Mixing calendars (e.g. standard vs proleptic_gregorian or non-Gregorian) can mis-order dates."
             )
-        # Validate temporal overlap for every same-grid file before schema fallback,
-        # so xr.open_mfdataset(combine="by_coords") can never silently drop a duplicate.
-        overlap_probes = [
-            p for p in probes
-            if p.time_days is not None and p.grid_sig == template_grid
-        ]
-        overlap_ordered = sorted(
-            overlap_probes, key=lambda p: (p.time_days[0], p.time_days[-1])
-        )
-        for prev, curr in zip(overlap_ordered, overlap_ordered[1:], strict=False):
-            if prev.time_days[-1] >= curr.time_days[0]:
-                raise ValueError(
-                    f"Overlapping or duplicate timestamps between '{prev.path}' and '{curr.path}' "
-                    f"for time dimension '{time_dim}'; refusing to silently drop files."
-                )
+        # Validate temporal overlap independently of template grid_sig (group by
+        # each file's own grid_sig AND check shared spatial coordinates across groups
+        # when auxiliary bounds dimensions differ only on the template) so fallback
+        # to xr.open_mfdataset(combine="by_coords") can never silently drop duplicates.
+        by_grid: dict[Any, list[_FileProbe]] = {}
+        for p in probes:
+            if p.time_days is not None:
+                by_grid.setdefault(p.grid_sig, []).append(p)
+        for group in by_grid.values():
+            ordered_group = sorted(group, key=lambda p: (p.time_days[0], p.time_days[-1]))
+            for prev, curr in zip(ordered_group, ordered_group[1:], strict=False):
+                if prev.time_days[-1] >= curr.time_days[0]:
+                    raise ValueError(
+                        f"Overlapping or duplicate timestamps between '{prev.path}' and '{curr.path}' "
+                        f"for time dimension '{time_dim}'; refusing to silently drop files."
+                    )
+        # Also check pairs across groups whose common spatial coordinates match
+        # (e.g. template carries an extra bounds dim `nv=2` absent in peer files).
+        if len(by_grid) > 1:
+            spatial_coord_keys = tuple(sorted(k for k in coord_names if k != time_dim))
+            by_spatial: dict[Any, list[_FileProbe]] = {}
+            for p in probes:
+                if p.time_days is None:
+                    continue
+                if spatial_coord_keys:
+                    sp_key = tuple((k, p.static_hashes.get(k)) for k in spatial_coord_keys if k in p.static_hashes)
+                else:
+                    sp_key = ()
+                if sp_key:
+                    by_spatial.setdefault(sp_key, []).append(p)
+            for group in by_spatial.values():
+                ordered_group = sorted(group, key=lambda p: (p.time_days[0], p.time_days[-1]))
+                for prev, curr in zip(ordered_group, ordered_group[1:], strict=False):
+                    if prev.time_days[-1] >= curr.time_days[0]:
+                        raise ValueError(
+                            f"Overlapping or duplicate timestamps between '{prev.path}' and '{curr.path}' "
+                            f"for time dimension '{time_dim}'; refusing to silently drop files."
+                        )
         if any(not p.schema_ok for p in probes):
             return None
         if any(p.grid_sig != template_grid for p in probes):

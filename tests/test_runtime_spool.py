@@ -1078,3 +1078,17 @@ def test_multifile_spool_cache_identity_invalidation_and_overwrite_guard(tmp_pat
                 mx.detect(ds["sst"], out=target)
     finally:
         ds.close()
+
+    # Distinct backend variable renamed to the same DataArray name must not collide in cache_dir.
+    q0, q1 = tmp_path / "two0.nc", tmp_path / "two1.nc"
+    xr.Dataset({"sst": data.isel(time=slice(0, mid)), "other": data.isel(time=slice(0, mid)) + 5.0}).to_netcdf(q0)
+    xr.Dataset({"sst": data.isel(time=slice(mid, None)), "other": data.isel(time=slice(mid, None)) + 5.0}).to_netcdf(q1)
+    ds2, _ = streaming_mod.open_path_dataset([q0, q1])
+    try:
+        with mx.open_spool(ds2["sst"], cache_dir=cache) as sp_sst:
+            p_sst = sp_sst.cache_path
+        with mx.open_spool(ds2["other"].rename("sst"), cache_dir=cache) as sp_other:
+            assert not sp_other.cache_hit
+            assert sp_other.cache_path != p_sst
+    finally:
+        ds2.close()
