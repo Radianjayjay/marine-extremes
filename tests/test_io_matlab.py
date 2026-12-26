@@ -102,8 +102,15 @@ def test_detectc_reads_matlab_typed_empty_values(tmp_path: Path):
         empty.attrs["MATLAB_class"] = np.bytes_(b"double")
         empty.attrs["MATLAB_empty"] = np.uint8(1)
         populated = next(i for i, ref in enumerate(refs.flat) if fh[ref].attrs.get("MATLAB_class") != b"canonical empty")
+        removed_rows = int(fh[refs.flat[populated]].shape[-1])
         refs.flat[populated] = empty.ref
         fh["MHW"][...] = refs
+        # Keep persisted CSR grid_offsets consistent with the emptied MATLAB cell.
+        flat_pix = int(np.ravel_multi_index(np.unravel_index(populated, refs.shape)[::-1], refs.shape[::-1]))
+        raw_off = np.asarray(fh["grid_offsets"][...])
+        off_1d = raw_off.reshape(-1).copy()
+        off_1d[flat_pix + 1 :] -= removed_rows
+        fh["grid_offsets"][...] = off_1d.reshape(raw_off.shape)
     with h5py.File(out, "r") as fh:
         assert io._read_mat_v73_cell(fh, "MHW").flat[0].dtype == np.float64
         assert io._read_mat_v73_cell(fh, "MHW").flat[0].size == 0

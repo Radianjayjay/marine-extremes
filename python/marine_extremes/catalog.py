@@ -502,6 +502,7 @@ class DiskEventStore:
         iter_columns_fn: Callable[[Sequence[str], int], Iterator[pa.Table]] | None = None,
         calendar: str | None = None,
         date_resolution: str | None = None,
+        num_rows: int | None = None,
     ) -> None:
         self._path = Path(path)
         self._slice_fn = slice_fn
@@ -509,6 +510,11 @@ class DiskEventStore:
         self._iter_columns_fn = iter_columns_fn
         self._calendar = calendar
         self._date_resolution = date_resolution
+        self._num_rows = int(num_rows) if num_rows is not None else None
+
+    @property
+    def num_rows(self) -> int | None:
+        return self._num_rows
 
     @property
     def is_disk_backed(self) -> bool:
@@ -554,8 +560,16 @@ def _validate_csr_offsets_structure(grid_offsets: np.ndarray, n_pixels: int) -> 
     offsets = np.asarray(grid_offsets)
     if offsets.ndim != 1:
         raise ValueError(f"grid_offsets must be a 1D array; got a {offsets.ndim}D array")
-    if not np.issubdtype(offsets.dtype, np.integer):
+    if offsets.dtype.kind not in ("i", "u"):
         raise ValueError(f"grid_offsets must contain integers; got dtype {offsets.dtype}")
+    if offsets.dtype.kind == "u":
+        int64_max = np.iinfo(np.int64).max
+        overflow = np.flatnonzero(offsets > int64_max)
+        if overflow.size:
+            index = int(overflow[0])
+            raise ValueError(
+                f"grid_offsets contains unsigned value {int(offsets[index])} at index {index} exceeding int64 max"
+            )
     expected_len = n_pixels + 1
     if len(offsets) != expected_len:
         raise ValueError(f"grid_offsets must have length {expected_len} (n_pixels + 1); got {len(offsets)}")
@@ -573,7 +587,7 @@ def _validate_csr_offsets_structure(grid_offsets: np.ndarray, n_pixels: int) -> 
             f"offset at index {index + 1} ({int(offsets[index + 1])}) is smaller than "
             f"the previous offset ({int(offsets[index])})"
         )
-    return offsets
+    return offsets.astype(np.int64, copy=False)
 
 
 def validate_csr_offsets(grid_offsets: np.ndarray, n_pixels: int, n_events: int) -> np.ndarray:
@@ -672,8 +686,12 @@ class EventCatalog:
 
         expected_pixels = int(np.prod(self.spatial_shape)) if self.spatial_shape else 1
         if self._store.is_disk_backed:
-            offsets = _validate_csr_offsets_structure(grid_offsets, expected_pixels)
-            _validate_disk_event_count(self._store, int(offsets[-1]))
+            known_rows = getattr(self._store, "num_rows", None)
+            if known_rows is not None:
+                offsets = validate_csr_offsets(grid_offsets, expected_pixels, int(known_rows))
+            else:
+                offsets = _validate_csr_offsets_structure(grid_offsets, expected_pixels)
+                _validate_disk_event_count(self._store, int(offsets[-1]))
         else:
             offsets = validate_csr_offsets(grid_offsets, expected_pixels, self._store.to_arrow().num_rows)
         self.grid_offsets = offsets.astype(np.int64, copy=False)

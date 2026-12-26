@@ -19,12 +19,20 @@ pub fn cmp_finite(a: &f64, b: &f64) -> Ordering {
 /// Interpolate finite endpoints without overflowing when their difference is infinite.
 #[inline]
 fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
+    if frac <= 0.0 {
+        return a;
+    }
+    if frac >= 1.0 {
+        return b;
+    }
     let diff = b - a;
     if diff.is_finite() {
-        a + frac * diff
-    } else {
-        (1.0 - frac) * a + frac * b
+        let out = a + frac * diff;
+        if out.is_finite() {
+            return out;
+        }
     }
+    (1.0 - frac) * a + frac * b
 }
 
 /// Compute `(lo, hi, frac)` interpolation indices for quantile `q` on a sorted slice of length `n >= 2`.
@@ -261,5 +269,13 @@ mod tests {
             let (high, _) = quantiles_unsorted(&mut unsorted, Some(0.5), None, method);
             assert_eq!(high, 0.0);
         }
+
+        // Finite difference whose naive `a + frac * (b - a)` rounds to inf at frac=1.0
+        let a = 3.0 * 2.0_f64.powi(970);
+        let b = f64::MAX;
+        assert!((b - a).is_finite());
+        assert_eq!(lerp_finite(a, b, 0.0), a);
+        assert_eq!(lerp_finite(a, b, 1.0), b);
+        assert!(lerp_finite(a, b, 0.9999999999999999).is_finite());
     }
 }

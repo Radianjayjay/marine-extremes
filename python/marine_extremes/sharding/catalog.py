@@ -177,6 +177,7 @@ class _ShardStore:
     def __init__(self, ordered: list[_ShardInfo], schema: pa.Schema, offsets: np.ndarray) -> None:
         self.paths = [x.path for x in ordered]
         self.ends = [int(offsets[x.flat_end]) for x in ordered]
+        self.num_rows = self.ends[-1] if self.ends else 0
         self.schema = schema
         self.calendar = ordered[0].metadata.get("calendar")
         self.date_resolution = ordered[0].metadata.get("date_resolution")

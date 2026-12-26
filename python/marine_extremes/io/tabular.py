@@ -329,6 +329,7 @@ class _ParquetAdapter:
                 iter_columns_fn=lambda cols, bs: self._iter_columns(path, cols, bs),
                 calendar=cal,
                 date_resolution=dres,
+                num_rows=int(pf.metadata.num_rows),
             )
         catalog = EventCatalog(
             None,

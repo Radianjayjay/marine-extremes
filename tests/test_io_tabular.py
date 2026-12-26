@@ -492,3 +492,26 @@ def test_science_metadata_shared_across_cache_shards_and_climatology(tmp_path):
         assert reopened.metadata["experiment_hash"] == metadata["experiment_hash"]
         assert reopened.metadata["pctile_high"] == 0.95
         assert "pctile_low" not in reopened.metadata
+
+
+def test_csr_rejects_timedelta_and_uint64_overflow_and_avoids_parquet_rowgroup_read(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    tbl = pa.table({"x": [1]})
+    with pytest.raises(ValueError, match="integers"):
+        mx.EventCatalog(tbl, np.array([0, 1], dtype="timedelta64[ns]"), ("x",), (1,), {})
+    with pytest.raises(ValueError, match="int64 max"):
+        mx.EventCatalog(tbl, np.array([0, np.iinfo(np.uint64).max], dtype=np.uint64), ("x",), (1,), {})
+
+    da = _make_grid(n_years=3, n_lat=3, n_lon=4, seed=7)
+    out = tmp_path / "o1_open.parquet"
+    with mx.detect(da, out=out):
+        pass
+
+    def _forbid_row_group(*args, **kwargs):
+        raise AssertionError("mx.open(parquet) must validate CSR via metadata without reading row groups")
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", _forbid_row_group)
+    with mx.open(out) as reopened:
+        assert len(reopened.events) >= 0

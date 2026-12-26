@@ -1738,3 +1738,27 @@ def test_zarr_workers_share_output_config_even_without_climatology(tmp_path):
         mx.detect(data, **opts, out=out, shard=(rank, 2), return_clim=bool(rank)).close()
     with mx.detect(data, baseline=opts["baseline"]) as full:
         xr.testing.assert_equal(mx.open_shards(tmp_path).count_map(), full.events.count_map())
+
+
+def test_extract_shard_csr_rejects_corrupt_global_offsets_before_rebasing(tmp_path):
+    from marine_extremes.sharding.validation import _extract_shard_csr_slice, _ShardInfo
+
+    inf = _ShardInfo(
+        path=tmp_path / "s.parquet",
+        index=1,
+        count=2,
+        flat_start=1,
+        flat_end=3,
+        total_pixels=4,
+        outer_start=None,
+        outer_end=None,
+        spatial_dims=("lat", "lon"),
+        full_spatial_shape=(2, 2),
+        shard_spatial_shape=(1, 2),
+        spatial_coords={},
+        config_hash="abc",
+        metadata={},
+    )
+    corrupt_global = np.array([0, -1, -1, 0, 0], dtype=np.int64)
+    with pytest.raises(ValueError, match="before rebasing"):
+        _extract_shard_csr_slice(corrupt_global, inf, total_pixels=4, expected_rows=1, fmt_label="Parquet")
