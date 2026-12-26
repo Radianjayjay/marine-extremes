@@ -3,65 +3,55 @@
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import marine_extremes as mx
 from common.runner import emit_json, measure, peak_rss_gb
 from common.synth import date_range, synthetic_ar1_grid
 
+CASES = {
+    "FixedBaseline (MHW+MCS)": mx.FixedBaseline("1982-01-01", "2011-12-31"),
+    "DetrendedBaseline (linear)": mx.DetrendedBaseline(method="linear"),
+    "MovingBaseline (31-yr)": mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
+}
+DATES = date_range(40)
+GRID = {"lat": 100, "lon": 100, "days": DATES.size}
+
+
+def _run_case(name: str) -> None:
+    da = synthetic_ar1_grid(DATES, GRID["lat"], GRID["lon"], seed=42, land_frac=0.25, with_coords=True)
+    baseline = CASES[name]
+    result, elapsed = measure(
+        mx.detect, da, event="both", baseline=baseline,
+        return_clim=not isinstance(baseline, mx.MovingBaseline),
+        return_intensity_ts=False, return_daily_category_ts=False,
+    )
+    print(json.dumps({
+        "seconds": round(elapsed, 3), "n_events": len(result.events), "peak_rss_gb": round(peak_rss_gb(), 3),
+    }))
+
 
 def run_benchmark(json_out: Path | None = None) -> None:
-    """Benchmark Fixed, Detrended, and 31-yr Moving baselines on a 100x100x40yr synthetic grid."""
-    dates = date_range(40)
-    nt = dates.size
-    n_lat, n_lon = 100, 100  # 10,000 grid cells (~1/70th of global OISST 0.25 deg ocean)
-    da = synthetic_ar1_grid(
-        dates, n_lat, n_lon, seed=42, land_frac=0.25, inplace_ar=False, with_coords=True
-    )
-    ret = dict(return_intensity_ts=False, return_daily_category_ts=False)
-
-    res_fix, dt_fix = measure(
-        mx.detect,
-        da,
-        event="both",
-        baseline=mx.FixedBaseline("1982-01-01", "2011-12-31"),
-        **ret,
-    )
-    res_det, dt_det = measure(
-        mx.detect,
-        da,
-        event="both",
-        baseline=mx.DetrendedBaseline(method="linear"),
-        **ret,
-    )
-    res_mov, dt_mov = measure(
-        mx.detect,
-        da,
-        event="both",
-        baseline=mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
-        return_clim=False,
-        **ret,
-    )
-
-    rows = [
-        ("FixedBaseline (MHW+MCS)", dt_fix, len(res_fix.events)),
-        ("DetrendedBaseline (linear)", dt_det, len(res_det.events)),
-        ("MovingBaseline (31-yr)", dt_mov, len(res_mov.events)),
-    ]
-    print(f"Grid: {n_lat}x{n_lon} (7,500 active ocean pixels) x {nt:,} days (40 yr)")
-    labels = ("FixedBaseline (MHW+MCS):   ", "DetrendedBaseline (linear):", "MovingBaseline (31-yr):    ")
-    for label, (_name, dt, n_events) in zip(labels, rows, strict=True):
-        print(f"  {label} {dt:.3f} s  ({n_events:,} events)")
+    """Run one fresh process per baseline so peak RSS belongs to that case alone."""
+    print(f"Grid: {GRID['lat']}x{GRID['lon']} (7,500 active ocean pixels) x {GRID['days']:,} days (40 yr)")
+    cases = {}
+    for name in CASES:
+        stats = json.loads(subprocess.check_output([sys.executable, __file__, "--case", name], text=True))
+        cases[name] = stats
+        print(f"  {name}: {stats['seconds']:.3f} s  ({stats['n_events']:,} events, {stats['peak_rss_gb']:.3f} GiB peak RSS)")
     if json_out is not None:
-        payload = {
-            "grid": {"lat": n_lat, "lon": n_lon, "days": nt},
-            "cases": {name: {"seconds": round(dt, 3), "n_events": n} for name, dt, n in rows},
-            "peak_rss_gb": round(peak_rss_gb(), 3),
-        }
-        emit_json(payload, path=json_out)
+        emit_json({"grid": GRID, "cases": cases}, path=json_out)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", type=Path, dest="json_out", help="Optional JSON stats output path")
-    run_benchmark(parser.parse_args().json_out)
+    parser.add_argument("--case", choices=CASES, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.case:
+        _run_case(args.case)
+    else:
+        run_benchmark(args.json_out)

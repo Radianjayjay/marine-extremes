@@ -320,3 +320,34 @@ def test_external_time_labels_use_the_same_decoder_as_input(encoding):
     shifted = data.assign_coords(time=dates + pd.Timedelta(days=1))
     with pytest.raises(ValueError, match="coordinate"):
         mx.detect(data, baseline=mx.ExternalClimatology(data, shifted))
+
+
+def test_external_float32_converts_only_the_tile(monkeypatch):
+    from marine_extremes.baselines import _extract_external_clim_tile, _validate_and_broadcast_spatial
+    from marine_extremes.streaming import iter_spatial_tiles
+
+    dims, shape = ("cell",), (10,)
+    tile = next(iter_spatial_tiles(dims, shape, 2))
+    curves = np.ones((10, 12), dtype=np.float32)
+    threshold = curves[:, 0]
+    asarray = np.asarray
+
+    def guard(obj, dtype=None, **kw):
+        if obj is curves or obj is threshold:
+            assert dtype is None
+        return asarray(obj, dtype=dtype, **kw)
+
+    monkeypatch.setattr(np, "asarray", guard)
+    for arr in (
+        _extract_external_clim_tile(curves, tile, dims, shape, ("doy",), (12,)),
+        _validate_and_broadcast_spatial(threshold, tile, dims, shape, 12),
+    ):
+        assert arr.dtype == np.float64 and arr.shape == (2, 12)
+        np.testing.assert_equal(arr, 1)
+
+
+@pytest.mark.parametrize("base", [mx.FixedBaseline(), mx.DetrendedBaseline(), mx.MovingBaseline(window_years=3)])
+def test_flat_climatology_shard_checks_full_output_budget(base):
+    data = _synthetic_grid(n_years=2, shape=(2, 3))
+    with pytest.raises(MemoryError, match="GiB.*memory_limit.*clim_out="):
+        mx.compute_climatology(data, baseline=base, shard=(0, 3), memory_limit=40_000)

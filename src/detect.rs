@@ -83,7 +83,7 @@ pub fn pad_short_gaps(values: &[f64], max_pad_length: usize, out: &mut Vec<f64>)
                 let denom = (gap_len + 1) as f64;
                 for k in 0..gap_len {
                     let frac = (k + 1) as f64 / denom;
-                    out[gap_start + k] = v_left + frac * (v_right - v_left);
+                    out[gap_start + k] = crate::quantile::lerp_finite(v_left, v_right, frac);
                 }
             }
         }
@@ -143,8 +143,8 @@ fn floor_val(v: f64, lb_opt: Option<f64>, bound_policy: BoundPolicy) -> f64 {
 /// Check day-level exceedance while preventing high/low overlap under crossed or equal thresholds.
 ///
 /// F3: crossed thresholds (`high < low - 1e-12`) suppress both directions, guaranteeing
-/// same-day non-overlap. `both` is intentionally not `union(high, low)` for crossed
-/// external curves; within `1e-12`, equality maps high events to I / low events to VI.
+/// mutually exclusive daily exceedances. `both` is intentionally not `union(high, low)` for crossed
+/// external curves; within `1e-12`, ties trigger neither direction.
 #[inline]
 fn day_exceeds(v: f64, th: f64, is_high: bool, strict: bool, other_th: f64) -> bool {
     if other_th.is_finite() {
@@ -719,6 +719,13 @@ fn detect_direction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_extreme_finite_endpoints() {
+        let mut out = Vec::new();
+        pad_short_gaps(&[-1e308, f64::NAN, 1e308], 1, &mut out);
+        assert_eq!(out, [-1e308, 0., 1e308]);
+    }
 
     #[test]
     fn test_pad_short_gaps() {

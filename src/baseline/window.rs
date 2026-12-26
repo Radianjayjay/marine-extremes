@@ -127,12 +127,14 @@ pub fn build_window_plan(
                 }
             }
             let mut doy_samples = vec![Vec::new(); 366];
+            // Plan validation bounds this product using n_clim >= ny.
+            let capacity = ny * (2 * window_half_width + 1);
             let w = window_half_width as isize;
             for (d_zero, slot) in doy_samples.iter_mut().enumerate() {
                 if d_zero == 59 {
                     continue;
                 }
-                let mut list = Vec::with_capacity(ny * (2 * window_half_width + 1));
+                let mut list = Vec::with_capacity(capacity);
                 for row in &grid {
                     for off in -w..=w {
                         let idx = (d_zero as isize + off).rem_euclid(366) as usize;

@@ -156,15 +156,14 @@ impl FixedPlan {
         }
         validate_doys(c_doys, year_len, "clim_doys")?;
 
-        let d_doys_vec = optional_array_vec(det_doys.as_ref(), "det_doys")?;
-        validate_doys(&d_doys_vec, year_len, "det_doys")?;
-        let d_years_vec = optional_array_vec(det_years.as_ref(), "det_years")?;
-        if det_years.is_some() && !d_doys_vec.is_empty() && d_years_vec.len() != d_doys_vec.len() {
+        let d_doys = optional_array_slice(det_doys.as_ref(), "det_doys")?;
+        validate_doys(d_doys, year_len, "det_doys")?;
+        let d_years = optional_array_slice(det_years.as_ref(), "det_years")?;
+        if det_years.is_some() && det_doys.is_some() && d_years.len() != d_doys.len() {
             return Err(PyValueError::new_err(
                 "det_years length must match det_doys length",
             ));
         }
-        let d_years_opt = det_years.is_some().then_some(d_years_vec);
         let (compat, detect_params) = parse_compat_and_detect(
             quantile_method,
             feb29_mode,
@@ -181,13 +180,10 @@ impl FixedPlan {
         let det_ord = parse_detrend_order(detrend_order)?;
         let tm = parse_threshold_method(threshold_method)?;
 
-        let fit_mask_vec = optional_array_vec(fit_mask.as_ref(), "fit_mask")?;
-        let full_doys_vec = optional_array_vec(full_doys.as_ref(), "full_doys")?;
-        validate_doys(&full_doys_vec, year_len, "full_doys")?;
-        if !full_doys_vec.is_empty()
-            && !fit_mask_vec.is_empty()
-            && full_doys_vec.len() != fit_mask_vec.len()
-        {
+        let fit_mask = optional_array_slice(fit_mask.as_ref(), "fit_mask")?;
+        let full_doys = optional_array_slice(full_doys.as_ref(), "full_doys")?;
+        validate_doys(full_doys, year_len, "full_doys")?;
+        if !full_doys.is_empty() && !fit_mask.is_empty() && full_doys.len() != fit_mask.len() {
             return Err(PyValueError::new_err(
                 "full_doys length must match fit_mask length",
             ));
@@ -200,14 +196,12 @@ impl FixedPlan {
         };
         let d_stop = match det_slice_stop {
             Some(v) => v,
-            None => det_slice_start
-                .checked_add(d_doys_vec.len())
-                .ok_or_else(|| {
-                    PyValueError::new_err("det_slice_start + det_doys length overflowed")
-                })?,
+            None => det_slice_start.checked_add(d_doys.len()).ok_or_else(|| {
+                PyValueError::new_err("det_slice_start + det_doys length overflowed")
+            })?,
         };
-        if !fit_mask_vec.is_empty() {
-            let n_full = fit_mask_vec.len();
+        if !fit_mask.is_empty() {
+            let n_full = fit_mask.len();
             if clim_slice_start > c_stop || c_stop > n_full || (c_stop - clim_slice_start) != n_clim
             {
                 return Err(PyValueError::new_err(
@@ -216,7 +210,7 @@ impl FixedPlan {
             }
             if det_slice_start > d_stop
                 || d_stop > n_full
-                || (d_stop - det_slice_start) != d_doys_vec.len()
+                || (d_stop - det_slice_start) != d_doys.len()
             {
                 return Err(PyValueError::new_err(
                     "det_slice bounds invalid for fit_mask / det_doys length",
@@ -224,6 +218,7 @@ impl FixedPlan {
             }
         }
 
+        validate_window_sizes(n_clim, window_half_width, smooth_width, compat.feb29_mode)?;
         let plan = py.detach(|| {
             build_window_plan(
                 c_years,
@@ -246,11 +241,11 @@ impl FixedPlan {
             min_valid_count,
             compat,
             detect_params,
-            det_doys: d_doys_vec,
-            det_years: d_years_opt,
+            det_doys: d_doys.to_vec(),
+            det_years: det_years.as_ref().map(|_| d_years.to_vec()),
             detrend_order: det_ord,
-            fit_mask: fit_mask_vec,
-            full_doys: full_doys_vec,
+            fit_mask: fit_mask.to_vec(),
+            full_doys: full_doys.to_vec(),
             deseasonalize,
             clim_slice: (clim_slice_start, c_stop),
             det_slice: (det_slice_start, d_stop),

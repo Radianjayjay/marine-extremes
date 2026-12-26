@@ -19,7 +19,7 @@ pub fn circular_smooth_into(
     }
     let half_left = (width / 2) as isize;
     let li = l as isize;
-    let pad_len = l + width - 1;
+    let pad_len = l + (width - 1); // Both lengths are bounded by u16 at plan construction.
     pad_buf.clear();
     pad_buf.reserve(pad_len);
     for k in 0..pad_len {

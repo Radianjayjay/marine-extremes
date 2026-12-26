@@ -2,42 +2,12 @@
 
 from __future__ import annotations
 
-import importlib.util
-import json
-import sys
-import sysconfig
-from importlib import metadata
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 from hypothesis import HealthCheck, Verbosity, settings
-
-
-def _load_release_core() -> None:
-    """Load the installed abi3 extension while testing the worktree's pure Python."""
-    roots = [Path(sysconfig.get_paths()["platlib"]) / "marine_extremes"]
-    try:
-        dist = metadata.distribution("marine-extremes")
-        direct_urls = [dist.locate_file(f) for f in dist.files or [] if str(f).endswith("direct_url.json")]
-        for direct_url in direct_urls:
-            source = json.loads(direct_url.read_text())["url"]
-            if source.startswith("file://"):
-                roots.append(Path(source[7:]) / "python" / "marine_extremes")
-    except (KeyError, FileNotFoundError, metadata.PackageNotFoundError):
-        pass
-    for root in roots:
-        for library in root.glob("_core*.so"):
-            spec = importlib.util.spec_from_file_location("marine_extremes._core", library)
-            if spec is not None and spec.loader is not None:
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = module
-                spec.loader.exec_module(module)
-                return
-
-
-_load_release_core()
 
 settings.register_profile(
     "default",

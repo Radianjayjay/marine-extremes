@@ -1256,3 +1256,13 @@ def test_direct_core_indexed_rows_validation() -> None:
     )
     with pytest.raises(ValueError, match="without det_doys"):
         mp_no_det.run_tile(arr, None, idx, 4, return_clim=True, det_slice_start=0, det_slice_stop=0, indexed_rows=True)
+
+
+@pytest.mark.parametrize("name", ["smooth_width", "window_half_width"])
+def test_rejects_unrepresentable_window_sizes(name):
+    from marine_extremes.parameters import _validate_common_params
+
+    widths = dict(smooth_width=1, window_half_width=0)
+    widths[name] = 2**64 - 1
+    with pytest.raises(ValueError, match=name):
+        _validate_common_params(min_valid_fraction=0., **widths)

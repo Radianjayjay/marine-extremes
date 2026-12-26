@@ -79,13 +79,13 @@ impl MovingPlan {
             return Err(PyValueError::new_err("window_years must be >= 1"));
         }
 
-        let d_doys_vec = optional_array_vec(det_doys.as_ref(), "det_doys")?;
-        if det_doys.is_some() && d_doys_vec.len() != d_years.len() {
+        let d_doys = optional_array_slice(det_doys.as_ref(), "det_doys")?;
+        if det_doys.is_some() && d_doys.len() != d_years.len() {
             return Err(PyValueError::new_err(
                 "det_doys length must match det_years",
             ));
         }
-        validate_doys(&d_doys_vec, year_len, "det_doys")?;
+        validate_doys(d_doys, year_len, "det_doys")?;
         let bnd = parse_moving_boundary(boundary)?;
         let tm = parse_threshold_method(threshold_method)?;
         let (compat, detect_params) = parse_compat_and_detect(
@@ -101,6 +101,7 @@ impl MovingPlan {
             lower_bound,
             bound_policy,
         )?;
+        validate_window_sizes(n_clim, window_half_width, smooth_width, compat.feb29_mode)?;
         let sched = py.detach(|| {
             build_moving_schedule(
                 c_years,
@@ -126,7 +127,7 @@ impl MovingPlan {
             min_valid_count,
             compat,
             detect_params,
-            det_doys: d_doys_vec,
+            det_doys: d_doys.to_vec(),
             det_years: d_years.to_vec(),
         })
     }

@@ -290,13 +290,24 @@ def encode_time_axis(
             vals_i = raw.astype(np.int64, copy=False)
             yr_i, mo_i, dy_i = _validate_ymd_sequence(vals_i)
             _check_strictly_increasing(vals_i, vectorized=True)
-            iso = [f"{int(y):04d}-{int(m):02d}-{int(d):02d}" for y, m, d in zip(yr_i, mo_i, dy_i, strict=False)]
-            target_dt = "datetime64[ns]" if _years_in_ns_range(yr_i) else "datetime64[s]"
-            try:
-                raw = np.array(iso, dtype=target_dt)
-            except ValueError as exc:
-                raise ValueError("Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers.") from exc
-            years, months, days = _ymd_from_datetime64(raw)
+            detected_cal = detected_cal or cf_cal
+            if is_non_gregorian_calendar(detected_cal):
+                import cftime
+
+                raw = np.array([
+                    cftime.datetime(int(y), int(m), int(d), calendar=detected_cal.lower())
+                    for y, m, d in zip(yr_i, mo_i, dy_i, strict=True)
+                ])
+                years, months, days = yr_i, mo_i, dy_i
+                is_cftime = True
+            else:
+                iso = [f"{int(y):04d}-{int(m):02d}-{int(d):02d}" for y, m, d in zip(yr_i, mo_i, dy_i, strict=False)]
+                target_dt = "datetime64[ns]" if _years_in_ns_range(yr_i) else "datetime64[s]"
+                try:
+                    raw = np.array(iso, dtype=target_dt)
+                except ValueError as exc:
+                    raise ValueError("Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers.") from exc
+                years, months, days = _ymd_from_datetime64(raw)
         else:
             raise ValueError("Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers.")
     else:

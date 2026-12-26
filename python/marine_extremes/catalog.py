@@ -504,6 +504,8 @@ class DiskEventStore(_BaseEventStore):
         return self._read_all_fn()
 
     def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
+        if self._iter_columns_fn is not None and self._num_rows in (None, n_rows) and chunk_rows > 0:
+            return self._iter_columns_fn(self.slice_rows(0, 0).column_names, chunk_rows)
         return super().iter_chunks(n_rows, chunk_rows=chunk_rows)
 
 # ---------------------------------------------------------------------------

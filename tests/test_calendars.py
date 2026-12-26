@@ -292,3 +292,19 @@ def test_multi_agency_timestamps_and_daily_dedup(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unique calendar dates"):
         mx.detect(vals, time=t_6h, baseline=th, freq="daily")
     assert cftime is not None
+
+
+@pytest.mark.parametrize("calendar, dates", [
+    ("360_day", [20010229, 20010230, 20010301]),
+    ("360_day", [20000130, 20000201]),
+    ("noleap", [20000228, 20000301]),
+    ("all_leap", [20010228, 20010229, 20010301]),
+])
+def test_numeric_model_dates_roundtrip(calendar, dates):
+    from marine_extremes.calendar import cf_days_to_time, encode_time_axis, time_to_cf_days
+
+    cal = encode_time_axis(dates, calendar=calendar)
+    days, units, name = time_to_cf_days(cal.raw_time)
+    assert name == calendar
+    np.testing.assert_equal(np.diff(days), 1)
+    np.testing.assert_equal(encode_time_axis(cf_days_to_time(days, units, name)).ymd_keys, dates)

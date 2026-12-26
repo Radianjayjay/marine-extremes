@@ -84,6 +84,7 @@ from marine_extremes.streaming import (
     iter_spatial_tiles,
     open_data_input,
     preread_time_batched,
+    resolve_region_dim,
     resolve_working_dtype,
     validate_output_path,
 )
@@ -203,6 +204,17 @@ def _validate_cache_dir(root: Path, paths: list[Path]) -> None:
     if any(root.resolve().is_relative_to(path.resolve()) for path in paths):
         raise ValueError("cache_dir must not be inside a source dataset")
 
+def _region_squeeze(opened, region, squeeze):
+    """Translate named region keys to this input's dimensions before dropping axes."""
+    if not squeeze or squeeze is True:
+        return squeeze
+    names = (squeeze,) if isinstance(squeeze, str) else squeeze
+    return tuple(
+        resolve_region_dim(opened.da, d, time_dim=opened.time_dim) if d in region else d
+        for d in names
+    )
+
+
 def open_spool(
     data: Any, *, var: str | None = None, time: Any | None = None, time_dim: str | None = "auto",
     squeeze_singleton: bool | str | Sequence[str] = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
@@ -230,6 +242,7 @@ def open_spool(
     try:
         input_hash = input_identity(opened, data, mask, align_time, region)
         if region is not None:
+            squeeze_singleton = _region_squeeze(opened, region, squeeze_singleton)
             mask = _apply_region(opened, region, mask, squeeze_singleton)
         full_spatial_coords = dict(opened.spatial_coords) if shard_spec is not None else None
         shard_bounds, mask = _partition_input(opened, data, shard_spec, mask)
@@ -286,6 +299,7 @@ def open_spool(
         meta_dims = (*opened.spatial_dims, opened.time_dim)
         meta_shape = (*opened.spatial_shape, n_time_full)
         meta_coords = geography.named_coords(geography.geographic_coords(opened.da, opened.spatial_dims), opened.spatial_dims)
+        meta_coords.update({d: c.variable.compute() for d, c in opened.da.coords.items() if c.ndim == 0})
         for d in opened.spatial_dims:
             if d in opened.da.coords and opened.da.coords[d].dims == (d,):
                 c_da = opened.da.coords[d]
@@ -321,7 +335,7 @@ def open_spool(
 def _open_and_prepare_input(
     data: Any, *, var: str | None, time: Any, time_dim: str | None, squeeze_singleton: bool | str | Sequence[str],
     mask: Any, align_time: Literal["exact", "date"], working_dtype: Literal["auto", "float32", "float64"],
-    mem_bytes: int, shard_spec: ShardSpec | None, region: dict[str, list[float]] | None = None, spool_src: Any = None,
+    mem_bytes: int, shard_spec: ShardSpec | None, region: dict[str, list[float]] | None = None,
     compute_hash: bool = False, lower_bound: float | None = None, warn_units: bool = False,
 ) -> tuple[OpenedInput, str | None, ShardBounds | None, np.dtype, dict[str, np.ndarray]]:
     opened = open_data_input(
@@ -329,9 +343,8 @@ def _open_and_prepare_input(
         squeeze_singleton=False if region is not None else squeeze_singleton,
     )
     try:
-        src = data if spool_src is None else spool_src
         input_hash = (
-            input_identity(opened, src, mask, align_time, region, working_dtype=working_dtype)
+            input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
             if compute_hash
             else None
         )
@@ -345,12 +358,13 @@ def _open_and_prepare_input(
                     "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
                 )
         if region is not None:
+            squeeze_singleton = _region_squeeze(opened, region, squeeze_singleton)
             mask = _apply_region(opened, region, mask, squeeze_singleton)
         full_spatial_coords = dict(opened.spatial_coords)
         if isinstance(data, SpoolHandle) and data.full_spatial_coords is not None:
             full_spatial_coords = data.full_spatial_coords
-        shard_spec = _input_shard(src, shard_spec)
-        shard_bounds, mask = _partition_input(opened, src, shard_spec, mask)
+        shard_spec = _input_shard(data, shard_spec)
+        shard_bounds, mask = _partition_input(opened, data, shard_spec, mask)
         opened.mask = normalize_mask(
             mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
         )
@@ -363,14 +377,7 @@ def _open_and_prepare_input(
         raise
 
 def _shard_config_hash(experiment_hash: str, **fields: Any) -> str:
-    payload: dict[str, Any] = {"experiment_hash": experiment_hash}
-    for key, value in fields.items():
-        if key == "spatial_dims":
-            value = list(value)
-        elif key == "full_spatial_shape":
-            value = list(value)
-        payload[key] = value
-    return compute_shard_config_hash(payload)
+    return compute_shard_config_hash({"experiment_hash": experiment_hash, **fields})
 
 def compute_climatology(
     data: Any, *, var: str | None = None, time: Any | None = None, time_dim: str | None = "auto",
@@ -406,7 +413,7 @@ def compute_climatology(
         base.clim_data if use_clim else data, var=(base.clim_var or var) if use_clim else var,
         time=base.clim_time if use_clim else time, time_dim=time_dim, squeeze_singleton=squeeze_singleton,
         mask=mask, align_time=align_time, working_dtype=working_dtype, mem_bytes=mem_bytes, shard_spec=shard_spec,
-        spool_src=base.clim_data if use_clim else data, compute_hash=True, region=region,
+        compute_hash=True, region=region,
     )
     try:
         cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)

@@ -88,6 +88,8 @@ def _validate_common_params(
         raise ValueError(f"window_half_width must be >= 0, got {window_half_width!r}")
     if smooth_width < 1:
         raise ValueError(f"smooth_width must be >= 1, got {smooth_width!r}")
+    if window_half_width > 65535 or smooth_width > 65535:
+        raise ValueError("window_half_width and smooth_width cannot exceed 65535 steps")
     if min_duration is not None and min_duration < 1:
         raise ValueError(f"min_duration must be >= 1, got {min_duration!r}")
     if max_gap is not None and max_gap < 0:

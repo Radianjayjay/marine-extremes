@@ -2,17 +2,44 @@
 use super::*;
 use numpy::Element;
 
-pub(super) fn optional_array_vec<T: Element + Copy>(
-    arr: Option<&PyReadonlyArray1<'_, T>>,
+pub(super) fn optional_array_slice<'a, T: Element>(
+    arr: Option<&'a PyReadonlyArray1<'_, T>>,
     name: &str,
-) -> PyResult<Vec<T>> {
+) -> PyResult<&'a [T]> {
     match arr {
-        Some(arr) => Ok(arr
+        Some(arr) => arr
             .as_slice()
-            .map_err(|_| PyValueError::new_err(format!("{name} must be contiguous")))?
-            .to_vec()),
-        None => Ok(Vec::new()),
+            .map_err(|_| PyValueError::new_err(format!("{name} must be contiguous"))),
+        None => Ok(&[]),
     }
+}
+
+/// Bound periodic buffers and compressed sample indices before constructing any windows.
+pub(super) fn validate_window_sizes(
+    n_clim: usize,
+    half: usize,
+    smooth: usize,
+    mode: Feb29Mode,
+) -> PyResult<()> {
+    if n_clim > u32::MAX as usize {
+        return Err(PyValueError::new_err(
+            "climatology exceeds u32 sample indices",
+        ));
+    }
+    if !(1..=u16::MAX as usize).contains(&smooth) {
+        return Err(PyValueError::new_err("smooth_width must be in 1..=65535"));
+    }
+    if half > u16::MAX as usize {
+        return Err(PyValueError::new_err("window_half_width must be <= 65535"));
+    }
+    if mode == Feb29Mode::OliverMatrix
+        && n_clim
+            .checked_mul(2 * half + 1)
+            .is_none_or(|n| n > isize::MAX as usize / size_of::<crate::baseline::SampleRef>())
+    {
+        return Err(PyValueError::new_err("Oliver matrix capacity overflow"));
+    }
+    Ok(())
 }
 
 /// Resolve and validate `n_active` row count for either packed (`indexed_rows=false`) or full-tile (`indexed_rows=true`) matrices.
@@ -156,8 +183,8 @@ pub(super) fn parse_moving_boundary(s: &str) -> PyResult<MovingBoundary> {
 
 /// Validate 1-based DOY values against `1..=year_len` before indexing climatology tables.
 pub(super) fn validate_doys(doys: &[u16], year_len: usize, name: &str) -> PyResult<()> {
-    if year_len == 0 {
-        return Err(PyValueError::new_err("year_len must be >= 1"));
+    if year_len == 0 || year_len > u16::MAX as usize {
+        return Err(PyValueError::new_err("year_len must be in 1..=65535"));
     }
     if let Some(&bad) = doys.iter().find(|&&d| d == 0 || (d as usize) > year_len) {
         return Err(PyValueError::new_err(format!(
@@ -173,6 +200,14 @@ pub(super) fn validate_active_indices(
     n_active: usize,
     total_grid_pixels: usize,
 ) -> PyResult<()> {
+    if total_grid_pixels
+        .checked_add(1)
+        .is_none_or(|n| n > isize::MAX as usize / size_of::<i64>())
+    {
+        return Err(PyValueError::new_err(
+            "total_grid_pixels exceeds grid_offsets capacity",
+        ));
+    }
     if active_idx.len() != n_active {
         return Err(PyValueError::new_err(format!(
             "active_pixel_indices length {} != n_active {n_active}",
@@ -217,6 +252,50 @@ pub(super) fn expand_doy_curves(
     }
 }
 
-// ============================================================================
-// Compiled Plan 1: FixedPlan (FixedBaseline + DetrendedBaseline)
-// ============================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numpy::{PyArrayMethods, ToPyArray};
+
+    #[test]
+    fn validation_borrows_numpy_input() {
+        crate::proptests::initialize_python_with_numpy();
+        Python::attach(|py| {
+            let arr = [1u16, 2, 3].to_pyarray(py);
+            let input = arr.readonly();
+            let values = optional_array_slice(Some(&input), "det_doys").unwrap();
+            assert_eq!(values.as_ptr(), input.as_slice().unwrap().as_ptr());
+        });
+    }
+
+    #[test]
+    fn rejects_unrepresentable_grid_offsets() {
+        for pixels in [usize::MAX, isize::MAX as usize / size_of::<i64>()] {
+            assert!(validate_active_indices(&[], 0, pixels).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_plan_buffers() {
+        crate::proptests::initialize_python_with_numpy();
+        Python::attach(|py| {
+            for (half, smooth) in [(0, usize::MAX), (usize::MAX, 1)] {
+                let result = py.get_type::<FixedPlan>().call1((
+                    [2000i32].to_pyarray(py),
+                    [1u16].to_pyarray(py),
+                    [1u8].to_pyarray(py),
+                    366,
+                    0.9,
+                    0.1,
+                    half,
+                    smooth,
+                    0.0,
+                    "type7",
+                    "oliver_matrix",
+                    "omit",
+                ));
+                assert!(result.is_err_and(|e| e.is_instance_of::<PyValueError>(py)));
+            }
+        });
+    }
+}

@@ -16,9 +16,11 @@ from marine_extremes import _core
 from marine_extremes.cf import resolve_time_dim
 from marine_extremes.runtime import configure_runtime_threads, parse_memory_limit
 from marine_extremes.streaming import (
+    _REGION_ALIAS_GROUPS,
     OpenedInput,
     SpatialTile,
     _active_box,
+    _matches_region_axis,
     _squeeze_singleton_dims,
     broadcast_tile_bool,
     detect_compressed_fullframe_netcdf,
@@ -523,6 +525,30 @@ def _shares_data_source(mask_da: xr.DataArray | None, target_da: xr.DataArray, i
             return False
         return all(_indexer_key_equal(km, kt) for km, kt in zip(keys_m, keys_t, strict=False))
     return False
+
+def _check_selected_coords(opened, da, name, saved=None):
+    """Check singleton labels before squeezing, including scalar and spooled CF aliases."""
+    for key, selected in opened.squeezed_coords.items():
+        group = next((g for g in _REGION_ALIAS_GROUPS if key.lower() in g[0]), None)
+        for dim in set(da.coords).union(saved or ()):
+            if dim != key and not (group and _matches_region_axis(da, dim, *group)):
+                continue
+            if saved and dim in saved:
+                other = saved[dim]
+            elif da[dim].dims in ((), (dim,)):
+                other = np.atleast_1d(da[dim].values)
+            else:
+                continue
+            if not np.array_equal(selected, other):
+                raise ValueError(f"{name} coordinate '{key}' does not match the input grid.")
+
+
+def _squeeze_mask(arr, opened, time_dim, squeeze):
+    _check_selected_coords(opened, arr, "Mask")
+    if squeeze is True:
+        squeeze = tuple(d for d in arr.dims if d not in opened.spatial_dims and arr.sizes[d] == 1)
+    return _squeeze_singleton_dims(arr, time_dim, squeeze)
+
 
 def _slice_single_da_for_region(
     da: xr.DataArray,
@@ -1202,7 +1228,7 @@ class LazyMask:
             def _prep_pixel(arr: xr.DataArray | None, name: str) -> xr.DataArray | None:
                 if arr is None:
                     return None
-                sq = _squeeze_singleton_dims(arr, t_self, squeeze_singleton)
+                sq = _squeeze_mask(arr, opened, t_self, squeeze_singleton)
                 unknown = [str(d) for d in sq.dims if d != t_self and d not in allowed_sp]
                 if unknown:
                     hint = _dim_mismatch_hint(unknown, opened.spatial_dims)
@@ -1252,7 +1278,7 @@ class LazyMask:
         def _prep(arr: xr.DataArray | None, name: str) -> xr.DataArray | None:
             if arr is None:
                 return None
-            sq = _squeeze_singleton_dims(arr, opened.time_dim, squeeze_singleton)
+            sq = _squeeze_mask(arr, opened, opened.time_dim, squeeze_singleton)
             sq = _maybe_rename_time_dim(sq, allowed, eff_align)
             unknown = [str(d) for d in sq.dims if d not in allowed_set]
             if unknown:
@@ -1524,7 +1550,7 @@ def normalize_mask(
     sp_shape = opened.spatial_shape
 
     if isinstance(checked, xr.DataArray):
-        da = _squeeze_singleton_dims(checked, opened.time_dim, squeeze_singleton)
+        da = _squeeze_mask(checked, opened, opened.time_dim, squeeze_singleton)
         allowed = (opened.time_dim, *sp_dims)
         da = _maybe_rename_time_dim(da, allowed, eff_align)
         unknown = [str(d) for d in da.dims if d not in set(allowed)]

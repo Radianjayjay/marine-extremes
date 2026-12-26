@@ -420,7 +420,7 @@ impl SpoolBits for f64 {
     }
 }
 
-fn initialize_python_with_numpy() {
+pub(crate) fn initialize_python_with_numpy() {
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
         let output = std::process::Command::new("python")
@@ -464,12 +464,18 @@ fn check_spool_roundtrip<T: SpoolBits>(
         }
     }
 
-    let root = std::env::temp_dir().join(format!(
-        "marine-extremes-spool-prop-{}-{}",
-        std::process::id(),
-        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = loop {
+        let path = std::env::temp_dir().join(format!(
+            "marine-extremes-spool-prop-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create temporary spool directory: {e}"),
+        }
+    };
     let _guard = TempDirGuard(root.clone());
     let paths = vec![
         root.join("left.spool").to_string_lossy().into_owned(),
@@ -522,8 +528,89 @@ fn check_spool_roundtrip<T: SpoolBits>(
     Ok(())
 }
 
+#[test]
+fn gap_merged_membership_can_overlap() {
+    let params = DetectParams {
+        event_mode: EventMode::Both,
+        min_duration: 1,
+        max_gap: 1,
+        max_pad_length: 0,
+        lower_bound: None,
+        bound_policy: BoundPolicy::Flag,
+        compat: CompatConfig::default(),
+    };
+    let mut flags = [0; 3];
+    let events = detect_pixel_with_curves(
+        0,
+        &[2., -2., 2.],
+        &[0.; 3],
+        &[1.; 3],
+        &[-1.; 3],
+        &params,
+        &mut Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some((&mut [0.; 6], &mut flags)),
+        None,
+    );
+    assert_eq!(events.len(), 2);
+    assert_eq!(flags.map(|f| f & (2 | 4)), [2, 4, 2]); // Daily exceedances.
+    assert_eq!(flags.map(|f| f & (8 | 16)), [8, 8 | 16, 8]); // Event membership.
+}
+
+#[test]
+fn long_window_run_splits_without_losing_samples() {
+    let n = u16::MAX as usize + 2;
+    let plan = build_window_plan(
+        &vec![2000; n],
+        &vec![1; n],
+        &vec![1; n],
+        1,
+        1,
+        Feb29Mode::WindowDirect,
+    );
+    let crate::baseline::WindowSamples::DirectRuns { runs, expected } = plan.samples else {
+        panic!()
+    };
+    assert_eq!(runs[0], [(0, u16::MAX), (u16::MAX as u32, 2)]);
+    assert_eq!(expected, [n]);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(40))]
+
+    #[test]
+    fn padding_extreme_endpoints_stays_finite(gap in 1usize..=40, extra in 0usize..=10) {
+        let mut values = vec![f64::NAN; gap + 2];
+        values[0] = -1e308;
+        values[gap + 1] = 1e308;
+        let mut out = Vec::new();
+        crate::detect::pad_short_gaps(&values, gap + extra, &mut out);
+        prop_assert!(out.iter().all(|x| x.is_finite()));
+        prop_assert!(out.is_sorted());
+    }
+
+    #[test]
+    fn merged_window_runs_match_boolean_inclusion(
+        samples in prop::collection::vec((1u16..=12, prop::bool::weighted(0.25)), 1..=128),
+        half in 1usize..=24,
+    ) {
+        let n = samples.len();
+        let (doys, mask): (Vec<_>, Vec<_>) = samples.iter().map(|&(d, keep)| (d, u8::from(keep))).unzip();
+        let plan = build_window_plan(&vec![2000; n], &doys, &mask, 12, half, Feb29Mode::WindowDirect);
+        let crate::baseline::WindowSamples::DirectRuns { runs, expected } = plan.samples else { panic!() };
+        for (day, run) in runs.iter().enumerate() {
+            let included: Vec<_> = (0..n).filter(|&i| samples.iter().enumerate().any(
+                |(t, &(d, keep))| keep && d as usize == day + 1 && i.abs_diff(t) <= half
+            )).collect();
+            let actual: Vec<_> = run.iter().flat_map(|&(start, len)| start as usize..start as usize + len as usize).collect();
+            prop_assert_eq!(expected[day], included.len());
+            prop_assert_eq!(actual, included);
+        }
+    }
 
     #[test]
     fn quantile_sorted_unsorted_permutation_and_monotonic(

@@ -483,3 +483,87 @@ def test_cf_horizontal_singleton_survives_auto_squeeze(attrs):
     with _detect(data, region={"lat": [2, 2]}, squeeze_singleton=True) as result:
         assert result.events.spatial_dims == ("j",)
         assert result.events.spatial_shape == (1,)
+
+
+@pytest.mark.parametrize("kind", ["eager", "step", "pixel"])
+def test_mask_rejects_wrong_selected_depth(tmp_path, kind):
+    data = _grid(True).expand_dims(depth=[0.5, 5], axis=1)
+    keep = xr.ones_like(data, dtype=bool).assign_coords(depth=[1., 5])
+    keep.to_netcdf(tmp_path / "keep.nc")
+    with xr.open_dataarray(tmp_path / "keep.nc") as source:
+        mask = keep if kind == "eager" else mx.build_mask(mask=source, scope=kind)
+        opts = dict(region={"depth": [0, 1]}, squeeze_singleton=True, mask=mask)
+        with pytest.raises(ValueError, match="coordinate 'depth'"):
+            _detect(data, **opts)
+        with pytest.raises(ValueError, match="coordinate 'depth'"):
+            mx.open_spool(data, spool_dir=tmp_path, **opts)
+
+
+def test_config_rejects_wrong_selected_depth(tmp_path):
+    data = _grid(True).expand_dims(depth=[0.5, 5], axis=1)
+    data.rename("sst").to_netcdf(tmp_path / "data.nc")
+    data.assign_coords(depth=[1., 5]).rename("ice").to_netcdf(tmp_path / "aux.nc")
+    cfg = tmp_path / "mask.yaml"
+    cfg.write_text(
+        f"data: {tmp_path / 'data.nc'}\nvar: sst\nsqueeze_singleton: depth\n"
+        "region: {depth: [0, 1]}\n"
+        f"mask: {{aux_file: {tmp_path / 'aux.nc'}, aux: ice, aux_max: 1, aux_nan_as_valid: false}}\n"
+    )
+    with pytest.raises(ValueError, match="coordinate 'depth'"):
+        mx.run_from_config(cfg)
+
+
+def test_named_squeeze_external_depth_alias(tmp_path):
+    data = _grid(True).expand_dims(depth=[0.5, 5], axis=1)
+    other = data.rename(depth="lev")
+    opts = dict(region={"depth": [0, 1]}, squeeze_singleton="depth")
+    with mx.detect(data, baseline=mx.FixedBaseline(clim_data=other), **opts) as result:
+        assert result.clim.dims == ("j", "i", "doy")
+    wrong = other.assign_coords(lev=[1., 5])
+    with mx.open_spool(other, spool_dir=tmp_path, **opts) as same:
+        with mx.detect(data, baseline=mx.FixedBaseline(clim_data=same), **opts) as result:
+            assert result.clim.dims == ("j", "i", "doy")
+    with (
+        mx.open_spool(wrong, region={"lev": [0, 1]}, squeeze_singleton="lev", spool_dir=tmp_path) as spool,
+        mx.open_spool(wrong.isel(lev=0), spool_dir=tmp_path) as scalar,
+    ):
+        for source in (wrong, wrong.isel(lev=0), spool, scalar):
+            with pytest.raises(ValueError, match="Baseline coordinate 'depth'"):
+                mx.detect(data, baseline=mx.FixedBaseline(clim_data=source), **opts)
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_labeled_baseline_selected_depth_before_sharding(external):
+    data = _grid(True).expand_dims(depth=[0.5, 5], axis=1)
+    high = xr.ones_like(data.isel(time=0, drop=True))
+    if external:
+        high = high.expand_dims(doy=np.arange(1, 367))
+
+    def detect(threshold):
+        base = mx.ExternalClimatology(threshold * 0, threshold) if external else mx.FixedThreshold(threshold)
+        return mx.detect(data, baseline=base, region={"depth": [0, 1]}, squeeze_singleton="depth", shard=(0, 2))
+
+    with pytest.raises(ValueError, match="Baseline coordinate 'depth'"):
+        detect(high.isel(depth=1))
+    with pytest.raises(ValueError, match="Baseline coordinate 'depth'"):
+        detect(high.assign_coords(depth=[1., 5]))
+    with detect(high) as actual, detect(high.isel(depth=0, drop=True)) as broadcast:
+        assert actual.events.to_arrow().equals(broadcast.events.to_arrow())
+
+
+def test_parquet_iter_chunks_uses_sequential_scan(tmp_path, monkeypatch):
+    path = tmp_path / "events.parquet"
+    with _detect(_grid(), out=path) as result:
+        expected = result.events.to_arrow()
+        store = result.events._store
+        original = store._slice_fn
+
+        def schema_only(start, stop):
+            assert start == stop == 0
+            return original(start, stop)
+
+        monkeypatch.setattr(store, "_slice_fn", schema_only)
+        chunks = list(result.events.iter_chunks(chunk_rows=1))
+        assert len(chunks) == len(expected)
+        for i, chunk in enumerate(chunks):
+            assert chunk.equals(expected.slice(i, 1))

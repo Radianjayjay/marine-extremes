@@ -48,9 +48,9 @@ Percentiles do **not** generally enclose the mean. Counterexample: `[0]*10 + [10
 
 ### INV-C02 — Moving windows equal independent year masks (PROVEN)
 
-For `Clamp` and `Shrink`, every deduplicated `MovingSchedule` plan is bit-identical to independently constructing the naive inclusive year interval, slicing the same samples, and computing its climatology. Duplicate detection years share exactly one plan; every detection position maps to exactly one plan.
+For `Clamp` and `Shrink`, every deduplicated `MovingSchedule` plan is bit-identical to independently constructing the naive inclusive year interval, slicing the same samples, and computing its climatology. Duplicate detection years share one plan. The direct runs together cover the union of clipped sample windows, with each index counted once even when windows overlap.
 
-*References:* `src/baseline/moving.rs::build_moving_schedule`; `src/proptests.rs::moving_schedule_matches_naive_year_masks`.
+*References:* `src/baseline/moving.rs::build_moving_schedule`; `src/proptests.rs::{moving_schedule_matches_naive_year_masks, merged_window_runs_match_boolean_inclusion, long_window_run_splits_without_losing_samples}`.
 
 ### INV-C03 — Centered linear detrending matches naive OLS (PROVEN)
 
@@ -105,7 +105,7 @@ Decline is the analogous right-boundary formula. `src/proptests.rs::negative_ons
 
 ### F3 — Crossed thresholds suppress both directions (PROVEN)
 
-If `thresh_high[t] < thresh_low[t] - 1e-12`, `event="both"` suppresses exceedance in both directions on that day. Near-equal curves therefore require an excursion greater than `1e-12` to count as crossed; equality and differences within the tolerance are not crossing. No day is marked both high and low. External crossed curves are diagnosed with `crossed_threshold_steps`.
+If `thresh_high[t] < thresh_low[t] - 1e-12`, `event="both"` suppresses exceedance in both directions on that day. The diagnostic `crossed_threshold_steps` counts these days. Daily high and low exceedance flags are mutually exclusive. Gap merging can still put the same day in both event spans. For values `[2, -2, 2]`, thresholds `±1`, `min_duration=1`, and `max_gap=1`, the middle day exceeds only the low threshold and belongs to both the one-day low event and the three-day high event.
 
 *References:* `src/detect.rs`; `src/proptests.rs::crossed_thresholds_suppress_both_directions`; `tests/property/test_prop_csr_and_invariants_f2.py::test_f3_crossed_external_curves_suppress_both_on_every_day`.
 
@@ -172,18 +172,21 @@ For `float32` and `float64`, randomized time×pixel batches, strip boundaries, a
 | **ME-07** rank-preserving sinks | Multi-tile 3D/4D inputs with an all-time land pixel round-trip through memory, NetCDF4, Zarr, and Parquet without changing events, CSR, or grids. | — | `test_prop_netcdf_4d_me07.py::test_every_rank_and_sink_preserves_events_csr_and_grids` |
 | **F2** malformed CSR | Every malformed offset/dtype case raises at both catalog and extraction boundaries, pre-rebase global corruption is rejected before subtraction, and Parquet CSR validation uses O(1) metadata. | `csr_event_packing_matches_naive_events_bit_for_bit` | `test_prop_csr_and_invariants_f2.py::{test_f2_every_malformed_csr_is_rejected_at_both_boundaries, test_f2_global_shard_offsets_reject_corruption_masked_by_rebasing, test_f2_parquet_csr_validation_uses_o1_metadata_without_reading_rows}` |
 | **F1** adjacent rates | Negative rates follow the exact adjacent-anomaly equations under varying thresholds. | `negative_onset_and_decline_rates_follow_adjacent_anomaly_formula` | — |
-| **F3** crossed external curves | Same-day high/low overlap is impossible; excursions beyond `1e-12` are suppressed and diagnosed. | `crossed_thresholds_suppress_both_directions` | `test_f3_crossed_external_curves_suppress_both_on_every_day` |
+| **F3** crossed external curves | Daily exceedances are disjoint. Merged event spans may overlap. | `crossed_thresholds_suppress_both_directions`, `gap_merged_membership_can_overlap` | `test_f3_crossed_external_curves_suppress_both_on_every_day` |
 | **F4** working dtype | Spool matches its same-dtype direct cast; cross-dtype equality is explicitly rejected as an invariant. | `spool_writer_reader_preserves_ieee_bits` | `test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal` |
 | Extreme-value quantile overflow | Length-34-or-greater opposite-sign samples (forcing `select_nth_unstable_by`) remain finite across the explicit sign-crossing rank and sorted/unsorted results are bit-identical. | `quantile_extreme_opposite_sign_is_finite` | — |
 
 ## 5. Execution contract
 
+Run in a virtual environment with the package and its compiled extension installed from this checkout.
+
 ```bash
+python -m pip install ".[io,dev]"
 cargo fmt --check
 cargo clippy --lib -- -D warnings
 cargo test --lib
 ruff check tests/property
-PYTHONPATH="$PWD/python" pytest tests/property -m property -v --strict-markers
+pytest tests/property -m property -v --strict-markers
 ```
 
-Hypothesis properties use per-example temporary directories and explicitly close datasets/results. Every test under `tests/property/` receives the `property` marker automatically. Tests use small shapes and bounded example counts to keep the complete Python property suite below the 45-second target while preserving shrinking. No test requires `maturin develop` or modifies the shared conda environment.
+Hypothesis properties use per-example temporary directories and explicitly close datasets/results. Every test under `tests/property/` receives the `property` marker automatically. Tests use small shapes and bounded example counts to keep the complete Python property suite below the 45-second target while preserving shrinking.

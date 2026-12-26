@@ -18,7 +18,7 @@ pub fn cmp_finite(a: &f64, b: &f64) -> Ordering {
 
 /// Interpolate finite endpoints without overflowing when their difference is infinite.
 #[inline]
-fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
+pub(crate) fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
     if frac <= 0.0 {
         return a;
     }

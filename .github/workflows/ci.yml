@@ -27,14 +27,14 @@ jobs:
         run: cargo fmt --check
       - name: Run Rust clippy
         run: cargo clippy --lib -- -D warnings
-      - name: Run Rust unit tests
-        run: cargo test --lib
       - name: Build and install marine-extremes wheel
         run: |
           python -m pip install --upgrade pip maturin
           maturin build --release --out dist
           WHEEL=$(ls dist/marine_extremes-*.whl)
           python -m pip install "${WHEEL}[io,mcp,dev]"
+      - name: Run Rust unit tests
+        run: cargo test --lib
       - name: Run Ruff lint checks
         run: ruff check python tests examples benchmarks
       - name: Run Python test suite

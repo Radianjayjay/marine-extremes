@@ -72,7 +72,7 @@ All numbers below were measured on the same Torque/PBS cluster (`Intel Xeon Gold
 
 - Hardware: local workstation, `RAYON_NUM_THREADS=4`, Python 3.14.7, Rust 1.x release build.
 - Parity: **12 / 12** cases retain exact v0.2.4 event counts and Arrow SHA256 digests.
-- Wall speedup from moving-window plan reuse (`M2-A`): `40y_w11_high` `0.822 s → 0.502 s` (**1.64×**), `40y_w11_both` `1.174 s → 0.879 s` (**1.34×**), `40y_w31_both` `0.719 s → 0.611 s` (**1.18×**).
+- Each `mx.detect()` call builds its own schedule. Merging overlapping sample intervals and reusing the schedule across tiles reduced wall time for `40y_w11_high` `0.822 s → 0.502 s` (**1.64×**), `40y_w11_both` `1.174 s → 0.879 s` (**1.34×**), `40y_w31_both` `0.719 s → 0.611 s` (**1.18×**).
 
 **Host / environment record (M4 HPC cluster)**
 

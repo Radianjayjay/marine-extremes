@@ -16,16 +16,19 @@ from marine_extremes import _core, geography
 from marine_extremes.calendar import CalendarInfo, build_period_mask, effective_feb29_mode, encode_time_axis
 from marine_extremes.cf import cf_auxiliary_vars, resolve_time_dim
 from marine_extremes.compat import CompatProfile
+from marine_extremes.masking import _check_selected_coords, normalize_mask
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
     _apply_region,
+    _squeeze_singleton_dims,
     estimate_max_tile_pixels,
     iter_shard_tiles,
     iter_spatial_tiles,
     load_tile_as_pixels_x_time,
     open_data_input,
     resolve_region_dim,
+    slice_region,
 )
 
 DateLike = str | int | Any
@@ -197,32 +200,46 @@ def _validate_percentiles(
     if ev_mode == "both" and p_lo >= p_hi:
         raise ValueError(f"event='both' requires pctile_low < pctile_high (got {p_lo} >= {p_hi}).")
 
-def _slice_outer_array(
-    obj: Any,
-    shard_outer_slice: tuple[str, slice] | None,
-    *,
-    expected_outer_len: int | None = None,
-) -> Any:
-    """Slice an external DataArray or array-like along the shard's outer spatial dimension after size check."""
-    if shard_outer_slice is None or obj is None or np.ndim(obj) == 0:
-        return obj
-    outer_dim, outer_sl = shard_outer_slice
+def _baseline_region(da, ctx, time_dim):
+    """Resolve primary region keys on this source, skipping already wrapped axes."""
+    present = {}
+    squeeze = set()
+    for key, bounds in (ctx.opened.region_axes or {}).items():
+        try:
+            dim = resolve_region_dim(da, key, time_dim=time_dim)
+        except ValueError:
+            continue  # Preselected or broadcast axis.
+        target = ctx.full_spatial_coords.get(dim)
+        if target is None or dim not in da.coords or not np.array_equal(da[dim].values, target):
+            present[key] = bounds
+        if key in ctx.opened.squeezed_coords:
+            squeeze.add(dim)
+    return present, squeeze
+
+
+def _prepare_baseline_array(obj: Any, ctx: RunContext) -> Any:
+    """Select labeled axes and verify their values before positional sharding."""
+    outer_dim, outer_sl = ctx.shard_outer_slice or (None, None)
+    expected_outer_len = ctx.full_spatial_shape[0] if ctx.full_spatial_shape else None
     if isinstance(obj, xr.DataArray):
-        if outer_dim in obj.dims:
-            if expected_outer_len is not None and int(obj.sizes[outer_dim]) != expected_outer_len:
-                raise ValueError(
-                    f"External array dim '{outer_dim}' has length {obj.sizes[outer_dim]}, expected {expected_outer_len}."
-                )
-            return obj.isel({outer_dim: outer_sl})
+        # A retained shard axis must already match the full regional grid.
+        if outer_dim in obj.dims and obj.sizes[outer_dim] != expected_outer_len:
+            raise ValueError(
+                f"External array dim '{outer_dim}' has length {obj.sizes[outer_dim]}, expected {expected_outer_len}."
+            )
+        axes, squeeze = _baseline_region(obj, ctx, ctx.opened.time_dim)
+        obj = slice_region(obj, axes, time_dim=ctx.opened.time_dim)
+        _check_selected_coords(ctx.opened, obj, "Baseline")
+        obj = _squeeze_singleton_dims(obj, ctx.opened.time_dim, tuple(squeeze))
+        return obj.isel({outer_dim: outer_sl}) if outer_dim in obj.dims else obj
+    if outer_sl is None or obj is None or np.ndim(obj) == 0:
         return obj
     arr = np.asarray(obj)
-    if arr.ndim >= 1:
-        if expected_outer_len is not None and arr.shape[0] != expected_outer_len:
-            raise ValueError(
-                f"External array outer dimension length {arr.shape[0]} does not match expected {expected_outer_len}."
-            )
-        return arr[outer_sl]
-    return obj
+    if expected_outer_len is not None and arr.shape[0] != expected_outer_len:
+        raise ValueError(
+            f"External array outer dimension length {arr.shape[0]} does not match expected {expected_outer_len}."
+        )
+    return arr[outer_sl]
 
 def _check_grid_coordinates(opened: OpenedInput, *arrays: Any) -> None:
     """Compare labeled baseline axes before positional tile reads. Unlabeled axes still broadcast."""
@@ -279,29 +296,14 @@ def _open_and_validate_clim_source(
     )
     try:
         if ctx.opened.region_axes is not None and ext.spool is None:
-            # Geographic exclusions come from the primary grid after sharding.
-            present = {}
-            for key, bounds in ctx.opened.region_axes.items():
-                try:
-                    dim = resolve_region_dim(ext.da, key, time_dim=ext.time_dim)
-                except ValueError:
-                    continue  # A preselected baseline may already omit the squeezed axis.
-                # Wrapped longitude selections are no longer monotonic. Avoid
-                # slicing aligned axes again, including before outer sharding.
-                target = ctx.full_spatial_coords.get(dim)
-                if target is None or not np.array_equal(ext.spatial_coords[dim], target):
-                    present[key] = bounds
-            squeeze = ctx.opened.region_squeeze or ctx.squeeze_singleton
-            if squeeze is True:
-                # Keep any singleton rows/columns retained on the detection grid.
-                squeeze = tuple(d for d in ext.spatial_dims if d not in ctx.opened.spatial_dims)
-            _apply_region(ext, present, None, squeeze)
-        for dim, selected in ctx.opened.squeezed_coords.items():
-            other = ext.squeezed_coords.get(dim)
-            if other is None and dim in ext.da.coords and ext.da[dim].ndim == 0:
-                other = np.atleast_1d(ext.da[dim].values)
-            if other is not None and not np.array_equal(selected, other):
-                raise ValueError(f"Baseline coordinate '{dim}' does not match the input grid.")
+            present, squeeze = _baseline_region(ext.da, ctx, ext.time_dim)
+            requested = ctx.opened.region_squeeze or ctx.squeeze_singleton
+            if requested is True:
+                squeeze.update(set(ext.spatial_dims).difference(ctx.opened.spatial_dims))
+            elif requested:
+                squeeze.update((requested,) if isinstance(requested, str) else requested)
+            _apply_region(ext, present, None, tuple(squeeze))
+        _check_selected_coords(ctx.opened, ext.da, "Baseline", ext.squeezed_coords)
         if ctx.shard_outer_slice is not None and (
             ext.spool is None or (isinstance(clim_data, SpoolHandle) and clim_data.shard_bounds is None)
         ):
@@ -330,8 +332,6 @@ def _open_and_validate_clim_source(
                 f"is incompatible with data calendar '{ctx.cal_full.calendar}' (year_len={ctx.cal_full.year_len})."
             )
         if ext.spool is None and ctx.opened.mask is not None and ctx.opened.time_dim not in ctx.opened.mask.dims:
-            from marine_extremes.masking import normalize_mask
-
             ext.mask = normalize_mask(ctx.opened.mask, ext, squeeze_singleton=ctx.squeeze_singleton)
         return ext, cal_c
     except BaseException:
@@ -379,7 +379,7 @@ def _validate_and_broadcast_spatial(
         shape_with_ones = tuple(tile.tile_shape[i] if d in present else 1 for i, d in enumerate(spatial_dims))
         tile_arr = np.broadcast_to(arr.reshape(shape_with_ones), tile.tile_shape).reshape(tile.n_pixels, 1)
         return np.ascontiguousarray(np.broadcast_to(tile_arr, (tile.n_pixels, n_det)), dtype=np.float64)
-    arr = np.asarray(val, dtype=np.float64)
+    arr = np.asarray(val)
     if not spatial_dims:
         return np.full((tile.n_pixels, n_det), float(arr.reshape(())), dtype=np.float64)
     sub_arr = arr[tuple(tile.isel_dict[d] for d in spatial_dims)].reshape(tile.n_pixels, 1)
@@ -454,7 +454,7 @@ def _extract_external_clim_tile(
         tiled = np.broadcast_to(arr.reshape(shape_with_ones), (*tile.tile_shape, *extra_shape))
         return np.ascontiguousarray(tiled.reshape(tile.n_pixels, *extra_shape), dtype=np.float64)
 
-    arr = np.asarray(obj, dtype=np.float64)
+    arr = np.asarray(obj)
     if not spatial_dims:
         if time_slice is not None and n_full_time is not None and arr.shape == (n_full_time,) and arr.shape != extra_shape:
             arr = arr[time_slice]
@@ -1079,10 +1079,9 @@ class _PreparedFixedThreshold(PreparedBaseline):
                 f"FixedThreshold with event='both' requires threshold_high >= threshold_low "
                 f"(got {base.threshold_high} < {base.threshold_low})."
             )
-        exp_outer = ctx.full_spatial_shape[0] if (ctx.full_spatial_shape and ctx.shard_outer_slice is not None) else None
-        clim_val = _slice_outer_array(base.climatology, ctx.shard_outer_slice, expected_outer_len=exp_outer)
-        hi_val = _slice_outer_array(base.threshold_high, ctx.shard_outer_slice, expected_outer_len=exp_outer)
-        lo_val = _slice_outer_array(base.threshold_low, ctx.shard_outer_slice, expected_outer_len=exp_outer)
+        clim_val = _prepare_baseline_array(base.climatology, ctx)
+        hi_val = _prepare_baseline_array(base.threshold_high, ctx)
+        lo_val = _prepare_baseline_array(base.threshold_low, ctx)
         for spec_val in (clim_val, hi_val, lo_val):
             _validate_fixed_threshold_spec(spec_val, ctx.opened.spatial_dims, ctx.opened.spatial_shape)
         _check_grid_coordinates(ctx.opened, clim_val, hi_val, lo_val)
@@ -1127,12 +1126,9 @@ class _PreparedExternalClimatology(PreparedBaseline):
             self._closers.extend(c2)
             self._lo, c3 = _open_external_clim_array(base.thresh_low, ("thresh_low",))
             self._closers.extend(c3)
-            if ctx.shard_outer_slice is not None:
-                exp_outer = ctx.full_spatial_shape[0] if ctx.full_spatial_shape else None
-                self._seas = _slice_outer_array(self._seas, ctx.shard_outer_slice, expected_outer_len=exp_outer)
-                self._hi = _slice_outer_array(self._hi, ctx.shard_outer_slice, expected_outer_len=exp_outer)
-                self._lo = _slice_outer_array(self._lo, ctx.shard_outer_slice, expected_outer_len=exp_outer)
-
+            self._seas = _prepare_baseline_array(self._seas, ctx)
+            self._hi = _prepare_baseline_array(self._hi, ctx)
+            self._lo = _prepare_baseline_array(self._lo, ctx)
             _check_grid_coordinates(ctx.opened, self._seas, self._hi, self._lo)
             ref = self._seas if self._seas is not None else (self._hi if self._hi is not None else self._lo)
             self._doy_idx: np.ndarray | None = None
@@ -1363,6 +1359,16 @@ def run_climatology_only(
     """Compute climatology and upper/lower thresholds using the compiled Rust plans."""
     feb29 = effective_feb29_mode(cal, prof.feb29_mode)
     total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
+    # Flat shards retain the entire grid, even when only a few pixels are filled.
+    years = np.unique(cal.years).size if isinstance(base, MovingBaseline) else 1
+    output_bytes = total_pixels * years * cal.year_len * (3 * 8 + (4 if return_valid_count else 0))
+    if isinstance(base, DetrendedBaseline):
+        output_bytes += total_pixels * 3 * 8
+    if output_bytes > mem_bytes:
+        raise MemoryError(
+            f"Climatology output requires {output_bytes / 2**30:.3g} GiB, exceeding memory_limit "
+            f"({mem_bytes / 2**30:.3g} GiB). Stream with detect(..., out=..., clim_out=...) instead."
+        )
     base_attrs = {
         "baseline": repr(base),
         "compat": prof.name,

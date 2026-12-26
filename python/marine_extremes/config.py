@@ -25,7 +25,6 @@ from marine_extremes.io import align_out_suffix, resolve_out_format
 from marine_extremes.masking import LazyMask, _normalize_values, _values_overlap, build_mask, get_lazy_mask_spec
 from marine_extremes.result import DetectResult
 from marine_extremes.streaming import (
-    _squeeze_singleton_dims,
     open_path_dataset,
     resolve_config_input_paths,
     resolve_region_dim,
@@ -304,21 +303,6 @@ def _slice_da_for_region(arr: Any, region: dict[str, list[float]] | None, time_d
     return slice_region(arr, sub_reg, time_dim=t_dim) if sub_reg else arr
 
 
-def _squeeze_da_for_config(
-    arr: Any,
-    squeeze_singleton: bool | str | Sequence[str],
-    time_dim: str | None,
-) -> Any:
-    if not squeeze_singleton or not isinstance(arr, xr.DataArray):
-        return arr
-    t_req = "auto" if time_dim is None else str(time_dim)
-    try:
-        resolved_t: Any = resolve_time_dim(arr, t_req)
-    except ValueError:
-        resolved_t = None
-    return _squeeze_singleton_dims(arr, resolved_t, squeeze_singleton)
-
-
 def _parse_mask(
     raw: dict[str, Any] | None,
     ds: Any = None,
@@ -327,7 +311,6 @@ def _parse_mask(
     default_var: str | None = None,
     region: dict[str, list[float]] | None = None,
     time_dim: str | None = "auto",
-    squeeze_singleton: bool | str | Sequence[str] = False,
     align_time: str = "exact",
     closers: list[Any] | None = None,
 ) -> Any:
@@ -392,9 +375,6 @@ def _parse_mask(
     mask_arr = _slice_da_for_region(mask_arr, region, mask_tdim)
     aux = _slice_da_for_region(aux, region, mask_tdim)
     data = _slice_da_for_region(data, region, mask_tdim)
-    mask_arr = _squeeze_da_for_config(mask_arr, squeeze_singleton, mask_tdim)
-    aux = _squeeze_da_for_config(aux, squeeze_singleton, mask_tdim)
-    data = _squeeze_da_for_config(data, squeeze_singleton, mask_tdim)
 
     built = build_mask(
         data=data,
@@ -511,7 +491,6 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None):
                 default_var=var,
                 region=mask_region,
                 time_dim=detect_kwargs.get("time_dim", "auto"),
-                squeeze_singleton=detect_kwargs.get("squeeze_singleton", False),
                 align_time=detect_kwargs.get("align_time", "exact"),
                 closers=closers,
             )

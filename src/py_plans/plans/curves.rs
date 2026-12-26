@@ -40,29 +40,25 @@ impl CurvesPlan {
             lower_bound,
             bound_policy,
         )?;
-        let d_doys_vec = optional_array_vec(det_doys.as_ref(), "det_doys")?;
         let yl = if det_doys.is_some() {
             year_len.ok_or_else(|| PyValueError::new_err("year_len required with det_doys"))?
         } else {
             year_len.unwrap_or(0)
         };
+        let d_doys = optional_array_slice(det_doys.as_ref(), "det_doys")?;
+        let d_years = optional_array_slice(det_years.as_ref(), "det_years")?;
         if det_doys.is_some() {
-            validate_doys(&d_doys_vec, yl, "det_doys")?;
-        }
-        let d_doys = det_doys.is_some().then_some(d_doys_vec);
-        let d_years_vec = optional_array_vec(det_years.as_ref(), "det_years")?;
-        if let Some(ref dd) = d_doys {
-            if det_years.is_some() && d_years_vec.len() != dd.len() {
+            if det_years.is_some() && d_years.len() != d_doys.len() {
                 return Err(PyValueError::new_err(
                     "det_years length must match det_doys length",
                 ));
             }
+            validate_doys(d_doys, yl, "det_doys")?;
         }
-        let d_years = det_years.is_some().then_some(d_years_vec);
         Ok(Self {
             params,
-            det_doys: d_doys,
-            det_years: d_years,
+            det_doys: det_doys.as_ref().map(|_| d_doys.to_vec()),
+            det_years: det_years.as_ref().map(|_| d_years.to_vec()),
             year_len: yl,
         })
     }
