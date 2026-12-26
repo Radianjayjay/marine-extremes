@@ -2,21 +2,39 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import glob as glob_mod
+import hashlib
 import itertools
 import json
 import math
+import os
+import stat as stat_mod
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 import xarray as xr
+from xarray.backends import BackendArray
+from xarray.core import indexing as xr_indexing
 
 from marine_extremes import _core, geography
+from marine_extremes.calendar import _CF_TIME_UNITS_RE, CF_TIME_UNITS, cf_days_to_time, time_to_cf_days
 from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim, select_dataset_var
+
+try:
+    import cftime as _cftime
+except ImportError:  # pragma: no cover - cftime is a standard xarray dependency
+    _cftime = None
+
+try:
+    import netCDF4 as _netCDF4
+except ImportError:  # pragma: no cover - optional fast reader
+    _netCDF4 = None
 
 if TYPE_CHECKING:
     from marine_extremes.spool import TileSpoolStore
@@ -223,6 +241,7 @@ class OpenedInput:
     spool: TileSpoolStore | None = None
     owns_spool: bool = True
     region_mask: np.ndarray | None = None
+    multifile_manifest: MultiFileManifest | None = None
 
     def spatial_selection(self) -> np.ndarray | None:
         """Keep spatial exclusions for an external baseline, never time-varying masks."""
@@ -301,6 +320,673 @@ def resolve_input_paths(path: str | Path) -> tuple[list[Path], bool]:
     raise FileNotFoundError(f"Input path does not exist: {p}")
 
 
+_CALENDAR_ALIASES: dict[str, str] = {
+    "": "standard",
+    "gregorian": "standard",
+    "gregorian_calendar": "standard",
+    "standard": "standard",
+    "proleptic_gregorian": "proleptic_gregorian",
+    "noleap": "noleap",
+    "365_day": "noleap",
+    "all_leap": "all_leap",
+    "366_day": "all_leap",
+    "360_day": "360_day",
+    "julian": "julian",
+    "none": "standard",
+}
+_PROBE_CACHE: dict[tuple[str, int, int], _FileProbe] = {}
+
+
+def _attr_str(value: Any) -> str:
+    if isinstance(value, (bytes, bytearray, np.bytes_)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _norm_calendar(value: Any) -> str:
+    if value is None:
+        return "standard"
+    key = _attr_str(value).strip().lower()
+    return _CALENDAR_ALIASES.get(key, key or "standard")
+
+
+class _TimeValidationError(ValueError):
+    """Intra-file time ordering/value validation failed."""
+
+
+@dataclass(frozen=True)
+class _FileProbe:
+    path: str
+    time_days: np.ndarray | None = None
+    calendar: str | None = None
+    is_cf: bool = False
+    grid_sig: tuple[tuple[str, int], ...] = ()
+    schema_ok: bool = True
+    static_hashes: dict[str, str] = dataclass_field(default_factory=dict)
+    error: str | None = None
+    error_kind: str | None = None
+
+
+@dataclass(frozen=True)
+class MultiFileManifest:
+    """Chronological multi-file layout attached privately to a lazy xarray Dataset."""
+
+    paths: tuple[Path, ...]
+    time_dim: str
+    time_cum_offsets: np.ndarray
+    calendar: str
+
+    @property
+    def ordered_paths(self) -> tuple[Path, ...]:
+        return self.paths
+
+
+class _LazyMultiFileDataset(xr.Dataset):
+    __slots__ = ("_mx_multifile_manifest",)
+
+
+def _unmasked_array(raw: Any) -> np.ndarray:
+    arr = np.ma.asarray(raw)
+    if np.ma.isMaskedArray(arr):
+        if np.any(np.ma.getmaskarray(arr)):
+            raise _TimeValidationError("Time coordinate contains fill/missing values.")
+        arr = np.ma.getdata(arr)
+    return np.asarray(arr)
+
+
+def _decode_time_days(raw: Any, units: Any, calendar: Any) -> tuple[np.ndarray, str, bool]:
+    arr = _unmasked_array(raw)
+    if arr.ndim != 1:
+        raise _TimeValidationError(f"Time coordinate must be 1-D, got shape {arr.shape}.")
+    unit_s = _attr_str(units).strip() if units is not None else ""
+    if unit_s and _CF_TIME_UNITS_RE.match(unit_s):
+        if _cftime is None:  # pragma: no cover
+            raise _TimeValidationError("CF time decoding requires cftime.")
+        cal = _norm_calendar(calendar)
+        try:
+            arr_f = np.asarray(arr, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise _TimeValidationError(f"CF time coordinate is not numeric: {exc}") from exc
+        if arr_f.size == 0:
+            raise _TimeValidationError("Time coordinate is empty.")
+        if not np.all(np.isfinite(arr_f)):
+            raise _TimeValidationError("Time coordinate contains non-finite values.")
+        try:
+            dates = _cftime.num2date(arr_f, units=unit_s, calendar=cal)
+            days = _cftime.date2num(dates, units=CF_TIME_UNITS, calendar=cal)
+        except Exception as exc:
+            raise _TimeValidationError(f"Failed to decode CF time units={unit_s!r} calendar={cal!r}: {exc}") from exc
+        days_arr = np.asarray(days, dtype=np.float64)
+        is_cf = True
+    else:
+        try:
+            days_arr = np.asarray(arr, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise _TimeValidationError(f"Time coordinate is not numeric: {exc}") from exc
+        if days_arr.size == 0:
+            raise _TimeValidationError("Time coordinate is empty.")
+        if not np.all(np.isfinite(days_arr)):
+            raise _TimeValidationError("Time coordinate contains non-finite values.")
+        cal = "numeric"
+        is_cf = False
+    if days_arr.size > 1 and not bool(np.all(np.diff(days_arr) > 0)):
+        raise _TimeValidationError("Time coordinate must be strictly increasing within each file.")
+    return days_arr, cal, is_cf
+
+
+def _hash_array(values: Any) -> str:
+    arr = np.asarray(values)
+    if np.ma.isMaskedArray(values):
+        data = np.ma.getdata(values)
+        mask = np.ma.getmaskarray(values)
+        if data.dtype.kind in "biufc":
+            f = data.astype(np.float64 if data.dtype.kind != "c" else np.complex128)
+            f = np.where(mask, np.nan, f)
+            payload = np.ascontiguousarray(f).tobytes()
+        else:
+            payload = b"|".join(_attr_str(x).encode("utf-8") for x in np.asarray(data).reshape(-1))
+        tag = "numeric" if arr.dtype.kind in "biufc" else "other"
+    elif arr.dtype.kind in "biufc":
+        f = arr.astype(np.float64 if arr.dtype.kind != "c" else np.complex128)
+        payload = np.ascontiguousarray(f).tobytes()
+        tag = "numeric"
+    else:
+        payload = b"|".join(_attr_str(x).encode("utf-8") for x in arr.reshape(-1))
+        tag = "other"
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{arr.shape}|{tag}|".encode())
+    h.update(payload)
+    return h.hexdigest()
+
+
+def _probe_cache_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat_mod.S_ISREG(st.st_mode):
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size)
+
+
+def _probe_file_xarray(
+    path_str: str,
+    time_dim: str,
+    mask_and_scale: bool,
+    expected_schema: dict[str, tuple[str, ...]],
+    hash_specs: dict[str, tuple[int, ...]],
+) -> _FileProbe:
+    try:
+        with xr.open_dataset(path_str, mask_and_scale=mask_and_scale, decode_cf=True) as ds:
+            names = {str(k) for k in ds.variables}
+            if names != set(expected_schema):
+                return _FileProbe(path=path_str, schema_ok=False)
+            for vname, var in ds.variables.items():
+                if tuple(str(d) for d in var.dims) != expected_schema.get(str(vname)):
+                    return _FileProbe(path=path_str, schema_ok=False)
+            if time_dim not in ds.variables:
+                return _FileProbe(path=path_str, schema_ok=False)
+            tc = ds.variables[time_dim]
+            if tc.ndim != 1 or tc.dims != (time_dim,):
+                return _FileProbe(path=path_str, schema_ok=False)
+            grid_sig = tuple(sorted((str(d), int(size)) for d, size in ds.sizes.items() if str(d) != time_dim))
+            tinfo = _template_time_days(tc)
+            if tinfo is None:
+                return _FileProbe(path=path_str, error="Unable to decode time coordinate", error_kind="time")
+            days, cal, is_cf = tinfo
+            if not np.all(np.isfinite(days)):
+                raise _TimeValidationError("Time coordinate contains non-finite values.")
+            if days.size > 1 and not bool(np.all(np.diff(days) > 0)):
+                raise _TimeValidationError("Time coordinate must be strictly increasing within each file.")
+            static_hashes: dict[str, str] = {}
+            for vname, shape in hash_specs.items():
+                var = ds.variables[vname]
+                if tuple(int(s) for s in var.shape) != tuple(shape):
+                    return _FileProbe(path=path_str, schema_ok=False)
+                static_hashes[vname] = _hash_array(var.values)
+            return _FileProbe(
+                path=path_str,
+                time_days=np.asarray(days, dtype=np.float64),
+                calendar=cal,
+                is_cf=is_cf,
+                grid_sig=grid_sig,
+                schema_ok=True,
+                static_hashes=static_hashes,
+            )
+    except _TimeValidationError as exc:
+        return _FileProbe(path=path_str, error=str(exc), error_kind="time")
+    except Exception as exc:
+        return _FileProbe(path=path_str, error=f"{type(exc).__name__}: {exc}", error_kind="open")
+
+
+def _probe_file_worker(args: tuple[str, str, bool, dict[str, tuple[str, ...]], dict[str, tuple[int, ...]]]) -> _FileProbe:
+    path_str, time_dim, mask_and_scale, expected_schema, hash_specs = args
+    if _netCDF4 is None:
+        return _probe_file_xarray(path_str, time_dim, mask_and_scale, expected_schema, hash_specs)
+    try:
+        with _netCDF4.Dataset(path_str, "r") as nc:
+            names = {str(k) for k in nc.variables}
+            if names != set(expected_schema):
+                return _FileProbe(path=path_str, schema_ok=False)
+            for vname, var in nc.variables.items():
+                dims = tuple(str(d) for d in var.dimensions)
+                if dims != expected_schema.get(str(vname)):
+                    return _FileProbe(path=path_str, schema_ok=False)
+            if time_dim not in nc.variables:
+                return _FileProbe(path=path_str, schema_ok=False)
+            tvar = nc.variables[time_dim]
+            if tuple(str(d) for d in tvar.dimensions) != (time_dim,):
+                return _FileProbe(path=path_str, schema_ok=False)
+            grid_sig = tuple(sorted((str(d), int(len(dim))) for d, dim in nc.dimensions.items() if str(d) != time_dim))
+            tvar.set_auto_maskandscale(mask_and_scale)
+            raw_time = tvar[:]
+            units = calendar = None
+            for attr_name in tvar.ncattrs():
+                lname = str(attr_name).lower()
+                if lname == "units":
+                    units = tvar.getncattr(attr_name)
+                elif lname == "calendar":
+                    calendar = tvar.getncattr(attr_name)
+            days, cal, is_cf = _decode_time_days(raw_time, units, calendar)
+            static_hashes: dict[str, str] = {}
+            for vname, shape in hash_specs.items():
+                v = nc.variables[vname]
+                if tuple(int(s) for s in v.shape) != tuple(shape):
+                    return _FileProbe(path=path_str, schema_ok=False)
+                v.set_auto_maskandscale(mask_and_scale)
+                static_hashes[vname] = _hash_array(v[...])
+            return _FileProbe(
+                path=path_str,
+                time_days=days,
+                calendar=cal,
+                is_cf=is_cf,
+                grid_sig=grid_sig,
+                schema_ok=True,
+                static_hashes=static_hashes,
+            )
+    except _TimeValidationError as exc:
+        return _FileProbe(path=path_str, error=str(exc), error_kind="time")
+    except Exception as exc:
+        return _FileProbe(path=path_str, error=f"{type(exc).__name__}: {exc}", error_kind="open")
+
+
+def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: bool = False) -> xr.Dataset:
+    kw: dict[str, Any] = {
+        "combine": "by_coords",
+        "join": "outer",
+        "data_vars": "minimal",
+        "coords": "minimal",
+        "compat": "no_conflicts",
+        "mask_and_scale": mask_and_scale,
+    }
+    if zarr:
+        kw.update(engine="zarr", consolidated=False)
+    return xr.open_mfdataset([str(q) for q in paths], **kw)
+
+
+def _template_time_days(tc: xr.Variable) -> tuple[np.ndarray, str, bool] | None:
+    vals = np.asarray(tc.values)
+    if vals.ndim != 1 or vals.size == 0:
+        return None
+    enc_cal = tc.encoding.get("calendar", tc.attrs.get("calendar"))
+    try:
+        if vals.dtype.kind == "M":
+            days = np.asarray(time_to_cf_days(vals)[0], dtype=np.float64)
+            cal = _norm_calendar(enc_cal if enc_cal is not None else "standard")
+            return days, cal, True
+        if vals.dtype == object:
+            first = vals[0]
+            if not (hasattr(first, "calendar") or hasattr(first, "year")):
+                return None
+            obj_cal = getattr(first, "calendar", None)
+            days = np.asarray(time_to_cf_days(vals)[0], dtype=np.float64)
+            cal = _norm_calendar(enc_cal if enc_cal is not None else (obj_cal if obj_cal is not None else "standard"))
+            return days, cal, True
+        days = np.asarray(vals, dtype=np.float64)
+        return days, "numeric", False
+    except (TypeError, ValueError):
+        return None
+
+
+def _probe_paths(
+    paths: list[Path],
+    template_probe: _FileProbe,
+    *,
+    time_dim: str,
+    mask_and_scale: bool,
+    expected_schema: dict[str, tuple[str, ...]],
+    hash_specs: dict[str, tuple[int, ...]],
+    parallel: bool,
+) -> list[_FileProbe] | None:
+    probes: list[_FileProbe | None] = [None] * len(paths)
+    probes[0] = template_probe
+    keys: list[tuple[str, int, int] | None] = [_probe_cache_key(Path(p)) for p in paths]
+    if keys[0] is not None:
+        _PROBE_CACHE[keys[0]] = template_probe
+    pending: list[tuple[int, Path, tuple[str, int, int] | None]] = []
+    for i, p in enumerate(paths[1:], start=1):
+        key = keys[i]
+        cached = _PROBE_CACHE.get(key) if key is not None else None
+        if cached is not None:
+            probes[i] = cached
+        else:
+            pending.append((i, Path(p), key))
+    if pending:
+        args = [
+            (str(p), time_dim, mask_and_scale, expected_schema, hash_specs)
+            for _, p, _ in pending
+        ]
+        fresh: list[_FileProbe] | None = None
+        if parallel and len(args) >= 2:
+            workers = min(12, max(2, os.cpu_count() or 4))
+            chunksize = max(1, len(args) // (workers * 4))
+            try:
+                with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                    fresh = list(pool.map(_probe_file_worker, args, chunksize=chunksize))
+            except Exception:
+                fresh = None
+        if fresh is None:
+            fresh = [_probe_file_worker(a) for a in args]
+        for (i, _p, key), probe in zip(pending, fresh, strict=True):
+            probes[i] = probe
+            if key is not None and probe.error is None:
+                _PROBE_CACHE[key] = probe
+    out: list[_FileProbe] = []
+    for probe in probes:
+        assert probe is not None
+        out.append(probe)
+    return out
+
+
+class _LazyMultiFileArray(BackendArray):
+    """BackendArray reading only files intersecting the requested time slice."""
+
+    def __init__(
+        self,
+        paths: tuple[Path, ...],
+        time_cum_offsets: np.ndarray,
+        var_name: str,
+        shape: tuple[int, ...],
+        dtype: Any,
+        *,
+        time_axis: int | None,
+        mask_and_scale: bool,
+        decode_via_xarray: bool = False,
+    ) -> None:
+        self._paths = paths
+        self._cum = np.asarray(time_cum_offsets, dtype=np.int64)
+        self._var_name = var_name
+        self.shape = tuple(int(s) for s in shape)
+        self.dtype = np.dtype(dtype)
+        self._time_axis = time_axis
+        self._mask_and_scale = mask_and_scale
+        self._decode_via_xarray = decode_via_xarray
+
+    def _coerce(self, data: Any) -> np.ndarray:
+        arr = np.asarray(data)
+        if arr.dtype != self.dtype:
+            arr = arr.astype(self.dtype, copy=False)
+        return arr
+
+    def _read_file(self, path: Path, key: tuple[int | slice, ...]) -> np.ndarray:
+        if not self._decode_via_xarray and _netCDF4 is not None:
+            try:
+                with _netCDF4.Dataset(str(path), "r") as nc:
+                    var = nc.variables[self._var_name]
+                    var.set_auto_maskandscale(self._mask_and_scale)
+                    raw = var[key]
+                    if np.ma.isMaskedArray(raw):
+                        data = np.ma.getdata(raw)
+                        if self._mask_and_scale and np.any(np.ma.getmaskarray(raw)):
+                            data = np.where(np.ma.getmaskarray(raw), np.nan, data)
+                        return self._coerce(data)
+                    return self._coerce(raw)
+            except Exception:
+                pass
+        with xr.open_dataset(path, mask_and_scale=self._mask_and_scale) as fds:
+            var = fds[self._var_name]
+            sel = {dim: k for dim, k in zip(var.dims, key, strict=True)}
+            return self._coerce(var.isel(sel).values)
+
+    def __getitem__(self, key: Any) -> Any:
+        return xr_indexing.explicit_indexing_adapter(
+            key, self.shape, xr_indexing.IndexingSupport.BASIC, self._getitem
+        )
+
+    @staticmethod
+    def _normalize_key(key: tuple[Any, ...], shape: tuple[int, ...]) -> tuple[int | slice, ...]:
+        out: list[int | slice] = []
+        for k, n in zip(key, shape, strict=True):
+            if isinstance(k, (int, np.integer)):
+                idx = int(k)
+                if idx < 0:
+                    idx += n
+                if idx < 0 or idx >= n:
+                    raise IndexError(f"index {k} is out of bounds for axis with size {n}")
+                out.append(idx)
+            elif isinstance(k, slice):
+                start, stop, step = k.indices(n)
+                out.append(slice(start, stop, step))
+            else:
+                raise IndexError(f"Unsupported basic indexer {k!r}")
+        return tuple(out)
+
+    @staticmethod
+    def _shape_for_key(key: tuple[int | slice, ...]) -> tuple[int, ...]:
+        dims = []
+        for k in key:
+            if isinstance(k, slice):
+                dims.append(len(range(k.start, k.stop, k.step)))
+        return tuple(dims)
+
+    def _getitem(self, key: tuple[Any, ...]) -> np.ndarray:
+        if len(key) != len(self.shape):
+            raise IndexError(f"Expected {len(self.shape)} indices, got {len(key)}")
+        norm = self._normalize_key(key, self.shape)
+        if self._time_axis is None:
+            return self._read_file(self._paths[0], norm)
+        ax = self._time_axis
+        tk = norm[ax]
+        if isinstance(tk, int):
+            file_i = int(np.searchsorted(self._cum, tk, side="right") - 1)
+            file_i = max(0, min(file_i, len(self._paths) - 1))
+            local_key = list(norm)
+            local_key[ax] = tk - int(self._cum[file_i])
+            return self._read_file(self._paths[file_i], tuple(local_key))
+        start, stop, step = tk.start, tk.stop, tk.step
+        result_ax = sum(1 for i in range(ax) if not isinstance(norm[i], int))
+        if step < 0:
+            asc_key = list(norm)
+            asc_key[ax] = slice(stop + 1, start + 1, 1)
+            arr = self._getitem(tuple(asc_key))
+            slicer: list[Any] = [slice(None)] * arr.ndim
+            slicer[result_ax] = slice(None, None, step)
+            return np.ascontiguousarray(arr[tuple(slicer)])
+        if start >= stop:
+            return np.empty(self._shape_for_key(norm), dtype=self.dtype)
+        first_file = int(np.searchsorted(self._cum, start, side="right") - 1)
+        last_file = int(np.searchsorted(self._cum, stop - 1, side="right") - 1)
+        first_file = max(0, first_file)
+        last_file = min(len(self._paths) - 1, last_file)
+        parts: list[np.ndarray] = []
+        for file_i in range(first_file, last_file + 1):
+            f0 = int(self._cum[file_i])
+            f1 = int(self._cum[file_i + 1])
+            g0 = max(start, f0)
+            g1 = min(stop, f1)
+            if g0 >= g1:
+                continue
+            first = g0 + ((start - g0) % step)
+            if first >= g1:
+                continue
+            count = (g1 - 1 - first) // step + 1
+            local_start = first - f0
+            local_stop = local_start + (count - 1) * step + 1
+            local_key = list(norm)
+            local_key[ax] = slice(local_start, local_stop, step)
+            parts.append(self._read_file(self._paths[file_i], tuple(local_key)))
+        if not parts:
+            return np.empty(self._shape_for_key(norm), dtype=self.dtype)
+        result = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=result_ax)
+        return self._coerce(result)
+
+
+def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Dataset | None:
+    template_path = paths[0]
+    template_ds = xr.open_dataset(template_path, mask_and_scale=mask_and_scale, decode_cf=True)
+    try:
+        try:
+            time_dim = str(resolve_time_dim(template_ds))
+        except ValueError:
+            return None
+        if time_dim not in template_ds.variables:
+            return None
+        tc = template_ds.variables[time_dim]
+        if tc.ndim != 1 or tc.dims != (time_dim,):
+            return None
+        tinfo = _template_time_days(tc)
+        if tinfo is None:
+            return None
+        days0, cal0, is_cf0 = tinfo
+        if not np.all(np.isfinite(days0)):
+            raise ValueError(f"Time coordinate in '{template_path}' contains non-finite values.")
+        if days0.size > 1 and not bool(np.all(np.diff(days0) > 0)):
+            raise ValueError(f"Time coordinate in '{template_path}' is not strictly increasing.")
+        expected_schema = {
+            str(name): tuple(str(d) for d in var.dims) for name, var in template_ds.variables.items()
+        }
+        hash_specs: dict[str, tuple[int, ...]] = {}
+        template_hashes: dict[str, str] = {}
+        coord_names = {str(k) for k in template_ds.coords}
+        data_var_names = {str(k) for k in template_ds.data_vars}
+        for name, var in template_ds.variables.items():
+            sname = str(name)
+            if sname == time_dim or time_dim in var.dims:
+                continue
+            if var.size <= 16384:
+                hash_specs[sname] = tuple(int(s) for s in var.shape)
+                template_hashes[sname] = _hash_array(var.values)
+        template_grid = tuple(
+            sorted((str(d), int(size)) for d, size in template_ds.sizes.items() if str(d) != time_dim)
+        )
+        time_vars = [str(n) for n, v in template_ds.data_vars.items() if time_dim in v.dims]
+        if not time_vars:
+            return None
+        template_probe = _FileProbe(
+            path=str(template_path),
+            time_days=days0,
+            calendar=cal0,
+            is_cf=is_cf0,
+            grid_sig=template_grid,
+            schema_ok=True,
+            static_hashes=template_hashes,
+        )
+        # Snapshot schema/metadata and close the template file before scanning, so
+        # worker processes never inherit an open libhdf5 handle and FD usage stays tiny.
+        time_dtype = tc.dtype
+        time_dims = tuple(tc.dims)
+        time_enc = dict(tc.encoding)
+        time_attrs = dict(tc.attrs)
+        var_order: list[
+            tuple[str, tuple[str, ...], tuple[int, ...], np.dtype[Any], dict[str, Any], dict[str, Any], bool, bool, np.ndarray | None]
+        ] = []
+        for name, var in template_ds.variables.items():
+            sname = str(name)
+            is_coord = sname in coord_names
+            is_dim_coord = is_coord and (
+                var.ndim == 0 or (var.ndim == 1 and var.dims == (sname,) and sname in template_ds.dims)
+            )
+            eager = np.asarray(var.values) if is_dim_coord and sname != time_dim else None
+            var_order.append(
+                (
+                    sname,
+                    tuple(str(d) for d in var.dims),
+                    tuple(int(s) for s in var.shape),
+                    var.dtype,
+                    dict(var.attrs),
+                    dict(var.encoding),
+                    is_coord,
+                    is_dim_coord,
+                    eager,
+                )
+            )
+        template_attrs = dict(template_ds.attrs)
+        template_encoding = dict(template_ds.encoding)
+        template_ds.close()
+        probes = _probe_paths(
+            paths,
+            template_probe,
+            time_dim=time_dim,
+            mask_and_scale=mask_and_scale,
+            expected_schema=expected_schema,
+            hash_specs=hash_specs,
+            parallel=len(paths) >= 32,
+        )
+        if probes is None:
+            return None
+        for probe in probes:
+            if probe.error_kind == "time":
+                raise ValueError(f"Invalid time coordinate in '{probe.path}': {probe.error}")
+            if probe.error is not None or not probe.schema_ok:
+                return None
+        calendars = sorted({str(p.calendar) for p in probes})
+        if len(calendars) > 1:
+            raise ValueError(
+                f"Incompatible CF calendars across files for time dimension '{time_dim}': {calendars}. "
+                "Mixing calendars (e.g. standard vs proleptic_gregorian or non-Gregorian) can mis-order dates."
+            )
+        if any(p.grid_sig != template_grid for p in probes):
+            return None
+        for name, expected_hash in template_hashes.items():
+            mismatched = [p.path for p in probes if p.static_hashes.get(name) != expected_hash]
+            if not mismatched:
+                continue
+            if name in data_var_names:
+                raise ValueError(
+                    f"Static non-time variable '{name}' differs across files (e.g. '{mismatched[0]}'); "
+                    "refusing to silently override it with the first file."
+                )
+            if name in coord_names:
+                return None
+        ordered = sorted(probes, key=lambda p: (float(p.time_days[0]), float(p.time_days[-1])))
+        for prev, curr in zip(ordered, ordered[1:], strict=False):
+            if float(prev.time_days[-1]) >= float(curr.time_days[0]):
+                raise ValueError(
+                    f"Overlapping or duplicate timestamps between '{prev.path}' and '{curr.path}' "
+                    f"for time dimension '{time_dim}'; refusing to silently drop files."
+                )
+        lengths = [int(p.time_days.size) for p in ordered]
+        cum = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64))).astype(np.int64)
+        all_days = np.concatenate([np.asarray(p.time_days, dtype=np.float64) for p in ordered])
+        ordered_paths = tuple(Path(p.path) for p in ordered)
+        if cal0 == "numeric":
+            combined_time: np.ndarray = (
+                np.rint(all_days).astype(time_dtype) if time_dtype.kind in "iu" else all_days
+            )
+        else:
+            combined_time = cf_days_to_time(all_days, CF_TIME_UNITS, cal0)
+            time_enc["units"] = CF_TIME_UNITS
+            time_enc["calendar"] = cal0
+            time_enc.pop("scale_factor", None)
+            time_enc.pop("add_offset", None)
+        data_vars: dict[str, xr.Variable] = {}
+        coords: dict[str, xr.Variable] = {}
+        for sname, dims, shape, dtype, attrs, encoding, is_coord, is_dim_coord, eager in var_order:
+            if sname == time_dim:
+                new_var = xr.Variable(time_dims, combined_time, attrs=time_attrs, encoding=time_enc)
+            elif time_dim in dims:
+                axis = dims.index(time_dim)
+                new_shape = list(shape)
+                new_shape[axis] = int(all_days.size)
+                backend = _LazyMultiFileArray(
+                    ordered_paths,
+                    cum,
+                    sname,
+                    tuple(new_shape),
+                    dtype,
+                    time_axis=axis,
+                    mask_and_scale=mask_and_scale,
+                    decode_via_xarray=dtype.kind == "M" or dtype == np.dtype(object),
+                )
+                new_var = xr.Variable(
+                    dims, xr_indexing.LazilyIndexedArray(backend), attrs=attrs, encoding=encoding
+                )
+            elif is_dim_coord and eager is not None:
+                new_var = xr.Variable(dims, eager, attrs=attrs, encoding=encoding)
+            else:
+                backend = _LazyMultiFileArray(
+                    (ordered_paths[0],),
+                    np.array([0, 1], dtype=np.int64),
+                    sname,
+                    shape,
+                    dtype,
+                    time_axis=None,
+                    mask_and_scale=mask_and_scale,
+                    decode_via_xarray=dtype.kind == "M" or dtype == np.dtype(object),
+                )
+                new_var = xr.Variable(
+                    dims, xr_indexing.LazilyIndexedArray(backend), attrs=attrs, encoding=encoding
+                )
+            if is_coord:
+                coords[sname] = new_var
+            else:
+                data_vars[sname] = new_var
+        out = _LazyMultiFileDataset(data_vars=data_vars, coords=coords, attrs=template_attrs)
+        out.encoding.update(template_encoding)
+        out._mx_multifile_manifest = MultiFileManifest(
+            paths=ordered_paths,
+            time_dim=time_dim,
+            time_cum_offsets=cum,
+            calendar=cal0,
+        )
+        return out
+    finally:
+        try:
+            template_ds.close()
+        except Exception:
+            pass
+
+
 def open_path_dataset(
     data: str | Path | Sequence[str | Path],
     *,
@@ -313,10 +999,13 @@ def open_path_dataset(
         paths = [Path(p) for p in data]
         is_multi = True
     if is_multi:
-        mf_kw: dict[str, Any] = {"combine": "by_coords", "mask_and_scale": mask_and_scale}
         if all(q.is_dir() or q.suffix == ".zarr" for q in paths):
-            mf_kw.update(engine="zarr", consolidated=False)
-        return xr.open_mfdataset([str(q) for q in paths], **mf_kw), paths
+            return _open_mfdataset_fallback(paths, mask_and_scale, zarr=True), paths
+        if all(q.is_file() for q in paths):
+            ds = _open_time_concatenated(paths, mask_and_scale=mask_and_scale)
+            if ds is not None:
+                return ds, paths
+        return _open_mfdataset_fallback(paths, mask_and_scale), paths
     p = paths[0]
     ds = (
         xr.open_zarr(p, consolidated=False, mask_and_scale=mask_and_scale)
@@ -340,11 +1029,13 @@ def open_data_input(
     if isinstance(data, SpoolHandle):
         return data.as_opened()
     closers: list[Any] = []
+    manifest: MultiFileManifest | None = None
     synth_time_dim = "time" if (time_dim is None or time_dim == "auto") else str(time_dim)
     try:
         if isinstance(data, xr.DataArray):
             da = data
         elif isinstance(data, xr.Dataset):
+            manifest = getattr(data, "_mx_multifile_manifest", None)
             da = select_dataset_var(data, var, time_dim=time_dim)
         elif isinstance(data, pd.Series):
             t_vals = time if time is not None else data.index
@@ -363,6 +1054,7 @@ def open_data_input(
         ):
             ds, _ = open_path_dataset(data)
             closers.append(ds)
+            manifest = getattr(ds, "_mx_multifile_manifest", None)
             da = select_dataset_var(ds, var, time_dim=time_dim)
         else:
             arr = np.asarray(data)
@@ -424,6 +1116,7 @@ def open_data_input(
             spatial_shape=spatial_shape,
             spatial_coords=spatial_coords,
             closers=closers,
+            multifile_manifest=manifest,
         )
     except BaseException:
         for obj in closers:
