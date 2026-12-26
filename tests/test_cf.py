@@ -805,3 +805,71 @@ def test_real_cf_xarray_curvilinear_cmip6_aux_and_time_axis():
     )
     with pytest.raises(ValueError, match="Ambiguous time dimensions"):
         cf_mod.resolve_time_dim(da_real_t3_ambig, "auto")
+
+
+def test_me10_time_metadata_aux_recognized_and_genuine_ambiguity_preserved(tmp_path: Path) -> None:
+    from marine_extremes.mcp_server import inspect_dataset
+
+    dates = pd.date_range("2000-01-01", periods=4, freq="D")
+    ds_bran = xr.Dataset(
+        {
+            "temp": (("time", "lat", "lon"), np.ones((4, 2, 2))),
+            "average_T1": (("time",), dates.values),
+            "average_T2": (("time",), dates.values + np.timedelta64(1, "D")),
+            "average_DT": (("time",), np.ones(4) * np.timedelta64(1, "D")),
+        },
+        coords={"time": dates, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
+    )
+    aux = cf_mod.cf_auxiliary_vars(ds_bran)
+    assert {"average_T1", "average_T2", "average_DT"} <= aux
+    assert "temp" not in aux
+    assert cf_mod.select_dataset_var(ds_bran, None).name == "temp"
+
+    # Also cover bounds variables with a tiny bounds dim and reject spatial dims.
+    ds_bnds = xr.Dataset(
+        {
+            "temp": (("time", "lat", "lon"), np.ones((4, 2, 2))),
+            "time_bnds": (("time", "nv"), np.zeros((4, 2))),
+        },
+        coords={"time": dates, "lat": [0.0, 1.0], "lon": [10.0, 11.0], "nv": [0, 1]},
+    )
+    assert "time_bnds" in cf_mod.cf_auxiliary_vars(ds_bnds)
+    ds_bad_aux = xr.Dataset(
+        {
+            "temp": (("time", "lat", "lon"), np.ones((4, 2, 2))),
+            "average_T1": (("time", "lat"), np.ones((4, 2))),
+        },
+        coords={"time": dates, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
+    )
+    assert "average_T1" not in cf_mod.cf_auxiliary_vars(ds_bad_aux)
+
+    # End-to-end multi-file inspect_dataset: ME-10 must agree with select_dataset_var.
+    for i in range(2):
+        ds_bran.isel(time=slice(2 * i, 2 * i + 2)).to_netcdf(tmp_path / f"bran_{i}.nc")
+    info = inspect_dataset(str(tmp_path / "bran_*.nc"))
+    by_name = {item["name"]: item for item in info["data_vars"]}
+    assert info["recommended_var"] == "temp"
+    assert by_name["temp"]["is_auxiliary"] is False
+    for aux_name in ("average_T1", "average_T2", "average_DT"):
+        assert by_name[aux_name]["is_auxiliary"] is True
+
+    # Mixed-dimensional genuine scientific variables stay ambiguous.
+    ds_mixed = xr.Dataset(
+        {
+            "temp": (("time",), np.ones(4)),
+            "salt": (("time", "depth"), np.ones((4, 2))),
+        },
+        coords={"time": dates, "depth": [0.0, 100.0]},
+    )
+    assert not ({"temp", "salt"} & cf_mod.cf_auxiliary_vars(ds_mixed))
+    with pytest.raises(ValueError, match="multiple variables"):
+        cf_mod.select_dataset_var(ds_mixed, None)
+
+    # Same-dimensional 1D station series also stay ambiguous.
+    ds_station = xr.Dataset(
+        {"temp": (("time",), np.ones(4)), "salt": (("time",), np.ones(4))},
+        coords={"time": dates},
+    )
+    assert not ({"temp", "salt"} & cf_mod.cf_auxiliary_vars(ds_station))
+    with pytest.raises(ValueError, match="multiple variables"):
+        cf_mod.select_dataset_var(ds_station, None)

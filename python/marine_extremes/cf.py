@@ -119,6 +119,72 @@ def _extract_cell_measure_vars(val: Any, data_var_names: set[str]) -> set[str]:
     return {m for m in re.findall(r"(?:^|\s)[^\s:]+\s*:\s*([^\s:]+)(?=\s|$)(?!\s*:)", text) if m in data_var_names}
 
 
+_TIME_METADATA_AUX_NAMES: frozenset[str] = frozenset(
+    {
+        "average_t1",
+        "average_t2",
+        "average_dt",
+        "time_bnds",
+        "time_bounds",
+        "time_counter_bnds",
+        "time_counter_bounds",
+        "time_bnds_0",
+    }
+)
+_SPATIAL_DIM_NAMES: frozenset[str] = LAT_DIM_NAMES | LON_DIM_NAMES | frozenset(
+    {"x", "y", "j", "i", "depth", "lev", "zlev", "z", "deptht", "olevel", "rlat", "rlon"}
+)
+_SPATIAL_STANDARD_NAMES: frozenset[str] = frozenset(
+    {
+        "latitude",
+        "longitude",
+        "depth",
+        "height",
+        "projection_x_coordinate",
+        "projection_y_coordinate",
+    }
+)
+
+
+def _is_spatial_dim(ds: xr.Dataset, dim: Any) -> bool:
+    sdim = _as_str(dim).strip().lower()
+    if sdim in _SPATIAL_DIM_NAMES:
+        return True
+    if dim in ds.coords:
+        attrs = ds.coords[dim].attrs
+        if _as_str(attrs.get("standard_name", "")).strip().lower() in _SPATIAL_STANDARD_NAMES:
+            return True
+        if _as_str(attrs.get("axis", "")).strip().upper() in {"X", "Y", "Z"}:
+            return True
+    return False
+
+
+def _time_metadata_aux_vars(ds: xr.Dataset, data_var_names: set[str]) -> set[str]:
+    """Recognize MOM/GFDL & CF time-metadata variables without hiding spatial science vars."""
+    named = [v for v in data_var_names if v.lower() in _TIME_METADATA_AUX_NAMES]
+    if not named:
+        return set()
+    try:
+        t_dim = resolve_time_dim(ds, "auto")
+    except ValueError:
+        return set()
+    aux: set[str] = set()
+    for name in named:
+        var = ds[name]
+        dims = tuple(var.dims)
+        if t_dim not in dims:
+            continue
+        other = [d for d in dims if d != t_dim]
+        if len(other) > 1:
+            continue
+        if any(_is_spatial_dim(ds, d) for d in other):
+            continue
+        if any(int(ds.sizes[d]) > 2 for d in other):
+            continue
+        aux.add(name)
+    return aux
+
+
 def cf_auxiliary_vars(ds: xr.Dataset) -> set[str]:
     """Identify CF auxiliary ``data_vars`` (bounds, grid mappings, ancillary vars, cell measures)."""
     data_var_names = {str(v) for v in ds.data_vars}
@@ -146,6 +212,7 @@ def cf_auxiliary_vars(ds: xr.Dataset) -> set[str]:
                     aux.update(str(n) for n in names if str(n) in data_var_names)
             except _CF_ACCESSOR_ERRORS:
                 pass
+    aux.update(_time_metadata_aux_vars(ds, data_var_names))
     return aux
 
 

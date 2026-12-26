@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import gc
+import os
 import shutil
+import warnings
 from collections import namedtuple
 from pathlib import Path
 
+import netCDF4
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,6 +20,7 @@ from conftest import make_grid as _make_grid
 from conftest import make_sst_sic_grid as _make_sst_sic_grid
 from marine_extremes import api as api_mod
 from marine_extremes import runtime as runtime_mod
+from marine_extremes import streaming as streaming_mod
 
 
 def test_multifile_glob_streaming_matches_inmemory_bit_for_bit(tmp_path: Path):
@@ -308,3 +313,391 @@ def test_auto_uses_spatially_aligned_chunks_without_spooling(tmp_path, monkeypat
             else:
                 assert "aligned" in result.metadata["io_reason"]
                 pd.testing.assert_frame_equal(reference, result.events.to_pandas(), check_exact=True)
+
+
+def _write_mf_grid(
+    path: Path,
+    raw_times,
+    *,
+    units: str = "days since 2000-01-01",
+    calendar: str | None = "standard",
+    values=None,
+    var_name: str = "sst",
+    lat=(0.0, 1.0),
+    lon=(10.0, 11.0),
+    time_dtype: str = "f8",
+    scale_factor: float | None = None,
+    add_offset: float | None = None,
+    static_vars: dict | None = None,
+) -> Path:
+    """Write a compact 3-D NetCDF file with controllable raw CF time metadata."""
+    raw = np.asarray(raw_times, dtype=np.float64)
+    n_t, n_lat, n_lon = raw.size, len(lat), len(lon)
+    data = np.ones((n_t, n_lat, n_lon), dtype=np.float64) if values is None else np.asarray(values, dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        with netCDF4.Dataset(path, "w") as nc:
+            nc.createDimension("time", n_t)
+            nc.createDimension("lat", n_lat)
+            nc.createDimension("lon", n_lon)
+            tv = nc.createVariable("time", time_dtype, ("time",))
+            tv[:] = raw
+            tv.units = units
+            if calendar is not None:
+                tv.calendar = calendar
+            if scale_factor is not None:
+                tv.scale_factor = scale_factor
+            if add_offset is not None:
+                tv.add_offset = add_offset
+            lv = nc.createVariable("lat", "f8", ("lat",))
+            lv[:] = np.asarray(lat, dtype=np.float64)
+            lon_v = nc.createVariable("lon", "f8", ("lon",))
+            lon_v[:] = np.asarray(lon, dtype=np.float64)
+            dv = nc.createVariable(var_name, "f8", ("time", "lat", "lon"))
+            dv[:] = data.reshape(n_t, n_lat, n_lon)
+            for name, (dims, arr) in (static_vars or {}).items():
+                np_arr = np.asarray(arr)
+                for d in dims:
+                    if d not in nc.dimensions:
+                        nc.createDimension(d, int(np_arr.shape[list(dims).index(d)]))
+                sv = nc.createVariable(name, "f8" if np_arr.dtype.kind == "f" else "i4", tuple(dims))
+                sv[:] = np_arr
+    return path
+
+
+def test_open_path_dataset_single_pass_and_slice_reads_only_intersecting_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = []
+    for i in range(3):
+        p = tmp_path / f"chunk_{i}.nc"
+        _write_mf_grid(
+            p,
+            np.arange(2 * i, 2 * i + 2),
+            values=np.full((2, 2, 2), float(i + 1)),
+        )
+        paths.append(p)
+    streaming_mod._PROBE_CACHE.clear()
+
+    opens: dict[str, int] = {}
+    base_open = netCDF4.Dataset
+    base_xr_open = xr.open_dataset
+
+    def _record(filename) -> None:
+        key = str(Path(filename).resolve())
+        opens[key] = opens.get(key, 0) + 1
+
+    def counting_nc_open(filename, *args, **kwargs):
+        _record(filename)
+        return base_open(filename, *args, **kwargs)
+
+    def counting_xr_open(filename, *args, **kwargs):
+        if isinstance(filename, (str, Path)):
+            _record(filename)
+        return base_xr_open(filename, *args, **kwargs)
+
+    class _NetCDF4Proxy:
+        def __getattr__(self, name):
+            return getattr(netCDF4, name)
+
+        @staticmethod
+        def Dataset(filename, *args, **kwargs):
+            return counting_nc_open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(streaming_mod, "_netCDF4", _NetCDF4Proxy())
+    monkeypatch.setattr(xr, "open_dataset", counting_xr_open)
+    ds, resolved = streaming_mod.open_path_dataset(str(tmp_path / "chunk_*.nc"))
+    try:
+        assert len(resolved) == 3
+        assert {p.resolve() for p in resolved} == {p.resolve() for p in paths}
+        assert all(opens.get(str(p.resolve()), 0) == 1 for p in paths)
+        assert sum(opens.values()) == 3
+        assert list(ds._mx_multifile_manifest.ordered_paths) == paths
+        np.testing.assert_array_equal(ds._mx_multifile_manifest.time_cum_offsets, [0, 2, 4, 6])
+
+        opens.clear()
+        got = ds["sst"].isel(time=slice(1, 3)).values
+        assert opens.get(str(paths[0].resolve()), 0) == 1
+        assert opens.get(str(paths[1].resolve()), 0) == 1
+        assert opens.get(str(paths[2].resolve()), 0) == 0
+        np.testing.assert_array_equal(got[:, 0, 0], [1.0, 2.0])
+
+        opens.clear()
+        got_last = ds["sst"].isel(time=slice(4, 6)).values
+        assert set(opens) == {str(paths[2].resolve())}
+        assert opens[str(paths[2].resolve())] == 1
+        np.testing.assert_array_equal(got_last[:, 0, 0], [3.0, 3.0])
+    finally:
+        ds.close()
+
+
+def test_multifile_xarray_probe_fallback_without_netcdf4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for i in range(2):
+        _write_mf_grid(tmp_path / f"f{i}.nc", [2 * i, 2 * i + 1], values=np.full((2, 2, 2), float(i)))
+    monkeypatch.setattr(streaming_mod, "_netCDF4", None)
+    streaming_mod._PROBE_CACHE.clear()
+    ds, paths = streaming_mod.open_path_dataset(str(tmp_path / "*.nc"))
+    try:
+        assert len(paths) == 2
+        assert ds["sst"].isel(time=slice(1, 3)).values[:, 0, 0].tolist() == [0.0, 1.0]
+    finally:
+        ds.close()
+
+
+def test_multifile_out_of_order_names_mixed_epochs_packed_time_and_calendars(tmp_path: Path) -> None:
+    import cftime
+
+    # Lexicographic order puts NRT before REP, but REP covers the earlier year.
+    rep = tmp_path / "a_nrt_2001.nc"
+    nrt = tmp_path / "z_rep_2000.nc"
+    rep_raw = cftime.date2num(
+        [cftime.DatetimeGregorian(2000, 1, 1), cftime.DatetimeGregorian(2000, 1, 2)],
+        "days since 1900-01-01",
+        "standard",
+    )
+    _write_mf_grid(rep, rep_raw, units="days since 1900-01-01", calendar="standard", values=np.full((2, 2, 2), 2.0))
+    nrt_days = cftime.date2num(
+        [cftime.DatetimeGregorian(2001, 1, 1), cftime.DatetimeGregorian(2001, 1, 2)],
+        "days since 2000-01-01",
+        "standard",
+    )
+    nrt_raw = (np.asarray(nrt_days) - 10.0) / 0.5
+    _write_mf_grid(
+        nrt,
+        nrt_raw,
+        units="days since 2000-01-01",
+        calendar="standard",
+        time_dtype="i4",
+        scale_factor=0.5,
+        add_offset=10.0,
+        values=np.ones((2, 2, 2)),
+    )
+    ds, _ = streaming_mod.open_path_dataset(str(tmp_path / "*.nc"))
+    try:
+        assert list(ds._mx_multifile_manifest.ordered_paths) == [rep, nrt]
+        assert [str(t)[:10] for t in ds["time"].values] == ["2000-01-01", "2000-01-02", "2001-01-01", "2001-01-02"]
+        np.testing.assert_array_equal(ds["sst"].isel(time=slice(0, 4)).values[:, 0, 0], [2.0, 2.0, 1.0, 1.0])
+    finally:
+        ds.close()
+
+    for cal, year_days in (("360_day", 360), ("noleap", 365)):
+        cal_dir = tmp_path / cal
+        cal_dir.mkdir()
+        _write_mf_grid(
+            cal_dir / "f0.nc", [0, 1], units="days since 2000-01-01", calendar=cal, values=np.ones((2, 2, 2))
+        )
+        _write_mf_grid(
+            cal_dir / "f1.nc",
+            [year_days, year_days + 1],
+            units="days since 2000-01-01",
+            calendar=cal,
+            values=np.full((2, 2, 2), 2.0),
+        )
+        ds_cal, _ = streaming_mod.open_path_dataset(str(cal_dir / "*.nc"))
+        try:
+            tvals = ds_cal["time"].values
+            assert all(getattr(t, "calendar", None) == cal for t in tvals)
+            assert [(t.year, t.month, t.day) for t in tvals] == [
+                (2000, 1, 1),
+                (2000, 1, 2),
+                (2001, 1, 1),
+                (2001, 1, 2),
+            ]
+            np.testing.assert_array_equal(
+                ds_cal["sst"].isel(time=slice(0, 4)).values[:, 0, 0], [1.0, 1.0, 2.0, 2.0]
+            )
+        finally:
+            ds_cal.close()
+
+    std_dir = tmp_path / "std"
+    pro_dir = tmp_path / "pro"
+    std_dir.mkdir()
+    pro_dir.mkdir()
+    _write_mf_grid(std_dir / "f.nc", [0, 1], units="days since 1500-01-01", calendar="standard")
+    _write_mf_grid(pro_dir / "f.nc", [0, 1], units="days since 1500-01-01", calendar="proleptic_gregorian")
+    ds_std, _ = streaming_mod.open_path_dataset(str(std_dir / "*.nc"))
+    try:
+        ds_pro, _ = streaming_mod.open_path_dataset(str(pro_dir / "*.nc"))
+        try:
+            assert str(ds_std["time"].values[0]).startswith("1500-01-01")
+            assert str(ds_pro["time"].values[0]).startswith("1500-01-01")
+            assert isinstance(ds_std["time"].values[0], cftime.datetime)
+            assert not isinstance(ds_pro["time"].values[0], cftime.datetime)
+            assert np.asarray(ds_pro["time"].values).dtype.kind == "M"
+            assert ds_std["time"].encoding["calendar"] == "standard"
+            assert ds_pro["time"].encoding["calendar"] == "proleptic_gregorian"
+        finally:
+            ds_pro.close()
+    finally:
+        ds_std.close()
+
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    _write_mf_grid(mixed_dir / "a.nc", [0, 1], units="days since 1500-01-01", calendar="standard")
+    _write_mf_grid(mixed_dir / "b.nc", [2, 3], units="days since 1500-01-01", calendar="proleptic_gregorian")
+    with pytest.raises(ValueError, match="Incompatible CF calendars"):
+        streaming_mod.open_path_dataset(str(mixed_dir / "*.nc"))
+
+
+@pytest.mark.parametrize(("label", "bad_times"), [("nonmonotonic", [0, 2, 1]), ("descending", [2, 1, 0])])
+def test_intra_file_nonmonotonic_time_rejected(tmp_path: Path, label: str, bad_times: list[int]) -> None:
+    single_dir = tmp_path / f"{label}_single"
+    single_dir.mkdir()
+    _write_mf_grid(
+        single_dir / "only.nc", bad_times, values=np.ones((len(bad_times), 2, 2))
+    )
+    with pytest.raises(ValueError, match="not strictly increasing"):
+        streaming_mod.open_path_dataset(str(single_dir / "*.nc"))
+
+    worker_dir = tmp_path / f"{label}_worker"
+    worker_dir.mkdir()
+    _write_mf_grid(worker_dir / "a.nc", [0, 1], values=np.ones((2, 2, 2)))
+    _write_mf_grid(worker_dir / "b.nc", bad_times, values=np.ones((len(bad_times), 2, 2)))
+    with pytest.raises(ValueError, match="Invalid time coordinate|strictly increasing"):
+        streaming_mod.open_path_dataset(str(worker_dir / "*.nc"))
+
+
+def test_duplicate_and_overlapping_same_grid_timestamps_raise(tmp_path: Path) -> None:
+    dup_dir = tmp_path / "dup"
+    dup_dir.mkdir()
+    _write_mf_grid(dup_dir / "a.nc", [0], values=np.ones((1, 2, 2)))
+    _write_mf_grid(dup_dir / "b.nc", [0], values=np.full((1, 2, 2), 2.0))
+    _write_mf_grid(dup_dir / "c.nc", [1], values=np.full((1, 2, 2), 3.0))
+    with pytest.raises(ValueError, match="Overlapping or duplicate timestamps"):
+        streaming_mod.open_path_dataset(str(dup_dir / "*.nc"))
+
+    overlap_dir = tmp_path / "overlap"
+    overlap_dir.mkdir()
+    _write_mf_grid(overlap_dir / "a.nc", [0, 1], values=np.ones((2, 2, 2)))
+    _write_mf_grid(overlap_dir / "b.nc", [1, 2], values=np.full((2, 2, 2), 2.0))
+    with pytest.raises(ValueError, match="Overlapping or duplicate timestamps"):
+        streaming_mod.open_path_dataset(str(overlap_dir / "*.nc"))
+
+
+def test_per_file_static_mask_mismatch_is_not_silently_overridden(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data_var_mask"
+    data_dir.mkdir()
+    _write_mf_grid(
+        data_dir / "a.nc",
+        [0, 1],
+        static_vars={"mask": (("lon",), np.array([1.0, 1.0]))},
+    )
+    _write_mf_grid(
+        data_dir / "b.nc",
+        [2, 3],
+        static_vars={"mask": (("lon",), np.array([1.0, 0.0]))},
+    )
+    with pytest.raises(ValueError, match="differs across files|refusing"):
+        streaming_mod.open_path_dataset(str(data_dir / "*.nc"))
+
+    coord_dir = tmp_path / "coord_mask"
+    coord_dir.mkdir()
+    for i, mask in enumerate(([1.0, 1.0], [1.0, 0.0])):
+        dates = pd.date_range("2000-01-01", periods=2) + pd.Timedelta(days=2 * i)
+        ds_bad = xr.Dataset(
+            {"sst": (("time", "lat", "lon"), np.ones((2, 2, 2)))},
+            coords={
+                "time": dates,
+                "lat": [0.0, 1.0],
+                "lon": [10.0, 11.0],
+                "mask": (("lon",), np.asarray(mask)),
+            },
+        )
+        ds_bad.to_netcdf(coord_dir / f"f{i}.nc")
+    with pytest.raises(ValueError, match="conflicting values|differs across files|refusing"):
+        streaming_mod.open_path_dataset(str(coord_dir / "*.nc"))
+
+
+def test_4d_static_nav_lat_lon_opens_without_futurewarning_or_materialization(tmp_path: Path) -> None:
+    d4 = tmp_path / "4d"
+    d4.mkdir()
+    ny = nx = 130
+    y = np.arange(ny, dtype=np.float64)
+    x = np.arange(nx, dtype=np.float64)
+    nav_lat = np.broadcast_to(y[:, None], (ny, nx)).copy()
+    nav_lon = np.broadcast_to(x[None, :], (ny, nx)).copy()
+    for i in range(2):
+        dates = pd.date_range("2000-01-01", periods=3) + pd.Timedelta(days=3 * i)
+        arr = np.full((3, 2, ny, nx), float(i), dtype=np.float32)
+        ds4 = xr.Dataset(
+            {"temp": (("time", "depth", "y", "x"), arr)},
+            coords={
+                "time": dates,
+                "depth": [0.0, 100.0],
+                "y": y,
+                "x": x,
+                "nav_lat": (("y", "x"), nav_lat),
+                "nav_lon": (("y", "x"), nav_lon),
+            },
+        )
+        ds4.to_netcdf(d4 / f"f{i}.nc")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        ds_open, _ = streaming_mod.open_path_dataset(str(d4 / "*.nc"))
+        try:
+            assert dict(ds_open.sizes) == {"time": 6, "depth": 2, "y": ny, "x": nx}
+            sub = ds_open["temp"].isel(time=slice(2, 4), y=slice(0, 2), x=slice(0, 2)).values
+            assert sub.shape == (2, 2, 2, 2)
+            np.testing.assert_array_equal(sub[0], 0.0)
+            np.testing.assert_array_equal(sub[1], 1.0)
+            np.testing.assert_array_equal(ds_open["nav_lat"].isel(y=slice(0, 2), x=slice(0, 3)).values, [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+            streaming_mod._PROBE_CACHE.clear()
+        finally:
+            ds_open.close()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux /proc/self/fd")
+def test_multifile_end_to_end_lifecycle_and_failure_paths_leak_no_fds(tmp_path: Path) -> None:
+    da = _make_grid(n_years=2, n_lat=3, n_lon=4)
+    d_dir = tmp_path / "lifecycle"
+    d_dir.mkdir()
+    nt = da.sizes["time"]
+    boundaries = [0, nt // 3, 2 * nt // 3, nt]
+    for i in range(3):
+        da.isel(time=slice(boundaries[i], boundaries[i + 1])).to_dataset(name="sst").to_netcdf(
+            d_dir / f"part_{i}.nc"
+        )
+
+    bad_dir = tmp_path / "bad_lifecycle"
+    bad_dir.mkdir()
+    _write_mf_grid(bad_dir / "a.nc", [0, 1], values=np.ones((2, 2, 2)))
+    _write_mf_grid(bad_dir / "b.nc", [2, 1], values=np.ones((2, 2, 2)))
+
+    def fd_count() -> int:
+        return len(os.listdir("/proc/self/fd"))
+
+    gc.collect()
+    baseline_fds = fd_count()
+    for _ in range(3):
+        ds_life, _ = streaming_mod.open_path_dataset(str(d_dir / "*.nc"))
+        try:
+            window = ds_life["sst"].isel(time=slice(5, 10)).values
+            assert window.shape == (5, 3, 4)
+        finally:
+            ds_life.close()
+        gc.collect()
+        assert fd_count() == baseline_fds
+
+        with mx.detect(
+            str(d_dir / "*.nc"),
+            var="sst",
+            event="high",
+            baseline=mx.FixedBaseline("2001-01-01", "2002-12-31"),
+            return_valid_count=True,
+        ) as res:
+            assert len(res.events) > 0
+        gc.collect()
+        assert fd_count() == baseline_fds
+
+        with pytest.raises(KeyError):
+            streaming_mod.open_data_input(str(d_dir / "*.nc"), var="does_not_exist")
+        gc.collect()
+        assert fd_count() == baseline_fds
+
+        with pytest.raises(ValueError, match="Invalid time coordinate|strictly increasing"):
+            streaming_mod.open_path_dataset(str(bad_dir / "*.nc"))
+        gc.collect()
+        assert fd_count() == baseline_fds
