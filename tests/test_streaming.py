@@ -966,3 +966,101 @@ def test_hash_variable_bounds_inner_axes_and_preserves_int64_above_2p53() -> Non
     assert len(slices) == 128
     assert all((s[0].stop - s[0].start) * (s[1].stop - s[1].start) * (s[2].stop - s[2].start) <= 131072 for s in slices)
     assert streaming_mod._hash_variable(v_a, max_chunk_bytes=256) != h_b
+
+
+def test_optional_cf_time_bounds_mixed_across_files_stays_on_fast_lazy_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ORAS5 CONS/OPER regression: newer files add `time_counter_bnds(time_counter, bnds)`."""
+    lat = np.array([[12.0, 12.0], [18.0, 18.0]], dtype=np.float32)
+    lon = np.array([[112.0, 118.0], [112.0, 118.0]], dtype=np.float32)
+    deptht = np.array([0.5, 50.0], dtype=np.float32)
+    p_cons = tmp_path / "oras_199301_CONS.nc"
+    p_oper = tmp_path / "oras_202312_OPER.nc"
+    xr.Dataset(
+        {"votemper": (("time_counter", "deptht", "y", "x"), np.full((1, 2, 2, 2), 20.0, dtype=np.float32))},
+        coords={
+            "time_counter": pd.to_datetime(["1993-01-16"]),
+            "deptht": deptht,
+            "nav_lat": (("y", "x"), lat),
+            "nav_lon": (("y", "x"), lon),
+        },
+    ).to_netcdf(p_cons)
+    xr.Dataset(
+        {
+            "votemper": (("time_counter", "deptht", "y", "x"), np.full((1, 2, 2, 2), 25.0, dtype=np.float32)),
+            "time_counter_bnds": (
+                ("time_counter", "bnds"),
+                np.array([[pd.Timestamp("2023-12-01"), pd.Timestamp("2024-01-01")]]),
+            ),
+        },
+        coords={
+            "time_counter": pd.to_datetime(["2023-12-16"]),
+            "deptht": deptht,
+            "nav_lat": (("y", "x"), lat),
+            "nav_lon": (("y", "x"), lon),
+        },
+    ).to_netcdf(p_oper)
+
+    def _forbid_fallback(*args, **kwargs):
+        raise AssertionError("ORAS5 mixed time_counter_bnds must stay on fast lazy path, never open_mfdataset")
+
+    monkeypatch.setattr(streaming_mod, "_open_mfdataset_fallback", _forbid_fallback)
+    for order in ([p_cons, p_oper], [p_oper, p_cons]):
+        streaming_mod._PROBE_CACHE.clear()
+        ds, resolved = streaming_mod.open_path_dataset(order)
+        try:
+            assert isinstance(ds, streaming_mod._LazyMultiFileDataset)
+            assert [p.name for p in ds._mx_multifile_manifest.ordered_paths] == [
+                "oras_199301_CONS.nc",
+                "oras_202312_OPER.nc",
+            ]
+            assert "votemper" in ds.data_vars
+            assert "time_counter_bnds" not in ds.variables
+            np.testing.assert_allclose(ds["votemper"].isel(deptht=0, y=0, x=0).values, [20.0, 25.0])
+        finally:
+            ds.close()
+
+
+def test_fast_netcdf4_probe_avoids_xarray_on_homogeneous_packed_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ME-06 C3S regression: homogeneous packed NetCDF4 files probe via direct netCDF4 without xarray."""
+    paths = []
+    for i in range(4):
+        p = _write_custom_mf_file(
+            tmp_path / f"c3s_{i:02d}.nc",
+            [i * 86400 + 43200],
+            [[[100 + i, 100 + i], [100 + i, 100 + i]]],
+            var_dtype="i2",
+            var_attrs={"scale_factor": np.float32(0.01), "add_offset": np.float32(273.15)},
+            time_dtype="i4",
+            time_units="seconds since 1981-01-01 00:00:00",
+        )
+        paths.append(p)
+    streaming_mod._PROBE_CACHE.clear()
+    xr_probe_calls = {"n": 0}
+    orig_xr_probe = streaming_mod._probe_file_xarray
+
+    def _count_xr_probe(*args, **kwargs):
+        xr_probe_calls["n"] += 1
+        return orig_xr_probe(*args, **kwargs)
+
+    monkeypatch.setattr(streaming_mod, "_probe_file_xarray", _count_xr_probe)
+    ds, _ = streaming_mod.open_path_dataset(paths)
+    try:
+        assert xr_probe_calls["n"] == 0
+        assert ds.sizes["time"] == 4
+        expected_t = np.array(
+            [f"1981-01-0{d}T12:00:00" for d in range(1, 5)],
+            dtype="datetime64[ns]",
+        )
+        np.testing.assert_array_equal(ds["time"].values.astype("datetime64[ns]"), expected_t)
+        np.testing.assert_allclose(
+            ds["sst"].isel(lat=0, lon=0).values,
+            [274.15, 274.16, 274.17, 274.18],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+    finally:
+        ds.close()
