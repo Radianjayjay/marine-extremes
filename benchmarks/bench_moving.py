@@ -14,53 +14,54 @@ import hashlib
 import json
 import os
 import sys
-import time
 from pathlib import Path
 from statistics import median
 
 import numpy as np
-import pandas as pd
 import pyarrow as pa
 import xarray as xr
 
 import marine_extremes as mx
+from common.runner import emit_json, timer
+from common.synth import date_range, synthetic_ar1_grid
 
 CASES = [(5, 3), (15, 5), (40, 11), (40, 31)]
 
 
 def grid(years: int, rows: int) -> xr.DataArray:
-    dates = pd.date_range("1982-01-01", f"{1981 + years}-12-31")
-    rng = np.random.default_rng(42)
-    seasonal = 18 + 4 * np.sin(2 * np.pi * dates.dayofyear.to_numpy() / 365.25)
-    data = rng.standard_normal((len(dates), rows, rows * 2), dtype=np.float32)
-    data *= 0.55
-    for i in range(1, len(dates)):
-        data[i] += np.float32(0.82) * data[i - 1]
-    data += seasonal[:, None, None]
-    return xr.DataArray(data, dims=("time", "lat", "lon"), coords={"time": dates}, name="sst")
+    return synthetic_ar1_grid(
+        date_range(years),
+        rows,
+        rows * 2,
+        seed=42,
+        ar=0.82,
+        noise_sd=0.55,
+        inplace_ar=True,
+        with_coords=False,
+    )
 
 
 def measure(data: xr.DataArray, window: int, event: str, repeats: int) -> dict:
     elapsed, compute = [], []
     for i in range(repeats + 1):
-        start = time.perf_counter()
-        with mx.detect(
-            data,
-            baseline=mx.MovingBaseline(window_years=window),
-            event=event,
-            return_clim=False,
-            return_intensity_ts=False,
-            return_daily_category_ts=False,
-        ) as result:
-            if i:  # Discard the warm-up.
-                elapsed.append(time.perf_counter() - start)
-                compute.append(result.metadata["timing_breakdown"]["compute_sec"])
-            if i == repeats:
-                table = result.events.to_arrow().combine_chunks().replace_schema_metadata(None)
-                buf = pa.BufferOutputStream()
-                with pa.ipc.new_stream(buf, table.schema) as stream:
-                    stream.write_table(table)
-                digest = hashlib.sha256(buf.getvalue()).hexdigest()
+        with timer() as t:
+            with mx.detect(
+                data,
+                baseline=mx.MovingBaseline(window_years=window),
+                event=event,
+                return_clim=False,
+                return_intensity_ts=False,
+                return_daily_category_ts=False,
+            ) as result:
+                if i:  # Discard the warm-up.
+                    elapsed.append(t["seconds"])
+                    compute.append(result.metadata["timing_breakdown"]["compute_sec"])
+                if i == repeats:
+                    table = result.events.to_arrow().combine_chunks().replace_schema_metadata(None)
+                    buf = pa.BufferOutputStream()
+                    with pa.ipc.new_stream(buf, table.schema) as stream:
+                        stream.write_table(table)
+                    digest = hashlib.sha256(buf.getvalue()).hexdigest()
     return dict(seconds=median(elapsed), compute_sec=median(compute), events=len(table), sha256=digest)
 
 
@@ -92,7 +93,7 @@ def main() -> None:
                     failures.append(f"{name} event table changed")
                 if row["seconds"] > old["seconds"] * (1 + args.max_slowdown):
                     failures.append(f"{name} wall time increased by {row['seconds'] / old['seconds'] - 1:.1%}")
-    print(json.dumps(dict(settings=settings, package=mx.__file__, version=mx.__version__, cases=results), indent=2))
+    print(emit_json(dict(settings=settings, package=mx.__file__, version=mx.__version__, cases=results)))
     if failures:
         sys.exit("\n".join(failures))
 

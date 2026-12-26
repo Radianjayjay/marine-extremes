@@ -54,11 +54,9 @@ EVENT_FIXED_COLS: tuple[tuple[str, Any], ...] = (
 
 CSV_STANDARD_DTYPES: dict[str, Any] = {"pixel_idx": np.int64, **dict(EVENT_FIXED_COLS)}
 
-
 def is_str_dtype(dt: Any) -> bool:
     """Return True for Unicode, byte-string, object, or NumPy 2 StringDType ('T') dtypes."""
     return np.dtype(dt).kind in ("U", "S", "O", "T")
-
 
 def to_str_list(vals: Any) -> list[str]:
     """Decode arbitrary string/bytes/None sequence elements into plain Python UTF-8 strings."""
@@ -72,7 +70,6 @@ def to_str_list(vals: Any) -> list[str]:
             out.append(str(x))
     return out
 
-
 def event_type_to_arrow_dict(codes: np.ndarray) -> pa.DictionaryArray:
     """Convert +1/-1 int8 event_type codes into the canonical DictionaryArray schema."""
     if codes.size > 0:
@@ -85,14 +82,12 @@ def event_type_to_arrow_dict(codes: np.ndarray) -> pa.DictionaryArray:
         pa.array(["low", "high"]),
     )
 
-
 def encode_event_type_codes(col: Any) -> np.ndarray:
     """Convert Arrow/NumPy 'high'/'low' event_type column to +1/-1 int8 codes."""
     if len(col) == 0:
         return np.array([], dtype=np.int8)
     arr = col.to_numpy(zero_copy_only=False) if isinstance(col, (pa.Array, pa.ChunkedArray)) else np.asarray(col)
     return np.where(arr == "high", 1, -1).astype(np.int8)
-
 
 def decode_event_column(
     name: str,
@@ -116,7 +111,6 @@ def decode_event_column(
     if a.size == 0 and a.dtype.kind in ("U", "O"):
         return pa.array([], type=pa.string())
     return a
-
 
 def _add_spatial_event_cols(
     cols: dict[str, Any],
@@ -142,7 +136,6 @@ def _add_spatial_event_cols(
             cols[dim] = pa.array(vals, type=pa.string())
         else:
             cols[dim] = coord_vals[idx_arr] if n_ev > 0 else np.array([], dtype=coord_vals.dtype)
-
 
 def build_arrow_table_from_core(
     raw_events: dict[str, np.ndarray],
@@ -171,13 +164,11 @@ def build_arrow_table_from_core(
         cols[name] = arr
     return pa.table(cols)
 
-
 def _fmt_lat(v: float) -> str:
     if not np.isfinite(v):
         return ""
     v = 0.0 if abs(v) < 1e-12 else float(v)
     return f"{abs(v):g}\u00b0{'N' if v >= 0.0 else 'S'}"
-
 
 def _fmt_lon(v: float) -> str:
     if not np.isfinite(v):
@@ -187,7 +178,6 @@ def _fmt_lon(v: float) -> str:
         w = 180.0
     w = 0.0 if abs(w) < 1e-12 else w
     return f"{abs(w):g}\u00b0{'E' if w >= 0.0 else 'W'}"
-
 
 def format_event_entries(
     table: pa.Table,
@@ -256,7 +246,6 @@ def format_event_entries(
             out[col] = df[col].to_numpy()
     return pd.DataFrame(out)
 
-
 def empty_event_table(
     cal: CalendarInfo,
     spatial_dims: tuple[str, ...],
@@ -275,11 +264,9 @@ def empty_event_table(
         raw, cal, spatial_dims, spatial_shape, spatial_coords, float_dtype=float_dtype
     )
 
-
 # ---------------------------------------------------------------------------
 # EventStore seam: two concrete adapters (in-memory Arrow vs disk-backed)
 # ---------------------------------------------------------------------------
-
 
 class EventStore(Protocol):
     """Internal storage seam behind EventCatalog."""
@@ -302,28 +289,11 @@ class EventStore(Protocol):
 
     def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]: ...
 
+class _BaseEventStore:
+    """Shared calendar metadata and chunk iteration for EventStore adapters."""
 
-class MemoryEventStore:
-    """In-memory Arrow-table adapter for EventStore."""
-
-    def __init__(
-        self,
-        table: pa.Table,
-        *,
-        calendar: str | None = None,
-        date_resolution: str | None = None,
-    ) -> None:
-        self._table = table
-        self._calendar = calendar
-        self._date_resolution = date_resolution
-
-    @property
-    def is_disk_backed(self) -> bool:
-        return False
-
-    @property
-    def storage_label(self) -> str:
-        return "in-memory"
+    def __init__(self, *, calendar: str | None = None, date_resolution: str | None = None) -> None:
+        self._calendar, self._date_resolution = calendar, date_resolution
 
     @property
     def calendar(self) -> str | None:
@@ -332,6 +302,33 @@ class MemoryEventStore:
     @property
     def date_resolution(self) -> str | None:
         return self._date_resolution
+
+    def slice_rows(self, start: int, stop: int) -> pa.Table:
+        raise NotImplementedError
+
+    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
+        if chunk_rows < 1:
+            raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
+        if n_rows <= 0:
+            yield self.slice_rows(0, 0)
+            return
+        for s0 in range(0, n_rows, chunk_rows):
+            yield self.slice_rows(s0, min(s0 + chunk_rows, n_rows))
+
+class MemoryEventStore(_BaseEventStore):
+    """In-memory Arrow-table adapter for EventStore."""
+
+    def __init__(self, table: pa.Table, *, calendar: str | None = None, date_resolution: str | None = None) -> None:
+        super().__init__(calendar=calendar, date_resolution=date_resolution)
+        self._table = table
+
+    @property
+    def is_disk_backed(self) -> bool:
+        return False
+
+    @property
+    def storage_label(self) -> str:
+        return "in-memory"
 
     def slice_rows(self, start: int, stop: int) -> pa.Table:
         length = stop - start
@@ -343,18 +340,9 @@ class MemoryEventStore:
         return self._table
 
     def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
-        if chunk_rows < 1:
-            raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
-        total = self._table.num_rows
-        if total <= 0:
-            yield self._table.slice(0, 0)
-            return
-        for s0 in range(0, total, chunk_rows):
-            yield self._table.slice(s0, min(chunk_rows, total - s0))
-
+        return super().iter_chunks(self._table.num_rows, chunk_rows=chunk_rows)
 
 SUMMARY_EVENT_COLS: tuple[str, ...] = ("event_type", "category_max", "date_start", "duration", "int_max")
-
 
 class EventSummaryAccumulator:
     """Online O(1)-memory accumulator matching ``EventCatalog.summary()`` schema exactly."""
@@ -370,12 +358,8 @@ class EventSummaryAccumulator:
         self.max_abs_int: float | None = None
 
     def update_from_rust_summary(
-        self,
-        tile_summary: dict[str, Any],
-        *,
-        raw_events: dict[str, np.ndarray] | None = None,
-        cal_det: CalendarInfo | None = None,
-        float_dtype: np.dtype | type = np.float64,
+        self, tile_summary: dict[str, Any], *, raw_events: dict[str, np.ndarray] | None = None,
+        cal_det: CalendarInfo | None = None, float_dtype: np.dtype | type = np.float64,
     ) -> None:
         """O(1) merge of per-tile summary stats accumulated inline inside Rust `pack_events`."""
         n = int(tile_summary["n_events"])
@@ -460,12 +444,7 @@ class EventSummaryAccumulator:
             abs_i = float(np.max(fin))
             self.max_abs_int = abs_i if self.max_abs_int is None else max(self.max_abs_int, abs_i)
 
-    def finalize(
-        self,
-        grid_offsets: np.ndarray,
-        spatial_dims: tuple[str, ...],
-        spatial_shape: tuple[int, ...],
-    ) -> dict[str, Any]:
+    def finalize(self, grid_offsets: np.ndarray, spatial_dims: tuple[str, ...], spatial_shape: tuple[int, ...]) -> dict[str, Any]:
         counts = np.diff(grid_offsets)
         n_total = int(grid_offsets[-1])
         return {
@@ -489,27 +468,19 @@ class EventSummaryAccumulator:
             "max_abs_intensity": self.max_abs_int,
         }
 
-
-class DiskEventStore:
+class DiskEventStore(_BaseEventStore):
     """Disk-backed lazy-slicing adapter for EventStore (zero dependency on format internals)."""
 
     def __init__(
-        self,
-        path: Path,
-        *,
-        slice_fn: Callable[[int, int], pa.Table],
-        read_all_fn: Callable[[], pa.Table],
+        self, path: Path, *, slice_fn: Callable[[int, int], pa.Table], read_all_fn: Callable[[], pa.Table],
         iter_columns_fn: Callable[[Sequence[str], int], Iterator[pa.Table]] | None = None,
-        calendar: str | None = None,
-        date_resolution: str | None = None,
-        num_rows: int | None = None,
+        calendar: str | None = None, date_resolution: str | None = None, num_rows: int | None = None,
     ) -> None:
+        super().__init__(calendar=calendar, date_resolution=date_resolution)
         self._path = Path(path)
         self._slice_fn = slice_fn
         self._read_all_fn = read_all_fn
         self._iter_columns_fn = iter_columns_fn
-        self._calendar = calendar
-        self._date_resolution = date_resolution
         self._num_rows = int(num_rows) if num_rows is not None else None
 
     @property
@@ -524,14 +495,6 @@ class DiskEventStore:
     def storage_label(self) -> str:
         return f"disk:{self._path}"
 
-    @property
-    def calendar(self) -> str | None:
-        return self._calendar
-
-    @property
-    def date_resolution(self) -> str | None:
-        return self._date_resolution
-
     def slice_rows(self, start: int, stop: int) -> pa.Table:
         if stop <= start:
             return self._slice_fn(0, 0)
@@ -541,19 +504,11 @@ class DiskEventStore:
         return self._read_all_fn()
 
     def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
-        if chunk_rows < 1:
-            raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
-        if n_rows <= 0:
-            yield self._slice_fn(0, 0)
-            return
-        for s0 in range(0, n_rows, chunk_rows):
-            yield self._slice_fn(s0, min(s0 + chunk_rows, n_rows))
-
+        return super().iter_chunks(n_rows, chunk_rows=chunk_rows)
 
 # ---------------------------------------------------------------------------
 # Deep CSR-indexed EventCatalog
 # ---------------------------------------------------------------------------
-
 
 def _validate_csr_offsets_structure(grid_offsets: np.ndarray, n_pixels: int) -> np.ndarray:
     """Validate CSR offset shape and ordering without inspecting event rows."""
@@ -589,14 +544,12 @@ def _validate_csr_offsets_structure(grid_offsets: np.ndarray, n_pixels: int) -> 
         )
     return offsets.astype(np.int64, copy=False)
 
-
 def validate_csr_offsets(grid_offsets: np.ndarray, n_pixels: int, n_events: int) -> np.ndarray:
     """Validate all CSR axioms at a public or shard trust boundary."""
     offsets = _validate_csr_offsets_structure(grid_offsets, n_pixels)
     if int(offsets[-1]) != n_events:
         raise ValueError(f"grid_offsets final offset {int(offsets[-1])} does not match event count {n_events}")
     return offsets
-
 
 def _validate_disk_event_count(store: EventStore, n_events: int) -> None:
     """Prove the terminal CSR count with a bounded read of at most two rows."""
@@ -607,7 +560,6 @@ def _validate_disk_event_count(store: EventStore, n_events: int) -> None:
             f"grid_offsets final offset {n_events} does not match {store.storage_label} event row count "
             f"(bounded probe returned {probe.num_rows} rows; expected {expected_rows})"
         )
-
 
 def _filter_events_df(
     df: pd.DataFrame,
@@ -649,27 +601,13 @@ def _filter_events_df(
         mask &= ~df["near_lower_bound"].to_numpy()
     return df.loc[mask]
 
-
 class EventCatalog:
-    """Grid-indexed columnar catalog of detected marine extreme events.
-
-    Backed by an ``EventStore`` (either in-memory Arrow or lazy single-file disk storage)
-    sorted by flattened spatial pixel index, paired with an ``int64`` CSR offset array
-    ``grid_offsets`` of length ``n_pixels + 1``.
-    """
+    """Grid-indexed columnar catalog of detected marine extreme events backed by a CSR ``EventStore``."""
 
     def __init__(
-        self,
-        table: pa.Table | None,
-        grid_offsets: np.ndarray,
-        spatial_dims: tuple[str, ...],
-        spatial_shape: tuple[int, ...],
-        spatial_coords: dict[str, np.ndarray],
-        *,
-        store: EventStore | None = None,
-        calendar: str | None = None,
-        date_resolution: str | None = None,
-        cached_summary: dict[str, Any] | None = None,
+        self, table: pa.Table | None, grid_offsets: np.ndarray, spatial_dims: tuple[str, ...], spatial_shape: tuple[int, ...],
+        spatial_coords: dict[str, np.ndarray], *, store: EventStore | None = None, calendar: str | None = None,
+        date_resolution: str | None = None, cached_summary: dict[str, Any] | None = None,
     ) -> None:
         if store is not None:
             self._store: EventStore = store
@@ -685,15 +623,13 @@ class EventCatalog:
         self._cached_summary: dict[str, Any] | None = copy.deepcopy(cached_summary) if cached_summary is not None else None
 
         expected_pixels = int(np.prod(self.spatial_shape)) if self.spatial_shape else 1
-        if self._store.is_disk_backed:
-            known_rows = getattr(self._store, "num_rows", None)
-            if known_rows is not None:
-                offsets = validate_csr_offsets(grid_offsets, expected_pixels, int(known_rows))
-            else:
-                offsets = _validate_csr_offsets_structure(grid_offsets, expected_pixels)
-                _validate_disk_event_count(self._store, int(offsets[-1]))
-        else:
+        if not self._store.is_disk_backed:
             offsets = validate_csr_offsets(grid_offsets, expected_pixels, self._store.to_arrow().num_rows)
+        elif (known_rows := getattr(self._store, "num_rows", None)) is not None:
+            offsets = validate_csr_offsets(grid_offsets, expected_pixels, int(known_rows))
+        else:
+            offsets = _validate_csr_offsets_structure(grid_offsets, expected_pixels)
+            _validate_disk_event_count(self._store, int(offsets[-1]))
         self.grid_offsets = offsets.astype(np.int64, copy=False)
 
     @property
@@ -708,11 +644,7 @@ class EventCatalog:
         return int(self.grid_offsets[-1])
 
     def __repr__(self) -> str:
-        shape_str = (
-            ", ".join(f"{d}={n}" for d, n in zip(self.spatial_dims, self.spatial_shape, strict=False))
-            if self.spatial_dims
-            else "1D"
-        )
+        shape_str = ", ".join(f"{d}={n}" for d, n in zip(self.spatial_dims, self.spatial_shape, strict=False)) if self.spatial_dims else "1D"
         return f"EventCatalog(n_events={len(self):,}, grid=({shape_str}), storage={self._store.storage_label})"
 
     def iter_chunks(self, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
@@ -732,10 +664,7 @@ class EventCatalog:
         missing = [d for d in self.spatial_dims if d not in indexers]
         extra = [d for d in indexers if d not in self.spatial_dims]
         if missing or extra:
-            raise KeyError(
-                f"Expected indexers for exact spatial dims {self.spatial_dims}; "
-                f"missing={missing}, unexpected={extra}"
-            )
+            raise KeyError(f"Expected indexers for exact spatial dims {self.spatial_dims}; missing={missing}, unexpected={extra}")
         idx_tuple = []
         for dim, size in zip(self.spatial_dims, self.spatial_shape, strict=False):
             i = int(indexers[dim])
@@ -766,23 +695,17 @@ class EventCatalog:
         missing = [d for d in self.spatial_dims if d not in coords and d not in indexers]
         extra = [d for d in coords if d not in self.spatial_dims]
         if missing or extra:
-            raise KeyError(
-                f"Expected coordinates for exact spatial dims {self.spatial_dims}; "
-                f"missing={missing}, unexpected={extra}"
-            )
+            raise KeyError(f"Expected coordinates for exact spatial dims {self.spatial_dims}; missing={missing}, unexpected={extra}")
         for dim, target in coords.items():
             arr = self.spatial_coords[dim]
             is_str_coord = is_str_dtype(arr.dtype)
             if method == "exact" or is_str_coord:
                 if is_str_coord:
                     target_s = target.decode("utf-8") if isinstance(target, (bytes, bytearray)) else str(target)
-                    matches = np.flatnonzero(
-                        [
-                            x is not None
-                            and (x.decode("utf-8") if isinstance(x, (bytes, bytearray)) else str(x)) == target_s
-                            for x in arr.tolist()
-                        ]
-                    )
+                    matches = np.flatnonzero([
+                        x is not None and (x.decode("utf-8") if isinstance(x, (bytes, bytearray)) else str(x)) == target_s
+                        for x in arr.tolist()
+                    ])
                 else:
                     matches = np.where(arr == target)[0]
                 if matches.size == 0:
@@ -802,9 +725,7 @@ class EventCatalog:
         if not isinstance(item, tuple):
             item = (item,)
         if len(item) != len(self.spatial_dims):
-            raise IndexError(
-                f"Expected {len(self.spatial_dims)} indices for dims {self.spatial_dims}, got {len(item)}"
-            )
+            raise IndexError(f"Expected {len(self.spatial_dims)} indices for dims {self.spatial_dims}, got {len(item)}")
         return self.isel(**dict(zip(self.spatial_dims, item, strict=False)))
 
     def _local_pixels(self, frame: pd.DataFrame) -> np.ndarray:
@@ -823,10 +744,8 @@ class EventCatalog:
         if not self.spatial_dims:
             return xr.DataArray(int(counts[0]), name="event_count")
         return xr.DataArray(
-            counts.reshape(self.spatial_shape),
-            dims=self.spatial_dims,
-            coords={**self.spatial_coords, **geography.named_coords(self.geographic_coords, self.spatial_dims)},
-            name="event_count",
+            counts.reshape(self.spatial_shape), dims=self.spatial_dims,
+            coords={**self.spatial_coords, **geography.named_coords(self.geographic_coords, self.spatial_dims)}, name="event_count",
         )
 
     def summary(self, *, chunk_rows: int = 200_000) -> dict[str, Any]:
@@ -859,14 +778,8 @@ class EventCatalog:
         return format_event_entries(self.to_arrow(), self.spatial_dims, sort_by=sort_by)
 
     def filter(
-        self,
-        *,
-        event_type: str | None = None,
-        min_duration: int | None = None,
-        min_category: int | None = None,
-        exclude_truncated: bool = False,
-        exclude_near_lower_bound: bool = False,
-        region: dict[str, list[float]] | None = None,
+        self, *, event_type: str | None = None, min_duration: int | None = None, min_category: int | None = None,
+        exclude_truncated: bool = False, exclude_near_lower_bound: bool = False, region: dict[str, list[float]] | None = None,
     ) -> pd.DataFrame:
         """Collect matching rows. Use iter_filtered for bounded-memory consumption."""
         parts = self.iter_filtered(
@@ -885,8 +798,7 @@ class EventCatalog:
         """Yield matching rows in source order, retaining their original row indices."""
         if chunk_rows < 1:
             raise ValueError("chunk_rows must be >= 1")
-        selected = {}
-        geo_mask = None
+        selected, geo_mask = {}, None
         if region:
             from marine_extremes.streaming import slice_region, split_region
 
@@ -924,11 +836,7 @@ class EventCatalog:
     def aggregate(
         self, by: Literal["year", "season", "all"] = "year", **filters: Any,
     ) -> pd.DataFrame:
-        """Summarize events by start year or start season, keeping high and low separate.
-
-        Whole durations are assigned to the start period, in input time steps.
-        Each event has unit weight. Only groups with events appear.
-        """
+        """Summarize events by start year or start season, keeping high and low separate (whole durations; unit weights)."""
         if by not in ("year", "season", "all"):
             raise ValueError("by must be 'year', 'season' or 'all'")
         keys = ["event_type"] if by == "all" else [by, "event_type"]
@@ -943,17 +851,13 @@ class EventCatalog:
                 if by == "year":
                     values["year"] = dates // 10000
                 else:
-                    month = dates // 100 % 100
-                    values["season"] = np.array(["DJF", "MAM", "JJA", "SON"])[month % 12 // 3]
+                    values["season"] = np.array(["DJF", "MAM", "JJA", "SON"])[(dates // 100 % 100) % 12 // 3]
             values["abs_peak"] = frame["int_max"].abs()
             part = values.groupby(keys, observed=True).agg(
                 n_events=("duration", "size"), duration_total=("duration", "sum"),
                 duration_max=("duration", "max"), max_abs_intensity=("abs_peak", "max"),
             )
-            if totals is None:
-                totals = part
-            else:
-                totals = pd.concat([totals, part]).groupby(level=keys, observed=True).agg(reducers)
+            totals = part if totals is None else pd.concat([totals, part]).groupby(level=keys, observed=True).agg(reducers)
         if totals is None:
             return pd.DataFrame(columns=[*keys, *reducers, "duration_mean"])
         totals["duration_mean"] = totals.duration_total / totals.n_events
@@ -972,14 +876,7 @@ class EventCatalog:
         centered = years_arr.astype(float) - years_arr.mean()
         return float(centered @ (counts - counts.mean()) / (centered @ centered))
 
-    def save(
-        self,
-        path: str | Path,
-        *,
-        fmt: str | None = None,
-        mat_layout: str = "v73",
-        metadata: dict[str, Any] | None = None,
-    ) -> Path:
+    def save(self, path: str | Path, *, fmt: str | None = None, mat_layout: str = "v73", metadata: dict[str, Any] | None = None) -> Path:
         """Save this event catalog as ONE single self-contained file."""
         from marine_extremes.io import OutputSpec, align_out_suffix, open_file_writer, resolve_out_format
         from marine_extremes.runtime import parse_memory_limit
@@ -994,12 +891,7 @@ class EventCatalog:
             attrs.setdefault("calendar", self._store.calendar)
         if self._store.date_resolution:
             attrs.setdefault("date_resolution", self._store.date_resolution)
-        spec = OutputSpec.for_events_only(
-            self.spatial_dims,
-            self.spatial_shape,
-            self.spatial_coords,
-            attrs=attrs,
-        )
+        spec = OutputSpec.for_events_only(self.spatial_dims, self.spatial_shape, self.spatial_coords, attrs=attrs)
         writer = open_file_writer(out_path, out_fmt, spec, mem_bytes=parse_memory_limit("auto"))
         ev_schema: pa.Schema | None = None
         want_pq_summary = out_fmt == "parquet"

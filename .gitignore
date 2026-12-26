@@ -41,6 +41,9 @@ ENV/
 .ipynb_checkpoints/
 
 # Large scientific data outputs
+outputs/
+data/
+benchmarks/results/
 *.nc
 *.nc4
 *.hdf5

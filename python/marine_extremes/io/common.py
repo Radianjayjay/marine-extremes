@@ -60,51 +60,15 @@ TREND_VAR_NAMES: tuple[str, ...] = tuple(full for _, full in TREND_VAR_KEYS)
 ALL_GRID_VAR_NAMES: frozenset[str] = frozenset((*CLIM_VAR_NAMES, *TS_VAR_NAMES, *TREND_VAR_NAMES))
 
 _GRID_VAR_META: dict[str, tuple[str, str, bool]] = {
-    "clim": (
-        "Seasonal climatology",
-        "Baseline seasonal climatology computed per calendar day-of-year or month.",
-        True,
-    ),
-    "thresh_high": (
-        "Upper extreme threshold",
-        "Upper percentile or fixed threshold defining high extreme events (e.g., MHWs).",
-        True,
-    ),
-    "thresh_low": (
-        "Lower extreme threshold",
-        "Lower percentile or fixed threshold defining low extreme events (e.g., MCSs).",
-        True,
-    ),
-    "n_valid": (
-        "Valid climatology sample count",
-        "Number of finite observations contributing to each day-of-year (or month) climatology window.",
-        False,
-    ),
-    "intensity_ts": (
-        "Combined extreme event intensity anomaly (value - clim)",
-        "Hobday-convention intensity anomaly (value - clim) inside active high or low events; 0.0 on non-event active steps, NaN on land/missing (active exceedance overrides opposite-tail gaps; high wins on gap ties).",
-        True,
-    ),
-    "intensity_high_ts": (
-        "High extreme event intensity anomaly (value - clim)",
-        "Hobday-convention intensity anomaly (value - clim) inside active upper-tail events (e.g., MHWs); 0.0 on non-event active steps, NaN on land/missing.",
-        True,
-    ),
-    "intensity_low_ts": (
-        "Low extreme event intensity anomaly (value - clim)",
-        "Hobday-convention intensity anomaly (value - clim) inside active lower-tail events (e.g., MCSs, negative values); 0.0 on non-event active steps, NaN on land/missing/masked.",
-        True,
-    ),
-    "daily_category_ts": (
-        "Daily Hobday event severity category",
-        "+1..+4 high Cat I-IV, -1..-4 low Cat I-IV, 0 normal, -128 missing",
-        False,
-    ),
-    "event_category_ts": (
-        "Event peak severity category",
-        "Event peak category (+1..+4 high, -1..-4 low) mapped across event span; 0 normal, -128 missing",
-        False,
-    ),
+    "clim": ("Seasonal climatology", "Baseline seasonal climatology computed per calendar day-of-year or month.", True),
+    "thresh_high": ("Upper extreme threshold", "Upper percentile or fixed threshold defining high extreme events (e.g., MHWs).", True),
+    "thresh_low": ("Lower extreme threshold", "Lower percentile or fixed threshold defining low extreme events (e.g., MCSs).", True),
+    "n_valid": ("Valid climatology sample count", "Number of finite observations contributing to each day-of-year (or month) climatology window.", False),
+    "intensity_ts": ("Combined extreme event intensity anomaly (value - clim)", "Hobday-convention intensity anomaly (value - clim) inside active high or low events; 0.0 on non-event active steps, NaN on land/missing (active exceedance overrides opposite-tail gaps; high wins on gap ties).", True),
+    "intensity_high_ts": ("High extreme event intensity anomaly (value - clim)", "Hobday-convention intensity anomaly (value - clim) inside active upper-tail events (e.g., MHWs); 0.0 on non-event active steps, NaN on land/missing.", True),
+    "intensity_low_ts": ("Low extreme event intensity anomaly (value - clim)", "Hobday-convention intensity anomaly (value - clim) inside active lower-tail events (e.g., MCSs, negative values); 0.0 on non-event active steps, NaN on land/missing/masked.", True),
+    "daily_category_ts": ("Daily Hobday event severity category", "+1..+4 high Cat I-IV, -1..-4 low Cat I-IV, 0 normal, -128 missing", False),
+    "event_category_ts": ("Event peak severity category", "Event peak category (+1..+4 high, -1..-4 low) mapped across event span; 0 normal, -128 missing", False),
     "anomaly_ts": ("Input anomaly", "Input value minus seasonal baseline before event selection.", True),
     "standardized_anomaly_ts": ("Standardized input anomaly", "Anomaly centered and scaled over finite detection-period samples (ddof=0).", False),
     "valid_ts": ("Valid input step", "1 when finite input and seasonal value exist before padding; otherwise 0.", False),
@@ -112,23 +76,10 @@ _GRID_VAR_META: dict[str, tuple[str, str, bool]] = {
     "exceedance_low_ts": ("Low threshold exceedance", "1 where the low threshold is exceeded; otherwise 0.", False),
     "event_high_ts": ("High event membership", "1 within a high event including merged gaps; otherwise 0.", False),
     "event_low_ts": ("Low event membership", "1 within a low event including merged gaps; otherwise 0.", False),
-    "trend_intercept": (
-        "Detrended baseline OLS intercept",
-        "Ordinary least-squares intercept fitted per pixel before climatology computation.",
-        True,
-    ),
-    "trend_slope_per_step": (
-        "Detrended baseline linear slope per step",
-        "Ordinary least-squares linear trend per time step.",
-        True,
-    ),
-    "trend_quadratic_per_step2": (
-        "Detrended baseline quadratic coefficient per step squared",
-        "Ordinary least-squares quadratic trend coefficient per squared step.",
-        True,
-    ),
+    "trend_intercept": ("Detrended baseline OLS intercept", "Ordinary least-squares intercept fitted per pixel before climatology computation.", True),
+    "trend_slope_per_step": ("Detrended baseline linear slope per step", "Ordinary least-squares linear trend per time step.", True),
+    "trend_quadratic_per_step2": ("Detrended baseline quadratic coefficient per step squared", "Ordinary least-squares quadratic trend coefficient per squared step.", True),
 }
-
 
 def grid_var_attrs(name: str, units: str = "") -> dict[str, Any]:
     """Build CF-friendly long_name, description, optional units, and category sentinel attributes."""
@@ -166,25 +117,19 @@ _EXT_TO_FORMAT: dict[str, OutFormat] = {
 }
 
 _NP_TO_MATLAB_CLASS: dict[np.dtype, bytes] = {
-    np.dtype(np.float64): b"double",
-    np.dtype(np.float32): b"single",
-    np.dtype(np.int8): b"int8",
-    np.dtype(np.uint8): b"uint8",
-    np.dtype(np.int16): b"int16",
-    np.dtype(np.uint16): b"uint16",
-    np.dtype(np.int32): b"int32",
-    np.dtype(np.uint32): b"uint32",
-    np.dtype(np.int64): b"int64",
-    np.dtype(np.uint64): b"uint64",
-    np.dtype(np.bool_): b"logical",
+    np.dtype(t): c
+    for t, c in (
+        (np.float64, b"double"), (np.float32, b"single"), (np.int8, b"int8"),
+        (np.uint8, b"uint8"), (np.int16, b"int16"), (np.uint16, b"uint16"),
+        (np.int32, b"int32"), (np.uint32, b"uint32"), (np.int64, b"int64"),
+        (np.uint64, b"uint64"), (np.bool_, b"logical"),
+    )
 }
 _MATLAB_CLASS_TO_NP: dict[bytes, np.dtype] = {v: k for k, v in _NP_TO_MATLAB_CLASS.items()}
-
 
 # ============================================================================
 # Canonical OutputSpec & shared staging / codec helpers
 # ============================================================================
-
 
 @dataclass(frozen=True)
 class OutputSpec:
@@ -229,13 +174,9 @@ class OutputSpec:
 
     @property
     def has_ts(self) -> bool:
-        return (
-            self.write_intensity_ts
-            or self.write_intensity_high_ts
-            or self.write_intensity_low_ts
-            or self.write_daily_category_ts
-            or self.write_event_category_ts
-            or bool(self.diagnostic_names)
+        return bool(
+            self.write_intensity_ts or self.write_intensity_high_ts or self.write_intensity_low_ts
+            or self.write_daily_category_ts or self.write_event_category_ts or self.diagnostic_names
         ) and self.det_time.size > 0
 
     @property
@@ -363,9 +304,13 @@ class OutputSpec:
         int_dtype = np.dtype(int_ref.dtype) if int_ref is not None else np.dtype(np.float64)
         meta_out = {**result.metadata, "out_format": fmt}
         if result.events is not None:
-            meta_out.update(geography.pack(result.events.geographic_coords, spatial_dims))
+            geo = result.events.geographic_coords
         elif ref_da is not None:
-            meta_out.update(geography.pack(geography.geographic_coords(ref_da, spatial_dims), spatial_dims))
+            geo = geography.geographic_coords(ref_da, spatial_dims)
+        else:
+            geo = None
+        if geo is not None:
+            meta_out.update(geography.pack(geo, spatial_dims))
 
         spec = cls(
             spatial_dims=spatial_dims,
@@ -403,11 +348,9 @@ class OutputSpec:
                     grid_sources.append((full, result.trend[short], spec.spatial_dims))
         return spec, grid_sources
 
-
 def _staging_path(path: Path, owner: Any) -> Path:
     """Build a unique sibling temp path for atomic replacement on finalize."""
     return path.parent / f".{path.name}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}"
-
 
 def _cleanup_path(path: Path | None) -> None:
     """Best-effort removal of an uncommitted staging file or directory."""
@@ -420,7 +363,6 @@ def _cleanup_path(path: Path | None) -> None:
             path.unlink(missing_ok=True)
     except Exception:
         pass
-
 
 def _replace_directory(src_dir: Path, dst: Path) -> None:
     """Swap a staged Zarr directory into place with rollback on replacement failure."""
@@ -442,7 +384,6 @@ def _replace_directory(src_dir: Path, dst: Path) -> None:
     finally:
         if backup is not None and backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
-
 
 def _compute_bounded_chunks(
     shape: tuple[int, ...],
@@ -478,7 +419,6 @@ def _compute_bounded_chunks(
         chunks[-1] = max(1, chunks[-1] // 2)
     return tuple(chunks)
 
-
 def _str_to_s1_2d(values: Any, max_bytes: int) -> np.ndarray:
     """Encode strings as a fixed-width ``(N, max_bytes)`` UTF-8 ``S1`` array (avoids HDF5 vlen NC_STRING)."""
     strs = to_str_list(values)
@@ -488,7 +428,6 @@ def _str_to_s1_2d(values: Any, max_bytes: int) -> np.ndarray:
         if b:
             arr[i, : len(b)] = np.frombuffer(b, dtype="S1")
     return arr
-
 
 def _flatten_dict_cols(tbl: pa.Table) -> pa.Table:
     """Cast Arrow dictionary columns to plain strings for Feather/CSV compatibility."""
@@ -503,7 +442,6 @@ def _flatten_dict_cols(tbl: pa.Table) -> pa.Table:
         new_fields.append(fld)
     return pa.Table.from_arrays(new_cols, schema=pa.schema(new_fields))
 
-
 def _serialize_spatial_coords(spatial_coords: dict[str, np.ndarray]) -> dict[str, dict[str, Any]]:
     """Serialize spatial coordinate arrays into JSON-safe dtype/value dicts."""
     out: dict[str, dict[str, Any]] = {}
@@ -515,7 +453,6 @@ def _serialize_spatial_coords(spatial_coords: dict[str, np.ndarray]) -> dict[str
             out[k] = {"dtype": str(a.dtype), "values": a.tolist()}
     return out
 
-
 def _deserialize_spatial_coords(raw: dict[str, dict[str, Any]]) -> dict[str, np.ndarray]:
     """Restore spatial coordinate arrays from JSON-serialized metadata."""
     out: dict[str, np.ndarray] = {}
@@ -526,12 +463,10 @@ def _deserialize_spatial_coords(raw: dict[str, dict[str, Any]]) -> dict[str, np.
             out[k] = np.array(spec["values"], dtype=np.dtype(spec["dtype"]))
     return out
 
-
 def _encode_csr_counts(grid_offsets: np.ndarray) -> str:
     """Delta-compress CSR grid_offsets as base64(zlib(counts)) for Parquet footer storage."""
     counts = np.diff(np.asarray(grid_offsets, dtype=np.int64)).astype(np.int64, copy=False)
     return base64.b64encode(zlib.compress(counts.tobytes(), level=6)).decode("ascii")
-
 
 def _decode_csr_counts(encoded: str, max_bytes: int | None = None) -> np.ndarray:
     """Decode delta-compressed CSR counts back to cumulative int64 grid_offsets."""
@@ -549,7 +484,6 @@ def _decode_csr_counts(encoded: str, max_bytes: int | None = None) -> np.ndarray
     np.cumsum(counts, out=offsets[1:])
     return offsets
 
-
 def _offsets_from_pixel_idx(pixel_idx: np.ndarray, n_pixels: int) -> np.ndarray:
     """Rebuild CSR grid_offsets from sorted per-event flat pixel indices."""
     offsets = np.zeros(n_pixels + 1, dtype=np.int64)
@@ -558,13 +492,8 @@ def _offsets_from_pixel_idx(pixel_idx: np.ndarray, n_pixels: int) -> np.ndarray:
         np.cumsum(counts[:n_pixels], out=offsets[1:])
     return offsets
 
-
 def _encode_event_col_numpy(
-    fld: pa.Field,
-    col: pa.ChunkedArray | pa.Array,
-    *,
-    bool_dtype: Any = np.bool_,
-    str_max_bytes: int | None = None,
+    fld: pa.Field, col: pa.ChunkedArray | pa.Array, *, bool_dtype: Any = np.bool_, str_max_bytes: int | None = None
 ) -> np.ndarray:
     """Shared encoder converting one Arrow event column to its disk array representation."""
     name = fld.name
@@ -583,7 +512,6 @@ def _encode_event_col_numpy(
         return np.asarray(to_str_list(vals.tolist()), dtype=str)
     return vals
 
-
 def _common_meta_attrs(spec: OutputSpec, fmt: OutFormat, *, include_coords: bool = True) -> dict[str, Any]:
     out: dict[str, Any] = {
         "marine_extremes_format": fmt,
@@ -598,11 +526,9 @@ def _common_meta_attrs(spec: OutputSpec, fmt: OutFormat, *, include_coords: bool
         out["marine_extremes_spatial_coords_json"] = json.dumps(_serialize_spatial_coords(spec.spatial_coords))
     return out
 
-
 # ============================================================================
 # Format normalization & magic-byte detection
 # ============================================================================
-
 
 def normalize_mat_layout(mat_layout: str) -> MatLayout:
     lay = str(mat_layout).lower()
@@ -611,7 +537,6 @@ def normalize_mat_layout(mat_layout: str) -> MatLayout:
     if lay in ("detectc", "cell"):
         return "detectc"
     raise ValueError(f"Unsupported mat_layout='{mat_layout}'. Expected 'v73' or 'detectc'.")
-
 
 def resolve_out_format(
     path: str | Path,
@@ -622,18 +547,15 @@ def resolve_out_format(
     lay = normalize_mat_layout(mat_layout)
     if out_format is not None:
         f = str(out_format).lower().lstrip(".")
+        mat_fmt: OutFormat = "mat_detectc" if lay == "detectc" else "mat"
         aliases: dict[str, OutFormat] = {
-            "netcdf": "netcdf", "nc": "netcdf", "nc4": "netcdf", "netcdf4": "netcdf",
-            "mat": "mat_detectc" if lay == "detectc" else "mat",
-            "mat73": "mat_detectc" if lay == "detectc" else "mat",
-            "matlab": "mat_detectc" if lay == "detectc" else "mat",
-            "mat_detectc": "mat_detectc", "mat_cell": "mat_detectc", "detectc": "mat_detectc",
-            "zarr": "zarr",
-            "npz": "npz", "numpy": "npz",
-            "parquet": "parquet", "pq": "parquet",
-            "feather": "feather", "ipc": "feather", "arrow": "feather",
-            "csv": "csv",
-            "csv_entries": "csv_entries", "entries": "csv_entries",
+            k: v for ks, v in (
+                (("netcdf", "nc", "nc4", "netcdf4"), "netcdf"), (("mat", "mat73", "matlab"), mat_fmt),
+                (("mat_detectc", "mat_cell", "detectc"), "mat_detectc"), (("zarr",), "zarr"),
+                (("npz", "numpy"), "npz"), (("parquet", "pq"), "parquet"),
+                (("feather", "ipc", "arrow"), "feather"), (("csv",), "csv"),
+                (("csv_entries", "entries"), "csv_entries"),
+            ) for k in ks
         }
         if f in aliases:
             return aliases[f]
@@ -653,7 +575,6 @@ def resolve_out_format(
     fmt = _EXT_TO_FORMAT[suffix]
     return "mat_detectc" if (fmt == "mat" and lay == "detectc") else fmt
 
-
 _FORMAT_TO_EXT: dict[OutFormat, str] = {
     "netcdf": ".nc",
     "mat": ".mat",
@@ -666,19 +587,14 @@ _FORMAT_TO_EXT: dict[OutFormat, str] = {
     "csv_entries": ".csv",
 }
 
-
 def align_out_suffix(path: Path, fmt: OutFormat, out_format: str | None) -> Path:
     """With an explicit out_format, make the extension match so name and content agree."""
     if out_format is None or not str(path).strip() or not path.name:
         return path
-    ext = _FORMAT_TO_EXT[fmt]
-    suffix = path.suffix.lower()
+    ext, suffix = _FORMAT_TO_EXT[fmt], path.suffix.lower()
     if suffix == ext:
         return path
-    if suffix in _EXT_TO_FORMAT:
-        return path.with_suffix(ext)
-    return path.with_name(path.name + ext)
-
+    return path.with_suffix(ext) if suffix in _EXT_TO_FORMAT else path.with_name(path.name + ext)
 
 def detect_file_format(path: Path) -> OutFormat:
     """Detect format of an existing marine-extremes output using magic bytes, Zarr markers, or extension."""
@@ -722,11 +638,9 @@ def detect_file_format(path: Path) -> OutFormat:
         return _EXT_TO_FORMAT[suffix]
     raise ValueError(f"Unable to detect marine-extremes file format for '{path}'.")
 
-
 # ============================================================================
 # Shared writer protocol & buffered-grid base
 # ============================================================================
-
 
 class _FileWriter(Protocol):
     writes_grids: bool
@@ -736,7 +650,6 @@ class _FileWriter(Protocol):
     def write_events_table(self, tbl: pa.Table) -> None: ...
     def finalize(self, empty_schema: pa.Schema | None, grid_offsets: np.ndarray | None) -> None: ...
     def close(self) -> None: ...
-
 
 def _fmt_bytes(n: int) -> str:
     val = float(n)

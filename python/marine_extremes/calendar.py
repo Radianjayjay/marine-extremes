@@ -22,9 +22,7 @@ CF_TIME_UNITS = "days since 1970-01-01 00:00:00"
 
 # Calendars that cannot round-trip faithfully through proleptic-Gregorian np.datetime64
 # (includes "julian" because e.g. 1900-02-29 exists in Julian even though its DOY year_len is 366).
-NON_GREGORIAN_CALENDARS: frozenset[str] = frozenset(
-    {"360_day", "noleap", "365_day", "all_leap", "366_day", "julian"}
-)
+NON_GREGORIAN_CALENDARS: frozenset[str] = frozenset({"360_day", "noleap", "365_day", "all_leap", "366_day", "julian"})
 
 _CF_TIME_UNITS_RE = re.compile(
     r"^\s*(?:seconds?|minutes?|hours?|days?|months?|years?)\s+since\s+", re.IGNORECASE
@@ -38,11 +36,9 @@ _ISO_FALLBACK_RE = re.compile(
     r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?\s*$"
 )
 
-
 def is_non_gregorian_calendar(calendar: str | None) -> bool:
     """Return True if ``calendar`` cannot safely round-trip via proleptic-Gregorian datetime64."""
     return bool(calendar and str(calendar).lower() in NON_GREGORIAN_CALENDARS)
-
 
 def _years_in_ns_range(years: np.ndarray) -> bool:
     """Check whether all years fit inside Pandas/NumPy datetime64[ns] bounds [1678, 2261]."""
@@ -50,11 +46,9 @@ def _years_in_ns_range(years: np.ndarray) -> bool:
         return True
     return int(years.min()) >= PANDAS_NS_MIN_YEAR and int(years.max()) <= PANDAS_NS_MAX_YEAR
 
-
 def _is_cftime_obj(obj: Any) -> bool:
     """Detect cftime datetime objects by duck typing."""
     return hasattr(obj, "calendar") and hasattr(obj, "year") and hasattr(obj, "month")
-
 
 @dataclass(frozen=True)
 class CalendarInfo:
@@ -73,11 +67,7 @@ class CalendarInfo:
     @property
     def ymd_keys(self) -> np.ndarray:
         """Sortable integer YYYYMMDD key safe across all calendars including 360_day."""
-        return (
-            self.years.astype(np.int64) * 10000
-            + self.months.astype(np.int64) * 100
-            + self.days.astype(np.int64)
-        )
+        return self.years.astype(np.int64) * 10000 + self.months.astype(np.int64) * 100 + self.days.astype(np.int64)
 
     def slice(self, sl: slice) -> CalendarInfo:
         """Return a contiguous sub-calendar for ``sl``."""
@@ -104,12 +94,7 @@ class CalendarInfo:
             raise ValueError("Detection time range must be contiguous.")
         return slice(lo, hi)
 
-    def slice_with_window_buffer(
-        self,
-        start: Any | None,
-        end: Any | None,
-        window_half_width: int,
-    ) -> tuple[slice, np.ndarray]:
+    def slice_with_window_buffer(self, start: Any | None, end: Any | None, window_half_width: int) -> tuple[slice, np.ndarray]:
         """Return minimal contiguous time slice covering ``[start, end]`` plus ``+/- window_half_width``."""
         in_period = build_period_mask(self, start, end)
         idx = np.flatnonzero(in_period)
@@ -119,16 +104,9 @@ class CalendarInfo:
         hi = min(in_period.shape[0], int(idx[-1]) + int(window_half_width) + 1)
         return slice(lo, hi), np.ascontiguousarray(in_period[lo:hi], dtype=np.uint8)
 
-
 def _check_contiguous_steps(
-    years: np.ndarray,
-    months: np.ndarray,
-    days: np.ndarray,
-    doys: np.ndarray,
-    raw: np.ndarray,
-    cal_norm: str,
-    freq: Literal["daily", "monthly"],
-    is_cftime: bool,
+    years: np.ndarray, months: np.ndarray, days: np.ndarray, doys: np.ndarray, raw: np.ndarray,
+    cal_norm: str, freq: Literal["daily", "monthly"], is_cftime: bool,
 ) -> None:
     """Reject missing calendar days or months that would skew index-based durations/windows."""
     if years.size <= 1:
@@ -158,10 +136,7 @@ def _check_contiguous_steps(
     elif is_cftime:
         import cftime
 
-        midnights = [
-            cftime.datetime(int(y), int(m), int(d), calendar=cal_norm)
-            for y, m, d in zip(years, months, days, strict=False)
-        ]
+        midnights = [cftime.datetime(int(y), int(m), int(d), calendar=cal_norm) for y, m, d in zip(years, months, days, strict=False)]
         nums = np.asarray(cftime.date2num(midnights, units=CF_TIME_UNITS, calendar=cal_norm), dtype=np.float64)
         ords = np.rint(nums).astype(np.int64)
     else:
@@ -179,7 +154,6 @@ def _check_contiguous_steps(
             "Reindex to a complete daily grid filled with NaN first (e.g., ds.resample(time='1D').asfreq())."
         )
 
-
 def _check_strictly_increasing(raw: np.ndarray, vectorized: bool) -> None:
     """Reject unsorted or duplicate timestamps before indexing."""
     if raw.size <= 1:
@@ -188,6 +162,13 @@ def _check_strictly_increasing(raw: np.ndarray, vectorized: bool) -> None:
     if bad:
         raise ValueError("time axis must be strictly increasing without duplicate timestamps")
 
+def _validate_ymd_sequence(vals: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Validate 8-digit YYYYMMDD integers and return their (year, month, day) components."""
+    vals_i = np.asarray(vals, dtype=np.int64)
+    yr_i, mo_i, dy_i = vals_i // 10000, (vals_i % 10000) // 100, vals_i % 100
+    if not (np.all((vals_i >= 10000101) & (vals_i <= 99991231)) and np.all((mo_i >= 1) & (mo_i <= 12)) and np.all((dy_i >= 1) & (dy_i <= 31))):
+        raise ValueError("Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers.")
+    return yr_i, mo_i, dy_i
 
 def _extract_ymd_from_objects(objs: Any, count: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract contiguous (year, month, day) integer arrays from Python/cftime date objects."""
@@ -196,22 +177,15 @@ def _extract_ymd_from_objects(objs: Any, count: int) -> tuple[np.ndarray, np.nda
     days = np.fromiter((t.day for t in objs), dtype=np.int16, count=count)
     return years, months, days
 
-
 def _ymd_from_datetime64(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract int32 years and int16 months/days from a strictly increasing ``datetime64`` array."""
     try:
         idx = pd.DatetimeIndex(raw)
-        return (
-            idx.year.to_numpy(dtype=np.int32),
-            idx.month.to_numpy(dtype=np.int16),
-            idx.day.to_numpy(dtype=np.int16),
-        )
+        return (idx.year.to_numpy(dtype=np.int32), idx.month.to_numpy(dtype=np.int16), idx.day.to_numpy(dtype=np.int16))
     except (OverflowError, pd.errors.OutOfBoundsDatetime):
         # Safe fallback for CMIP6/paleo/5-digit datetime64 outside pandas ns range
         d_strs = np.datetime_as_string(raw, unit="D")
-        years = np.empty(raw.size, dtype=np.int32)
-        months = np.empty(raw.size, dtype=np.int16)
-        days = np.empty(raw.size, dtype=np.int16)
+        years, months, days = np.empty(raw.size, dtype=np.int32), np.empty(raw.size, dtype=np.int16), np.empty(raw.size, dtype=np.int16)
         for i, ds in enumerate(d_strs):
             s = str(ds).lstrip("+")
             neg = s.startswith("-")
@@ -220,7 +194,6 @@ def _ymd_from_datetime64(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
             months[i] = int(parts[1])
             days[i] = int(parts[2])
         return years, months, days
-
 
 def _extract_cf_time_attrs(time_values: Any) -> tuple[str | None, str | None]:
     """Read optional CF ``units`` and ``calendar`` attrs before ``np.asarray`` strips them."""
@@ -233,7 +206,6 @@ def _extract_cf_time_attrs(time_values: Any) -> tuple[str | None, str | None]:
             if cf_cal is None and src.get("calendar") is not None:
                 cf_cal = str(src["calendar"]).strip().lower()
     return cf_units, cf_cal
-
 
 def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
     """Parse date/datetime string arrays across both in-range ns and out-of-ns years."""
@@ -252,11 +224,7 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
             m_iso = _ISO_FALLBACK_RE.match(str(s))
             if m_iso:
                 yy, mo, dd, hh, mm, ss, tz = m_iso.groups()
-                dt_s = np.datetime64(
-                    f"{int(yy):04d}-{int(mo):02d}-{int(dd):02d}"
-                    f"T{int(hh or 0):02d}:{int(mm or 0):02d}:{int(ss or 0):02d}",
-                    "s",
-                )
+                dt_s = np.datetime64(f"{int(yy):04d}-{int(mo):02d}-{int(dd):02d}T{int(hh or 0):02d}:{int(mm or 0):02d}:{int(ss or 0):02d}", "s")
                 if tz and tz != "Z":
                     sign = 1 if tz[0] == "+" else -1
                     digits = tz[1:].replace(":", "")
@@ -274,19 +242,10 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
         idx = idx.tz_convert("UTC").tz_localize(None)
     return idx.to_numpy()
 
-
 def encode_time_axis(
-    time_values: Any,
-    freq: Literal["daily", "monthly"] = "daily",
-    calendar: str | None = None,
-    check_freq_unique: bool = True,
+    time_values: Any, freq: Literal["daily", "monthly"] = "daily", calendar: str | None = None, check_freq_unique: bool = True,
 ) -> CalendarInfo:
-    """Encode a time axis into contiguous integer arrays for Rust.
-
-    Supports ``numpy.datetime64``, ``pandas.DatetimeIndex``, ``xarray.CFTimeIndex``,
-    arrays of ``cftime.datetime``, undecoded CF numeric coordinates, 8-digit ``YYYYMMDD``
-    integers, ISO strings, and Python ``datetime.date``/``datetime.datetime``.
-    """
+    """Encode numpy/pandas/cftime/numeric/YYYYMMDD/ISO/Python datetime time axes into contiguous integer arrays for Rust."""
     if freq not in ("daily", "monthly"):
         raise ValueError(f"freq must be 'daily' or 'monthly', got '{freq}'")
 
@@ -315,18 +274,13 @@ def encode_time_axis(
             try:
                 import cftime
             except ImportError as exc:
-                raise ImportError(
-                    f"cftime is required to decode numeric CF time coordinates ('{cf_units}')."
-                ) from exc
+                raise ImportError(f"cftime is required to decode numeric CF time coordinates ('{cf_units}').") from exc
             eff_cal = (detected_cal or cf_cal or "standard").lower()
             decoded = np.asarray(cftime.num2date(raw, units=cf_units, calendar=eff_cal), dtype=object)
             _check_strictly_increasing(decoded, vectorized=False)
             years, months, days = _extract_ymd_from_objects(decoded, decoded.size)
             if not is_non_gregorian_calendar(eff_cal) and _years_in_ns_range(years):
-                iso = [
-                    f"{t.year:04d}-{t.month:02d}-{t.day:02d}T{t.hour:02d}:{t.minute:02d}:{t.second:02d}"
-                    for t in decoded
-                ]
+                iso = [f"{t.year:04d}-{t.month:02d}-{t.day:02d}T{t.hour:02d}:{t.minute:02d}:{t.second:02d}" for t in decoded]
                 raw = np.array(iso, dtype="datetime64[ns]")
             else:
                 raw = decoded
@@ -334,34 +288,19 @@ def encode_time_axis(
                 detected_cal = detected_cal or eff_cal
         elif np.issubdtype(raw.dtype, np.integer):
             vals_i = raw.astype(np.int64, copy=False)
-            yr_i, mo_i, dy_i = vals_i // 10000, (vals_i % 10000) // 100, vals_i % 100
-            if not (
-                np.all((vals_i >= 10000101) & (vals_i <= 99991231))
-                and np.all((mo_i >= 1) & (mo_i <= 12))
-                and np.all((dy_i >= 1) & (dy_i <= 31))
-            ):
-                raise ValueError(
-                    "Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers."
-                )
+            yr_i, mo_i, dy_i = _validate_ymd_sequence(vals_i)
             _check_strictly_increasing(vals_i, vectorized=True)
             iso = [f"{int(y):04d}-{int(m):02d}-{int(d):02d}" for y, m, d in zip(yr_i, mo_i, dy_i, strict=False)]
             target_dt = "datetime64[ns]" if _years_in_ns_range(yr_i) else "datetime64[s]"
             try:
                 raw = np.array(iso, dtype=target_dt)
             except ValueError as exc:
-                raise ValueError(
-                    "Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers."
-                ) from exc
+                raise ValueError("Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers.") from exc
             years, months, days = _ymd_from_datetime64(raw)
         else:
-            raise ValueError(
-                "Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers."
-            )
+            raise ValueError("Numeric time axis requires CF '<unit> since ...' units or valid 8-digit YYYYMMDD integers.")
     else:
-        if any(
-            t is None or t is pd.NaT or (isinstance(t, (float, np.floating)) and np.isnan(t))
-            for t in raw
-        ):
+        if any(t is None or t is pd.NaT or (isinstance(t, (float, np.floating)) and np.isnan(t)) for t in raw):
             raise ValueError("time axis contains missing/NaT values")
         first = raw[0]
         if _is_cftime_obj(first):
@@ -375,12 +314,7 @@ def encode_time_axis(
                 raise ValueError("time axis contains NaT values")
             has_tz = any(getattr(t, "tzinfo", None) is not None for t in raw)
             if has_tz:
-                norm_objs = [
-                    t.astimezone(dt.UTC).replace(tzinfo=None)
-                    if getattr(t, "tzinfo", None) is not None
-                    else (t if isinstance(t, dt.datetime) else dt.datetime(t.year, t.month, t.day))
-                    for t in raw
-                ]
+                norm_objs = [t.astimezone(dt.UTC).replace(tzinfo=None) if getattr(t, "tzinfo", None) is not None else (t if isinstance(t, dt.datetime) else dt.datetime(t.year, t.month, t.day)) for t in raw]
                 yrs_tmp = np.fromiter((t.year for t in norm_objs), dtype=np.int64, count=len(norm_objs))
                 dt_tgt = "datetime64[ns]" if _years_in_ns_range(yrs_tmp) else "datetime64[s]"
                 raw = np.array(norm_objs, dtype=dt_tgt)
@@ -411,19 +345,13 @@ def encode_time_axis(
     if freq == "monthly":
         ym = years.astype(np.int64) * 12 + months.astype(np.int64)
         if check_freq_unique and ym.size > 1 and np.any(ym[1:] <= ym[:-1]):
-            raise ValueError(
-                "freq='monthly' requires strictly increasing unique (year, month) time steps "
-                "(got multiple timestamps in the same month)."
-            )
+            raise ValueError("freq='monthly' requires strictly increasing unique (year, month) time steps (got multiple timestamps in the same month).")
         year_len = 12
         doys = months.astype(np.uint16)
     else:
         ymd = years.astype(np.int64) * 10000 + months.astype(np.int64) * 100 + days.astype(np.int64)
         if check_freq_unique and ymd.size > 1 and np.any(ymd[1:] <= ymd[:-1]):
-            raise ValueError(
-                "freq='daily' requires strictly increasing unique calendar dates "
-                "(got multiple timestamps on the same calendar day; resample sub-daily data to daily first)."
-            )
+            raise ValueError("freq='daily' requires strictly increasing unique calendar dates (got multiple timestamps on the same calendar day; resample sub-daily data to daily first).")
         if cal_norm == "360_day":
             if np.any(days > 30):
                 raise ValueError("360_day calendar cannot contain day > 30")
@@ -434,19 +362,12 @@ def encode_time_axis(
                 raise ValueError(f"Calendar '{cal_norm}' cannot contain February 29")
             year_len = 365
             doys = (_CUM_DAYS_NOLEAP[months - 1] + days.astype(np.int32)).astype(np.uint16)
-        elif cal_norm in ("all_leap", "366_day"):
-            year_len = 366
-            doys = (_CUM_DAYS_LEAP[months - 1] + days.astype(np.int32)).astype(np.uint16)
-        else:
-            # standard, gregorian, proleptic_gregorian, julian:
-            # Align non-leap Mar 1..Dec 31 to DOY 61..366 so DOY 60 is reserved for Feb 29.
+        else:  # all_leap/366_day and standard/gregorian/proleptic_gregorian/julian (DOY 60 reserved for Feb 29)
             year_len = 366
             doys = (_CUM_DAYS_LEAP[months - 1] + days.astype(np.int32)).astype(np.uint16)
 
     if int(doys.min()) < 1 or int(doys.max()) > year_len:
-        raise ValueError(
-            f"Encoded DOY out of bounds [1, {year_len}] for calendar '{cal_norm}' and freq '{freq}'"
-        )
+        raise ValueError(f"Encoded DOY out of bounds [1, {year_len}] for calendar '{cal_norm}' and freq '{freq}'")
 
     if check_freq_unique:
         _check_contiguous_steps(years, months, days, doys, raw, cal_norm, freq, is_cftime)
@@ -462,7 +383,6 @@ def encode_time_axis(
         raw_time=raw,
         is_cftime=is_cftime,
     )
-
 
 def date_to_ymd_key(val: Any, *, is_end: bool = False) -> int:
     """Convert a scalar date specifier to an integer YYYYMMDD key without Gregorian-only crashes."""
@@ -492,12 +412,7 @@ def date_to_ymd_key(val: Any, *, is_end: bool = False) -> int:
         return int(val.year) * 10000 + int(val.month) * 100 + int(val.day)
     raise TypeError(f"Unsupported date bound type: {type(val)!r}")
 
-
-def build_period_mask(
-    cal: CalendarInfo,
-    start: Any | None = None,
-    end: Any | None = None,
-) -> np.ndarray:
+def build_period_mask(cal: CalendarInfo, start: Any | None = None, end: Any | None = None) -> np.ndarray:
     """Build a contiguous uint8 mask (1 inside [start, end], 0 outside)."""
     keys = cal.ymd_keys
     mask = np.ones(keys.shape[0], dtype=bool)
@@ -506,7 +421,6 @@ def build_period_mask(
     if end is not None:
         mask &= keys <= date_to_ymd_key(end, is_end=True)
     return np.ascontiguousarray(mask.astype(np.uint8))
-
 
 def datetime64_resolution(raw_time: np.ndarray, is_cftime: bool) -> Literal["cftime", "ns", "s"]:
     """Determine a consistent date column resolution from the full ``raw_time`` axis."""
@@ -522,7 +436,6 @@ def datetime64_resolution(raw_time: np.ndarray, is_cftime: bool) -> Literal["cft
         yrs = np.fromiter((int(t.year) for t in raw_time), dtype=np.int64, count=raw_time.size)
         return "ns" if _years_in_ns_range(yrs) else "s"
     return "ns"
-
 
 def coerce_time_for_zarr(det_time: np.ndarray) -> np.ndarray:
     """Coerce time arrays to Zarr/xarray-safe representations (incl. out-of-range years)."""
@@ -546,14 +459,9 @@ def coerce_time_for_zarr(det_time: np.ndarray) -> np.ndarray:
                 dp = date_p[1:] if neg else date_p
                 yp, mp, dp_day = dp.split("-")
                 hh, mm, ss = time_p.split(":")
-                cft.append(
-                    cftime.DatetimeProlepticGregorian(
-                        -int(yp) if neg else int(yp), int(mp), int(dp_day), int(hh), int(mm), int(ss)
-                    )
-                )
+                cft.append(cftime.DatetimeProlepticGregorian(-int(yp) if neg else int(yp), int(mp), int(dp_day), int(hh), int(mm), int(ss)))
             return np.asarray(cft, dtype=object)
     return arr
-
 
 def format_date_column(raw_time: np.ndarray, indices: np.ndarray, is_cftime: bool) -> Any:
     """Map integer time indices to uniform date-only midnight values or cftime ISO strings."""
@@ -571,7 +479,6 @@ def format_date_column(raw_time: np.ndarray, indices: np.ndarray, is_cftime: boo
         return selected.astype("datetime64[D]").astype(target_dtype, copy=False)
     return np.array([f"{t.year:04d}-{t.month:02d}-{t.day:02d}" for t in selected], dtype=target_dtype)
 
-
 def dates_to_yyyymmdd(arr: Any) -> np.ndarray:
     """Convert Arrow/NumPy datetime, cftime, or ISO string date column to int32 YYYYMMDD."""
     if len(arr) == 0:
@@ -580,31 +487,13 @@ def dates_to_yyyymmdd(arr: Any) -> np.ndarray:
     if np.issubdtype(np_arr.dtype, np.datetime64):
         try:
             idx = pd.DatetimeIndex(np_arr.astype("datetime64[s]", copy=False))
-            return (
-                idx.year.to_numpy(dtype=np.int32) * 10000
-                + idx.month.to_numpy(dtype=np.int32) * 100
-                + idx.day.to_numpy(dtype=np.int32)
-            )
+            return idx.year.to_numpy(dtype=np.int32) * 10000 + idx.month.to_numpy(dtype=np.int32) * 100 + idx.day.to_numpy(dtype=np.int32)
         except (OverflowError, pd.errors.OutOfBoundsDatetime):
             d_strs = np.datetime_as_string(np_arr, unit="D")
-            return np.fromiter(
-                (date_to_ymd_key(str(ds).lstrip("+")) for ds in d_strs),
-                dtype=np.int32,
-                count=len(d_strs),
-            )
-    return np.fromiter(
-        (date_to_ymd_key(s if hasattr(s, "year") else str(s)) for s in np_arr),
-        dtype=np.int32,
-        count=len(np_arr),
-    )
+            return np.fromiter((date_to_ymd_key(str(ds).lstrip("+")) for ds in d_strs), dtype=np.int32, count=len(d_strs))
+    return np.fromiter((date_to_ymd_key(s if hasattr(s, "year") else str(s)) for s in np_arr), dtype=np.int32, count=len(np_arr))
 
-
-def yyyymmdd_to_dates(
-    vals: np.ndarray,
-    *,
-    calendar: str | None = None,
-    date_resolution: str | None = None,
-) -> np.ndarray | pa.Array:
+def yyyymmdd_to_dates(vals: np.ndarray, *, calendar: str | None = None, date_resolution: str | None = None) -> np.ndarray | pa.Array:
     """Convert int32 YYYYMMDD back to datetime64[ns]/datetime64[s] or ISO strings consistently."""
     vals = np.asarray(vals, dtype=np.int64)
     use_str = is_non_gregorian_calendar(calendar) or date_resolution == "cftime"
@@ -624,13 +513,7 @@ def yyyymmdd_to_dates(
     except Exception:
         return pa.array(iso, type=pa.string())
 
-
-def parse_csv_date_series(
-    series: pd.Series,
-    *,
-    calendar: str | None = None,
-    date_resolution: str | None = None,
-) -> Any:
+def parse_csv_date_series(series: pd.Series, *, calendar: str | None = None, date_resolution: str | None = None) -> Any:
     """Decode a CSV date Series using the single calendar/resolution rule."""
     use_str = is_non_gregorian_calendar(calendar) or date_resolution == "cftime"
     if len(series) == 0:
@@ -663,7 +546,6 @@ def parse_csv_date_series(
         except Exception:
             return series.astype("string")
 
-
 def time_to_cf_days(raw_time: np.ndarray) -> tuple[np.ndarray, str, str]:
     """Encode a 1D time array into float64 numeric days for NetCDF/MAT/NPZ storage."""
     if raw_time.size == 0:
@@ -681,7 +563,6 @@ def time_to_cf_days(raw_time: np.ndarray) -> tuple[np.ndarray, str, str]:
     secs = np.asarray(raw_time, dtype="datetime64[s]").astype(np.int64)
     return (secs / 86_400.0).astype(np.float64), CF_TIME_UNITS, "proleptic_gregorian"
 
-
 def cf_days_to_time(t_days: np.ndarray, t_units: str, t_cal: str) -> np.ndarray:
     """Decode float64 CF days back to datetime64[ns]/[s] or cftime object array."""
     t_days = np.asarray(t_days, dtype=np.float64).reshape(-1)
@@ -689,10 +570,7 @@ def cf_days_to_time(t_days: np.ndarray, t_units: str, t_cal: str) -> np.ndarray:
         return np.array([], dtype="datetime64[ns]")
     cal_l = str(t_cal).lower()
     # 1582-10-15 is -141427 days since 1970-01-01; earlier standard/gregorian dates follow Julian rules.
-    can_use_dt64 = t_units == CF_TIME_UNITS and (
-        cal_l == "proleptic_gregorian"
-        or (cal_l in ("standard", "gregorian") and float(np.min(t_days)) >= -141427.0)
-    )
+    can_use_dt64 = t_units == CF_TIME_UNITS and (cal_l == "proleptic_gregorian" or (cal_l in ("standard", "gregorian") and float(np.min(t_days)) >= -141427.0))
     if can_use_dt64:
         secs = np.round(t_days * 86_400.0).astype(np.int64)
         dt_s = secs.astype("datetime64[s]")
@@ -701,7 +579,6 @@ def cf_days_to_time(t_days: np.ndarray, t_units: str, t_cal: str) -> np.ndarray:
     import cftime
 
     return np.asarray(cftime.num2date(t_days, units=t_units, calendar=t_cal), dtype=object)
-
 
 def effective_feb29_mode(cal: CalendarInfo, requested_mode: str) -> str:
     """Adapt feb29_mode for non-leap / 360-day / all-leap / monthly calendars."""

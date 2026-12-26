@@ -24,6 +24,7 @@ from marine_extremes.catalog import (
     DATE_EVENT_COLS,
     DiskEventStore,
     EventCatalog,
+    EventStore,
     MemoryEventStore,
     decode_event_column,
     encode_event_type_codes,
@@ -61,14 +62,12 @@ def _write_mat_v73_header(path: Path) -> None:
         fh.seek(0)
         fh.write(header)
 
-
 def _tag_matlab_dataset(ds: Any, np_dtype: np.dtype) -> None:
     """Attach MATLAB_class (and logical decode flag) attrs required by MATLAB load()."""
     dt = np.dtype(np_dtype)
     ds.attrs["MATLAB_class"] = np.bytes_(_NP_TO_MATLAB_CLASS.get(dt, b"double"))
     if dt == np.dtype(np.bool_):
         ds.attrs["MATLAB_int_decode"] = np.int32(1)
-
 
 def _write_matlab_struct_attrs(grp: Any, field_names: list[str]) -> None:
     """Mark an HDF5 group as a MATLAB struct with ordered variable-length field names."""
@@ -82,7 +81,6 @@ def _write_matlab_struct_attrs(grp: Any, field_names: list[str]) -> None:
             arr[i] = np.frombuffer(fn.encode("ascii"), dtype="S1")
         grp.attrs.create("MATLAB_fields", arr, dtype=vlen_s1)
 
-
 def _read_matlab_struct_field_order(grp: Any) -> list[str]:
     if "MATLAB_fields" in grp.attrs:
         order: list[str] = []
@@ -95,7 +93,6 @@ def _read_matlab_struct_field_order(grp: Any) -> list[str]:
                 order.append(k)
         return order
     return list(grp.keys())
-
 
 def _write_mat_v73_dataset(
     parent: Any,
@@ -125,7 +122,6 @@ def _write_mat_v73_dataset(
     _tag_matlab_dataset(ds, eff_dt)
     return ds
 
-
 def _write_mat_v73_char(parent: Any, name: str, text: str) -> Any:
     units = np.frombuffer(text.encode("utf-16-le"), dtype=np.uint16)
     ds = parent.create_dataset(
@@ -136,7 +132,6 @@ def _write_mat_v73_char(parent: Any, name: str, text: str) -> Any:
     if units.size == 0:
         ds.attrs["MATLAB_empty"] = np.uint8(1)
     return ds
-
 
 def _write_mat_v73_cell_dataset(parent: Any, name: str, shape: tuple[int, ...], make_element: Any) -> Any:
     """Write a MATLAB v7.3 cell: refs dataset + per-element targets under /#refs# (MATLAB convention)."""
@@ -157,7 +152,6 @@ def _write_mat_v73_cell_dataset(parent: Any, name: str, shape: tuple[int, ...], 
     ds = parent.create_dataset(name, data=refs)
     ds.attrs["MATLAB_class"] = np.bytes_(b"cell")
     return ds
-
 
 class _H5TransposedBackendArray(xr.backends.BackendArray):
     """Lazy xarray BackendArray wrapping a transposed MATLAB v7.3 HDF5 dataset."""
@@ -203,7 +197,6 @@ class _H5TransposedBackendArray(xr.backends.BackendArray):
         return indexing.explicit_indexing_adapter(
             key, self.shape, indexing.IndexingSupport.BASIC, self._raw_indexing_method
         )
-
 
 class _MatV73Writer:
     writes_grids: bool = True
@@ -375,6 +368,43 @@ class _MatV73Writer:
         if not self._finalized:
             _cleanup_path(self._tmp_path)
 
+def _mat_meta_blob(fh: Any) -> dict[str, Any]:
+    """Decode unified MATLAB metadata for v7.3 struct attrs or detectc char-JSON layouts."""
+    if "marine_extremes_meta_json" in fh:
+        raw = json.loads(_decode_mat_v73_char(fh["marine_extremes_meta_json"]))
+    else:
+        metadata = json.loads(fh.attrs["marine_extremes_metadata_json"]) if "marine_extremes_metadata_json" in fh.attrs else {}
+        raw = {
+            "spatial_dims": json.loads(fh.attrs["marine_extremes_spatial_dims"]) if "marine_extremes_spatial_dims" in fh.attrs else [],
+            "spatial_shape": json.loads(fh.attrs["marine_extremes_spatial_shape"]) if "marine_extremes_spatial_shape" in fh.attrs else [],
+            "spatial_coords": json.loads(fh.attrs["marine_extremes_spatial_coords_json"]) if "marine_extremes_spatial_coords_json" in fh.attrs else {},
+            "time_dim": str(fh.attrs.get("marine_extremes_time_dim", "time")),
+            "has_moving_years": bool(fh.attrs.get("marine_extremes_has_moving_years", False)),
+            "time_calendar": str(fh.attrs["marine_extremes_time_calendar"]) if "marine_extremes_time_calendar" in fh.attrs else None,
+            "time_units": str(fh.attrs.get("marine_extremes_time_units", CF_TIME_UNITS)),
+            "metadata": metadata,
+        }
+    metadata = raw.get("metadata", {}) or {}
+    raw["metadata"] = metadata
+    raw["meta_calendar"] = metadata.get("calendar") or raw.get("time_calendar")
+    raw["date_resolution"] = metadata.get("date_resolution") or raw.get("date_resolution")
+    return raw
+
+def _build_catalog_from_store(
+    store: EventStore,
+    grid_offsets: np.ndarray,
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[int, ...],
+    spatial_coords: dict[str, np.ndarray],
+) -> EventCatalog:
+    return EventCatalog(
+        None, np.asarray(grid_offsets, dtype=np.int64).reshape(-1), spatial_dims, spatial_shape, spatial_coords, store=store
+    )
+
+def _decode_matlab_empty(ds: Any) -> np.ndarray:
+    cls = bytes(ds.attrs.get("MATLAB_class", b"double"))
+    logical_dims = tuple(int(v) for v in np.asarray(ds[...]).reshape(-1))
+    return np.empty(logical_dims, dtype=_MATLAB_CLASS_TO_NP.get(cls, np.dtype(np.float64)))
 
 def _read_mat_v73_events_group(
     grp: Any,
@@ -391,7 +421,7 @@ def _read_mat_v73_events_group(
         ds_h = grp[name]
         if (is_slice and (length is None or length <= 0)) or bool(ds_h.attrs.get("MATLAB_empty", 0)):
             mcls = bytes(ds_h.attrs.get("MATLAB_class", b"double"))
-            raw = np.array([], dtype=_MATLAB_CLASS_TO_NP.get(mcls, np.float64))
+            raw = np.empty((0,), dtype=_MATLAB_CLASS_TO_NP.get(mcls, np.float64))
         elif is_slice:
             assert start is not None and stop is not None
             raw = np.asarray(ds_h[0, start:stop]).reshape(-1)
@@ -399,7 +429,6 @@ def _read_mat_v73_events_group(
             raw = np.asarray(ds_h[:]).reshape(-1)
         cols[name] = decode_event_column(name, raw, calendar=calendar, date_resolution=date_resolution)
     return pa.table(cols)
-
 
 class _MatV73Adapter:
     def create_writer(self, path: Path, spec: OutputSpec) -> _MatV73Writer:
@@ -417,12 +446,9 @@ class _MatV73Adapter:
         import h5py
 
         with h5py.File(str(path), "r") as f:
-            meta = json.loads(f.attrs["marine_extremes_metadata_json"]) if "marine_extremes_metadata_json" in f.attrs else {}
-            cal = calendar if calendar is not None else (
-                meta.get("calendar")
-                or (str(f.attrs["marine_extremes_time_calendar"]) if "marine_extremes_time_calendar" in f.attrs else None)
-            )
-            dres = date_resolution if date_resolution is not None else meta.get("date_resolution")
+            blob = _mat_meta_blob(f)
+            cal = calendar if calendar is not None else blob["meta_calendar"]
+            dres = date_resolution if date_resolution is not None else blob["date_resolution"]
             return _read_mat_v73_events_group(f["events"], start=start, stop=stop, calendar=cal, date_resolution=dres)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
@@ -431,18 +457,12 @@ class _MatV73Adapter:
 
         f = h5py.File(str(path), "r")
         try:
-            metadata = json.loads(f.attrs["marine_extremes_metadata_json"]) if "marine_extremes_metadata_json" in f.attrs else {}
-            cal = metadata.get("calendar") or (
-                str(f.attrs["marine_extremes_time_calendar"]) if "marine_extremes_time_calendar" in f.attrs else None
-            )
-            dres = metadata.get("date_resolution")
-            spatial_dims = tuple(json.loads(f.attrs["marine_extremes_spatial_dims"])) if "marine_extremes_spatial_dims" in f.attrs else ()
-            spatial_shape = tuple(json.loads(f.attrs["marine_extremes_spatial_shape"])) if "marine_extremes_spatial_shape" in f.attrs else ()
-            saved_coords = (
-                _deserialize_spatial_coords(json.loads(f.attrs["marine_extremes_spatial_coords_json"]))
-                if "marine_extremes_spatial_coords_json" in f.attrs
-                else {}
-            )
+            blob = _mat_meta_blob(f)
+            metadata = blob["metadata"]
+            cal, dres = blob["meta_calendar"], blob["date_resolution"]
+            spatial_dims = tuple(blob["spatial_dims"])
+            spatial_shape = tuple(blob["spatial_shape"])
+            saved_coords = _deserialize_spatial_coords(blob["spatial_coords"]) if blob["spatial_coords"] else {}
             spatial_coords = {
                 d: (f[d][:].reshape(-1) if d in f else saved_coords.get(d, np.arange(n, dtype=np.int64)))
                 for d, n in zip(spatial_dims, spatial_shape, strict=False)
@@ -465,25 +485,21 @@ class _MatV73Adapter:
                         calendar=cal,
                         date_resolution=dres,
                     )
-                catalog = EventCatalog(None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store)
+                catalog = _build_catalog_from_store(store, grid_offsets, spatial_dims, spatial_shape, spatial_coords)
 
             grids_ds = None
             if any(g in f for g in ALL_GRID_VAR_NAMES):
-                time_dim = str(f.attrs["marine_extremes_time_dim"])
-                has_mov = bool(f.attrs["marine_extremes_has_moving_years"])
+                time_dim = blob["time_dim"]
+                has_mov = blob["has_moving_years"]
                 coords: dict[str, Any] = dict(spatial_coords)
                 if "doy" in f:
                     coords["doy"] = f["doy"][:].reshape(-1)
+                t_cal = blob["time_calendar"] or "proleptic_gregorian"
                 if time_dim in f:
-                    coords[time_dim] = cf_days_to_time(
-                        f[time_dim][:],
-                        str(f.attrs.get("marine_extremes_time_units", CF_TIME_UNITS)),
-                        str(f.attrs.get("marine_extremes_time_calendar", "proleptic_gregorian")),
-                    )
+                    coords[time_dim] = cf_days_to_time(f[time_dim][:], blob["time_units"], t_cal)
                 elif f"{time_dim}_yyyymmdd" in f:
                     coords[time_dim] = yyyymmdd_to_dates(
-                        f[f"{time_dim}_yyyymmdd"][:].reshape(-1),
-                        calendar=str(f.attrs.get("marine_extremes_time_calendar", "proleptic_gregorian")),
+                        f[f"{time_dim}_yyyymmdd"][:].reshape(-1), calendar=t_cal
                     )
                 if has_mov and "year" in f:
                     coords["year"] = f["year"][:].reshape(-1)
@@ -512,11 +528,9 @@ class _MatV73Adapter:
         f.close()
         return None, catalog, metadata, []
 
-
 # ============================================================================
 # Format Adapter 4: MATLAB v7.3 detectc cell layout
 # ============================================================================
-
 
 def _build_detectc_matrix(
     table: pa.Table,
@@ -545,7 +559,6 @@ def _build_detectc_matrix(
     else:
         full_mat = np.empty((0, len(col_names)), dtype=np.float64)
     return full_mat, col_names
-
 
 def _table_from_detectc_mat(
     mat: dict[str, Any],
@@ -586,7 +599,6 @@ def _table_from_detectc_mat(
     else:
         pixel_idx = np.zeros(stacked.shape[0], dtype=np.int64)
     return pa.table({"pixel_idx": pixel_idx, **cols})
-
 
 class _MatDetectcWriter(_BufferedGridWriter):
     def __init__(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> None:
@@ -700,24 +712,20 @@ class _MatDetectcWriter(_BufferedGridWriter):
             raise
         self.close()
 
-
 def _decode_mat_v73_char(ds: Any) -> str:
     if ds.attrs.get("MATLAB_empty", 0):
         return ""
     units = np.asarray(ds[...]).reshape(-1).astype(np.uint16)
     return units.tobytes().decode("utf-16-le")
 
-
 def _read_mat_v73_array(fh: Any, name: str) -> np.ndarray:
     ds = fh[name]
     cls = bytes(ds.attrs.get("MATLAB_class", b""))
     if ds.attrs.get("MATLAB_empty", 0):
-        logical_dims = tuple(int(v) for v in np.asarray(ds[...]).reshape(-1))
-        return np.empty(logical_dims, dtype=_MATLAB_CLASS_TO_NP.get(cls, np.dtype(np.float64)))
+        return _decode_matlab_empty(ds)
     if cls == b"char":
         return np.array(_decode_mat_v73_char(ds))
     return np.transpose(np.asarray(ds[...]))
-
 
 def _read_mat_v73_cell(fh: Any, name: str) -> np.ndarray:
     refs = np.asarray(fh[name][...])
@@ -728,14 +736,12 @@ def _read_mat_v73_cell(fh: Any, name: str) -> np.ndarray:
         if cls == b"canonical empty":
             out[idx[::-1]] = np.empty((0, 0), dtype=np.float64)
         elif target.attrs.get("MATLAB_empty", 0):
-            logical_dims = tuple(int(v) for v in np.asarray(target[...]).reshape(-1))
-            out[idx[::-1]] = np.empty(logical_dims, dtype=_MATLAB_CLASS_TO_NP.get(cls, np.dtype(np.float64)))
+            out[idx[::-1]] = _decode_matlab_empty(target)
         elif cls == b"char":
             out[idx[::-1]] = _decode_mat_v73_char(target)
         else:
             out[idx[::-1]] = np.transpose(np.asarray(target[...]))
     return out
-
 
 class _MatDetectcAdapter:
     def create_writer(self, path: Path, spec: OutputSpec, *, mem_bytes: int | None = None) -> _MatDetectcWriter:
@@ -746,25 +752,20 @@ class _MatDetectcAdapter:
 
         fh = h5py.File(str(path), "r")
         try:
-            blob = (
-                json.loads(_decode_mat_v73_char(fh["marine_extremes_meta_json"]))
-                if "marine_extremes_meta_json" in fh
-                else {}
-            )
+            blob = _mat_meta_blob(fh)
             mat = {name: _read_mat_v73_array(fh, name) for name in fh.keys() if name not in ("MHW", "#refs#")}
             if "MHW" in fh:
                 mat["MHW"] = _read_mat_v73_cell(fh, "MHW")
                 mat["MHW_columns"] = _read_mat_v73_cell(fh, "MHW_columns")
         finally:
             fh.close()
-        metadata = blob.get("metadata", {})
-        cal = metadata.get("calendar") or blob.get("time_calendar")
-        dres = metadata.get("date_resolution")
+        metadata = blob["metadata"]
+        cal, dres = blob["meta_calendar"], blob["date_resolution"]
         spatial_dims = tuple(blob.get("spatial_dims", []))
         spatial_shape = tuple(blob.get("spatial_shape", []))
-        time_dim = str(blob.get("time_dim", "time"))
-        has_mov = bool(blob.get("has_moving_years", False))
-        spatial_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
+        time_dim = blob["time_dim"]
+        has_mov = blob["has_moving_years"]
+        spatial_coords = _deserialize_spatial_coords(blob["spatial_coords"]) if blob["spatial_coords"] else {}
         for d, n in zip(spatial_dims, spatial_shape, strict=False):
             if d not in spatial_coords:
                 spatial_coords[d] = mat[d].reshape(-1) if d in mat else np.arange(n)
@@ -829,8 +830,6 @@ class _MatDetectcAdapter:
         catalog = None
         if "MHW" in mat and "grid_offsets" in mat:
             tbl = _table_from_detectc_mat(mat, spatial_shape=spatial_shape, calendar=cal, date_resolution=dres)
-            grid_offsets = np.asarray(mat["grid_offsets"], dtype=np.int64).reshape(-1)
-            catalog = EventCatalog(
-                tbl, grid_offsets, spatial_dims, spatial_shape, spatial_coords, calendar=cal, date_resolution=dres
-            )
+            store = MemoryEventStore(tbl, calendar=cal, date_resolution=dres)
+            catalog = _build_catalog_from_store(store, mat["grid_offsets"], spatial_dims, spatial_shape, spatial_coords)
         return grids_ds, catalog, metadata, []

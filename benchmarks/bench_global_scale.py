@@ -2,82 +2,66 @@
 
 from __future__ import annotations
 
-import time
-
-import numpy as np
-import pandas as pd
-import xarray as xr
+import argparse
+from pathlib import Path
 
 import marine_extremes as mx
+from common.runner import emit_json, measure, peak_rss_gb
+from common.synth import date_range, synthetic_ar1_grid
 
 
-def run_benchmark() -> None:
+def run_benchmark(json_out: Path | None = None) -> None:
     """Benchmark Fixed, Detrended, and 31-yr Moving baselines on a 100x100x40yr synthetic grid."""
-    rng = np.random.default_rng(42)
-    dates = pd.date_range("1982-01-01", "2021-12-31", freq="D")  # 40 years = 14,610 days
+    dates = date_range(40)
     nt = dates.size
     n_lat, n_lon = 100, 100  # 10,000 grid cells (~1/70th of global OISST 0.25 deg ocean)
-    doy = dates.dayofyear.to_numpy()
-    seas = (18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)).astype(np.float32)
-
-    # Generate AR(1) anomalies across 10,000 pixels (with 25% land mask)
-    data = np.empty((nt, n_lat, n_lon), dtype=np.float32)
-    state = rng.normal(0.0, 0.6, size=(n_lat, n_lon)).astype(np.float32)
-    for t in range(nt):
-        state = np.float32(0.82) * state + rng.normal(0.0, 0.55, size=(n_lat, n_lon)).astype(np.float32)
-        data[t] = seas[t] + state
-    data[:, :25, :] = np.nan  # 25% land mask -> 7,500 active ocean pixels
-
-    da = xr.DataArray(
-        data,
-        dims=("time", "lat", "lon"),
-        coords={
-            "time": dates,
-            "lat": np.linspace(-50.0, 50.0, n_lat),
-            "lon": np.linspace(0.0, 359.0, n_lon),
-        },
-        name="sst",
+    da = synthetic_ar1_grid(
+        dates, n_lat, n_lon, seed=42, land_frac=0.25, inplace_ar=False, with_coords=True
     )
+    ret = dict(return_intensity_ts=False, return_daily_category_ts=False)
 
-    # 1. Fixed baseline MHW + MCS (both)
-    t0 = time.perf_counter()
-    res_fix = mx.detect(
+    res_fix, dt_fix = measure(
+        mx.detect,
         da,
         event="both",
         baseline=mx.FixedBaseline("1982-01-01", "2011-12-31"),
-        return_intensity_ts=False,
-        return_daily_category_ts=False,
+        **ret,
     )
-    dt_fix = time.perf_counter() - t0
-
-    # 2. Detrended linear baseline (both)
-    t0 = time.perf_counter()
-    res_det = mx.detect(
+    res_det, dt_det = measure(
+        mx.detect,
         da,
         event="both",
         baseline=mx.DetrendedBaseline(method="linear"),
-        return_intensity_ts=False,
-        return_daily_category_ts=False,
+        **ret,
     )
-    dt_det = time.perf_counter() - t0
-
-    # 3. Centered 31-year MovingBaseline (both)
-    t0 = time.perf_counter()
-    res_mov = mx.detect(
+    res_mov, dt_mov = measure(
+        mx.detect,
         da,
         event="both",
         baseline=mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
         return_clim=False,
-        return_intensity_ts=False,
-        return_daily_category_ts=False,
+        **ret,
     )
-    dt_mov = time.perf_counter() - t0
 
+    rows = [
+        ("FixedBaseline (MHW+MCS)", dt_fix, len(res_fix.events)),
+        ("DetrendedBaseline (linear)", dt_det, len(res_det.events)),
+        ("MovingBaseline (31-yr)", dt_mov, len(res_mov.events)),
+    ]
     print(f"Grid: {n_lat}x{n_lon} (7,500 active ocean pixels) x {nt:,} days (40 yr)")
-    print(f"  FixedBaseline (MHW+MCS):    {dt_fix:.3f} s  ({len(res_fix.events):,} events)")
-    print(f"  DetrendedBaseline (linear): {dt_det:.3f} s  ({len(res_det.events):,} events)")
-    print(f"  MovingBaseline (31-yr):     {dt_mov:.3f} s  ({len(res_mov.events):,} events)")
+    labels = ("FixedBaseline (MHW+MCS):   ", "DetrendedBaseline (linear):", "MovingBaseline (31-yr):    ")
+    for label, (_name, dt, n_events) in zip(labels, rows, strict=True):
+        print(f"  {label} {dt:.3f} s  ({n_events:,} events)")
+    if json_out is not None:
+        payload = {
+            "grid": {"lat": n_lat, "lon": n_lon, "days": nt},
+            "cases": {name: {"seconds": round(dt, 3), "n_events": n} for name, dt, n in rows},
+            "peak_rss_gb": round(peak_rss_gb(), 3),
+        }
+        emit_json(payload, path=json_out)
 
 
 if __name__ == "__main__":
-    run_benchmark()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", type=Path, dest="json_out", help="Optional JSON stats output path")
+    run_benchmark(parser.parse_args().json_out)
