@@ -162,18 +162,37 @@ def _fd_count() -> int:
     return len(list(Path("/proc/self/fd").iterdir()))
 
 
-def test_repeated_multifile_open_close_has_zero_fd_growth(tmp_path):
-    paths, _ = _write_case(tmp_path, [3, 3], ["days", "hours"], [0.01, 0.02], [10.0, 10.0])
-    gc.collect()
-    before = _fd_count()
-    for _ in range(8):
-        opened, _ = open_path_dataset(paths)
+@settings(max_examples=4)
+@given(
+    lengths=st.lists(st.integers(2, 4), min_size=2, max_size=5),
+    n_cycles=st.integers(3, 7),
+    data=st.data(),
+)
+def test_repeated_multifile_open_close_has_zero_fd_growth(lengths, n_cycles, data):
+    n_files = len(lengths)
+    units = [data.draw(st.sampled_from(["days", "hours"])) for _ in range(n_files)]
+    scales = [data.draw(st.sampled_from([0.01, 0.02, 0.05])) for _ in range(n_files)]
+    offsets = [data.draw(st.sampled_from([0.0, 10.0, -5.0])) for _ in range(n_files)]
+    expected_time = sum(lengths)
+    with tempfile.TemporaryDirectory() as td:
+        paths, _ = _write_case(Path(td), lengths, units, scales, offsets)
+        # One warm-up cycle stabilizes lazy runtime caches/imports before measuring FD delta.
+        warm, _ = open_path_dataset(paths)
         try:
-            assert opened.sizes["time"] == 6
+            _ = warm["sst"].isel(time=0).values
         finally:
-            opened.close()
-    gc.collect()
-    assert _fd_count() <= before + 1
+            warm.close()
+        gc.collect()
+        before = _fd_count()
+        for _ in range(n_cycles):
+            opened, _ = open_path_dataset(paths)
+            try:
+                assert opened.sizes["time"] == expected_time
+                _ = opened["sst"].isel(time=slice(0, min(2, expected_time))).values
+            finally:
+                opened.close()
+        gc.collect()
+        assert _fd_count() == before
 
 
 @settings(max_examples=6)

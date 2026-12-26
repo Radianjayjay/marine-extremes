@@ -560,28 +560,43 @@ proptest! {
     #[test]
     fn quantile_extreme_opposite_sign_is_finite(
         q in 0.0f64..=1.0,
+        frac in 0.05f64..=0.95,
         method in prop::sample::select(vec![QuantileMethod::Type5, QuantileMethod::Type7]),
-        extra in prop::collection::vec(
-            prop_oneof![
-                -f64::MAX..=(-0.6 * f64::MAX),
-                (0.6 * f64::MAX)..=f64::MAX,
-            ],
-            18..=62,
-        ),
+        neg_extra in prop::collection::vec(-f64::MAX..=(-0.6 * f64::MAX), 16..=36),
+        pos_extra in prop::collection::vec((0.6 * f64::MAX)..=f64::MAX, 16..=36),
     ) {
-        // Both extrema make b - a overflow. n >= 20 forces the selection path,
-        // rather than the small-input full-sort shortcut in quantiles_unsorted.
-        let mut values = vec![-f64::MAX, f64::MAX];
-        values.extend(extra);
+        // n = n_neg + n_pos >= 34 strictly exceeds the <= 33 small-array sort shortcut in
+        // quantiles_unsorted, forcing the select_nth_unstable_by partition path.
+        let n_neg = neg_extra.len() + 1;
+        let mut values = Vec::with_capacity(n_neg + pos_extra.len() + 1);
+        values.push(-f64::MAX);
+        values.extend(neg_extra);
+        values.push(f64::MAX);
+        values.extend(pos_extra);
+        let n = values.len();
+        prop_assert!(n >= 34);
         let mut sorted = values.clone();
         sorted.sort_by(f64::total_cmp);
-        let expected = quantile_sorted(&sorted, q, method);
-        let got = quantiles_unsorted(&mut values, Some(q), Some(q), method);
-        prop_assert!(expected.is_finite());
-        prop_assert!(got.0.is_finite());
-        prop_assert!(got.1.is_finite());
-        prop_assert_eq!(expected.to_bits(), got.0.to_bits());
-        prop_assert_eq!(expected.to_bits(), got.1.to_bits());
+
+        // Explicitly construct a probability q_cross whose interpolation coordinate straddles
+        // the exact opposite-sign boundary (n_neg - 1, n_neg) where b - a overflows f64::MAX.
+        let q_cross = match method {
+            QuantileMethod::Type7 => (((n_neg - 1) as f64) + frac) / ((n - 1) as f64),
+            QuantileMethod::Type5 => (((n_neg - 1) as f64) + 0.5 + frac) / (n as f64),
+        };
+        prop_assert!(sorted[n_neg - 1] <= -0.6 * f64::MAX && sorted[n_neg] >= 0.6 * f64::MAX);
+        prop_assert!((sorted[n_neg] - sorted[n_neg - 1]).is_infinite());
+
+        for probe_q in [q, q_cross] {
+            let expected = quantile_sorted(&sorted, probe_q, method);
+            let mut work = values.clone();
+            let got = quantiles_unsorted(&mut work, Some(probe_q), Some(probe_q), method);
+            prop_assert!(expected.is_finite());
+            prop_assert!(got.0.is_finite());
+            prop_assert!(got.1.is_finite());
+            prop_assert_eq!(expected.to_bits(), got.0.to_bits());
+            prop_assert_eq!(expected.to_bits(), got.1.to_bits());
+        }
     }
 
     #[test]

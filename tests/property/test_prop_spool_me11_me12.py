@@ -17,6 +17,7 @@ from hypothesis import strategies as st
 from hypothesis.extra import numpy as hynp
 
 import marine_extremes as mx
+from marine_extremes import spool as spool_module
 from marine_extremes.spool import _align_dask_time_batch_steps
 
 from .conftest import assert_result_equal, make_data_array
@@ -110,7 +111,7 @@ def test_multiprocess_direct_spool_matches_fallback_raw_bits(lengths, n_lat, n_l
 @given(
     n_time=st.integers(8, 32),
     chunk=st.integers(1, 12),
-    budget=st.integers(1, 40),
+    budget=st.integers(1, 24),
     values=hynp.arrays(
         np.float64,
         (32, 2, 3),
@@ -122,7 +123,7 @@ def test_dask_time_batches_respect_budget_and_match_eager(n_time, chunk, budget,
     da = make_data_array(values[:n_time])
     time_chunks = da.chunk({"time": chunk}).chunks[0]
     aligned = _align_dask_time_batch_steps(budget, n_time, time_chunks)
-    assert 1 <= aligned <= budget
+    assert 1 <= aligned <= min(budget, n_time)
     options = {
         "event": "both",
         "baseline": mx.FixedThreshold(threshold_high=1.0, threshold_low=-1.0, climatology=0.0),
@@ -131,10 +132,23 @@ def test_dask_time_batches_respect_budget_and_match_eager(n_time, chunk, budget,
         "working_dtype": "float64",
         "io_strategy": "transpose_spool",
     }
+    observed_batches: list[int] = []
+    real_load = spool_module._load_tile_2d
+
+    def record_load(*args, **kwargs):
+        slab = real_load(*args, **kwargs)
+        observed_batches.append(int(slab.shape[0]))
+        return slab
+
     with tempfile.TemporaryDirectory() as td:
         with mx.detect(da, spool_dir=Path(td) / "eager", **options) as expected:
-            with mx.detect(da.chunk({"time": chunk}), spool_dir=Path(td) / "dask", **options) as actual:
-                assert_result_equal(actual, expected)
+            with patch("marine_extremes.spool._compute_time_batch_steps", return_value=budget):
+                with patch("marine_extremes.spool._load_tile_2d", side_effect=record_load):
+                    with mx.detect(da.chunk({"time": chunk}), spool_dir=Path(td) / "dask", **options) as actual:
+                        assert_result_equal(actual, expected)
+    assert observed_batches and sum(observed_batches) == n_time
+    assert all(1 <= step <= min(budget, n_time) for step in observed_batches)
+    assert all(step == aligned for step in observed_batches[:-1])
 
 
 @settings(max_examples=3)

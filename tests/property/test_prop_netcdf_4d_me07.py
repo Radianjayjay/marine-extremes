@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as hynp
@@ -16,17 +17,23 @@ from marine_extremes import api as api_module
 
 from .conftest import assert_result_equal, make_data_array
 
-_PRIMES = st.sampled_from([1, 2, 3, 5])
-_SHAPES = st.one_of(
-    st.tuples(st.integers(6, 18), st.sampled_from([2, 3, 5]), _PRIMES),
-    st.tuples(st.integers(6, 18), st.sampled_from([2, 3, 5]), _PRIMES, _PRIMES),
-).filter(lambda shape: np.prod(shape[1:]) >= 3)
+_PRIMES = st.sampled_from([2, 3, 5])
+_SHAPES_BY_RANK = {
+    3: st.tuples(st.integers(10, 16), st.sampled_from([2, 3, 5]), _PRIMES).filter(
+        lambda shape: int(np.prod(shape[1:])) >= 6
+    ),
+    4: st.tuples(st.integers(10, 16), st.sampled_from([2, 3, 5]), _PRIMES, _PRIMES).filter(
+        lambda shape: int(np.prod(shape[1:])) >= 8
+    ),
+}
 
 
-@settings(max_examples=4)
-@given(extension=st.sampled_from(["nc", "zarr", "parquet"]), data=st.data())
-def test_every_rank_and_sink_preserves_events_csr_and_grids(extension, data):
-    shape = data.draw(_SHAPES)
+@pytest.mark.parametrize("extension", ["nc", "zarr", "parquet"])
+@pytest.mark.parametrize("rank", [3, 4])
+@settings(max_examples=2)
+@given(data=st.data())
+def test_every_rank_and_sink_preserves_events_csr_and_grids(extension, rank, data):
+    shape = data.draw(_SHAPES_BY_RANK[rank])
     values = data.draw(hynp.arrays(np.float64, shape, elements=st.floats(-3, 3, allow_nan=False, allow_infinity=False)))
     ocean = values[(slice(None), *([-1] * (values.ndim - 1)))].copy()
     nan_mask = data.draw(hynp.arrays(np.bool_, shape, elements=st.integers(0, 7).map(lambda x: x == 0)))
@@ -48,7 +55,7 @@ def test_every_rank_and_sink_preserves_events_csr_and_grids(extension, data):
         path = Path(td) / f"result.{extension}"
         with mx.detect(da, **options) as expected:
             with patch("marine_extremes.api.iter_spatial_tiles", side_effect=count_tiles):
-                with mx.detect(da, **options, out=path, memory_limit=4096, io_strategy="tile"):
+                with mx.detect(da, **options, out=path, memory_limit=1024, io_strategy="tile"):
                     pass
             assert tile_counts and max(tile_counts) >= 2
             with mx.open(path) as actual:

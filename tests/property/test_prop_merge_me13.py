@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import itertools
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as hynp
@@ -16,24 +16,25 @@ import marine_extremes as mx
 
 from .conftest import assert_catalog_equal, assert_result_equal, make_data_array
 
-_SPATIAL_SHAPES = st.one_of(
-    st.tuples(st.sampled_from([2, 3, 5, 7]), st.sampled_from([2, 3, 5, 7])),
-    st.tuples(
+_SHAPES_BY_RANK = {
+    3: st.tuples(st.sampled_from([2, 3, 5, 7]), st.sampled_from([2, 3, 5, 7])),
+    4: st.tuples(
         st.sampled_from([2, 3, 5]),
-        st.sampled_from([2, 3, 5, 7]),
-        st.sampled_from([2, 3, 5, 7]),
+        st.sampled_from([2, 3, 5]),
+        st.sampled_from([2, 3, 5]),
     ),
-)
+}
 
 
+@pytest.mark.parametrize("extension", ["nc", "zarr", "parquet"])
+@pytest.mark.parametrize("rank", [3, 4])
 @settings(max_examples=2)
 @given(
-    extension=st.sampled_from(["nc", "zarr", "parquet"]),
-    n_time=st.integers(12, 24),
-    spatial_shape=_SPATIAL_SHAPES,
+    n_time=st.integers(12, 20),
     data=st.data(),
 )
-def test_shuffled_shards_merge_to_single_node_and_open_shards(extension, n_time, spatial_shape, data):
+def test_shuffled_shards_merge_to_single_node_and_open_shards(extension, rank, n_time, data):
+    spatial_shape = data.draw(_SHAPES_BY_RANK[rank])
     n_shards = data.draw(st.sampled_from([d for d in range(2, spatial_shape[0] + 1) if spatial_shape[0] % d == 0]))
     shape = (n_time, *spatial_shape)
     values = data.draw(hynp.arrays(np.float64, shape, elements=st.floats(-3, 3, allow_nan=False, allow_infinity=False)))
@@ -52,9 +53,9 @@ def test_shuffled_shards_merge_to_single_node_and_open_shards(extension, n_time,
         root = Path(td)
         with mx.detect(da, **options) as expected:
             paths = []
-            for rank in range(n_shards):
-                out = root / f"part-{rank}.{extension}"
-                with mx.detect(da, shard=(rank, n_shards), out=out, **options) as result:
+            for shard_rank in range(n_shards):
+                out = root / f"part-{shard_rank}.{extension}"
+                with mx.detect(da, shard=(shard_rank, n_shards), out=out, **options) as result:
                     paths.append(result.out_path)
             permutation = data.draw(st.permutations(list(range(n_shards))))
             shuffled = [paths[i] for i in permutation]
@@ -62,14 +63,30 @@ def test_shuffled_shards_merge_to_single_node_and_open_shards(extension, n_time,
             if direct is not None:
                 assert_catalog_equal(direct, expected.events)
             # 64 bytes forces the (c0, c1, ...) inner-subdivision branch for every
-            # randomized rank-3/rank-4 grid. itertools.product is imported only in
-            # that branch, so this counter is an execution assertion, not a guess.
+            # randomized 3D/4D grid. Record every slab array written by _copy_var_chunked
+            # to verify actual inner-axis subdivision, not a global stdlib side-effect.
+            written_slabs: list[tuple[tuple[int, ...], int]] = []
+            real_ascontig = np.ascontiguousarray
+
+            def record_slab(arr, *args, **kwargs):
+                out_arr = real_ascontig(arr, *args, **kwargs)
+                written_slabs.append((tuple(int(s) for s in out_arr.shape), int(out_arr.nbytes)))
+                return out_arr
+
             with patch("marine_extremes.sharding.merge._MERGE_SLAB_BYTES", 64):
-                with patch("itertools.product", wraps=itertools.product) as product:
+                with patch("marine_extremes.sharding.merge.np.ascontiguousarray", side_effect=record_slab):
                     merged_path = mx.merge_shards(shuffled, root / f"merged.{extension}")
                     ordered_path = mx.merge_shards(paths, root / f"ordered.{extension}")
             if extension != "parquet":
-                assert product.call_count > 0
+                # Every gridded merge must have written multiple sub-tiled slabs where
+                # at least one inner spatial axis was strictly smaller than full width.
+                sub_tiled_slabs = [
+                    (sl_shape, nbytes)
+                    for sl_shape, nbytes in written_slabs
+                    if len(sl_shape) >= len(spatial_shape)
+                    and any(sl_shape[ax] < spatial_shape[ax] for ax in range(1, len(spatial_shape)))
+                ]
+                assert len(sub_tiled_slabs) >= 2
             with mx.open(merged_path) as merged:
                 with mx.open(ordered_path) as ordered:
                     assert_result_equal(merged, expected, grids=extension != "parquet")

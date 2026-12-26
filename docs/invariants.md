@@ -28,7 +28,7 @@ For `0 ≤ q_low ≤ q_high ≤ 1`, `Q(q_low) ≤ Q(q_high)` for Type 5 and Type
 
 For finite samples, including opposite-sign values close to `f64::MAX`, every Type 5/Type 7 result is finite. `lerp_finite(a,b,frac)` explicitly returns `a` at `frac == 0.0` and `b` at `frac == 1.0`. Otherwise it computes `diff = b - a` and uses `a + frac * diff` only when both `diff` and that result are finite; otherwise it uses `(1.0 - frac) * a + frac * b`.
 
-The fallback avoids overflow in `b-a`. For example, `a = -f64::MAX`, `b = f64::MAX`, `frac = 0.5` gives `b-a = +inf` although the answer is zero. The randomized regression uses arrays of length at least 20, forcing `select_nth_unstable_by` rather than the small-input sorting shortcut.
+The fallback avoids overflow in `b-a`. For example, `a = -f64::MAX`, `b = f64::MAX`, `frac = 0.5` gives `b-a = +inf` although the answer is zero. The randomized regression uses arrays of length at least 34 (exceeding `quantiles_unsorted`'s `<= 33` small-input sorting shortcut) and explicitly probes the opposite-sign crossing rank where `b - a` overflows `f64::MAX`.
 
 *Reference:* `src/proptests.rs::quantile_extreme_opposite_sign_is_finite`; unit coverage in `src/quantile.rs`.
 
@@ -68,7 +68,7 @@ For random finite/NaN series, `min_duration=1..5`, `max_gap=0..3`, strict and no
 
 ### INV-D02 — NaN qualification, padding, and gap merging are distinct operations (PROVEN)
 
-A NaN day never qualifies as an exceedance or contributes a sample, peak, or category. With `max_pad_length == 0`, NaN breaks a candidate run. With positive `max_pad_length`, an internal non-exceedance gap of length at most `max_pad_length` and with finite neighbors is linearly padded before scanning. Separately, `max_gap` is a run-interval operation: after two independently valid runs pass `min_duration`, it may join their bounding intervals across non-exceedance days, including NaNs. Every retained run has `duration ≥ min_duration`, but a merged bounding interval need not be NaN-free.
+A NaN day never qualifies as an exceedance or contributes a sample, peak, or category. With `max_pad_length == 0`, NaN breaks a candidate run. With positive `max_pad_length`, an internal NaN (missing-value) gap of length at most `max_pad_length` bordered by finite neighbors is linearly interpolated before scanning; finite non-exceedances are never padded. Separately, `max_gap` is a run-interval operation: after two independently valid runs pass `min_duration`, it may join their bounding intervals across non-exceedance days, including NaNs. Every retained run has `duration ≥ min_duration`, but a merged bounding interval need not be NaN-free.
 
 *Reference:* `src/proptests.rs::detection_matches_naive_oracle_and_invariants`.
 
@@ -80,13 +80,13 @@ For signed event direction `s ∈ {-1,+1}`, `s*int_max ≥ s*int_mean`; `0 ≤ c
 
 ### INV-D04 — High/low negation symmetry (PROVEN)
 
-With no `lower_bound`, or with a symmetric bound transformed as `lower_bound → -lower_bound` (including `lower_bound = 0`),
+With `lower_bound = None` (no lower bound),
 
 ```text
 high(x, seas, high, low) ≡ low(-x, -seas, -low, -high).
 ```
 
-Event geometry, duration, category, and onset/decline rates are identical; signed intensities are numeric negations up to `-0.0`/`+0.0` canonicalization. An asymmetric physical bound must not be assumed to preserve this symmetry.
+Event geometry, duration, category, and onset/decline rates are identical; signed intensities are numeric negations up to `-0.0`/`+0.0` canonicalization. When a `lower_bound` is active (e.g., sea-ice freezing point), `Floor` and `Mask` policies operate asymmetrically on the low tail and threshold clamping and do **not** preserve negation symmetry.
 
 *Reference:* `src/proptests.rs::detection_high_low_negation_symmetry`.
 
@@ -123,7 +123,7 @@ offsets[-1] = n_events.
 
 Every untrusted in-memory or persisted input must pass validation before indexing. Nonzero starts, negative/decreasing entries, terminal mismatches, float/bool/timedelta dtypes, and `uint64` values outside signed indexing range raise `ValueError`. The validator is intentionally a trust boundary, not a repair operation. Randomized valid local/global arrays receive single-point corruptions, including pre-rebasing corruption inside and outside a requested slice; both `EventCatalog` and `_extract_shard_csr_slice` reject every case.
 
-*References:* `python/marine_extremes/catalog.py::{EventCatalog, _validate_csr_offsets_structure}`; `python/marine_extremes/sharding/validation.py::_extract_shard_csr_slice`; `tests/property/test_prop_csr_and_invariants_f2.py::test_f2_every_malformed_csr_is_rejected_at_both_boundaries`; `src/proptests.rs::csr_event_packing_matches_naive_events_bit_for_bit`.
+*References:* `python/marine_extremes/catalog.py::{EventCatalog, _validate_csr_offsets_structure}`; `python/marine_extremes/sharding/validation.py::_extract_shard_csr_slice`; `tests/property/test_prop_csr_and_invariants_f2.py::{test_f2_every_malformed_csr_is_rejected_at_both_boundaries, test_f2_global_shard_offsets_reject_corruption_masked_by_rebasing, test_f2_parquet_csr_validation_uses_o1_metadata_without_reading_rows}`; `src/proptests.rs::csr_event_packing_matches_naive_events_bit_for_bit`.
 
 ### INV-P01 — `divmod` shards are disjoint and exhaustive (PROVEN)
 
@@ -170,11 +170,11 @@ For `float32` and `float64`, randomized time×pixel batches, strip boundaries, a
 | **ME-11 / ME-12** spool/chunk parity | Multi-process direct spool bypasses `_load_tile_2d` and matches the fallback bit-for-bit; Dask-aligned batches never exceed budget and match eager arrays; caches invalidate on member changes. | `spool_writer_reader_preserves_ieee_bits` | `test_prop_spool_me11_me12.py::{test_multiprocess_direct_spool_matches_fallback_raw_bits, test_dask_time_batches_respect_budget_and_match_eager, test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly, test_cache_hits_and_member_change_invalidates}` |
 | **ME-13** shard merge | Outer-aligned shuffled NetCDF4/Zarr/Parquet shards execute chunk-aligned slab subdivision and reproduce single-node event tables, CSR offsets, and grids independent of shard order. | — | `test_prop_merge_me13.py::test_shuffled_shards_merge_to_single_node_and_open_shards` |
 | **ME-07** rank-preserving sinks | Multi-tile 3D/4D inputs with an all-time land pixel round-trip through memory, NetCDF4, Zarr, and Parquet without changing events, CSR, or grids. | — | `test_prop_netcdf_4d_me07.py::test_every_rank_and_sink_preserves_events_csr_and_grids` |
-| **F2** malformed CSR | Every malformed offset/dtype case raises at both catalog and extraction boundaries. | `csr_event_packing_matches_naive_events_bit_for_bit` | `test_f2_every_malformed_csr_is_rejected_at_both_boundaries` |
+| **F2** malformed CSR | Every malformed offset/dtype case raises at both catalog and extraction boundaries, pre-rebase global corruption is rejected before subtraction, and Parquet CSR validation uses O(1) metadata. | `csr_event_packing_matches_naive_events_bit_for_bit` | `test_prop_csr_and_invariants_f2.py::{test_f2_every_malformed_csr_is_rejected_at_both_boundaries, test_f2_global_shard_offsets_reject_corruption_masked_by_rebasing, test_f2_parquet_csr_validation_uses_o1_metadata_without_reading_rows}` |
 | **F1** adjacent rates | Negative rates follow the exact adjacent-anomaly equations under varying thresholds. | `negative_onset_and_decline_rates_follow_adjacent_anomaly_formula` | — |
 | **F3** crossed external curves | Same-day high/low overlap is impossible; excursions beyond `1e-12` are suppressed and diagnosed. | `crossed_thresholds_suppress_both_directions` | `test_f3_crossed_external_curves_suppress_both_on_every_day` |
 | **F4** working dtype | Spool matches its same-dtype direct cast; cross-dtype equality is explicitly rejected as an invariant. | `spool_writer_reader_preserves_ieee_bits` | `test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal` |
-| Extreme-value quantile overflow | Length-20-or-greater opposite-sign samples remain finite and sorted/unsorted results are bit-identical. | `quantile_extreme_opposite_sign_is_finite` | — |
+| Extreme-value quantile overflow | Length-34-or-greater opposite-sign samples (forcing `select_nth_unstable_by`) remain finite across the explicit sign-crossing rank and sorted/unsorted results are bit-identical. | `quantile_extreme_opposite_sign_is_finite` | — |
 
 ## 5. Execution contract
 
