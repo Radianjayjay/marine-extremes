@@ -949,6 +949,7 @@ class SpoolHandle:
         shard_bounds: Any | None = None,
         full_spatial_coords: dict[str, np.ndarray] | None = None,
         spatial_selection: np.ndarray | None = None,
+        squeezed_coords: dict[str, np.ndarray] | None = None,
         region_axes: dict[str, list[float]] | None = None,
         region_squeeze: bool | str | Sequence[str] = False,
     ) -> None:
@@ -968,6 +969,7 @@ class SpoolHandle:
         self.source_paths: tuple[Path, ...] = tuple(Path(p) for p in source_paths)
         self.shard_bounds: Any | None = shard_bounds
         self.spatial_selection = spatial_selection
+        self.squeezed_coords = copy.deepcopy(squeezed_coords or {})
         self.region_axes = copy.deepcopy(region_axes)
         self.region_squeeze = copy.copy(region_squeeze)
         self.full_spatial_coords: dict[str, np.ndarray] | None = (
@@ -993,6 +995,7 @@ class SpoolHandle:
             spool=self.spool,
             owns_spool=False,
             region_mask=self.spatial_selection,
+            squeezed_coords=self.squeezed_coords,
             region_axes=self.region_axes,
             region_squeeze=self.region_squeeze,
         )

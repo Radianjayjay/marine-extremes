@@ -87,6 +87,18 @@ _REGION_ALIAS_GROUPS: tuple[tuple[frozenset[str], str, str], ...] = (
 )
 
 
+def _matches_region_axis(da, dim, names, standard_name, axis):
+    attrs = da.coords[dim].attrs if dim in da.coords else {}
+    units = str(attrs.get("units", "")).lower().replace("_", "")
+    return (
+        str(dim).strip().lower() in names
+        or str(attrs.get("standard_name", "")).strip().lower() == standard_name
+        or str(attrs.get("axis", "")).strip().upper() == axis
+        or (axis == "Y" and units in {"degreesnorth", "degreenorth", "degreesn", "degreen"})
+        or (axis == "X" and units in {"degreeseast", "degreeeast", "degreese", "degreee"})
+    )
+
+
 def resolve_region_dim(da: xr.DataArray, dim: str, *, time_dim: Any) -> Any:
     """Resolve a region key against exact dims or common CF spatial aliases (lat/latitude, lon/longitude, depth/lev)."""
     if dim in da.dims:
@@ -97,16 +109,7 @@ def resolve_region_dim(da: xr.DataArray, dim: str, *, time_dim: Any) -> Any:
             continue
         hits = [
             d for d in da.dims
-            if d != time_dim and (
-                str(d).strip().lower() in names
-                or (
-                    d in da.coords
-                    and (
-                        str(da.coords[d].attrs.get("standard_name", "")).strip().lower() == std_name
-                        or str(da.coords[d].attrs.get("axis", "")).strip().upper() == axis
-                    )
-                )
-            )
+            if d != time_dim and _matches_region_axis(da, d, names, std_name, axis)
         ]
         if len(hits) == 1:
             return hits[0]
@@ -249,6 +252,7 @@ class OpenedInput:
     multifile_manifest: MultiFileManifest | None = None
     region_axes: dict[str, list[float]] | None = None
     region_squeeze: bool | str | Sequence[str] = False
+    squeezed_coords: dict[str, np.ndarray] = dataclass_field(default_factory=dict)
 
     def spatial_selection(self) -> np.ndarray | None:
         """Keep spatial exclusions for an external baseline, never time-varying masks."""
@@ -269,11 +273,13 @@ class OpenedInput:
         return keep
 
     def finish_preload(self) -> None:
-        """Retain cheap spatial exclusions so empty strips need never be read back."""
-        self.region_mask = _static_tile_selection(
-            _full_spatial_tile(self), self.spatial_dims, self.time_dim, self.mask, self.region_mask
-        )
-        self.mask = None
+        """Keep only an in-memory spatial mask for skipping empty strips.
+
+        A static operand inside a time-varying rule excludes detection data
+        only. Promoting it to a region would suppress external climatology.
+        """
+        if not (isinstance(self.mask, xr.DataArray) and self.mask._in_memory and self.time_dim not in self.mask.dims):
+            self.mask = None
 
     def slice_outer(self, outer: slice) -> None:
         """Apply a contiguous outer shard to the data, its coordinates and any full cache."""
@@ -2668,12 +2674,19 @@ def _apply_region(
         if squeeze_singleton is True:
             # Preserve the established single-row/column grid for horizontal
             # selections. An explicit axis name always requests its removal.
-            horizontal = LAT_DIM_NAMES | LON_DIM_NAMES | {"x", "y"}
+            horizontal = {
+                d for d in opened.spatial_dims
+                if any(_matches_region_axis(opened.da, d, *group) for group in _REGION_ALIAS_GROUPS[:2])
+            }
             squeeze_singleton = tuple(
                 d for d in opened.spatial_dims if opened.da.sizes[d] == 1
-                and (original_sizes[d] == 1 or str(d).lower() not in horizontal)
+                and (original_sizes[d] == 1 or d not in horizontal)
             )
         da = _squeeze_singleton_dims(opened.da, opened.time_dim, squeeze_singleton)
+        for key in axes:
+            dim = resolve_region_dim(opened.da, key, time_dim=opened.time_dim)
+            if dim not in da.dims:
+                opened.squeezed_coords[dim] = opened.spatial_coords[dim].copy()
         if opened.region_mask is not None:
             dropped = tuple(i for i, d in enumerate(opened.spatial_dims) if d not in da.dims)
             opened.region_mask = np.squeeze(opened.region_mask, axis=dropped)

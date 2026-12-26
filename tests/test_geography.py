@@ -400,3 +400,67 @@ def test_horizontal_region_keeps_one_row_unless_named():
             assert result.clim.shape == (1, 3, 12)
     clim = mx.compute_climatology(data, region=region, squeeze_singleton=["depth", "lat"], freq="monthly")
     assert clim.seas.dims == ("lon", "doy")
+
+
+def test_detection_only_lazy_mask_preserves_external_climatology(tmp_path, monkeypatch):
+    from marine_extremes import api
+
+    data = _grid(True)
+    aux_path = tmp_path / "ice.nc"
+    xr.zeros_like(data).rename("ice").to_netcdf(aux_path)
+    static = xr.DataArray([[False, False], [True, True]], dims=("j", "i"))
+    opts = dict(baseline=mx.FixedBaseline(clim_data=data), return_valid_count=True)
+    with xr.open_dataarray(aux_path) as aux, mx.detect(data, **opts) as expected:
+        mask = mx.build_mask(mask=static, aux=aux, aux_max=0.15, aux_nan_as_valid=False)
+        assert isinstance(mask, mx.LazyMask)
+        assert expected.n_valid.values[0].any()
+        for size in (2, 4):
+            monkeypatch.setattr(api, "estimate_max_tile_pixels", lambda *a, size=size, **kw: size)
+            for strategy in ("tile", "preread", "transpose_spool"):
+                with mx.detect(data, mask=mask, io_strategy=strategy, spool_dir=tmp_path, **opts) as actual:
+                    for name in ("clim", "n_valid"):
+                        assert getattr(actual, name).values.tobytes() == getattr(expected, name).values.tobytes()
+
+
+@pytest.mark.parametrize("spooled", [False, True])
+def test_external_baseline_checks_selected_depth_before_squeeze(tmp_path, spooled):
+    from contextlib import nullcontext
+
+    data = _grid(True).expand_dims(depth=[0.5, 5], axis=1)
+    other = data.assign_coords(depth=[1.0, 5])
+    opts = dict(region={"depth": [0, 1]}, squeeze_singleton="depth")
+
+    def source(da):
+        return mx.open_spool(da, spool_dir=tmp_path, **opts) if spooled else nullcontext(da)
+
+    with source(data) as primary, source(other) as mismatch:
+        kwargs = {} if spooled else opts
+        with mx.detect(primary, baseline=mx.FixedBaseline(clim_data=primary), **kwargs) as matched:
+            assert matched.clim.dims == ("j", "i", "doy")
+        with pytest.raises(ValueError, match="Baseline coordinate 'depth' does not match"):
+            mx.detect(primary, baseline=mx.FixedBaseline(clim_data=mismatch), **kwargs)
+        with pytest.raises(ValueError, match="Baseline coordinate 'depth' does not match"):
+            mx.detect(primary, baseline=mx.FixedBaseline(clim_data=other.isel(depth=0)), **kwargs)
+
+
+def test_preselected_wrapped_longitude_external_baseline():
+    data = xr.DataArray(
+        np.arange(12 * 36, dtype=float).reshape(12, 36), dims=("time", "lon"),
+        coords={"time": pd.date_range("2001", periods=12), "lon": np.arange(0, 360, 10)},
+    )
+    cropped = data.sel(lon=[350, 0, 10])
+    with mx.detect(cropped) as expected, mx.detect(
+        data, region={"lon": [350, 10]}, baseline=mx.FixedBaseline(clim_data=cropped),
+    ) as actual:
+        xr.testing.assert_equal(actual.clim, expected.clim)
+
+
+@pytest.mark.parametrize("attrs", [{"axis": "Y"}, {"standard_name": "latitude"}, {"units": "degrees_north"}])
+def test_cf_horizontal_singleton_survives_auto_squeeze(attrs):
+    data = xr.DataArray(
+        np.ones((12, 3)), dims=("time", "j"),
+        coords={"time": pd.date_range("2001", periods=12), "j": ("j", [1, 2, 3], attrs)},
+    )
+    with _detect(data, region={"lat": [2, 2]}, squeeze_singleton=True) as result:
+        assert result.events.spatial_dims == ("j",)
+        assert result.events.spatial_shape == (1,)

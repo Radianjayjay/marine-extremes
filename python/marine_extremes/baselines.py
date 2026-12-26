@@ -169,6 +169,7 @@ class RunContext:
     eff_return_ecat: bool
     return_diagnostics: bool
     writes_grids: bool
+    full_spatial_coords: dict[str, np.ndarray]
     eff_return_n_valid: bool = False
     has_clim_out: bool = False
     shard_outer_slice: tuple[str, slice] | None = None
@@ -282,15 +283,25 @@ def _open_and_validate_clim_source(
             present = {}
             for key, bounds in ctx.opened.region_axes.items():
                 try:
-                    resolve_region_dim(ext.da, key, time_dim=ext.time_dim)
+                    dim = resolve_region_dim(ext.da, key, time_dim=ext.time_dim)
                 except ValueError:
                     continue  # A preselected baseline may already omit the squeezed axis.
-                present[key] = bounds
+                # Wrapped longitude selections are no longer monotonic. Avoid
+                # slicing aligned axes again, including before outer sharding.
+                target = ctx.full_spatial_coords.get(dim)
+                if target is None or not np.array_equal(ext.spatial_coords[dim], target):
+                    present[key] = bounds
             squeeze = ctx.opened.region_squeeze or ctx.squeeze_singleton
             if squeeze is True:
                 # Keep any singleton rows/columns retained on the detection grid.
                 squeeze = tuple(d for d in ext.spatial_dims if d not in ctx.opened.spatial_dims)
             _apply_region(ext, present, None, squeeze)
+        for dim, selected in ctx.opened.squeezed_coords.items():
+            other = ext.squeezed_coords.get(dim)
+            if other is None and dim in ext.da.coords and ext.da[dim].ndim == 0:
+                other = np.atleast_1d(ext.da[dim].values)
+            if other is not None and not np.array_equal(selected, other):
+                raise ValueError(f"Baseline coordinate '{dim}' does not match the input grid.")
         if ctx.shard_outer_slice is not None and (
             ext.spool is None or (isinstance(clim_data, SpoolHandle) and clim_data.shard_bounds is None)
         ):

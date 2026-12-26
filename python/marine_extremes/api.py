@@ -307,6 +307,7 @@ def open_spool(
             source_dtype=opened.da.dtype, source_paths=source_paths, shard_bounds=shard_bounds,
             full_spatial_coords=full_spatial_coords, spatial_selection=opened.spatial_selection(),
             region_axes=opened.region_axes, region_squeeze=opened.region_squeeze,
+            squeezed_coords=opened.squeezed_coords,
         )
         spool = None
         return handle
@@ -573,6 +574,7 @@ def detect(
             eff_return_clim=eff_return_clim, eff_return_int=eff_return_int, eff_return_dcat=eff_return_dcat,
             eff_return_ecat=eff_return_ecat, return_diagnostics=return_diagnostics, writes_grids=writes_grids,
             eff_return_n_valid=eff_return_n_valid, has_clim_out=clim_out_path is not None,
+            full_spatial_coords=full_spatial_coords,
             shard_outer_slice=shard_outer_slice, full_spatial_shape=full_spatial_shape, shard_bounds=shard_bounds,
         )
         # 1. Compile baseline execution plan once for all spatial tiles.
