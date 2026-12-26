@@ -92,9 +92,7 @@ CATEGORY_MISSING: int = int(_core.CATEGORY_MISSING)
 _logger = logging.getLogger("marine_extremes")
 _IO_STRATEGIES: frozenset[str] = frozenset({"auto", "tile", "preread", "transpose_spool"})
 
-
 _OPEN_SPOOL_STRIP_MAX_BYTES = 1 * 1024**3
-
 
 def _coords_match_1d(a: np.ndarray, b: np.ndarray) -> bool:
     if a.shape != b.shape:
@@ -102,7 +100,6 @@ def _coords_match_1d(a: np.ndarray, b: np.ndarray) -> bool:
     if np.issubdtype(a.dtype, np.floating) and np.issubdtype(b.dtype, np.floating):
         return bool(np.allclose(a, b, rtol=1e-6, atol=1e-5, equal_nan=True))
     return bool(np.array_equal(a, b))
-
 
 def _slice_mask_outer(
     mask: Any,
@@ -169,7 +166,6 @@ def _slice_mask_outer(
         return arr[outer_sl, ...]
     return mask
 
-
 def _input_shard(data: Any, shard: ShardSpec | None) -> ShardSpec | None:
     if isinstance(data, SpoolHandle) and data.shard_bounds is not None:
         actual = data.shard_bounds.shard
@@ -177,7 +173,6 @@ def _input_shard(data: Any, shard: ShardSpec | None) -> ShardSpec | None:
             raise ValueError(f"SpoolHandle was opened for shard {actual}, cannot run with conflicting shard {shard}.")
         return actual
     return shard
-
 
 def _partition_input(opened: OpenedInput, data: Any, shard: ShardSpec | None, mask: Any) -> tuple[ShardBounds | None, Any]:
     """Apply the same partition to raw data, cached data and standalone climatology."""
@@ -204,36 +199,19 @@ def _partition_input(opened: OpenedInput, data: Any, shard: ShardSpec | None, ma
     opened.slice_outer(outer_sl)
     return bounds, mask
 
-
 def _validate_cache_dir(root: Path, paths: list[Path]) -> None:
     if any(root.resolve().is_relative_to(path.resolve()) for path in paths):
         raise ValueError("cache_dir must not be inside a source dataset")
 
-
 def open_spool(
-    data: Any,
-    *,
-    var: str | None = None,
-    time: Any | None = None,
-    time_dim: str | None = "auto",
-    squeeze_singleton: bool | str | Sequence[str] = False,
-    mask: xr.DataArray | np.ndarray | LazyMask | None = None,
-    align_time: Literal["exact", "date"] = "exact",
-    region: dict[str, list[float]] | None = None,
-    working_dtype: Literal["auto", "float32", "float64"] = "auto",
-    memory_limit: str | int = "auto",
-    spool_dir: str | Path | None = None,
-    cache_dir: str | Path | None = None,
-    progress: bool = False,
+    data: Any, *, var: str | None = None, time: Any | None = None, time_dim: str | None = "auto",
+    squeeze_singleton: bool | str | Sequence[str] = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
+    align_time: Literal["exact", "date"] = "exact", region: dict[str, list[float]] | None = None,
+    working_dtype: Literal["auto", "float32", "float64"] = "auto", memory_limit: str | int = "auto",
+    spool_dir: str | Path | None = None, cache_dir: str | Path | None = None, progress: bool = False,
     shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> SpoolHandle:
-    """Read and mask ``data`` once into a reusable on-disk transpose spool for multi-baseline runs.
-
-    Use as a context manager and pass the returned ``SpoolHandle`` as ``data`` to multiple
-    ``detect()`` / ``compute_climatology()`` calls (e.g. ``FixedBaseline`` + ``MovingBaseline``)
-    so compressed NetCDF inputs are decompressed only once. With cache_dir set, completed
-    strips are retained and can be reopened by another process with the same source and mask.
-    """
+    """Read and mask ``data`` once into a reusable on-disk transpose spool for multi-baseline runs (context manager)."""
     if cache_dir is not None and spool_dir is not None:
         raise ValueError("Use either cache_dir or spool_dir")
     if isinstance(data, SpoolHandle):
@@ -244,9 +222,7 @@ def open_spool(
     if mask is not None:
         source_paths.extend(_collect_source_paths(mask))
     mem_bytes = parse_memory_limit(memory_limit)
-    opened = open_data_input(
-        data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton
-    )
+    opened = open_data_input(data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton)
     spool: TileSpoolStore | None = None
     try:
         input_hash = input_identity(opened, data, mask, align_time, region)
@@ -271,22 +247,13 @@ def open_spool(
             spool_root, is_net, fs_type = resolve_spool_root(spool_dir, None, arr_mem_bytes)
             ok, req_b, free_b = check_spool_disk_space(spool_root, arr_mem_bytes)
             if not ok:
-                raise OSError(
-                    f"Insufficient free disk space in '{spool_root}' for open_spool: "
-                    f"need ~{req_b / (1024**2):.1f} MiB, available {free_b / (1024**2):.1f} MiB."
-                )
+                raise OSError(f"Insufficient free disk space in '{spool_root}' for open_spool: need ~{req_b / (1024**2):.1f} MiB, available {free_b / (1024**2):.1f} MiB.")
             warn_if_network_spool(spool_root, is_net, fs_type)
 
         max_tile = estimate_max_tile_pixels(
-            mem_bytes,
-            n_time_full,
-            n_time_full,
-            return_clim=False,
-            return_intensity_ts=False,
-            return_daily_category_ts=False,
-            return_event_category_ts=False,
-            input_itemsize=tile_dtype.itemsize,
-            n_input_time=n_time_full,
+            mem_bytes, n_time_full, n_time_full, return_clim=False, return_intensity_ts=False,
+            return_daily_category_ts=False, return_event_category_ts=False,
+            input_itemsize=tile_dtype.itemsize, n_input_time=n_time_full,
         )
         # Balance fewer sequential extents on HDD/NFS against bounded per-strip read RAM.
         strip_bytes_cap = min(_OPEN_SPOOL_STRIP_MAX_BYTES, max(64 * 1024**2, mem_bytes // 12))
@@ -294,15 +261,7 @@ def open_spool(
         tile_cap = min(max_tile, strip_cap)
         if is_flat_shard:
             assert shard_bounds is not None
-            tiles = list(
-                iter_shard_tiles(
-                    opened.spatial_dims,
-                    opened.spatial_shape,
-                    tile_cap,
-                    shard_bounds.flat_start,
-                    shard_bounds.flat_end,
-                )
-            )
+            tiles = list(iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, tile_cap, shard_bounds.flat_start, shard_bounds.flat_end))
         else:
             tiles = list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, tile_cap))
 
@@ -335,28 +294,15 @@ def open_spool(
                 t_copy.encoding.update(t_da.encoding)
             meta_coords[opened.time_dim] = t_copy
         da_meta = xr.DataArray(
-            np.broadcast_to(np.zeros((), dtype=tile_dtype), meta_shape),
-            dims=meta_dims,
-            coords=meta_coords,
-            name=opened.da.name,
-            attrs=dict(opened.da.attrs),
+            np.broadcast_to(np.zeros((), dtype=tile_dtype), meta_shape), dims=meta_dims, coords=meta_coords,
+            name=opened.da.name, attrs=dict(opened.da.attrs),
         )
         handle = SpoolHandle(
-            da_meta=da_meta,
-            time_dim=opened.time_dim,
-            spatial_dims=opened.spatial_dims,
-            spatial_shape=opened.spatial_shape,
-            spatial_coords={k: np.asarray(v) for k, v in opened.spatial_coords.items()},
-            tile_dtype=tile_dtype,
-            spool=spool,
-            n_bytes=arr_mem_bytes,
-            preread_sec=preread_sec,
-            input_hash=input_hash,
-            source_dtype=opened.da.dtype,
-            source_paths=source_paths,
-            shard_bounds=shard_bounds,
-            full_spatial_coords=full_spatial_coords,
-            spatial_selection=opened.spatial_selection(),
+            da_meta=da_meta, time_dim=opened.time_dim, spatial_dims=opened.spatial_dims, spatial_shape=opened.spatial_shape,
+            spatial_coords={k: np.asarray(v) for k, v in opened.spatial_coords.items()}, tile_dtype=tile_dtype,
+            spool=spool, n_bytes=arr_mem_bytes, preread_sec=preread_sec, input_hash=input_hash,
+            source_dtype=opened.da.dtype, source_paths=source_paths, shard_bounds=shard_bounds,
+            full_spatial_coords=full_spatial_coords, spatial_selection=opened.spatial_selection(),
         )
         spool = None
         return handle
@@ -367,33 +313,68 @@ def open_spool(
     finally:
         opened.close()
 
+def _open_and_prepare_input(
+    data: Any, *, var: str | None, time: Any, time_dim: str | None, squeeze_singleton: bool | str | Sequence[str],
+    mask: Any, align_time: Literal["exact", "date"], working_dtype: Literal["auto", "float32", "float64"],
+    mem_bytes: int, shard_spec: ShardSpec | None, region: dict[str, list[float]] | None = None, spool_src: Any = None,
+    compute_hash: bool = False, lower_bound: float | None = None, warn_units: bool = False,
+) -> tuple[OpenedInput, str | None, ShardBounds | None, np.dtype, dict[str, np.ndarray]]:
+    opened = open_data_input(data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton)
+    try:
+        src = data if spool_src is None else spool_src
+        input_hash = (
+            input_identity(opened, src, mask, align_time, region, working_dtype=working_dtype)
+            if compute_hash
+            else None
+        )
+        if opened.spool is not None:
+            if region is not None:
+                raise ValueError(
+                    "Cannot pass region=... when data is already a SpoolHandle; pass region to mx.open_spool(...) instead."
+                )
+            if mask is not None:
+                raise ValueError(
+                    "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
+                )
+        if region is not None:
+            mask = _apply_region(opened, region, mask)
+        full_spatial_coords = dict(opened.spatial_coords)
+        if isinstance(data, SpoolHandle) and data.full_spatial_coords is not None:
+            full_spatial_coords = data.full_spatial_coords
+        shard_spec = _input_shard(src, shard_spec)
+        shard_bounds, mask = _partition_input(opened, src, shard_spec, mask)
+        opened.mask = normalize_mask(
+            mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
+        )
+        if warn_units:
+            warn_if_units_mismatch(opened.da, lower_bound, stacklevel=3)
+        tile_dtype = resolve_working_dtype(opened.da, working_dtype)
+        return opened, input_hash, shard_bounds, tile_dtype, full_spatial_coords
+    except BaseException:
+        opened.close()
+        raise
+
+def _shard_config_hash(experiment_hash: str, **fields: Any) -> str:
+    payload: dict[str, Any] = {"experiment_hash": experiment_hash}
+    for key, value in fields.items():
+        if key == "spatial_dims":
+            value = list(value)
+        elif key == "full_spatial_shape":
+            value = list(value)
+        payload[key] = value
+    return compute_shard_config_hash(payload)
 
 def compute_climatology(
-    data: Any,
-    *,
-    var: str | None = None,
-    time: Any | None = None,
-    time_dim: str | None = "auto",
-    squeeze_singleton: bool | str | Sequence[str] = False,
-    baseline: BaselineSpec | tuple[Any, Any] | None = None,
-    pctile_high: float | None = 0.90,
-    pctile_low: float | None = 0.10,
-    threshold_method: Literal["percentile", "std"] = "percentile",
-    std_high: float | None = 1.0,
-    std_low: float | None = 1.0,
-    freq: Literal["daily", "monthly"] = "daily",
-    window_half_width: int | None = None,
-    smooth_width: int | None = None,
-    min_valid_fraction: float = 0.0,
-    min_valid_count: int = 0,
-    return_valid_count: bool = False,
-    mask: xr.DataArray | np.ndarray | LazyMask | None = None,
-    align_time: Literal["exact", "date"] = "exact",
-    compat: str | CompatProfile = "standard",
-    calendar: str | None = None,
-    working_dtype: Literal["auto", "float32", "float64"] = "auto",
-    memory_limit: str | int = "auto",
-    shard: str | tuple[int, int] | ShardSpec | None = None,
+    data: Any, *, var: str | None = None, time: Any | None = None, time_dim: str | None = "auto",
+    squeeze_singleton: bool | str | Sequence[str] = False, baseline: BaselineSpec | tuple[Any, Any] | None = None,
+    pctile_high: float | None = 0.90, pctile_low: float | None = 0.10,
+    threshold_method: Literal["percentile", "std"] = "percentile", std_high: float | None = 1.0,
+    std_low: float | None = 1.0, freq: Literal["daily", "monthly"] = "daily", window_half_width: int | None = None,
+    smooth_width: int | None = None, min_valid_fraction: float = 0.0, min_valid_count: int = 0,
+    return_valid_count: bool = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
+    align_time: Literal["exact", "date"] = "exact", compat: str | CompatProfile = "standard",
+    calendar: str | None = None, working_dtype: Literal["auto", "float32", "float64"] = "auto",
+    memory_limit: str | int = "auto", shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> xr.Dataset:
     """Compute seasonal climatology and upper/lower thresholds without running event detection."""
     configure_runtime_threads()
@@ -405,59 +386,25 @@ def compute_climatology(
     prof = resolve_compat(compat)
     tm = _normalize_threshold_method(threshold_method)
     w_half, sm_w, _, _ = _resolve_freq_defaults(freq, window_half_width, smooth_width, None, None)
-    _validate_common_params(
-        min_valid_fraction=min_valid_fraction,
-        min_valid_count=min_valid_count,
-        window_half_width=w_half,
-        smooth_width=sm_w,
-    )
+    _validate_common_params(min_valid_fraction=min_valid_fraction, min_valid_count=min_valid_count, window_half_width=w_half, smooth_width=sm_w)
     thresholds = _thresholds("both", tm, pctile_high, pctile_low, std_high, std_low)
     key = "std" if tm == "std" else "pctile"
     p_hi, p_lo = thresholds[key + "_high"], thresholds[key + "_low"]
     mem_bytes = parse_memory_limit(memory_limit)
 
-    if isinstance(base, (FixedBaseline, MovingBaseline)) and base.clim_data is not None:
-        opened = open_data_input(
-            base.clim_data,
-            var=base.clim_var or var,
-            time=base.clim_time,
-            time_dim=time_dim,
-            squeeze_singleton=squeeze_singleton,
-        )
-    else:
-        opened = open_data_input(
-            data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton
-        )
+    use_clim = isinstance(base, (FixedBaseline, MovingBaseline)) and base.clim_data is not None
+    opened, input_hash, shard_bounds, tile_dtype, _ = _open_and_prepare_input(
+        base.clim_data if use_clim else data, var=(base.clim_var or var) if use_clim else var,
+        time=base.clim_time if use_clim else time, time_dim=time_dim, squeeze_singleton=squeeze_singleton,
+        mask=mask, align_time=align_time, working_dtype=working_dtype, mem_bytes=mem_bytes, shard_spec=shard_spec,
+        spool_src=base.clim_data if use_clim else data, compute_hash=True,
+    )
     try:
-        if opened.spool is not None and mask is not None:
-            raise ValueError(
-                "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
-            )
-        spool_src = base.clim_data if (isinstance(base, (FixedBaseline, MovingBaseline)) and base.clim_data is not None) else data
-        input_hash = input_identity(opened, spool_src, mask, align_time, working_dtype=working_dtype)
-        shard_spec = _input_shard(spool_src, shard_spec)
-        shard_bounds, mask = _partition_input(opened, spool_src, shard_spec, mask)
-        opened.mask = normalize_mask(
-            mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
-        )
-        tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
         ds_out = run_climatology_only(
-            base,
-            opened,
-            tile_dtype=tile_dtype,
-            cal=cal,
-            prof=prof,
-            p_hi=p_hi,
-            p_lo=p_lo,
-            threshold_method=tm,
-            w_half=w_half,
-            sm_w=sm_w,
-            min_valid_fraction=min_valid_fraction,
-            min_valid_count=int(min_valid_count),
-            return_valid_count=bool(return_valid_count),
-            freq=freq,
-            mem_bytes=mem_bytes,
+            base, opened, tile_dtype=tile_dtype, cal=cal, prof=prof, p_hi=p_hi, p_lo=p_lo, threshold_method=tm,
+            w_half=w_half, sm_w=sm_w, min_valid_fraction=min_valid_fraction, min_valid_count=int(min_valid_count),
+            return_valid_count=bool(return_valid_count), freq=freq, mem_bytes=mem_bytes,
             flat_range=shard_bounds.flat_filter if shard_bounds else None,
         )
         science = _experiment_metadata(
@@ -469,10 +416,10 @@ def compute_climatology(
         ds_out.attrs["input_period"] = json.dumps(ds_out.attrs.pop("detect_period"))
         ds_out.attrs["variable"] = opened.da.name or var or "value"
         if shard_bounds is not None:
-            cfg_hash = compute_shard_config_hash({
-                "experiment_hash": science["experiment_hash"], "return_valid_count": bool(return_valid_count),
-                "spatial_dims": opened.spatial_dims, "full_spatial_shape": shard_bounds.full_spatial_shape,
-            })
+            cfg_hash = _shard_config_hash(
+                science["experiment_hash"], return_valid_count=bool(return_valid_count),
+                spatial_dims=opened.spatial_dims, full_spatial_shape=shard_bounds.full_spatial_shape,
+            )
             for mk, mv in shard_metadata_dict(shard_bounds, opened.spatial_dims, cfg_hash).items():
                 if mv is not None:
                     ds_out.attrs[mk] = mv if isinstance(mv, (str, int, float, bool)) else json.dumps(mv)
@@ -481,64 +428,31 @@ def compute_climatology(
     finally:
         opened.close()
 
-
 def detect(
-    data: Any,
-    *,
-    var: str | None = None,
-    time: Any | None = None,
-    time_dim: str | None = "auto",
-    squeeze_singleton: bool | str | Sequence[str] = False,
-    event: str = "high",
-    baseline: BaselineSpec | tuple[Any, Any] | None = None,
-    detect_period: tuple[Any | None, Any | None] | None = None,
-    pctile_high: float | None = 0.90,
-    pctile_low: float | None = 0.10,
-    threshold_method: Literal["percentile", "std"] = "percentile",
-    std_high: float | None = 1.0,
-    std_low: float | None = 1.0,
-    freq: Literal["daily", "monthly"] = "daily",
-    window_half_width: int | None = None,
-    smooth_width: int | None = None,
-    min_duration: int | None = None,
-    max_gap: int | None = None,
-    max_pad_length: int = 0,
-    min_valid_fraction: float = 0.0,
-    min_valid_count: int = 0,
-    lower_bound: float | None = None,
-    bound_policy: Literal["flag", "mask", "floor"] = "flag",
-    mask: xr.DataArray | np.ndarray | LazyMask | None = None,
-    align_time: Literal["exact", "date"] = "exact",
-    region: dict[str, list[float]] | None = None,
-    compat: str | CompatProfile = "standard",
-    calendar: str | None = None,
-    return_clim: bool = True,
-    return_valid_count: bool = False,
-    return_intensity_ts: bool = True,
-    return_daily_category_ts: bool = True,
-    return_event_category_ts: bool = False,
-    return_diagnostics: bool = False,
+    data: Any, *, var: str | None = None, time: Any | None = None, time_dim: str | None = "auto",
+    squeeze_singleton: bool | str | Sequence[str] = False, event: str = "high",
+    baseline: BaselineSpec | tuple[Any, Any] | None = None, detect_period: tuple[Any | None, Any | None] | None = None,
+    pctile_high: float | None = 0.90, pctile_low: float | None = 0.10,
+    threshold_method: Literal["percentile", "std"] = "percentile", std_high: float | None = 1.0,
+    std_low: float | None = 1.0, freq: Literal["daily", "monthly"] = "daily", window_half_width: int | None = None,
+    smooth_width: int | None = None, min_duration: int | None = None, max_gap: int | None = None,
+    max_pad_length: int = 0, min_valid_fraction: float = 0.0, min_valid_count: int = 0,
+    lower_bound: float | None = None, bound_policy: Literal["flag", "mask", "floor"] = "flag",
+    mask: xr.DataArray | np.ndarray | LazyMask | None = None, align_time: Literal["exact", "date"] = "exact",
+    region: dict[str, list[float]] | None = None, compat: str | CompatProfile = "standard",
+    calendar: str | None = None, return_clim: bool = True, return_valid_count: bool = False,
+    return_intensity_ts: bool = True, return_daily_category_ts: bool = True,
+    return_event_category_ts: bool = False, return_diagnostics: bool = False,
     working_dtype: Literal["auto", "float32", "float64"] = "auto",
-    clim_dtype: Literal["float64", "float32"] = "float64",
-    intensity_dtype: Literal["float64", "float32"] = "float64",
-    events_dtype: Literal["float64", "float32"] = "float64",
-    memory_limit: str | int = "auto",
-    out: str | Path | None = None,
-    out_format: OutFormat | str | None = None,
-    mat_layout: MatLayout | str = "v73",
-    clim_out: str | Path | None = None,
-    progress: bool = False,
+    clim_dtype: Literal["float64", "float32"] = "float64", intensity_dtype: Literal["float64", "float32"] = "float64",
+    events_dtype: Literal["float64", "float32"] = "float64", memory_limit: str | int = "auto",
+    out: str | Path | None = None, out_format: OutFormat | str | None = None, mat_layout: MatLayout | str = "v73",
+    clim_out: str | Path | None = None, progress: bool = False,
     io_strategy: Literal["auto", "tile", "preread", "transpose_spool"] = "auto",
-    spool_dir: str | Path | None = None,
-    cache_dir: str | Path | None = None,
-    shard: str | tuple[int, int] | ShardSpec | None = None,
-    zarr_region: bool = False,
+    spool_dir: str | Path | None = None, cache_dir: str | Path | None = None,
+    shard: str | tuple[int, int] | ShardSpec | None = None, zarr_region: bool = False,
 ) -> DetectResult:
-    """Detect marine heatwaves, marine cold spells, or general marine extremes across 1D-4D data.
-
-    Set cache_dir to persist uncompressed input strips across runs. For a single full-grid
-    cache serving multiple shards, open it once with open_spool and pass its handle here.
-    """
+    """Detect marine heatwaves, marine cold spells, or general marine extremes across 1D-4D data."""
     t_total_start = time_mod.perf_counter()
     configure_runtime_threads()
     shard_spec = _input_shard(data, parse_shard(shard))
@@ -552,20 +466,12 @@ def detect(
             raise ValueError("cache_dir requires raw input, no spool_dir and io_strategy='auto' or 'transpose_spool'")
         _validate_cache_dir(Path(cache_dir), _collect_source_paths(data) + _collect_source_paths(mask))
     if io_strategy not in _IO_STRATEGIES:
-        raise ValueError(
-            f"io_strategy must be one of {sorted(_IO_STRATEGIES)}, got {io_strategy!r}."
-        )
+        raise ValueError(f"io_strategy must be one of {sorted(_IO_STRATEGIES)}, got {io_strategy!r}.")
     if isinstance(base, (FixedThreshold, ExternalClimatology)):
         if clim_out is not None:
-            raise ValueError(
-                "clim_out requires a climatology-producing baseline "
-                "(FixedBaseline, DetrendedBaseline, or MovingBaseline)."
-            )
+            raise ValueError("clim_out requires a climatology-producing baseline (FixedBaseline, DetrendedBaseline, or MovingBaseline).")
         if return_valid_count:
-            raise ValueError(
-                "return_valid_count=True requires a climatology-producing baseline "
-                "(FixedBaseline, DetrendedBaseline, or MovingBaseline)."
-            )
+            raise ValueError("return_valid_count=True requires a climatology-producing baseline (FixedBaseline, DetrendedBaseline, or MovingBaseline).")
     out_path = Path(out) if out is not None else None
     clim_out_path = Path(clim_out) if clim_out is not None else None
 
@@ -588,16 +494,12 @@ def detect(
             validate_output_path(out_path, input_paths)
     if clim_out_path is not None:
         if clim_out_path.suffix.lower() not in (".nc", ".nc4", ".cdf", ".zarr"):
-            raise ValueError(
-                f"clim_out must end with .nc, .nc4, .cdf, or .zarr, got '{clim_out_path}'."
-            )
+            raise ValueError(f"clim_out must end with .nc, .nc4, .cdf, or .zarr, got '{clim_out_path}'.")
         if shard_spec is not None:
             clim_out_path = shard_output_path(clim_out_path, shard_spec)
         validate_output_path(clim_out_path, input_paths)
         if out_path is not None and _paths_overlap(clim_out_path, out_path):
-            raise ValueError(
-                f"clim_out '{clim_out_path}' must not overlap primary output path '{out_path}'."
-            )
+            raise ValueError(f"clim_out '{clim_out_path}' must not overlap primary output path '{out_path}'.")
     writes_grids = (resolved_fmt in GRID_CAPABLE_FORMATS) if resolved_fmt is not None else True
 
     if return_diagnostics and (not writes_grids or resolved_fmt == "mat_detectc"):
@@ -620,32 +522,16 @@ def detect(
     int_out_dtype = _resolve_float_dtype(intensity_dtype, "intensity_dtype")
     ev_out_dtype = _resolve_float_dtype(events_dtype, "events_dtype")
 
-    opened = open_data_input(
-        data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton
+    opened, input_hash, shard_bounds, tile_dtype, full_spatial_coords = _open_and_prepare_input(
+        data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton, mask=mask,
+        align_time=align_time, region=region, working_dtype=working_dtype, mem_bytes=mem_bytes, shard_spec=shard_spec,
+        compute_hash=(shard_spec is not None or out_path is not None or clim_out_path is not None or isinstance(data, SpoolHandle)),
+        lower_bound=lower_bound, warn_units=True,
     )
     prepared = None
     sink = None
     clim_writer: ClimSideWriter | None = None
     try:
-        input_hash = None
-        if shard_spec is not None or out_path is not None or clim_out_path is not None or isinstance(data, SpoolHandle):
-            input_hash = input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
-        if opened.spool is not None:
-            if region is not None:
-                raise ValueError(
-                    "Cannot pass region=... when data is already a SpoolHandle; pass region to mx.open_spool(...) instead."
-                )
-            if mask is not None:
-                raise ValueError(
-                    "Cannot pass mask=... when data is already a SpoolHandle; pass mask to mx.open_spool(...) instead."
-                )
-        if region is not None:
-            mask = _apply_region(opened, region, mask)
-
-        full_spatial_coords = dict(opened.spatial_coords)
-        if isinstance(data, SpoolHandle) and data.full_spatial_coords is not None:
-            full_spatial_coords = data.full_spatial_coords
-        shard_bounds, mask = _partition_input(opened, data, shard_spec, mask)
         full_spatial_shape = shard_bounds.full_spatial_shape if shard_bounds else opened.spatial_shape
         shard_flat_filter = shard_bounds.flat_filter if shard_bounds else None
         shard_outer_slice = None
@@ -655,15 +541,8 @@ def detect(
         if zarr_region:
             assert shard_bounds is not None
             if not shard_bounds.is_outer_aligned or shard_bounds.outer_start is None:
-                raise ValueError(
-                    "zarr_region=True requires outer-dimension aligned sharding (outer spatial dimension >= shard count)."
-                )
+                raise ValueError("zarr_region=True requires outer-dimension aligned sharding (outer spatial dimension >= shard count).")
 
-        opened.mask = normalize_mask(
-            mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
-        )
-        warn_if_units_mismatch(opened.da, lower_bound, stacklevel=3)
-        tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         cal_full = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
         det_start, det_end = detect_period if detect_period is not None else (None, None)
         det_slice = cal_full.extract_period_slice(det_start, det_end)
@@ -677,43 +556,16 @@ def detect(
         eff_return_ecat = return_event_category_ts and writes_grids
 
         ctx = RunContext(
-            opened=opened,
-            cal_full=cal_full,
-            cal_det=cal_det,
-            det_slice=det_slice,
-            tile_dtype=tile_dtype,
-            prof=prof,
-            feb29=effective_feb29_mode(cal_full, prof.feb29_mode),
-            freq=freq,
-            calendar=calendar,
-            var=var,
-            time_dim=time_dim,
-            squeeze_singleton=squeeze_singleton,
-            ev_mode=ev_mode,
-            event_raw=event,
-            p_hi=p_hi,
-            p_lo=p_lo,
-            threshold_method=tm,
-            w_half=w_half,
-            sm_w=sm_w,
-            min_dur=min_dur,
-            mgap=mgap,
-            max_pad_length=int(max_pad_length),
-            min_valid_fraction=float(min_valid_fraction),
-            min_valid_count=int(min_valid_count),
-            lower_bound=lower_bound,
-            bound_policy=bound_policy,
-            eff_return_clim=eff_return_clim,
-            eff_return_int=eff_return_int,
-            eff_return_dcat=eff_return_dcat,
-            eff_return_ecat=eff_return_ecat,
-            return_diagnostics=return_diagnostics,
-            writes_grids=writes_grids,
-            eff_return_n_valid=eff_return_n_valid,
-            has_clim_out=clim_out_path is not None,
-            shard_outer_slice=shard_outer_slice,
-            full_spatial_shape=full_spatial_shape,
-            shard_bounds=shard_bounds,
+            opened=opened, cal_full=cal_full, cal_det=cal_det, det_slice=det_slice, tile_dtype=tile_dtype,
+            prof=prof, feb29=effective_feb29_mode(cal_full, prof.feb29_mode), freq=freq, calendar=calendar,
+            var=var, time_dim=time_dim, squeeze_singleton=squeeze_singleton, ev_mode=ev_mode, event_raw=event,
+            p_hi=p_hi, p_lo=p_lo, threshold_method=tm, w_half=w_half, sm_w=sm_w, min_dur=min_dur, mgap=mgap,
+            max_pad_length=int(max_pad_length), min_valid_fraction=float(min_valid_fraction),
+            min_valid_count=int(min_valid_count), lower_bound=lower_bound, bound_policy=bound_policy,
+            eff_return_clim=eff_return_clim, eff_return_int=eff_return_int, eff_return_dcat=eff_return_dcat,
+            eff_return_ecat=eff_return_ecat, return_diagnostics=return_diagnostics, writes_grids=writes_grids,
+            eff_return_n_valid=eff_return_n_valid, has_clim_out=clim_out_path is not None,
+            shard_outer_slice=shard_outer_slice, full_spatial_shape=full_spatial_shape, shard_bounds=shard_bounds,
         )
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
@@ -725,29 +577,18 @@ def detect(
             else 0
         )
         budget_kw: dict[str, Any] = {
-            "return_clim": prepared.want_clim_out,
-            "return_valid_count": prepared.want_n_valid_out,
-            "return_intensity_ts": eff_return_int,
-            "return_daily_category_ts": eff_return_dcat,
-            "return_event_category_ts": eff_return_ecat,
-            "return_diagnostics": return_diagnostics,
-            "moving_n_years": moving_n_yrs,
-            "year_len": cal_full.year_len,
-            "input_itemsize": tile_dtype.itemsize,
-            "clim_itemsize": clim_out_dtype.itemsize,
-            "intensity_itemsize": int_out_dtype.itemsize,
-            "n_intensity_arrays": n_int_arrays,
-            "extra_curves_count": prepared.extra_curves_count,
+            "return_clim": prepared.want_clim_out, "return_valid_count": prepared.want_n_valid_out,
+            "return_intensity_ts": eff_return_int, "return_daily_category_ts": eff_return_dcat,
+            "return_event_category_ts": eff_return_ecat, "return_diagnostics": return_diagnostics,
+            "moving_n_years": moving_n_yrs, "year_len": cal_full.year_len, "input_itemsize": tile_dtype.itemsize,
+            "clim_itemsize": clim_out_dtype.itemsize, "intensity_itemsize": int_out_dtype.itemsize,
+            "n_intensity_arrays": n_int_arrays, "extra_curves_count": prepared.extra_curves_count,
             "n_input_time": prepared.n_input_eff,
         }
 
         def _build_tiles(cap: int) -> list[Any]:
             if shard_flat_filter is not None:
-                return list(
-                    iter_shard_tiles(
-                        opened.spatial_dims, opened.spatial_shape, cap, shard_flat_filter[0], shard_flat_filter[1]
-                    )
-                )
+                return list(iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, cap, shard_flat_filter[0], shard_flat_filter[1]))
             return list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, cap))
 
         max_tile = estimate_max_tile_pixels(mem_bytes, prepared.n_clim_eff, int(cal_det.years.size), **budget_kw)
@@ -829,22 +670,20 @@ def detect(
             metadata["clim_out"] = str(clim_out_path)
 
         if shard_bounds is not None:
-            cfg_hash = compute_shard_config_hash(
-                {
-                    "experiment_hash": metadata["experiment_hash"],
-                    "clim_dtype": str(clim_out_dtype),
-                    "intensity_dtype": str(int_out_dtype),
-                    "events_dtype": str(ev_out_dtype),
-                    "return_clim": bool(return_clim and prepared.produces_clim),
-                    "return_valid_count": bool(return_valid_count),
-                    "return_intensity_ts": bool(return_intensity_ts),
-                    "return_daily_category_ts": bool(return_daily_category_ts),
-                    "return_event_category_ts": bool(return_event_category_ts),
-                    "return_diagnostics": bool(return_diagnostics),
-                    "spatial_dims": list(opened.spatial_dims),
-                    "full_spatial_shape": list(full_spatial_shape),
-                    "out_format": resolved_fmt,
-                }
+            cfg_hash = _shard_config_hash(
+                metadata["experiment_hash"],
+                clim_dtype=str(clim_out_dtype),
+                intensity_dtype=str(int_out_dtype),
+                events_dtype=str(ev_out_dtype),
+                return_clim=bool(return_clim and prepared.produces_clim),
+                return_valid_count=bool(return_valid_count),
+                return_intensity_ts=bool(return_intensity_ts),
+                return_daily_category_ts=bool(return_daily_category_ts),
+                return_event_category_ts=bool(return_event_category_ts),
+                return_diagnostics=bool(return_diagnostics),
+                spatial_dims=opened.spatial_dims,
+                full_spatial_shape=full_spatial_shape,
+                out_format=resolved_fmt,
             )
             metadata.update(shard_metadata_dict(shard_bounds, opened.spatial_dims, cfg_hash))
 

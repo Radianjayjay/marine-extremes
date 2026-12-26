@@ -29,11 +29,9 @@ from marine_extremes.streaming import (
 DateLike = str | int | Any
 DataInput = Any
 
-
 # ============================================================================
 # Public baseline specification dataclasses
 # ============================================================================
-
 
 @dataclass(frozen=True)
 class FixedBaseline:
@@ -44,7 +42,6 @@ class FixedBaseline:
     clim_data: DataInput | None = None
     clim_time: Any | None = None
     clim_var: str | None = None
-
 
 @dataclass(frozen=True)
 class DetrendedBaseline:
@@ -64,7 +61,6 @@ class DetrendedBaseline:
         if not isinstance(self.deseasonalize, (bool, np.bool_)):
             raise TypeError(f"DetrendedBaseline.deseasonalize must be bool, got {type(self.deseasonalize).__name__}")
 
-
 @dataclass(frozen=True)
 class MovingBaseline:
     """Customizable moving/shifting baseline window (e.g., centered 11-year or 31-year)."""
@@ -82,7 +78,6 @@ class MovingBaseline:
         if self.boundary not in ("clamp", "shrink"):
             raise ValueError("MovingBaseline.boundary must be 'clamp' or 'shrink'")
 
-
 @dataclass(frozen=True)
 class FixedThreshold:
     """Explicit physical/ecological threshold (scalar or spatial DataArray/ndarray)."""
@@ -90,7 +85,6 @@ class FixedThreshold:
     threshold_high: float | np.ndarray | xr.DataArray | None = None
     threshold_low: float | np.ndarray | xr.DataArray | None = None
     climatology: float | np.ndarray | xr.DataArray = 0.0
-
 
 @dataclass(frozen=True)
 class ExternalClimatology:
@@ -109,7 +103,6 @@ class ExternalClimatology:
         th_l = ds["thresh_low"] if "thresh_low" in ds else None
         return cls(seas=seas, thresh_high=th_h, thresh_low=th_l)
 
-
 BaselineSpec = (
     FixedBaseline
     | DetrendedBaseline
@@ -117,7 +110,6 @@ BaselineSpec = (
     | FixedThreshold
     | ExternalClimatology
 )
-
 
 def normalize_baseline(baseline: BaselineSpec | tuple[DateLike, DateLike] | None) -> BaselineSpec:
     """Coerce shorthand baseline specifications into a BaselineSpec object."""
@@ -135,11 +127,9 @@ def normalize_baseline(baseline: BaselineSpec | tuple[DateLike, DateLike] | None
         "FixedThreshold, ExternalClimatology, (start, end) tuple, or None"
     )
 
-
 # ============================================================================
 # Shared validation & external array helpers for baseline adapters
 # ============================================================================
-
 
 @dataclass(frozen=True)
 class RunContext:
@@ -183,7 +173,6 @@ class RunContext:
     full_spatial_shape: tuple[int, ...] | None = None
     shard_bounds: Any = None
 
-
 def _validate_percentiles(
     ev_mode: str,
     event_raw: str,
@@ -204,7 +193,6 @@ def _validate_percentiles(
         raise ValueError(f"event='{event_raw}' requires a non-None pctile_low.")
     if ev_mode == "both" and p_lo >= p_hi:
         raise ValueError(f"event='both' requires pctile_low < pctile_high (got {p_lo} >= {p_hi}).")
-
 
 def _slice_outer_array(
     obj: Any,
@@ -233,7 +221,6 @@ def _slice_outer_array(
         return arr[outer_sl]
     return obj
 
-
 def _check_grid_coordinates(opened: OpenedInput, *arrays: Any) -> None:
     """Compare labeled baseline axes before positional tile reads. Unlabeled axes still broadcast."""
     def labels(da):
@@ -247,7 +234,6 @@ def _check_grid_coordinates(opened: OpenedInput, *arrays: Any) -> None:
             for key, coord in labels(arr).items():
                 if key in expected and not coord.equals(expected[key]):
                     raise ValueError(f"Baseline coordinate '{key}' does not match the input grid.")
-
 
 def _open_and_validate_clim_source(
     clim_data: Any,
@@ -325,6 +311,25 @@ def _open_and_validate_clim_source(
         ext.close()
         raise
 
+def _check_da_spatial(
+    val: xr.DataArray,
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[int, ...],
+    label: str,
+    extra_dims: tuple[str, ...] = (),
+) -> None:
+    """Validate DataArray dims against allowed spatial/extra dims and expected spatial lengths."""
+    allowed = (*spatial_dims, *extra_dims)
+    unknown = [d for d in val.dims if d not in allowed]
+    if unknown:
+        raise ValueError(f"{label} DataArray has unexpected dims {unknown}; expected subset of {allowed}.")
+    for d in spatial_dims:
+        if d in val.dims:
+            expected_len = spatial_shape[spatial_dims.index(d)]
+            if val.sizes[d] != expected_len:
+                raise ValueError(
+                    f"{label} DataArray dim '{d}' has length {val.sizes[d]}, expected {expected_len}."
+                )
 
 def _validate_and_broadcast_spatial(
     val: float | np.ndarray | xr.DataArray | None,
@@ -339,18 +344,8 @@ def _validate_and_broadcast_spatial(
         return np.full((tile.n_pixels, n_det), default, dtype=np.float64)
     if np.ndim(val) == 0:
         return np.full((tile.n_pixels, n_det), float(val), dtype=np.float64)
+    _validate_fixed_threshold_spec(val, spatial_dims, spatial_shape)
     if isinstance(val, xr.DataArray):
-        unknown = [d for d in val.dims if d not in spatial_dims]
-        if unknown:
-            raise ValueError(
-                f"FixedThreshold DataArray has unexpected dims {unknown}; expected subset of {spatial_dims}."
-            )
-        for d in val.dims:
-            expected_len = spatial_shape[spatial_dims.index(d)]
-            if val.sizes[d] != expected_len:
-                raise ValueError(
-                    f"FixedThreshold DataArray dim '{d}' has length {val.sizes[d]}, expected {expected_len}."
-                )
         sub = val.isel({d: tile.isel_dict[d] for d in spatial_dims if d in val.dims})
         present = [d for d in spatial_dims if d in sub.dims]
         arr = np.asarray(sub.transpose(*present).values, dtype=np.float64)
@@ -359,14 +354,9 @@ def _validate_and_broadcast_spatial(
         return np.ascontiguousarray(np.broadcast_to(tile_arr, (tile.n_pixels, n_det)), dtype=np.float64)
     arr = np.asarray(val, dtype=np.float64)
     if not spatial_dims:
-        if arr.size == 1:
-            return np.full((tile.n_pixels, n_det), float(arr.reshape(())), dtype=np.float64)
-        raise ValueError(f"1D FixedThreshold expects scalar value, got shape {arr.shape}.")
-    if arr.shape == spatial_shape:
-        sub_arr = arr[tuple(tile.isel_dict[d] for d in spatial_dims)].reshape(tile.n_pixels, 1)
-        return np.ascontiguousarray(np.broadcast_to(sub_arr, (tile.n_pixels, n_det)), dtype=np.float64)
-    raise ValueError(f"FixedThreshold array shape {arr.shape} does not match spatial_shape {spatial_shape}.")
-
+        return np.full((tile.n_pixels, n_det), float(arr.reshape(())), dtype=np.float64)
+    sub_arr = arr[tuple(tile.isel_dict[d] for d in spatial_dims)].reshape(tile.n_pixels, 1)
+    return np.ascontiguousarray(np.broadcast_to(sub_arr, (tile.n_pixels, n_det)), dtype=np.float64)
 
 def _open_external_clim_array(
     obj: xr.DataArray | np.ndarray | str | Path | None,
@@ -396,7 +386,6 @@ def _open_external_clim_array(
             pass
         raise
 
-
 def _extract_external_clim_tile(
     obj: xr.DataArray | np.ndarray | None,
     tile: SpatialTile,
@@ -416,19 +405,7 @@ def _extract_external_clim_tile(
         missing = [d for d in extra_dims if d not in obj.dims]
         if missing:
             raise ValueError(f"ExternalClimatology DataArray missing required dims {missing}; has {obj.dims}.")
-        allowed = set(spatial_dims) | set(extra_dims)
-        unknown = [d for d in obj.dims if d not in allowed]
-        if unknown:
-            raise ValueError(
-                f"ExternalClimatology DataArray has unexpected dims {unknown}; expected subset of {(*spatial_dims, *extra_dims)}."
-            )
-        for d in spatial_dims:
-            if d in obj.dims:
-                expected_len = spatial_shape[spatial_dims.index(d)]
-                if obj.sizes[d] != expected_len:
-                    raise ValueError(
-                        f"ExternalClimatology DataArray dim '{d}' has length {obj.sizes[d]}, expected {expected_len}."
-                    )
+        _check_da_spatial(obj, spatial_dims, spatial_shape, "ExternalClimatology", extra_dims=extra_dims)
         sel: dict[str, Any] = {d: tile.isel_dict[d] for d in spatial_dims if d in obj.dims}
         if time_dim is not None and time_slice is not None and time_dim in obj.dims:
             t_len = obj.sizes[time_dim]
@@ -474,11 +451,9 @@ def _extract_external_clim_tile(
         )
     return np.ascontiguousarray(sub_arr.reshape(tile.n_pixels, *extra_shape), dtype=np.float64)
 
-
 # ============================================================================
 # PreparedBaseline seam + 5 concrete polymorphic baseline adapters
 # ============================================================================
-
 
 def _find_active_rows(a: np.ndarray, b: np.ndarray | None = None) -> np.ndarray:
     """Return sorted 0-based active row indices using Rust Rayon fast-path when C-contiguous."""
@@ -501,7 +476,6 @@ def _find_active_rows(a: np.ndarray, b: np.ndarray | None = None) -> np.ndarray:
         mask |= np.any(np.isfinite(b), axis=1)
     return np.flatnonzero(mask).astype(np.int64)
 
-
 def _prepare_tile_rows(
     a: np.ndarray,
     active_local: np.ndarray,
@@ -519,6 +493,50 @@ def _prepare_tile_rows(
     b_act = np.ascontiguousarray(b[active_local], dtype=dtype) if b is not None else None
     return a_act, b_act, False
 
+def _fixed_plan_args(ctx: RunContext) -> tuple[Any, ...]:
+    """Positional threshold/window arguments shared by FixedPlan constructors."""
+    return (
+        ctx.p_hi,
+        ctx.p_lo,
+        ctx.w_half,
+        ctx.sm_w,
+        float(ctx.min_valid_fraction),
+        ctx.prof.quantile_method,
+        ctx.feb29,
+        ctx.prof.smooth_nan_policy,
+    )
+
+def _fixed_plan_kwargs(ctx: RunContext, **extra: Any) -> dict[str, Any]:
+    """Keyword detection/event arguments shared by FixedPlan/MovingPlan constructors."""
+    return {
+        "det_doys": ctx.cal_det.doys,
+        "event_mode": ctx.ev_mode,
+        "min_duration": ctx.min_dur,
+        "max_gap": ctx.mgap,
+        "max_pad_length": ctx.max_pad_length,
+        "lower_bound": ctx.lower_bound,
+        "bound_policy": ctx.bound_policy,
+        "strict_inequality": ctx.prof.strict_inequality,
+        "var_ddof": ctx.prof.var_ddof,
+        "threshold_method": ctx.threshold_method,
+        "min_valid_count": ctx.min_valid_count,
+        "det_years": ctx.cal_det.years,
+        **extra,
+    }
+
+def _curves_plan(ctx: RunContext, **extra: Any) -> Any:
+    """Construct a CurvesPlan with common detection/event arguments."""
+    return _core.CurvesPlan(
+        ctx.ev_mode,
+        ctx.min_dur,
+        ctx.mgap,
+        ctx.max_pad_length,
+        ctx.lower_bound,
+        ctx.bound_policy,
+        ctx.prof.strict_inequality,
+        ctx.prof.var_ddof,
+        **extra,
+    )
 
 class PreparedBaseline:
     """Deep polymorphic execution seam hiding baseline preparation, tile loading, and Rust dispatch."""
@@ -578,6 +596,66 @@ class PreparedBaseline:
             clim = read(src, clim_slice)
         return active, det, clim
 
+    def _begin_tile(self) -> None:
+        self.last_tile_io_sec = self.last_tile_prep_sec = self.last_tile_compute_sec = 0.0
+
+    def _return_kwargs(self) -> dict[str, Any]:
+        ctx = self.ctx
+        return {
+            "return_clim": self.want_clim_out,
+            "return_valid_count": self.want_n_valid_out,
+            "return_intensity_ts": ctx.eff_return_int,
+            "return_daily_category_ts": ctx.eff_return_dcat,
+            "return_event_category_ts": ctx.eff_return_ecat,
+            "return_diagnostics": ctx.return_diagnostics,
+        }
+
+    def _load_det_only(self, tile: SpatialTile) -> tuple[np.ndarray, np.ndarray | None]:
+        """Load only the detection period, returning ``(active_rows, active_values)``."""
+        ctx = self.ctx
+        t0 = time.perf_counter()
+        det_tile = load_tile_as_pixels_x_time(ctx.opened, tile, ctx.det_slice, dtype=ctx.tile_dtype)
+        self.last_tile_io_sec = time.perf_counter() - t0
+        tp0 = time.perf_counter()
+        active_local = _find_active_rows(det_tile)
+        if active_local.size == 0:
+            self.last_tile_prep_sec = time.perf_counter() - tp0
+            return active_local, None
+        det_act = np.ascontiguousarray(det_tile[active_local], dtype=ctx.tile_dtype)
+        self.last_tile_prep_sec = time.perf_counter() - tp0
+        return active_local, det_act
+
+    def _curves_return_kwargs(self) -> dict[str, Any]:
+        ctx = self.ctx
+        return {
+            "return_intensity_ts": ctx.eff_return_int,
+            "return_daily_category_ts": ctx.eff_return_dcat,
+            "return_event_category_ts": ctx.eff_return_ecat,
+            "return_diagnostics": ctx.return_diagnostics,
+        }
+
+    def _run_curves(
+        self,
+        tile: SpatialTile,
+        det_act: np.ndarray,
+        seas_ts: np.ndarray,
+        hi_ts: np.ndarray,
+        lo_ts: np.ndarray,
+        active_local: np.ndarray,
+    ) -> tuple[np.ndarray, dict[str, Any] | None]:
+        tc = time.perf_counter()
+        res = self._plan.run_curves(
+            det_act,
+            np.ascontiguousarray(seas_ts, dtype=np.float64),
+            np.ascontiguousarray(hi_ts, dtype=np.float64),
+            np.ascontiguousarray(lo_ts, dtype=np.float64),
+            active_local,
+            tile.n_pixels,
+            **self._curves_return_kwargs(),
+        )
+        self.last_tile_compute_sec = time.perf_counter() - tc
+        return active_local, res
+
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         raise NotImplementedError
 
@@ -588,7 +666,6 @@ class PreparedBaseline:
             except Exception:
                 pass
         self._closers.clear()
-
 
 class _PreparedFixed(PreparedBaseline):
     """Adapter for FixedBaseline (supports optional external clim_data and single-read union slice)."""
@@ -637,26 +714,8 @@ class _PreparedFixed(PreparedBaseline):
                 c_doys,
                 in_period_sub,
                 ctx.cal_full.year_len,
-                ctx.p_hi,
-                ctx.p_lo,
-                ctx.w_half,
-                ctx.sm_w,
-                float(ctx.min_valid_fraction),
-                ctx.prof.quantile_method,
-                ctx.feb29,
-                ctx.prof.smooth_nan_policy,
-                det_doys=ctx.cal_det.doys,
-                event_mode=ctx.ev_mode,
-                min_duration=ctx.min_dur,
-                max_gap=ctx.mgap,
-                max_pad_length=ctx.max_pad_length,
-                lower_bound=ctx.lower_bound,
-                bound_policy=ctx.bound_policy,
-                strict_inequality=ctx.prof.strict_inequality,
-                var_ddof=ctx.prof.var_ddof,
-                threshold_method=ctx.threshold_method,
-                min_valid_count=ctx.min_valid_count,
-                det_years=ctx.cal_det.years,
+                *_fixed_plan_args(ctx),
+                **_fixed_plan_kwargs(ctx),
             )
         except BaseException:
             self.close()
@@ -664,9 +723,7 @@ class _PreparedFixed(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        self.last_tile_io_sec = 0.0
-        self.last_tile_prep_sec = 0.0
-        self.last_tile_compute_sec = 0.0
+        self._begin_tile()
         need_clim_pixels = self.want_clim_out or self.want_n_valid_out
         full_tile: np.ndarray | None = None
         preloaded_clim: np.ndarray | None = None
@@ -709,19 +766,13 @@ class _PreparedFixed(PreparedBaseline):
             det_act,
             active_local,
             tile.n_pixels,
-            return_clim=self.want_clim_out,
-            return_valid_count=self.want_n_valid_out,
-            return_intensity_ts=ctx.eff_return_int,
-            return_daily_category_ts=ctx.eff_return_dcat,
-            return_event_category_ts=ctx.eff_return_ecat,
-            return_diagnostics=ctx.return_diagnostics,
+            **self._return_kwargs(),
             clim_slice_start=c_rel_start,
             clim_slice_stop=c_rel_stop,
             indexed_rows=indexed_rows,
         )
         self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
-
 
 class _PreparedDetrended(PreparedBaseline):
     """Adapter for DetrendedBaseline (fused OLS detrend + climatology + detection in Rust)."""
@@ -746,41 +797,23 @@ class _PreparedDetrended(PreparedBaseline):
             c_doys,
             in_period_sub,
             ctx.cal_full.year_len,
-            ctx.p_hi,
-            ctx.p_lo,
-            ctx.w_half,
-            ctx.sm_w,
-            float(ctx.min_valid_fraction),
-            ctx.prof.quantile_method,
-            ctx.feb29,
-            ctx.prof.smooth_nan_policy,
-            det_doys=ctx.cal_det.doys,
-            event_mode=ctx.ev_mode,
-            min_duration=ctx.min_dur,
-            max_gap=ctx.mgap,
-            max_pad_length=ctx.max_pad_length,
-            lower_bound=ctx.lower_bound,
-            bound_policy=ctx.bound_policy,
-            strict_inequality=ctx.prof.strict_inequality,
-            var_ddof=ctx.prof.var_ddof,
-            detrend_order=base.method,
-            fit_mask=fit_mask,
-            clim_slice_start=clim_slice.start,
-            clim_slice_stop=clim_slice.stop,
-            det_slice_start=ctx.det_slice.start,
-            det_slice_stop=ctx.det_slice.stop,
-            threshold_method=ctx.threshold_method,
-            min_valid_count=ctx.min_valid_count,
-            full_doys=ctx.cal_full.doys,
-            deseasonalize=bool(base.deseasonalize),
-            det_years=ctx.cal_det.years,
+            *_fixed_plan_args(ctx),
+            **_fixed_plan_kwargs(
+                ctx,
+                detrend_order=base.method,
+                fit_mask=fit_mask,
+                clim_slice_start=clim_slice.start,
+                clim_slice_stop=clim_slice.stop,
+                det_slice_start=ctx.det_slice.start,
+                det_slice_stop=ctx.det_slice.stop,
+                full_doys=ctx.cal_full.doys,
+                deseasonalize=bool(base.deseasonalize),
+            ),
         )
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        self.last_tile_io_sec = 0.0
-        self.last_tile_prep_sec = 0.0
-        self.last_tile_compute_sec = 0.0
+        self._begin_tile()
         t0 = time.perf_counter()
         full_tile = load_tile_as_pixels_x_time(ctx.opened, tile, dtype=ctx.tile_dtype)
         self.last_tile_io_sec = time.perf_counter() - t0
@@ -802,17 +835,11 @@ class _PreparedDetrended(PreparedBaseline):
             full_act,
             active_local,
             tile.n_pixels,
-            return_clim=self.want_clim_out,
-            return_valid_count=self.want_n_valid_out,
-            return_intensity_ts=ctx.eff_return_int,
-            return_daily_category_ts=ctx.eff_return_dcat,
-            return_event_category_ts=ctx.eff_return_ecat,
-            return_diagnostics=ctx.return_diagnostics,
+            **self._return_kwargs(),
             indexed_rows=indexed_rows,
         )
         self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
-
 
 class _PreparedMoving(PreparedBaseline):
     """Adapter for MovingBaseline using a cached deduplicated Rust MovingSchedule."""
@@ -837,6 +864,8 @@ class _PreparedMoving(PreparedBaseline):
                 if self._ext_opened is None
                 else (self.n_clim_eff + int(ctx.cal_det.years.size))
             )
+            plan_kw = _fixed_plan_kwargs(ctx)
+            plan_kw.pop("det_years")
             self._plan = _core.MovingPlan(
                 c_years,
                 c_doys,
@@ -845,25 +874,8 @@ class _PreparedMoving(PreparedBaseline):
                 base.window_years,
                 base.center,
                 base.boundary,
-                ctx.p_hi,
-                ctx.p_lo,
-                ctx.w_half,
-                ctx.sm_w,
-                float(ctx.min_valid_fraction),
-                ctx.prof.quantile_method,
-                ctx.feb29,
-                ctx.prof.smooth_nan_policy,
-                det_doys=ctx.cal_det.doys,
-                event_mode=ctx.ev_mode,
-                min_duration=ctx.min_dur,
-                max_gap=ctx.mgap,
-                max_pad_length=ctx.max_pad_length,
-                lower_bound=ctx.lower_bound,
-                bound_policy=ctx.bound_policy,
-                strict_inequality=ctx.prof.strict_inequality,
-                var_ddof=ctx.prof.var_ddof,
-                threshold_method=ctx.threshold_method,
-                min_valid_count=ctx.min_valid_count,
+                *_fixed_plan_args(ctx),
+                **plan_kw,
             )
             self.moving_years = self._plan.unique_years
         except BaseException:
@@ -872,14 +884,10 @@ class _PreparedMoving(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        self.last_tile_io_sec = 0.0
-        self.last_tile_prep_sec = 0.0
-        self.last_tile_compute_sec = 0.0
-        need_clim_pixels = self.want_clim_out or self.want_n_valid_out
-        full_tile: np.ndarray | None = None
-        preloaded_clim: np.ndarray | None = None
-        t0 = time.perf_counter()
+        self._begin_tile()
         if self._ext_opened is None:
+            need_clim_pixels = self.want_clim_out or self.want_n_valid_out
+            t0 = time.perf_counter()
             full_tile = load_tile_as_pixels_x_time(ctx.opened, tile, dtype=ctx.tile_dtype)
             self.last_tile_io_sec += time.perf_counter() - t0
             tp0 = time.perf_counter()
@@ -890,58 +898,37 @@ class _PreparedMoving(PreparedBaseline):
             if active_local.size == 0:
                 self.last_tile_prep_sec += time.perf_counter() - tp0
                 return active_local, None
-
-            clim_act, _, indexed_rows = _prepare_tile_rows(full_tile, active_local, ctx.tile_dtype)
+            clim_act, det_act, indexed_rows = _prepare_tile_rows(full_tile, active_local, ctx.tile_dtype)
+            det_act = None
             if not indexed_rows:
                 del full_tile
             self.last_tile_prep_sec += time.perf_counter() - tp0
-            tc = time.perf_counter()
-            res = self._plan.run_tile(
-                clim_act,
-                None,
-                active_local,
-                tile.n_pixels,
-                return_clim=self.want_clim_out,
-                return_valid_count=self.want_n_valid_out,
-                return_intensity_ts=ctx.eff_return_int,
-                return_daily_category_ts=ctx.eff_return_dcat,
-                return_event_category_ts=ctx.eff_return_ecat,
-                return_diagnostics=ctx.return_diagnostics,
-                det_slice_start=ctx.det_slice.start,
-                det_slice_stop=ctx.det_slice.stop,
-                indexed_rows=indexed_rows,
+            det_kwargs = {"det_slice_start": ctx.det_slice.start, "det_slice_stop": ctx.det_slice.stop}
+        else:
+            active_local, det_tile, preloaded_clim = self._load_separate_tiles(tile, self._ext_opened)
+            if active_local.size == 0:
+                return active_local, None
+            assert preloaded_clim is not None
+            tp3 = time.perf_counter()
+            clim_act, det_act, indexed_rows = _prepare_tile_rows(
+                preloaded_clim, active_local, ctx.tile_dtype, det_tile
             )
-            self.last_tile_compute_sec = time.perf_counter() - tc
-            return active_local, res
-
-        active_local, det_tile, preloaded_clim = self._load_separate_tiles(tile, self._ext_opened)
-        if active_local.size == 0:
-            return active_local, None
-        assert preloaded_clim is not None
-        tp3 = time.perf_counter()
-        clim_act, det_act, indexed_rows = _prepare_tile_rows(
-            preloaded_clim, active_local, ctx.tile_dtype, det_tile
-        )
-        if not indexed_rows:
-            del det_tile, preloaded_clim
-        self.last_tile_prep_sec += time.perf_counter() - tp3
+            if not indexed_rows:
+                del det_tile, preloaded_clim
+            self.last_tile_prep_sec += time.perf_counter() - tp3
+            det_kwargs = {}
         tc = time.perf_counter()
         res = self._plan.run_tile(
             clim_act,
             det_act,
             active_local,
             tile.n_pixels,
-            return_clim=self.want_clim_out,
-            return_valid_count=self.want_n_valid_out,
-            return_intensity_ts=ctx.eff_return_int,
-            return_daily_category_ts=ctx.eff_return_dcat,
-            return_event_category_ts=ctx.eff_return_ecat,
-            return_diagnostics=ctx.return_diagnostics,
+            **self._return_kwargs(),
             indexed_rows=indexed_rows,
+            **det_kwargs,
         )
         self.last_tile_compute_sec = time.perf_counter() - tc
         return active_local, res
-
 
 def _validate_fixed_threshold_spec(
     val: float | np.ndarray | xr.DataArray | None,
@@ -952,17 +939,7 @@ def _validate_fixed_threshold_spec(
     if val is None or np.ndim(val) == 0:
         return
     if isinstance(val, xr.DataArray):
-        unknown = [d for d in val.dims if d not in spatial_dims]
-        if unknown:
-            raise ValueError(
-                f"FixedThreshold DataArray has unexpected dims {unknown}; expected subset of {spatial_dims}."
-            )
-        for d in val.dims:
-            expected_len = spatial_shape[spatial_dims.index(d)]
-            if val.sizes[d] != expected_len:
-                raise ValueError(
-                    f"FixedThreshold DataArray dim '{d}' has length {val.sizes[d]}, expected {expected_len}."
-                )
+        _check_da_spatial(val, spatial_dims, spatial_shape, "FixedThreshold")
         return
     arr = np.asarray(val)
     if not spatial_dims:
@@ -971,7 +948,6 @@ def _validate_fixed_threshold_spec(
         return
     if arr.shape != spatial_shape:
         raise ValueError(f"FixedThreshold array shape {arr.shape} does not match spatial_shape {spatial_shape}.")
-
 
 def _validate_external_clim_spec(
     obj: xr.DataArray | np.ndarray | None,
@@ -990,19 +966,7 @@ def _validate_external_clim_spec(
         missing = [d for d in extra_dims if d not in obj.dims]
         if missing:
             raise ValueError(f"ExternalClimatology DataArray missing required dims {missing}; has {obj.dims}.")
-        allowed = set(spatial_dims) | set(extra_dims)
-        unknown = [d for d in obj.dims if d not in allowed]
-        if unknown:
-            raise ValueError(
-                f"ExternalClimatology DataArray has unexpected dims {unknown}; expected subset of {(*spatial_dims, *extra_dims)}."
-            )
-        for d in spatial_dims:
-            if d in obj.dims:
-                expected_len = spatial_shape[spatial_dims.index(d)]
-                if obj.sizes[d] != expected_len:
-                    raise ValueError(
-                        f"ExternalClimatology DataArray dim '{d}' has length {obj.sizes[d]}, expected {expected_len}."
-                    )
+        _check_da_spatial(obj, spatial_dims, spatial_shape, "ExternalClimatology", extra_dims=extra_dims)
         if "doy" in extra_dims and "doy" in obj.coords:
             days = obj["doy"].values
             positions = np.arange(obj.sizes["doy"])
@@ -1040,7 +1004,6 @@ def _validate_external_clim_spec(
             f"ExternalClimatology array trailing shape {arr.shape[n_sp:]} != expected {extra_shape}."
         )
 
-
 def _index_year_coord(
     arr: xr.DataArray,
     det_years: np.ndarray,
@@ -1068,7 +1031,6 @@ def _index_year_coord(
         )
     yr_idx = np.array([yr_to_i[int(y)] for y in det_years], dtype=np.intp)
     return yr_idx, int(ext_years.size)
-
 
 class _PreparedFixedThreshold(PreparedBaseline):
     """Adapter for scalar or spatial FixedThreshold via Rust CurvesPlan."""
@@ -1099,63 +1061,27 @@ class _PreparedFixedThreshold(PreparedBaseline):
         _check_grid_coordinates(ctx.opened, clim_val, hi_val, lo_val)
         self._base = FixedThreshold(threshold_high=hi_val, threshold_low=lo_val, climatology=clim_val)
         self.n_input_eff = int(ctx.cal_det.years.size)
-        self._plan = _core.CurvesPlan(
-            ctx.ev_mode,
-            ctx.min_dur,
-            ctx.mgap,
-            ctx.max_pad_length,
-            ctx.lower_bound,
-            ctx.bound_policy,
-            ctx.prof.strict_inequality,
-            ctx.prof.var_ddof,
-            det_years=ctx.cal_det.years,
-        )
+        self._plan = _curves_plan(ctx, det_years=ctx.cal_det.years)
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        self.last_tile_io_sec = 0.0
-        self.last_tile_prep_sec = 0.0
-        self.last_tile_compute_sec = 0.0
-        t0 = time.perf_counter()
-        det_tile = load_tile_as_pixels_x_time(ctx.opened, tile, ctx.det_slice, dtype=ctx.tile_dtype)
-        self.last_tile_io_sec = time.perf_counter() - t0
-        tp0 = time.perf_counter()
-        active_local = _find_active_rows(det_tile)
-        if active_local.size == 0:
-            self.last_tile_prep_sec = time.perf_counter() - tp0
+        self._begin_tile()
+        active_local, det_act = self._load_det_only(tile)
+        if det_act is None:
             return active_local, None
-
         n_det = int(ctx.cal_det.years.size)
-        det_act = np.ascontiguousarray(det_tile[active_local], dtype=ctx.tile_dtype)
-        del det_tile
-        self.last_tile_prep_sec = time.perf_counter() - tp0
+        sp_dims, sp_shape = ctx.opened.spatial_dims, ctx.opened.spatial_shape
         t1 = time.perf_counter()
-        seas_ts = _validate_and_broadcast_spatial(
-            self._base.climatology, tile, ctx.opened.spatial_dims, ctx.opened.spatial_shape, n_det, default=0.0
-        )[active_local]
-        hi_ts = _validate_and_broadcast_spatial(
-            self._base.threshold_high, tile, ctx.opened.spatial_dims, ctx.opened.spatial_shape, n_det, default=np.nan
-        )[active_local]
-        lo_ts = _validate_and_broadcast_spatial(
-            self._base.threshold_low, tile, ctx.opened.spatial_dims, ctx.opened.spatial_shape, n_det, default=np.nan
-        )[active_local]
-        self.last_tile_io_sec += time.perf_counter() - t1
-        tc = time.perf_counter()
-        res = self._plan.run_curves(
-            det_act,
-            np.ascontiguousarray(seas_ts, dtype=np.float64),
-            np.ascontiguousarray(hi_ts, dtype=np.float64),
-            np.ascontiguousarray(lo_ts, dtype=np.float64),
-            active_local,
-            tile.n_pixels,
-            return_intensity_ts=ctx.eff_return_int,
-            return_daily_category_ts=ctx.eff_return_dcat,
-            return_event_category_ts=ctx.eff_return_ecat,
-            return_diagnostics=ctx.return_diagnostics,
+        seas_ts, hi_ts, lo_ts = (
+            _validate_and_broadcast_spatial(val, tile, sp_dims, sp_shape, n_det, default=default)[active_local]
+            for val, default in (
+                (self._base.climatology, 0.0),
+                (self._base.threshold_high, np.nan),
+                (self._base.threshold_low, np.nan),
+            )
         )
-        self.last_tile_compute_sec = time.perf_counter() - tc
-        return active_local, res
-
+        self.last_tile_io_sec += time.perf_counter() - t1
+        return self._run_curves(tile, det_act, seas_ts, hi_ts, lo_ts, active_local)
 
 class _PreparedExternalClimatology(PreparedBaseline):
     """Adapter for precomputed ExternalClimatology in ('doy',), ('year', 'doy'), or ('time',) layout."""
@@ -1234,15 +1160,8 @@ class _PreparedExternalClimatology(PreparedBaseline):
                     for obj in (self._seas, self._hi, self._lo):
                         _validate_external_clim_spec(obj, sp_dims, sp_shape, ("doy",), (yl,))
 
-            self._plan = _core.CurvesPlan(
-                ctx.ev_mode,
-                ctx.min_dur,
-                ctx.mgap,
-                ctx.max_pad_length,
-                ctx.lower_bound,
-                ctx.bound_policy,
-                ctx.prof.strict_inequality,
-                ctx.prof.var_ddof,
+            self._plan = _curves_plan(
+                ctx,
                 det_doys=ctx.cal_det.doys if self._mode == "doy" else None,
                 year_len=yl if self._mode == "doy" else None,
                 det_years=ctx.cal_det.years,
@@ -1253,43 +1172,25 @@ class _PreparedExternalClimatology(PreparedBaseline):
 
     def run_tile(self, tile: SpatialTile) -> tuple[np.ndarray, dict[str, Any] | None]:
         ctx = self.ctx
-        self.last_tile_io_sec = 0.0
-        self.last_tile_prep_sec = 0.0
-        self.last_tile_compute_sec = 0.0
-        t0 = time.perf_counter()
-        det_tile = load_tile_as_pixels_x_time(ctx.opened, tile, ctx.det_slice, dtype=ctx.tile_dtype)
-        self.last_tile_io_sec = time.perf_counter() - t0
-        tp0 = time.perf_counter()
-        active_local = _find_active_rows(det_tile)
-        if active_local.size == 0:
-            self.last_tile_prep_sec = time.perf_counter() - tp0
+        self._begin_tile()
+        active_local, det_act = self._load_det_only(tile)
+        if det_act is None:
             return active_local, None
-
-        det_act = np.ascontiguousarray(det_tile[active_local], dtype=ctx.tile_dtype)
-        del det_tile
-        self.last_tile_prep_sec = time.perf_counter() - tp0
         n_det = int(ctx.cal_det.years.size)
         yl = ctx.cal_full.year_len
         sp_dims, sp_shape = ctx.opened.spatial_dims, ctx.opened.spatial_shape
 
+        def _extract_active(obj: Any, extra_dims: tuple[str, ...], shape: tuple[int, ...], **kw: Any) -> np.ndarray:
+            raw = _extract_external_clim_tile(obj, tile, sp_dims, sp_shape, extra_dims, shape, **kw)
+            return np.ascontiguousarray(raw[active_local], dtype=np.float64)
+
         if self._mode == "doy":
             t1 = time.perf_counter()
-            s_t = _extract_external_clim_tile(self._seas, tile, sp_dims, sp_shape, ("doy",), (yl,))[active_local]
-            h_t = _extract_external_clim_tile(self._hi, tile, sp_dims, sp_shape, ("doy",), (yl,))[active_local]
-            l_t = _extract_external_clim_tile(self._lo, tile, sp_dims, sp_shape, ("doy",), (yl,))[active_local]
+            s_t, h_t, l_t = (_extract_active(obj, ("doy",), (yl,)) for obj in (self._seas, self._hi, self._lo))
             self.last_tile_io_sec += time.perf_counter() - t1
             tc = time.perf_counter()
             res = self._plan.run_doy_curves(
-                det_act,
-                np.ascontiguousarray(s_t, dtype=np.float64),
-                np.ascontiguousarray(h_t, dtype=np.float64),
-                np.ascontiguousarray(l_t, dtype=np.float64),
-                active_local,
-                tile.n_pixels,
-                return_intensity_ts=ctx.eff_return_int,
-                return_daily_category_ts=ctx.eff_return_dcat,
-                return_event_category_ts=ctx.eff_return_ecat,
-                return_diagnostics=ctx.return_diagnostics,
+                det_act, s_t, h_t, l_t, active_local, tile.n_pixels, **self._curves_return_kwargs()
             )
             self.last_tile_compute_sec = time.perf_counter() - tc
             return active_local, res
@@ -1302,43 +1203,19 @@ class _PreparedExternalClimatology(PreparedBaseline):
                 if obj is None:
                     return np.full((active_local.size, n_det), np.nan, dtype=np.float64)
                 yr_idx, ny = self._yd_maps[key]
-                raw = _extract_external_clim_tile(obj, tile, sp_dims, sp_shape, ("year", "doy"), (ny, yl))[active_local]
+                raw = _extract_active(obj, ("year", "doy"), (ny, yl))
                 return np.ascontiguousarray(raw[:, yr_idx, self._doy_idx], dtype=np.float64)
 
             s_c, h_c, l_c = _map_yd("seas", self._seas), _map_yd("hi", self._hi), _map_yd("lo", self._lo)
         else:
             n_full_t = int(ctx.cal_full.years.size)
             kw = dict(time_dim=self._ext_time_dim, time_slice=ctx.det_slice, n_full_time=n_full_t)
-            s_c = np.ascontiguousarray(
-                _extract_external_clim_tile(self._seas, tile, sp_dims, sp_shape, (self._ext_time_dim,), (n_det,), **kw)[active_local],
-                dtype=np.float64,
-            )
-            h_c = np.ascontiguousarray(
-                _extract_external_clim_tile(self._hi, tile, sp_dims, sp_shape, (self._ext_time_dim,), (n_det,), **kw)[active_local],
-                dtype=np.float64,
-            )
-            l_c = np.ascontiguousarray(
-                _extract_external_clim_tile(self._lo, tile, sp_dims, sp_shape, (self._ext_time_dim,), (n_det,), **kw)[active_local],
-                dtype=np.float64,
+            s_c, h_c, l_c = (
+                _extract_active(obj, (self._ext_time_dim,), (n_det,), **kw)
+                for obj in (self._seas, self._hi, self._lo)
             )
         self.last_tile_io_sec += time.perf_counter() - t1
-
-        tc = time.perf_counter()
-        res = self._plan.run_curves(
-            det_act,
-            s_c,
-            h_c,
-            l_c,
-            active_local,
-            tile.n_pixels,
-            return_intensity_ts=ctx.eff_return_int,
-            return_daily_category_ts=ctx.eff_return_dcat,
-            return_event_category_ts=ctx.eff_return_ecat,
-            return_diagnostics=ctx.return_diagnostics,
-        )
-        self.last_tile_compute_sec = time.perf_counter() - tc
-        return active_local, res
-
+        return self._run_curves(tile, det_act, s_c, h_c, l_c, active_local)
 
 _PREPARED_ADAPTERS: dict[type, type[PreparedBaseline]] = {
     FixedBaseline: _PreparedFixed,
@@ -1348,7 +1225,6 @@ _PREPARED_ADAPTERS: dict[type, type[PreparedBaseline]] = {
     ExternalClimatology: _PreparedExternalClimatology,
 }
 
-
 def prepare_baseline(base: BaselineSpec, ctx: RunContext) -> PreparedBaseline:
     """Instantiate the concrete PreparedBaseline adapter for ``base``."""
     adapter_cls = _PREPARED_ADAPTERS.get(type(base))
@@ -1356,11 +1232,87 @@ def prepare_baseline(base: BaselineSpec, ctx: RunContext) -> PreparedBaseline:
         raise TypeError(f"Unsupported baseline type: {type(base)!r}")
     return adapter_cls(base, ctx)  # type: ignore[call-arg]
 
-
 # ============================================================================
 # Standalone climatology runner sharing the same compiled Rust plans
 # ============================================================================
 
+def _iter_clim_tiles(opened: OpenedInput, max_tile: int, flat_range: tuple[int, int] | None) -> Any:
+    if flat_range is not None:
+        return iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, max_tile, flat_range[0], flat_range[1])
+    return iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile)
+
+def _fill_clim_grids(
+    plan: Any,
+    opened: OpenedInput,
+    tile_iter: Any,
+    *,
+    tile_dtype: np.dtype,
+    clim_slice: slice | None,
+    is_detrended: bool,
+    return_valid_count: bool,
+    seas_out: np.ndarray,
+    hi_out: np.ndarray,
+    lo_out: np.ndarray,
+    nv_out: np.ndarray | None,
+    trend_out: np.ndarray | None,
+    moving: bool = False,
+) -> None:
+    for tile in tile_iter:
+        vals = load_tile_as_pixels_x_time(opened, tile, clim_slice, dtype=tile_dtype)
+        active_local = _find_active_rows(vals)
+        if active_local.size == 0:
+            continue
+        act_vals = np.ascontiguousarray(vals[active_local], dtype=tile_dtype)
+        del vals
+        act_idx = active_local + tile.flat_start
+        if is_detrended:
+            s_act, h_act, l_act, coeffs, nv_act = plan.compute_detrended_climatology(
+                act_vals, return_valid_count=return_valid_count
+            )
+            assert trend_out is not None
+            trend_out[act_idx] = coeffs
+        elif moving:
+            _, s_act, h_act, l_act, nv_act = plan.compute_climatology(
+                act_vals, return_valid_count=return_valid_count
+            )
+        else:
+            s_act, h_act, l_act, nv_act = plan.compute_climatology(
+                act_vals, return_valid_count=return_valid_count
+            )
+        seas_out[act_idx], hi_out[act_idx], lo_out[act_idx] = s_act, h_act, l_act
+        if nv_out is not None and nv_act is not None:
+            nv_out[act_idx] = nv_act
+
+def _assemble_clim_dataset(
+    opened: OpenedInput,
+    cal: CalendarInfo,
+    attrs: dict[str, Any],
+    seas_out: np.ndarray,
+    hi_out: np.ndarray,
+    lo_out: np.ndarray,
+    nv_out: np.ndarray | None,
+    trend_out: np.ndarray | None = None,
+    uy: np.ndarray | None = None,
+) -> xr.Dataset:
+    dims = (*opened.spatial_dims, *(("year",) if uy is not None else ()), "doy")
+    shape = (*opened.spatial_shape, *((int(uy.size),) if uy is not None else ()), cal.year_len)
+    coords: dict[str, Any] = {d: opened.spatial_coords[d] for d in opened.spatial_dims}
+    if uy is not None:
+        coords["year"] = uy
+    coords["doy"] = np.arange(1, cal.year_len + 1, dtype=np.int32)
+    dvars: dict[str, Any] = {
+        "seas": (dims, seas_out.reshape(shape)),
+        "thresh_high": (dims, hi_out.reshape(shape)),
+        "thresh_low": (dims, lo_out.reshape(shape)),
+    }
+    if nv_out is not None:
+        dvars["n_valid"] = (dims, nv_out.reshape(shape))
+    if trend_out is not None:
+        tr_dims = opened.spatial_dims if opened.spatial_dims else ()
+        tr_shape = opened.spatial_shape if opened.spatial_shape else ()
+        for i, name in enumerate(("trend_intercept", "trend_slope_per_step", "trend_quadratic_per_step2")):
+            dvars[name] = (tr_dims, trend_out[:, i].reshape(tr_shape))
+    return xr.Dataset(dvars, coords=coords, attrs=attrs)
 
 def run_climatology_only(
     base: BaselineSpec,
@@ -1393,6 +1345,9 @@ def run_climatology_only(
         "min_valid_fraction": float(min_valid_fraction),
         "min_valid_count": int(min_valid_count),
     }
+    common = dict(
+        tile_dtype=tile_dtype, is_detrended=False, return_valid_count=return_valid_count, trend_out=None
+    )
 
     if isinstance(base, MovingBaseline):
         plan = _core.MovingPlan(
@@ -1421,50 +1376,21 @@ def run_climatology_only(
             return_intensity_ts=False, return_daily_category_ts=False, return_event_category_ts=False,
             moving_n_years=int(uy.size), year_len=cal.year_len, input_itemsize=tile_dtype.itemsize,
         )
-        seas_out = np.full((total_pixels, uy.size, cal.year_len), np.nan, dtype=np.float64)
+        shape = (total_pixels, uy.size, cal.year_len)
+        seas_out = np.full(shape, np.nan, dtype=np.float64)
         hi_out = np.full_like(seas_out, np.nan)
         lo_out = np.full_like(seas_out, np.nan)
-        nv_out = np.zeros((total_pixels, uy.size, cal.year_len), dtype=np.int32) if return_valid_count else None
-        tile_iter = (
-            iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, max_tile, flat_range[0], flat_range[1])
-            if flat_range is not None
-            else iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile)
+        nv_out = np.zeros(shape, dtype=np.int32) if return_valid_count else None
+        _fill_clim_grids(
+            plan, opened, _iter_clim_tiles(opened, max_tile, flat_range), clim_slice=None, moving=True,
+            seas_out=seas_out, hi_out=hi_out, lo_out=lo_out, nv_out=nv_out, **common,
         )
-        for tile in tile_iter:
-            tile_vals = load_tile_as_pixels_x_time(opened, tile, dtype=tile_dtype)
-            active_local = _find_active_rows(tile_vals)
-            if active_local.size == 0:
-                continue
-            act_vals = np.ascontiguousarray(tile_vals[active_local], dtype=tile_dtype)
-            del tile_vals
-            _, s_act, h_act, l_act, nv_act = plan.compute_climatology(
-                act_vals,
-                return_valid_count=return_valid_count,
-            )
-            act_idx = active_local + tile.flat_start
-            seas_out[act_idx], hi_out[act_idx], lo_out[act_idx] = s_act, h_act, l_act
-            if nv_out is not None and nv_act is not None:
-                nv_out[act_idx] = nv_act
-
-        dims = (*opened.spatial_dims, "year", "doy")
-        shape = (*opened.spatial_shape, int(uy.size), cal.year_len)
-        coords: dict[str, Any] = {d: opened.spatial_coords[d] for d in opened.spatial_dims}
-        coords["year"] = uy
-        coords["doy"] = np.arange(1, cal.year_len + 1, dtype=np.int32)
-        dvars_m: dict[str, Any] = {
-            "seas": (dims, seas_out.reshape(shape)),
-            "thresh_high": (dims, hi_out.reshape(shape)),
-            "thresh_low": (dims, lo_out.reshape(shape)),
-        }
-        if nv_out is not None:
-            dvars_m["n_valid"] = (dims, nv_out.reshape(shape))
-        return xr.Dataset(dvars_m, coords=coords, attrs=base_attrs)
+        return _assemble_clim_dataset(opened, cal, base_attrs, seas_out, hi_out, lo_out, nv_out, None, uy)
 
     assert isinstance(base, (FixedBaseline, DetrendedBaseline))
     clim_slice, in_period_sub = cal.slice_with_window_buffer(base.start, base.end, w_half)
     c_years = np.ascontiguousarray(cal.years[clim_slice], dtype=np.int32)
     c_doys = np.ascontiguousarray(cal.doys[clim_slice], dtype=np.uint16)
-
     is_detrended = isinstance(base, DetrendedBaseline)
     fit_mask: np.ndarray | None = None
     if is_detrended:
@@ -1472,7 +1398,6 @@ def run_climatology_only(
         fit_mask = build_period_mask(cal, f_start, f_end)
         if not np.any(fit_mask):
             raise ValueError("DetrendedBaseline fit_period selected zero time steps.")
-
     plan = _core.FixedPlan(
         c_years,
         c_doys,
@@ -1496,61 +1421,21 @@ def run_climatology_only(
         full_doys=cal.doys if is_detrended else None,
         deseasonalize=bool(base.deseasonalize) if is_detrended else True,
     )
-
     max_tile = estimate_max_tile_pixels(
         mem_bytes, cal.years.size if is_detrended else c_years.size, 0,
         return_intensity_ts=False, return_daily_category_ts=False, return_event_category_ts=False,
         year_len=cal.year_len, input_itemsize=tile_dtype.itemsize,
     )
-    seas_out = np.full((total_pixels, cal.year_len), np.nan, dtype=np.float64)
+    shape = (total_pixels, cal.year_len)
+    seas_out = np.full(shape, np.nan, dtype=np.float64)
     hi_out = np.full_like(seas_out, np.nan)
     lo_out = np.full_like(seas_out, np.nan)
-    nv_out = np.zeros((total_pixels, cal.year_len), dtype=np.int32) if return_valid_count else None
+    nv_out = np.zeros(shape, dtype=np.int32) if return_valid_count else None
     trend_out = np.full((total_pixels, 3), np.nan, dtype=np.float64) if is_detrended else None
-
-    tile_iter = (
-        iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, max_tile, flat_range[0], flat_range[1])
-        if flat_range is not None
-        else iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, max_tile)
+    _fill_clim_grids(
+        plan, opened, _iter_clim_tiles(opened, max_tile, flat_range),
+        clim_slice=None if is_detrended else clim_slice, is_detrended=is_detrended,
+        trend_out=trend_out, seas_out=seas_out, hi_out=hi_out, lo_out=lo_out, nv_out=nv_out,
+        tile_dtype=tile_dtype, return_valid_count=return_valid_count,
     )
-    for tile in tile_iter:
-        t_slice = None if is_detrended else clim_slice
-        vals = load_tile_as_pixels_x_time(opened, tile, t_slice, dtype=tile_dtype)
-        active_local = _find_active_rows(vals)
-        if active_local.size == 0:
-            continue
-        act_vals = np.ascontiguousarray(vals[active_local], dtype=tile_dtype)
-        del vals
-        act_idx = active_local + tile.flat_start
-        if is_detrended:
-            s_act, h_act, l_act, coeffs, nv_act = plan.compute_detrended_climatology(
-                act_vals, return_valid_count=return_valid_count
-            )
-            assert trend_out is not None
-            trend_out[act_idx] = coeffs
-        else:
-            s_act, h_act, l_act, nv_act = plan.compute_climatology(
-                act_vals, return_valid_count=return_valid_count
-            )
-        seas_out[act_idx], hi_out[act_idx], lo_out[act_idx] = s_act, h_act, l_act
-        if nv_out is not None and nv_act is not None:
-            nv_out[act_idx] = nv_act
-
-    dims = (*opened.spatial_dims, "doy")
-    shape = (*opened.spatial_shape, cal.year_len)
-    coords = {d: opened.spatial_coords[d] for d in opened.spatial_dims}
-    coords["doy"] = np.arange(1, cal.year_len + 1, dtype=np.int32)
-    dvars: dict[str, Any] = {
-        "seas": (dims, seas_out.reshape(shape)),
-        "thresh_high": (dims, hi_out.reshape(shape)),
-        "thresh_low": (dims, lo_out.reshape(shape)),
-    }
-    if nv_out is not None:
-        dvars["n_valid"] = (dims, nv_out.reshape(shape))
-    if trend_out is not None:
-        tr_dims = opened.spatial_dims if opened.spatial_dims else ()
-        tr_shape = opened.spatial_shape if opened.spatial_shape else ()
-        dvars["trend_intercept"] = (tr_dims, trend_out[:, 0].reshape(tr_shape))
-        dvars["trend_slope_per_step"] = (tr_dims, trend_out[:, 1].reshape(tr_shape))
-        dvars["trend_quadratic_per_step2"] = (tr_dims, trend_out[:, 2].reshape(tr_shape))
-    return xr.Dataset(dvars, coords=coords, attrs=base_attrs)
+    return _assemble_clim_dataset(opened, cal, base_attrs, seas_out, hi_out, lo_out, nv_out, trend_out)
