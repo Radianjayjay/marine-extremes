@@ -1003,15 +1003,16 @@ def test_async_writer_overlap_order_exception_and_netcdf_guard(monkeypatch: pyte
         run_tiles(bad_prepared, tiles, bad_sink, None, {}, time_mod.perf_counter(), lambda _s: None)
     assert not [t for t in threading.enumerate() if t.name.startswith("mx-writer")]
 
-    # NetCDF/HDF5 writer is never overlapped unless input reads Rust spool strips.
+    # NetCDF/MAT (HDF5-backed) writers are never overlapped because external baselines/masks may read HDF5.
     nc_sink = SimpleNamespace(fmt="netcdf")
     assert not _can_overlap_writes(nc_sink, None, opened)
-    assert _can_overlap_writes(nc_sink, None, SimpleNamespace(spool=object()))
+    assert not _can_overlap_writes(nc_sink, None, SimpleNamespace(spool=object()))
+    assert not _can_overlap_writes(SimpleNamespace(fmt="mat"), None, SimpleNamespace(spool=object()))
     assert _can_overlap_writes(SimpleNamespace(fmt="zarr"), None, opened)
     assert _can_overlap_writes(SimpleNamespace(fmt="parquet"), None, opened)
-    # NetCDF clim side-writer is also gated on spool-backed input.
+    # NetCDF clim side-writer is also never overlapped on a background thread.
     nc_clim = SimpleNamespace(_fmt="netcdf")
     assert not _can_overlap_writes(SimpleNamespace(fmt="parquet"), nc_clim, opened)
-    assert _can_overlap_writes(SimpleNamespace(fmt="parquet"), nc_clim, SimpleNamespace(spool=object()))
+    assert not _can_overlap_writes(SimpleNamespace(fmt="parquet"), nc_clim, SimpleNamespace(spool=object()))
     monkeypatch.setenv("MX_ASYNC_WRITE", "0")
     assert not _can_overlap_writes(SimpleNamespace(fmt="zarr"), None, opened)
