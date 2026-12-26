@@ -1064,3 +1064,89 @@ def test_fast_netcdf4_probe_avoids_xarray_on_homogeneous_packed_files(
         )
     finally:
         ds.close()
+
+
+def test_fast_netcdf4_probe_edge_cases_match_xarray_and_reject_unsafe_aux(tmp_path: Path) -> None:
+    """Codex 6.3 hotfix review regressions: ms-since units, int16+_FillValue static hash, strict aux shape, bounds attr."""
+    # 1. Sub-second CF time (`milliseconds since ...`) must delegate to xarray, never misclassify as numeric.
+    ms0 = _write_custom_mf_file(
+        tmp_path / "ms0.nc",
+        [0, 1000],
+        [[[1, 1], [1, 1]], [[2, 2], [2, 2]]],
+        time_dtype="i8",
+        time_units="milliseconds since 2000-01-01 00:00:00",
+    )
+    ms1 = _write_custom_mf_file(
+        tmp_path / "ms1.nc",
+        [2000, 3000],
+        [[[3, 3], [3, 3]], [[4, 4], [4, 4]]],
+        time_dtype="i8",
+        time_units="milliseconds since 2000-01-01 00:00:00",
+    )
+    streaming_mod._PROBE_CACHE.clear()
+    ds_ms, _ = streaming_mod.open_path_dataset([ms0, ms1])
+    try:
+        assert ds_ms.sizes["time"] == 4
+        assert np.issubdtype(ds_ms["time"].dtype, np.datetime64)
+    finally:
+        ds_ms.close()
+
+    # 2. Static int16 variable with _FillValue (no missing samples) must hash identically in netCDF4 and xarray.
+    p_f0 = tmp_path / "fill0.nc"
+    p_f1 = tmp_path / "fill1.nc"
+    for p, tval in ((p_f0, 0), (p_f1, 1)):
+        with netCDF4.Dataset(p, "w") as nc:
+            nc.createDimension("time", 1)
+            nc.createDimension("lat", 2)
+            nc.createDimension("lon", 2)
+            tv = nc.createVariable("time", "f8", ("time",))
+            tv.units = "days since 2000-01-01"
+            tv[:] = [tval]
+            lv = nc.createVariable("lat", "f8", ("lat",))
+            lv[:] = [0.0, 1.0]
+            lonv = nc.createVariable("lon", "f8", ("lon",))
+            lonv[:] = [0.0, 1.0]
+            sv = nc.createVariable("static_i16", "i2", ("lat", "lon"), fill_value=-9999)
+            sv[:] = [[1, 2], [3, 4]]
+            dv = nc.createVariable("sst", "f4", ("time", "lat", "lon"))
+            dv[:] = np.full((1, 2, 2), float(tval), dtype=np.float32)
+    streaming_mod._PROBE_CACHE.clear()
+    ds_fill, _ = streaming_mod.open_path_dataset([p_f0, p_f1])
+    try:
+        assert isinstance(ds_fill, streaming_mod._LazyMultiFileDataset)
+        np.testing.assert_array_equal(ds_fill["static_i16"].values, [[1.0, 2.0], [3.0, 4.0]])
+    finally:
+        ds_fill.close()
+
+    # 3. 3-D scientific var named average_T1 or time_temperature_bounds is NOT optional; retained bnds vertex mismatch rejects fast path.
+    assert not streaming_mod._is_optional_cf_time_aux("average_T1", ("time", "lat", "lon"), "time")
+    assert not streaming_mod._is_optional_cf_time_aux("time_temperature_bounds", ("time", "lat", "lon", "nv"), "time")
+    assert streaming_mod._is_optional_cf_time_aux("time_counter_bnds", ("time_counter", "bnds"), "time_counter")
+    assert streaming_mod._is_optional_cf_time_aux("average_DT", ("Time",), "Time")
+
+    # 4. Dropped template time_bnds also strips dangling time.attrs['bounds'].
+    b0 = tmp_path / "b0.nc"
+    b1 = tmp_path / "b1.nc"
+    lat = np.array([0.0, 1.0])
+    lon = np.array([10.0, 11.0])
+    ds0 = xr.Dataset(
+        {
+            "sst": (("time", "lat", "lon"), np.full((1, 2, 2), 10.0)),
+            "time_bnds": (("time", "bnds"), np.array([[0.0, 1.0]])),
+        },
+        coords={"time": [0.0], "lat": lat, "lon": lon},
+    )
+    ds0["time"].attrs["bounds"] = "time_bnds"
+    ds0.to_netcdf(b0)
+    xr.Dataset(
+        {"sst": (("time", "lat", "lon"), np.full((1, 2, 2), 11.0))},
+        coords={"time": [1.0], "lat": lat, "lon": lon},
+    ).to_netcdf(b1)
+    streaming_mod._PROBE_CACHE.clear()
+    ds_b, _ = streaming_mod.open_path_dataset([b0, b1])
+    try:
+        assert "time_bnds" not in ds_b.variables
+        assert "bounds" not in ds_b["time"].attrs
+        assert "bounds" not in ds_b["time"].encoding
+    finally:
+        ds_b.close()

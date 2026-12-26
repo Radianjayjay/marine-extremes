@@ -392,6 +392,7 @@ class _FileProbe:
     is_cf: bool = False
     time_dtype: np.dtype[Any] | None = None
     grid_sig: tuple[tuple[str, int], ...] = ()
+    all_dim_sizes: tuple[tuple[str, int], ...] = ()
     schema_ok: bool = True
     static_hashes: dict[str, str] = dataclass_field(default_factory=dict)
     var_meta: dict[str, _VarMeta] = dataclass_field(default_factory=dict)
@@ -469,17 +470,23 @@ def _decode_time_days(raw: Any, units: Any, calendar: Any) -> tuple[np.ndarray, 
 
 _CF_MASK_ENCODING_KEYS = frozenset({"scale_factor", "add_offset", "_fillvalue", "missing_value", "_unsigned"})
 _CF_RANGE_ATTR_KEYS = frozenset({"valid_min", "valid_max", "valid_range"})
-_CF_SIG_ATTR_KEYS = _CF_MASK_ENCODING_KEYS | _CF_RANGE_ATTR_KEYS | frozenset({"units", "calendar"})
-_OPTIONAL_CF_TIME_AUX_NAMES = frozenset(
+_CF_SIG_EXACT_KEYS = frozenset(
     {
-        "time_bnds",
-        "time_bounds",
-        "time_counter_bnds",
-        "time_counter_bounds",
-        "average_t1",
-        "average_t2",
-        "average_dt",
+        "scale_factor",
+        "add_offset",
+        "_FillValue",
+        "missing_value",
+        "_Unsigned",
+        "valid_min",
+        "valid_max",
+        "valid_range",
+        "units",
+        "calendar",
     }
+)
+_OPTIONAL_CF_TIME_1D_AUX_NAMES = frozenset({"average_t1", "average_t2", "average_dt"})
+_OPTIONAL_CF_TIME_2D_BOUNDS_NAMES = frozenset(
+    {"time_bnds", "time_bounds", "time_counter_bnds", "time_counter_bounds"}
 )
 _FAST_CF_UNITS_RE = re.compile(
     r"^\s*(days?|hours?|minutes?|mins?|seconds?|secs?|s|h|d)\s+since\s+"
@@ -513,28 +520,32 @@ _TIMEDELTA_UNITS_RE = re.compile(
 
 
 def _is_optional_cf_time_aux(name: str, dims: tuple[str, ...], time_dim: str) -> bool:
-    """Return True for CF time-bounds / averaging-period auxiliary variables optional across files."""
+    """Return True only for strict 1-D MOM time-avg or 2-D CF time-bounds auxiliary variables."""
     if name == time_dim or time_dim not in dims:
         return False
     lname = str(name).lower()
-    if lname in _OPTIONAL_CF_TIME_AUX_NAMES:
-        return True
-    t_l = str(time_dim).lower()
-    return lname.startswith(f"{t_l}_") and lname.endswith(("_bnds", "_bounds"))
+    if len(dims) == 1 and dims == (time_dim,):
+        return lname in _OPTIONAL_CF_TIME_1D_AUX_NAMES
+    if len(dims) == 2:
+        t_l = str(time_dim).lower()
+        return lname in _OPTIONAL_CF_TIME_2D_BOUNDS_NAMES or lname in (f"{t_l}_bnds", f"{t_l}_bounds")
+    return False
 
 
 def _nc_var_signature(ncvar: Any) -> tuple[str, tuple[tuple[str, str], ...]]:
     attrs: dict[str, str] = {}
     for k in ncvar.ncattrs():
-        kl = str(k).lower()
-        if kl in _CF_SIG_ATTR_KEYS:
+        ks = str(k)
+        kl = ks.lower()
+        if ks in _CF_SIG_EXACT_KEYS or kl in _CF_MASK_ENCODING_KEYS or kl in _CF_RANGE_ATTR_KEYS:
             val = ncvar.getncattr(k)
             if val is None:
                 continue
-            if kl in ("units", "calendar"):
-                attrs[kl] = _attr_str(val).strip()
+            if ks in ("units", "calendar"):
+                attrs[ks] = _attr_str(val).strip()
             else:
-                attrs[kl] = str(np.asarray(val).dtype)
+                # Preserve exact attribute key case so case-variants never alias CF keys.
+                attrs[ks] = str(np.asarray(val).dtype)
     return str(np.dtype(ncvar.dtype)), tuple(sorted(attrs.items()))
 
 
@@ -544,12 +555,13 @@ def _xr_var_nc_signature(var: xr.Variable) -> tuple[str, tuple[tuple[str, str], 
     # Read from attrs first, then encoding (xarray moves CF decoding attrs into encoding).
     for src in (var.attrs, var.encoding):
         for k, val in src.items():
-            kl = str(k).lower()
-            if kl in _CF_SIG_ATTR_KEYS and val is not None:
-                if kl in ("units", "calendar"):
-                    attrs[kl] = _attr_str(val).strip()
+            ks = str(k)
+            kl = ks.lower()
+            if (ks in _CF_SIG_EXACT_KEYS or kl in _CF_MASK_ENCODING_KEYS or kl in _CF_RANGE_ATTR_KEYS) and val is not None:
+                if ks in ("units", "calendar"):
+                    attrs[ks] = _attr_str(val).strip()
                 else:
-                    attrs[kl] = str(np.asarray(val).dtype)
+                    attrs[ks] = str(np.asarray(val).dtype)
     return str(np.dtype(raw_dtype)), tuple(sorted(attrs.items()))
 
 
@@ -579,14 +591,26 @@ def _hash_nc_variable(ncvar: Any, decoded_dtype: np.dtype[Any], *, max_chunk_byt
     h.update(f"{shape}|{kind_tag}|".encode())
     if 0 in shape:
         return h.hexdigest()
+
+    def _normalize_chunk(raw_chunk: Any) -> Any:
+        if dtype.kind in "fc":
+            if np.ma.isMaskedArray(raw_chunk):
+                data = np.ma.getdata(raw_chunk).astype(dtype, copy=False)
+                return np.where(np.ma.getmaskarray(raw_chunk), np.nan, data)
+            arr = np.asarray(raw_chunk)
+            if arr.dtype.kind != dtype.kind:
+                return arr.astype(dtype, copy=False)
+            return arr
+        return raw_chunk
+
     if len(shape) == 0:
-        _hash_values_chunk(h, ncvar[...])
+        _hash_values_chunk(h, _normalize_chunk(ncvar[...]))
         return h.hexdigest()
     bytes_per_elem = 16 if dtype.kind == "c" else 8 if numeric else max(1, dtype.itemsize)
     max_elems = max(1, max_chunk_bytes // max(1, bytes_per_elem))
     first = True
     for sl in _iter_bounded_slices(shape, max_elems):
-        chunk = ncvar[sl]
+        chunk = _normalize_chunk(ncvar[sl])
         if numeric or np.ma.isMaskedArray(chunk):
             _hash_values_chunk(h, chunk)
         else:
@@ -608,7 +632,11 @@ def _decode_nc_time_days_fast(
     if arr.size == 0:
         raise _TimeValidationError("Time coordinate is empty.")
     unit_s = _attr_str(units).strip() if units is not None else ""
-    if unit_s and _CF_TIME_UNITS_RE.match(unit_s):
+    if unit_s and "since" in unit_s.lower():
+        if not _CF_TIME_UNITS_RE.match(unit_s):
+            # Delegate sub-second (e.g. milliseconds/microseconds/nanoseconds since ...) or
+            # exotic CF time units to xarray rather than misclassifying as numeric.
+            return None
         if arr.dtype.kind not in "iuf":
             return None
         cal = _norm_calendar(calendar)
@@ -779,6 +807,7 @@ def _probe_cache_key(
     mask_and_scale: bool,
     expected_schema: dict[str, tuple[str, ...]],
     hash_specs: dict[str, tuple[int, ...]],
+    template_sig_key: tuple[Any, ...] = (),
 ) -> tuple[Any, ...] | None:
     try:
         st = path.stat()
@@ -798,6 +827,7 @@ def _probe_cache_key(
         bool(mask_and_scale),
         schema_sig,
         hash_sig,
+        template_sig_key,
     )
 
 
@@ -843,12 +873,11 @@ def _probe_file_xarray(
             var_dims = {str(k): tuple(str(d) for d in v.dims) for k, v in ds.variables.items()}
             schema_ok, missing_opt = _check_schema_with_optional_aux(var_dims, expected_schema, time_dim)
             allowed_grid_dims = _required_grid_dims(expected_schema, time_dim)
+            all_dim_sizes = tuple(sorted((str(d), int(size)) for d, size in ds.sizes.items() if str(d) != time_dim))
             grid_sig = tuple(
-                sorted(
-                    (str(d), int(size))
-                    for d, size in ds.sizes.items()
-                    if str(d) != time_dim and (not allowed_grid_dims or str(d) in allowed_grid_dims)
-                )
+                (d, size)
+                for d, size in all_dim_sizes
+                if not allowed_grid_dims or d in allowed_grid_dims
             )
             var_meta = {
                 str(vname): _var_meta_for_xarray(var, mask_and_scale)
@@ -914,6 +943,7 @@ def _probe_file_xarray(
                 is_cf=is_cf,
                 time_dtype=time_dtype,
                 grid_sig=grid_sig,
+                all_dim_sizes=all_dim_sizes,
                 schema_ok=True,
                 static_hashes=static_hashes,
                 var_meta=var_meta,
@@ -946,12 +976,13 @@ def _probe_file_netcdf4(
                 # Delegate schema mismatches to xarray so fallback metadata & validation stay exact.
                 return None
             allowed_grid_dims = _required_grid_dims(expected_schema, time_dim)
+            all_dim_sizes = tuple(
+                sorted((str(d), int(len(dim))) for d, dim in ds.dimensions.items() if str(d) != time_dim)
+            )
             grid_sig = tuple(
-                sorted(
-                    (str(d), int(len(dim)))
-                    for d, dim in ds.dimensions.items()
-                    if str(d) != time_dim and (not allowed_grid_dims or str(d) in allowed_grid_dims)
-                )
+                (d, size)
+                for d, size in all_dim_sizes
+                if not allowed_grid_dims or d in allowed_grid_dims
             )
             missing_set = set(missing_opt)
             matched_var_meta: dict[str, _VarMeta] = {}
@@ -998,6 +1029,7 @@ def _probe_file_netcdf4(
                 is_cf=is_cf,
                 time_dtype=time_dtype,
                 grid_sig=grid_sig,
+                all_dim_sizes=all_dim_sizes,
                 schema_ok=True,
                 static_hashes=static_hashes,
                 var_meta=matched_var_meta,
@@ -1157,6 +1189,10 @@ def _probe_paths(
 ) -> list[_FileProbe]:
     probes: list[_FileProbe | None] = [None] * len(paths)
     probes[0] = template_probe
+    template_sig_key = (
+        tuple(sorted((str(k), (str(v.dtype), v.read_mode)) for k, v in template_var_meta.items())),
+        tuple(sorted(template_nc_sigs.items())) if template_nc_sigs is not None else (),
+    )
     keys: list[tuple[Any, ...] | None] = [
         _probe_cache_key(
             Path(p),
@@ -1164,6 +1200,7 @@ def _probe_paths(
             mask_and_scale=mask_and_scale,
             expected_schema=expected_schema,
             hash_specs=hash_specs,
+            template_sig_key=template_sig_key,
         )
         for p in paths
     ]
@@ -1487,12 +1524,13 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
             hash_specs[sname] = tuple(int(s) for s in var.shape)
             template_hashes[sname] = _hash_variable(var)
         req_grid_dims = _required_grid_dims(expected_schema, time_dim)
+        template_all_dims = tuple(
+            sorted((str(d), int(size)) for d, size in template_ds.sizes.items() if str(d) != time_dim)
+        )
         template_grid = tuple(
-            sorted(
-                (str(d), int(size))
-                for d, size in template_ds.sizes.items()
-                if str(d) != time_dim and (not req_grid_dims or str(d) in req_grid_dims)
-            )
+            (d, size)
+            for d, size in template_all_dims
+            if not req_grid_dims or d in req_grid_dims
         )
         time_vars = [str(n) for n, v in template_ds.data_vars.items() if time_dim in v.dims]
         if not time_vars:
@@ -1509,6 +1547,7 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
             is_cf=is_cf0,
             time_dtype=time_dtype,
             grid_sig=template_grid,
+            all_dim_sizes=template_all_dims,
             schema_ok=True,
             static_hashes=template_hashes,
             var_meta=template_var_meta,
@@ -1626,6 +1665,27 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
         all_days = np.concatenate([np.asarray(p.time_days, dtype=np.longdouble) for p in ordered])
         ordered_paths = tuple(Path(p.path) for p in ordered)
         dropped_optional = {v for p in probes for v in p.missing_optional_vars}
+        # Validate every non-time dimension belonging to any retained variable (including
+        # retained optional bounds variables so differing vertex counts like bnds=2 vs 4
+        # never slip past shape checks).
+        retained_dims = {
+            str(d)
+            for sname, dims in expected_schema.items()
+            if sname not in dropped_optional
+            for d in dims
+            if str(d) != time_dim
+        }
+        template_dim_map = dict(template_all_dims)
+        for p in probes:
+            p_dim_map = dict(p.all_dim_sizes)
+            for d in retained_dims:
+                if p_dim_map.get(d) != template_dim_map.get(d):
+                    return None
+        if dropped_optional:
+            if time_attrs.get("bounds") in dropped_optional:
+                time_attrs.pop("bounds", None)
+            if time_enc.get("bounds") in dropped_optional:
+                time_enc.pop("bounds", None)
         promoted_dtypes: dict[str, np.dtype[Any]] = {}
         for sname in expected_schema:
             if sname in dropped_optional:
