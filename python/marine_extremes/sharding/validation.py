@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from marine_extremes.catalog import is_str_dtype, to_str_list
+from marine_extremes.catalog import is_str_dtype, to_str_list, validate_csr_offsets
 from marine_extremes.io.common import (
     _deserialize_spatial_coords,
 )
@@ -140,11 +140,10 @@ def _extract_shard_csr_slice(
         sub_off = shard_off_raw[inf.flat_start : inf.flat_end + 1] - shard_off_raw[inf.flat_start]
     else:
         raise ValueError(f"Invalid CSR grid_offsets length in {fmt_label} shard '{inf.path}'.")
-    if int(sub_off[-1]) != expected_rows:
-        raise ValueError(
-            f"CSR count ({int(sub_off[-1])}) != event count ({expected_rows}) in {fmt_label} shard '{inf.path}'."
-        )
-    return sub_off
+    try:
+        return validate_csr_offsets(sub_off, shard_n_pix, expected_rows)
+    except ValueError as exc:
+        raise ValueError(f"Invalid CSR grid_offsets in {fmt_label} shard '{inf.path}': {exc}") from exc
 
 
 def _validate_and_order_shards(infos: list[_ShardInfo]) -> tuple[list[_ShardInfo], dict[str, np.ndarray]]:

@@ -631,6 +631,27 @@ def test_zarr_init_and_concurrent_region_writes_bit_exact(tmp_path: Path, n_lat:
 # ============================================================================
 
 
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        np.array([1, 0, 1]),
+        np.array([0, 1, 0]),
+        np.array([0, -1, 1]),
+        np.array([0.0, 1.0, 1.0]),
+        np.array([0, 1]),
+        np.array([0, 0, 1, 0, 1]),
+    ],
+)
+def test_shard_csr_validation_rejects_invalid_offsets(offsets):
+    from types import SimpleNamespace
+
+    from marine_extremes.sharding.validation import _extract_shard_csr_slice
+
+    shard = SimpleNamespace(flat_start=1, flat_end=3, path=Path("corrupt.parquet"))
+    with pytest.raises(ValueError, match="CSR"):
+        _extract_shard_csr_slice(offsets, shard, total_pixels=4, expected_rows=1, fmt_label="Parquet")
+
+
 def test_merge_shards_validation_errors(tmp_path: Path) -> None:
     da = _make_test_grid(n_lat=8, n_lon=4, seed=808)
     base_a = mx.FixedBaseline("2000-01-01", "2003-12-31")
