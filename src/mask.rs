@@ -179,39 +179,32 @@ trait MaskFloat: Copy + PartialOrd + Send + Sync {
     fn is_finite_val(self) -> bool;
 }
 
-impl MaskFloat for f32 {
-    const NAN_VAL: Self = f32::NAN;
-    const MAX_F64: f64 = f32::MAX as f64;
-    #[inline]
-    fn from_f64_cast(v: f64) -> Self {
-        v as f32
-    }
-    #[inline]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline]
-    fn is_finite_val(self) -> bool {
-        self.is_finite()
-    }
+macro_rules! impl_mask_float {
+    ($ty:ty) => {
+        impl MaskFloat for $ty {
+            const NAN_VAL: Self = <$ty>::NAN;
+            const MAX_F64: f64 = <$ty>::MAX as f64;
+
+            #[inline]
+            fn from_f64_cast(v: f64) -> Self {
+                v as $ty
+            }
+
+            #[inline]
+            fn is_nan_val(self) -> bool {
+                self.is_nan()
+            }
+
+            #[inline]
+            fn is_finite_val(self) -> bool {
+                self.is_finite()
+            }
+        }
+    };
 }
 
-impl MaskFloat for f64 {
-    const NAN_VAL: Self = f64::NAN;
-    const MAX_F64: f64 = f64::MAX;
-    #[inline]
-    fn from_f64_cast(v: f64) -> Self {
-        v
-    }
-    #[inline]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline]
-    fn is_finite_val(self) -> bool {
-        self.is_finite()
-    }
-}
+impl_mask_float!(f32);
+impl_mask_float!(f64);
 
 fn compile_float_val_ranges<F: MaskFloat>(vals: Option<&[f64]>, tol: f64) -> Vec<(F, F)> {
     let Some(vs) = vals else {

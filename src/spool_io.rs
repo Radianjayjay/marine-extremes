@@ -565,25 +565,21 @@ trait SpoolFloat: Copy + Send + Sync {
     fn from_ne_slice(bytes: &[u8]) -> Self;
 }
 
-impl SpoolFloat for f32 {
-    const ZERO: Self = 0.0;
-    const BYTES: usize = 4;
-    #[inline]
-    fn from_ne_slice(bytes: &[u8]) -> Self {
-        f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    }
+macro_rules! impl_spool_float {
+    ($ty:ty, $bytes:expr) => {
+        impl SpoolFloat for $ty {
+            const ZERO: Self = 0.0;
+            const BYTES: usize = $bytes;
+            #[inline]
+            fn from_ne_slice(bytes: &[u8]) -> Self {
+                <$ty>::from_ne_bytes(bytes.try_into().unwrap())
+            }
+        }
+    };
 }
 
-impl SpoolFloat for f64 {
-    const ZERO: Self = 0.0;
-    const BYTES: usize = 8;
-    #[inline]
-    fn from_ne_slice(bytes: &[u8]) -> Self {
-        f64::from_ne_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ])
-    }
-}
+impl_spool_float!(f32, 4);
+impl_spool_float!(f64, 8);
 
 #[allow(clippy::too_many_arguments)]
 fn read_strip_into_slice<T: SpoolFloat>(
