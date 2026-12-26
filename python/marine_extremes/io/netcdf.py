@@ -31,6 +31,7 @@ from marine_extremes.io.common import (
     _common_meta_attrs,
     _compute_bounded_chunks,
     _encode_event_col_numpy,
+    _is_identity_local,
     _replace_directory,
     _staging_path,
     _str_to_s1_2d,
@@ -68,15 +69,6 @@ def _netcdf_complevel() -> int:
 def _netcdf_compress_kwargs() -> dict[str, Any]:
     level = _netcdf_complevel()
     return {"zlib": True, "complevel": level} if level > 0 else {}
-
-
-def _is_identity_local(active_local: np.ndarray, n_pixels: int) -> bool:
-    if active_local.size != n_pixels:
-        return False
-    if n_pixels <= 1:
-        return True
-    arr = np.asarray(active_local)
-    return int(arr[0]) == 0 and int(arr[-1]) == n_pixels - 1 and bool(np.all(arr[1:] == arr[:-1] + 1))
 
 
 def _write_nc_spatial_coords(
@@ -343,7 +335,7 @@ class _NetCDFAdapter:
             catalog = None
             if "events" in nc.groups:
                 ev_grp = nc.groups["events"]
-                grid_offsets = np.asarray(ev_grp.variables["grid_offsets"][:], dtype=np.int64)
+                grid_offsets = ev_grp.variables["grid_offsets"][:]
                 if events_in_memory:
                     store = MemoryEventStore(
                         _read_nc_events_group(ev_grp, calendar=cal, date_resolution=dres),

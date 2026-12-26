@@ -323,11 +323,6 @@ def run_tiles(
             if res_core is not None:
                 crossed_steps += int(res_core.pop("crossed_threshold_steps", 0))
                 degenerate_steps += int(res_core.pop("degenerate_threshold_steps", 0))
-                clim_arr = res_core.pop("clim", None)
-                hi_arr = res_core.pop("thresh_high", None)
-                lo_arr = res_core.pop("thresh_low", None)
-                nv_arr = res_core.pop("n_valid", None)
-                trend_arr = res_core.pop("trend", None)
                 diagnostics = None
                 if prepared.ctx.return_diagnostics:
                     anomalies = res_core.pop("anomalies")
@@ -337,22 +332,23 @@ def run_tiles(
                         ("valid_ts", "exceedance_high_ts", "exceedance_low_ts", "event_high_ts", "event_low_ts")
                     ):
                         diagnostics[name] = (bits >> bit) & 1
+                    del anomalies, bits
                 sink_kwargs = {
                     "diagnostics": diagnostics,
                     "raw_events": res_core.pop("events"),
                     "tile_summary": res_core.pop("tile_summary", None),
-                    "clim": clim_arr,
-                    "thresh_high": hi_arr,
-                    "thresh_low": lo_arr,
-                    "n_valid": nv_arr,
+                    "clim": res_core.pop("clim", None),
+                    "thresh_high": res_core.pop("thresh_high", None),
+                    "thresh_low": res_core.pop("thresh_low", None),
+                    "n_valid": res_core.pop("n_valid", None),
                     "intensity_ts": res_core.pop("intensity_ts", None),
                     "intensity_high_ts": res_core.pop("intensity_high_ts", None),
                     "intensity_low_ts": res_core.pop("intensity_low_ts", None),
                     "daily_category_ts": res_core.pop("daily_category_ts", None),
                     "event_category_ts": res_core.pop("event_category_ts", None),
-                    "trend": trend_arr,
+                    "trend": res_core.pop("trend", None),
                 }
-                del clim_arr, hi_arr, lo_arr, nv_arr, trend_arr
+                del diagnostics
             del res_core
 
             if executor is not None:
@@ -367,6 +363,7 @@ def run_tiles(
                 _run_tile_write(tile, active_local, cal_det, sink, clim_writer, sink_kwargs)
                 write_sec += time_mod.perf_counter() - tw0
 
+            del sink_kwargs, active_local
             now = time_mod.perf_counter()
             if tile_i == 1 or tile_i == n_tiles or (now - last_log_t) >= 1.0:
                 elapsed_loop = now - t_loop_start

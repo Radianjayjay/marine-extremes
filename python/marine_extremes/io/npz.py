@@ -130,7 +130,7 @@ class _NpzAdapter:
                 }
                 catalog = EventCatalog(
                     pa.table(cols),
-                    np.asarray(npz["grid_offsets"], dtype=np.int64),
+                    npz["grid_offsets"],
                     spatial_dims,
                     spatial_shape,
                     spatial_coords,

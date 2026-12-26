@@ -11,7 +11,6 @@ import itertools
 import json
 import math
 import multiprocessing as _mp
-import os
 import re
 import stat as stat_mod
 from collections import OrderedDict
@@ -27,14 +26,31 @@ import xarray as xr
 from xarray.backends import BackendArray
 from xarray.core import indexing as xr_indexing
 
-from marine_extremes import _core, geography
+from marine_extremes import _core, geography, runtime
 from marine_extremes.calendar import _CF_TIME_UNITS_RE, CF_TIME_UNITS, cf_days_to_time, time_to_cf_days
-from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim, select_dataset_var
+from marine_extremes.cf import (
+    LAT_DIM_NAMES,
+    LON_DIM_NAMES,
+    _is_time_bounds_dim,
+    normalized_units,
+    resolve_time_dim,
+    select_dataset_var,
+)
 
 try:
     import cftime as _cftime
 except ImportError:  # pragma: no cover - cftime is a standard xarray dependency
     _cftime = None
+
+try:
+    from xarray.backends.netCDF4_ import NETCDF4_PYTHON_LOCK as _NETCDF_LOCK
+except ImportError:  # pragma: no cover - xarray version dependent
+    try:
+        from xarray.backends.locks import HDF5_LOCK as _NETCDF_LOCK
+    except ImportError:
+        from threading import Lock
+
+        _NETCDF_LOCK = Lock()
 
 try:
     import netCDF4 as _netCDF4
@@ -204,14 +220,8 @@ def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: 
                     sl = slice(m1, m0) if desc else slice(m0, m1)
                     da = da.sel({dim: sl})
                 else:
-                    p1 = da.sel({dim: slice(vmax, m0) if desc else slice(m0, vmax)})
-                    p2 = da.sel({dim: slice(m1, vmin) if desc else slice(vmin, m1)})
-                    if p1.sizes[dim] > 0 and p2.sizes[dim] > 0:
-                        da = xr.concat([p1, p2], dim=dim)
-                    elif p1.sizes[dim] > 0:
-                        da = p1
-                    else:
-                        da = p2
+                    indices = np.concatenate((np.flatnonzero(vf >= m0), np.flatnonzero(vf <= m1)))
+                    da = da.isel({dim: indices})
         else:
             lo, hi = sorted((b0, b1))
             sl = slice(hi, lo) if desc else slice(lo, hi)
@@ -249,7 +259,6 @@ class OpenedInput:
     spool: TileSpoolStore | None = None
     owns_spool: bool = True
     region_mask: np.ndarray | None = None
-    multifile_manifest: MultiFileManifest | None = None
     region_axes: dict[str, list[float]] | None = None
     region_squeeze: bool | str | Sequence[str] = False
     squeezed_coords: dict[str, np.ndarray] = dataclass_field(default_factory=dict)
@@ -407,6 +416,8 @@ class _TimeValidationError(ValueError):
 class _VarMeta:
     dtype: np.dtype[Any]
     read_mode: str = "netcdf"
+    compact: bool = False
+    units: str = ""
 
 
 @dataclass(frozen=True)
@@ -544,17 +555,23 @@ _TIMEDELTA_UNITS_RE = re.compile(
 )
 
 
-def _is_optional_cf_time_aux(name: str, dims: tuple[str, ...], time_dim: str) -> bool:
+def _is_optional_cf_time_aux(name: str, dims: tuple[str, ...], time_dim: str, ds: Any = None) -> bool:
     """Return True only for strict 1-D MOM time-avg or 2-D CF time-bounds auxiliary variables."""
     if name == time_dim or time_dim not in dims:
         return False
     lname = str(name).lower()
     if len(dims) == 1 and dims == (time_dim,):
         return lname in _OPTIONAL_CF_TIME_1D_AUX_NAMES
-    if len(dims) == 2:
-        t_l = str(time_dim).lower()
-        return lname in _OPTIONAL_CF_TIME_2D_BOUNDS_NAMES or lname in (f"{t_l}_bnds", f"{t_l}_bounds")
-    return False
+    t_l = str(time_dim).lower()
+    if len(dims) != 2 or lname not in _OPTIONAL_CF_TIME_2D_BOUNDS_NAMES | {f"{t_l}_bnds", f"{t_l}_bounds"}:
+        return False
+    dim = dims[1] if dims[0] == time_dim else dims[0]
+    if ds is None:
+        return _is_time_bounds_dim(dim, 2, {})
+    if isinstance(ds, xr.Dataset):
+        return _is_time_bounds_dim(dim, ds.sizes[dim], ds.coords[dim].attrs if dim in ds.coords else {})
+    attrs = vars(ds.variables[dim]) if dim in ds.variables else {}
+    return _is_time_bounds_dim(dim, len(ds.dimensions[dim]), attrs)
 
 
 def _nc_var_signature(ncvar: Any) -> tuple[str, tuple[tuple[str, str], ...]]:
@@ -709,6 +726,9 @@ def _promote_masked_dtype(dtype: np.dtype[Any]) -> np.dtype[Any]:
     return np.dtype(np.float64)
 
 
+_COMPACT_DTYPES = tuple(map(np.dtype, (np.float32, np.float16, np.int16, np.uint16)))
+
+
 def _var_meta_for_xarray(var: xr.Variable, mask_and_scale: bool) -> _VarMeta:
     attrs_l = {str(k).lower() for k in var.attrs}
     enc_l = {str(k).lower() for k in var.encoding}
@@ -729,7 +749,8 @@ def _var_meta_for_xarray(var: xr.Variable, mask_and_scale: bool) -> _VarMeta:
         read_mode = "xarray"
     else:
         read_mode = "netcdf"
-    return _VarMeta(dtype=dtype, read_mode=read_mode)
+    compact = dtype in _COMPACT_DTYPES or np.dtype(var.encoding.get("dtype", dtype)) in _COMPACT_DTYPES
+    return _VarMeta(dtype, read_mode, compact, normalized_units(var.attrs.get("units")))
 
 
 def _hash_values_chunk(hasher: Any, values: Any) -> None:
@@ -820,11 +841,6 @@ def _hash_variable(var: xr.Variable, *, max_chunk_bytes: int = 1024 * 1024) -> s
     return h.hexdigest()
 
 
-def _hash_array(values: Any) -> str:
-    variable = xr.Variable(tuple(f"d{i}" for i in range(np.ndim(values))), values)
-    return _hash_variable(variable)
-
-
 def _probe_cache_key(
     path: Path,
     *,
@@ -860,6 +876,7 @@ def _check_schema_with_optional_aux(
     var_dims: dict[str, tuple[str, ...]],
     expected_schema: dict[str, tuple[str, ...]],
     time_dim: str,
+    ds: Any,
 ) -> tuple[bool, tuple[str, ...]]:
     missing_optional: list[str] = []
     for name, exp_dims in expected_schema.items():
@@ -871,7 +888,7 @@ def _check_schema_with_optional_aux(
         if var_dims[name] != exp_dims:
             return False, ()
     for name, dims in var_dims.items():
-        if name not in expected_schema and not _is_optional_cf_time_aux(name, dims, time_dim):
+        if name not in expected_schema and not _is_optional_cf_time_aux(name, dims, time_dim, ds):
             return False, ()
     return True, tuple(sorted(missing_optional))
 
@@ -896,7 +913,7 @@ def _probe_file_xarray(
     try:
         with xr.open_dataset(path_str, mask_and_scale=mask_and_scale, decode_cf=True) as ds:
             var_dims = {str(k): tuple(str(d) for d in v.dims) for k, v in ds.variables.items()}
-            schema_ok, missing_opt = _check_schema_with_optional_aux(var_dims, expected_schema, time_dim)
+            schema_ok, missing_opt = _check_schema_with_optional_aux(var_dims, expected_schema, time_dim, ds)
             allowed_grid_dims = _required_grid_dims(expected_schema, time_dim)
             all_dim_sizes = tuple(sorted((str(d), int(size)) for d, size in ds.sizes.items() if str(d) != time_dim))
             grid_sig = tuple(
@@ -935,32 +952,12 @@ def _probe_file_xarray(
                     schema_ok = False
             else:
                 schema_ok = False
-            if not schema_ok:
-                return _FileProbe(
-                    path=path_str,
-                    time_days=time_days,
-                    calendar=calendar,
-                    is_cf=is_cf,
-                    time_dtype=time_dtype,
-                    grid_sig=grid_sig,
-                    schema_ok=False,
-                    var_meta=var_meta,
-                )
             static_hashes: dict[str, str] = {}
             for vname, shape in hash_specs.items():
-                var = ds.variables[vname]
-                if tuple(int(s) for s in var.shape) != tuple(shape):
-                    return _FileProbe(
-                        path=path_str,
-                        time_days=time_days,
-                        calendar=calendar,
-                        is_cf=is_cf,
-                        time_dtype=time_dtype,
-                        grid_sig=grid_sig,
-                        schema_ok=False,
-                        var_meta=var_meta,
-                    )
-                static_hashes[vname] = _hash_variable(var)
+                if vname not in ds.variables or ds.variables[vname].shape != shape:
+                    schema_ok = False
+                if vname in ds.coords or schema_ok:
+                    static_hashes[vname] = _hash_variable(ds.variables[vname])
             return _FileProbe(
                 path=path_str,
                 time_days=time_days,
@@ -969,7 +966,7 @@ def _probe_file_xarray(
                 time_dtype=time_dtype,
                 grid_sig=grid_sig,
                 all_dim_sizes=all_dim_sizes,
-                schema_ok=True,
+                schema_ok=schema_ok,
                 static_hashes=static_hashes,
                 var_meta=var_meta,
                 missing_optional_vars=missing_opt,
@@ -993,10 +990,10 @@ def _probe_file_netcdf4(
     if _netCDF4 is None or template_nc_sigs is None or template_var_meta is None:
         return None
     try:
-        with _netCDF4.Dataset(path_str, "r") as ds:
+        with _NETCDF_LOCK, _netCDF4.Dataset(path_str, "r") as ds:
             ds.set_auto_maskandscale(mask_and_scale)
             var_dims = {str(k): tuple(str(d) for d in v.dimensions) for k, v in ds.variables.items()}
-            schema_ok, missing_opt = _check_schema_with_optional_aux(var_dims, expected_schema, time_dim)
+            schema_ok, missing_opt = _check_schema_with_optional_aux(var_dims, expected_schema, time_dim, ds)
             if not schema_ok or time_dim not in ds.variables:
                 # Delegate schema mismatches to xarray so fallback metadata & validation stay exact.
                 return None
@@ -1046,6 +1043,8 @@ def _probe_file_netcdf4(
                 ncvar = ds.variables[vname]
                 if tuple(int(s) for s in ncvar.shape) != tuple(shape):
                     return None
+                if matched_var_meta[vname].read_mode == "netcdf":
+                    ncvar.set_auto_mask(False)
                 static_hashes[vname] = _hash_nc_variable(ncvar, matched_var_meta[vname].dtype)
             return _FileProbe(
                 path=path_str,
@@ -1215,7 +1214,7 @@ def _probe_paths(
     probes: list[_FileProbe | None] = [None] * len(paths)
     probes[0] = template_probe
     template_sig_key = (
-        tuple(sorted((str(k), (str(v.dtype), v.read_mode)) for k, v in template_var_meta.items())),
+        tuple(sorted(template_var_meta.items())),
         tuple(sorted(template_nc_sigs.items())) if template_nc_sigs is not None else (),
     )
     keys: list[tuple[Any, ...] | None] = [
@@ -1252,8 +1251,7 @@ def _probe_paths(
             for _, p, _ in pending
         ]
         fresh: list[_FileProbe] | None = None
-        if parallel and len(args) >= 64:
-            workers = min(12, max(2, os.cpu_count() or 4))
+        if parallel and len(args) >= 64 and (workers := min(12, runtime.pool_cpu_count())) >= 2:
             chunksize = max(1, len(args) // (workers * 4))
             try:
                 mp_ctx = _mp.get_context("spawn")
@@ -1274,6 +1272,43 @@ def _probe_paths(
         assert probe is not None
         out.append(probe)
     return out
+
+
+def _read_netcdf_slice(path: str | Path, name: str, key: tuple[Any, ...], decode: bool, mode: str) -> np.ndarray:
+    if mode != "xarray" and _netCDF4 is not None:
+        try:
+            with _NETCDF_LOCK, _netCDF4.Dataset(str(path), "r") as nc:
+                var = nc.variables[name]
+                # Plain variables have no declared missing values. Ignore implicit NetCDF fills.
+                var.set_auto_maskandscale(decode and mode == "netcdf_range")
+                raw = var[key]
+                if np.ma.is_masked(raw):
+                    return np.where(np.ma.getmaskarray(raw), np.nan, np.ma.getdata(raw))
+                return np.asarray(raw)
+        except OSError:
+            raise
+        except Exception:
+            pass  # Release the non-reentrant lock before xarray acquires it.
+
+    check_range = decode and mode == "netcdf_range"
+    with xr.open_dataset(path, mask_and_scale=decode and not check_range) as ds:
+        var = ds[name]
+        selected = var.isel(dict(zip(var.dims, key, strict=True)))
+        if not check_range:
+            return np.asarray(selected.values)
+        # CF range limits refer to packed values. Decode only the requested slab.
+        raw = selected.load().values
+        attrs = {k.lower(): v for k, v in var.attrs.items()}
+        limits = np.asarray(attrs.get("valid_range", [])).ravel()
+        lower = attrs.get("valid_min", limits[0] if limits.size >= 2 else None)
+        upper = attrs.get("valid_max", limits[1] if limits.size >= 2 else None)
+        invalid = np.zeros(raw.shape, dtype=bool)
+        if lower is not None:
+            invalid |= raw < lower
+        if upper is not None:
+            invalid |= raw > upper
+        decoded = xr.decode_cf(selected.to_dataset())[name].values
+        return np.where(invalid, np.nan, decoded)
 
 
 class _LazyMultiFileArray(BackendArray):
@@ -1315,78 +1350,21 @@ class _LazyMultiFileArray(BackendArray):
             return self._file_modes[file_i]
         return self._file_modes[-1] if self._file_modes else "netcdf"
 
-    @staticmethod
-    def _apply_valid_range(values: np.ndarray, attrs: dict[str, Any]) -> np.ndarray:
-        lower = upper = None
-        lower_keys = {str(k).lower(): k for k in attrs}
-        if "valid_range" in lower_keys:
-            rng = np.asarray(attrs[lower_keys["valid_range"]]).reshape(-1)
-            if rng.size >= 2:
-                lower, upper = rng[0], rng[1]
-        if "valid_min" in lower_keys:
-            lower = attrs[lower_keys["valid_min"]]
-        if "valid_max" in lower_keys:
-            upper = attrs[lower_keys["valid_max"]]
-        if lower is None and upper is None:
-            return values
-        invalid = np.zeros(values.shape, dtype=bool)
-        if lower is not None:
-            invalid |= values < lower
-        if upper is not None:
-            invalid |= values > upper
-        return np.where(invalid, np.nan, values)
-
-    def _read_via_xarray(self, path: Path, key: tuple[int | slice, ...], file_i: int) -> np.ndarray:
-        with xr.open_dataset(path, mask_and_scale=self.mask_and_scale) as fds:
-            var = fds[self.variable_name]
-            sel = {dim: k for dim, k in zip(var.dims, key, strict=True)}
-            values = np.asarray(var.isel(sel).values)
-            if self.mask_and_scale and self._mode(file_i) == "netcdf_range":
-                values = self._apply_valid_range(values, dict(var.attrs))
-            return self._coerce(values)
-
-    def _read_file_raw(self, path: Path, key: tuple[int | slice, ...], file_i: int) -> np.ndarray:
-        mode = self._mode(file_i)
-        if mode == "xarray" or _netCDF4 is None:
-            return self._read_via_xarray(path, key, file_i)
-        try:
-            with _netCDF4.Dataset(str(path), "r") as nc:
-                var = nc.variables[self.variable_name]
-                var.set_auto_maskandscale(self.mask_and_scale)
-                raw = var[key]
-                if np.ma.isMaskedArray(raw):
-                    data = np.ma.getdata(raw)
-                    mask = np.ma.getmaskarray(raw)
-                    if np.any(mask):
-                        data = np.where(mask, np.nan, data) if self.mask_and_scale else np.asarray(data)
-                    raw = data
-                return self._coerce(raw)
-        except OSError:
-            raise
-        except Exception:
-            return self._read_via_xarray(path, key, file_i)
+    def _read_file_raw(self, path: Path, key: tuple[Any, ...], file_i: int) -> np.ndarray:
+        return self._coerce(_read_netcdf_slice(path, self.variable_name, key, self.mask_and_scale, self._mode(file_i)))
 
     def _read_file_indexed(self, path: Path, key: tuple[Any, ...], file_i: int) -> np.ndarray:
-        basic: list[int | slice] = []
-        selections: list[tuple[int, np.ndarray]] = []
-        result_axis = 0
-        for k in key:
-            if isinstance(k, (int, np.integer)):
-                basic.append(int(k))
-            elif isinstance(k, slice):
-                basic.append(k)
-                result_axis += 1
-            else:
-                arr = np.asarray(k, dtype=np.int64)
-                lo = int(arr.min())
-                hi = int(arr.max()) + 1
-                basic.append(slice(lo, hi))
-                selections.append((result_axis, arr - lo))
-                result_axis += 1
-        result = self._read_file_raw(path, tuple(basic), file_i)
-        for axis, offsets in selections:
-            result = np.take(result, offsets, axis=axis)
-        return result
+        # xarray sorts outer indexers. Split wrapped longitudes at the gap between runs.
+        for axis, index in enumerate(key):
+            if isinstance(index, np.ndarray):
+                gaps = np.flatnonzero(np.diff(index) != 1)
+                if len(gaps) == 1:
+                    out_axis = sum(not isinstance(k, int) for k in key[:axis])
+                    return np.concatenate([
+                        self._read_file_indexed(path, (*key[:axis], slice(run[0], run[-1] + 1), *key[axis + 1:]), file_i)
+                        for run in np.split(index, gaps + 1)
+                    ], axis=out_axis)
+        return self._read_file_raw(path, key, file_i)
 
     def __getitem__(self, key: Any) -> Any:
         return xr_indexing.explicit_indexing_adapter(
@@ -1631,14 +1609,17 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
                 f"Incompatible CF calendars across files for time dimension '{time_dim}': {calendars}. "
                 "Mixing calendars (e.g. standard vs proleptic_gregorian or non-Gregorian) can mis-order dates."
             )
-        # Validate temporal overlap independently of template grid_sig (group by
-        # each file's own grid_sig AND check shared spatial coordinates across groups
-        # when auxiliary bounds dimensions differ only on the template) so fallback
-        # to xr.open_mfdataset(combine="by_coords") can never silently drop duplicates.
+        for name in time_vars:
+            units = {p.var_meta[name].units for p in probes if name in p.var_meta} - {""}
+            if len(units) > 1:
+                raise ValueError(f"Incompatible units for variable '{name}' across files: {sorted(units)}")
+        # Equal-sized spatial tiles may legitimately cover the same dates.
+        spatial_keys = sorted(coord_names & template_hashes.keys())
         by_grid: dict[Any, list[_FileProbe]] = {}
         for p in probes:
             if p.time_days is not None:
-                by_grid.setdefault(p.grid_sig, []).append(p)
+                coords = tuple((k, p.static_hashes[k]) for k in spatial_keys if k in p.static_hashes)
+                by_grid.setdefault(coords or p.grid_sig, []).append(p)
         for group in by_grid.values():
             ordered_group = sorted(group, key=lambda p: (p.time_days[0], p.time_days[-1]))
             for prev, curr in zip(ordered_group, ordered_group[1:], strict=False):
@@ -1647,29 +1628,7 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
                         f"Overlapping or duplicate timestamps between '{prev.path}' and '{curr.path}' "
                         f"for time dimension '{time_dim}'; refusing to silently drop files."
                     )
-        # Also check pairs across groups whose common spatial coordinates match
-        # (e.g. template carries an extra bounds dim `nv=2` absent in peer files).
-        if len(by_grid) > 1:
-            spatial_coord_keys = tuple(sorted(k for k in coord_names if k != time_dim))
-            by_spatial: dict[Any, list[_FileProbe]] = {}
-            for p in probes:
-                if p.time_days is None:
-                    continue
-                if spatial_coord_keys:
-                    sp_key = tuple((k, p.static_hashes.get(k)) for k in spatial_coord_keys if k in p.static_hashes)
-                else:
-                    sp_key = ()
-                if sp_key:
-                    by_spatial.setdefault(sp_key, []).append(p)
-            for group in by_spatial.values():
-                ordered_group = sorted(group, key=lambda p: (p.time_days[0], p.time_days[-1]))
-                for prev, curr in zip(ordered_group, ordered_group[1:], strict=False):
-                    if prev.time_days[-1] >= curr.time_days[0]:
-                        raise ValueError(
-                            f"Overlapping or duplicate timestamps between '{prev.path}' and '{curr.path}' "
-                            f"for time dimension '{time_dim}'; refusing to silently drop files."
-                        )
-        if any(not p.schema_ok for p in probes):
+        if len(by_grid) > 1 or any(not p.schema_ok for p in probes):
             return None
         if any(p.grid_sig != template_grid for p in probes):
             return None
@@ -1690,6 +1649,8 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
         all_days = np.concatenate([np.asarray(p.time_days, dtype=np.longdouble) for p in ordered])
         ordered_paths = tuple(Path(p.path) for p in ordered)
         dropped_optional = {v for p in probes for v in p.missing_optional_vars}
+        if any(not _is_optional_cf_time_aux(name, expected_schema[name], time_dim, template_ds) for name in dropped_optional):
+            return None
         # Validate every non-time dimension belonging to any retained variable (including
         # retained optional bounds variables so differing vertex counts like bnds=2 vs 4
         # never slip past shape checks).
@@ -1761,6 +1722,9 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
             if sname in dropped_optional:
                 continue
             dtype = promoted_dtypes.get(sname, dtype)
+            if sname in time_vars and encoding.get("dtype") in _COMPACT_DTYPES:
+                if not all(p.var_meta[sname].compact for p in ordered):
+                    encoding.pop("dtype")
             if sname == time_dim:
                 new_var = xr.Variable(time_dims, combined_time, attrs=time_attrs, encoding=time_enc)
             elif is_dim_coord and eager is not None:
@@ -1825,13 +1789,16 @@ def open_path_dataset(
         paths = [Path(p) for p in data]
         is_multi = True
     if is_multi:
-        if all(q.is_dir() or q.suffix == ".zarr" for q in paths):
-            return _open_mfdataset_fallback(paths, mask_and_scale, zarr=True), paths
-        if all(q.is_file() for q in paths):
+        zarr = all(q.is_dir() or q.suffix == ".zarr" for q in paths)
+        ds = None
+        if not zarr and all(q.is_file() for q in paths):
             ds = _open_time_concatenated(paths, mask_and_scale=mask_and_scale)
-            if ds is not None:
-                return ds, paths
-        return _open_mfdataset_fallback(paths, mask_and_scale), paths
+        if ds is None:
+            ds = _open_mfdataset_fallback(paths, mask_and_scale, zarr=zarr)
+        sources = tuple(p.resolve() for p in paths)
+        for var in ds.variables.values():
+            var.encoding["_mx_source_paths"] = sources
+        return ds, paths
     p = paths[0]
     ds = (
         xr.open_zarr(p, consolidated=False, mask_and_scale=mask_and_scale)
@@ -1855,13 +1822,11 @@ def open_data_input(
     if isinstance(data, SpoolHandle):
         return data.as_opened()
     closers: list[Any] = []
-    manifest: MultiFileManifest | None = None
     synth_time_dim = "time" if (time_dim is None or time_dim == "auto") else str(time_dim)
     try:
         if isinstance(data, xr.DataArray):
             da = data
         elif isinstance(data, xr.Dataset):
-            manifest = getattr(data, "_mx_multifile_manifest", None)
             da = select_dataset_var(data, var, time_dim=time_dim)
         elif isinstance(data, pd.Series):
             t_vals = time if time is not None else data.index
@@ -1880,7 +1845,6 @@ def open_data_input(
         ):
             ds, _ = open_path_dataset(data)
             closers.append(ds)
-            manifest = getattr(ds, "_mx_multifile_manifest", None)
             da = select_dataset_var(ds, var, time_dim=time_dim)
         else:
             arr = np.asarray(data)
@@ -1942,7 +1906,6 @@ def open_data_input(
             spatial_shape=spatial_shape,
             spatial_coords=spatial_coords,
             closers=closers,
-            multifile_manifest=manifest,
         )
     except BaseException:
         for obj in closers:
@@ -2107,13 +2070,12 @@ def resolve_working_dtype(da: xr.DataArray, working_dtype: str = "auto") -> np.d
         return np.dtype(np.float64)
     if working_dtype != "auto":
         raise ValueError(f"working_dtype must be 'auto', 'float32', or 'float64', got '{working_dtype}'")
-    compact = (np.dtype(np.float32), np.dtype(np.float16), np.dtype(np.int16), np.dtype(np.uint16))
     dt = np.dtype(da.dtype)
-    if dt in compact:
+    if dt in _COMPACT_DTYPES:
         return np.dtype(np.float32)
     # Check raw on-disk CF encoding dtype (mask_and_scale upcasts int16+float64 scale_factor to float64)
     enc_dt = da.encoding.get("dtype")
-    if enc_dt is not None and np.dtype(enc_dt) in compact:
+    if enc_dt is not None and np.dtype(enc_dt) in _COMPACT_DTYPES:
         return np.dtype(np.float32)
     return np.dtype(np.float64)
 
@@ -2556,6 +2518,10 @@ def _lazy_origin(da: xr.DataArray) -> tuple[Path | tuple[Path, ...], Any, list] 
             return None
         leaf, indexes = backend
         keys.extend(key.tuple for key in indexes)
+        if isinstance(leaf, xr_indexing.LazilyVectorizedIndexedArray):
+            keys.append(leaf.key.tuple)
+            leaf = leaf.array
+            continue
         if type(leaf).__name__ not in ("_ElementwiseFunctionArray", "NativeEndiannessArray", "BoolTypeArray"):
             break
         leaf = leaf.array
@@ -2569,7 +2535,7 @@ def _lazy_origin(da: xr.DataArray) -> tuple[Path | tuple[Path, ...], Any, list] 
         if not lazy_paths:
             return None
         source: Path | tuple[Path, ...] = lazy_paths[0] if len(lazy_paths) == 1 else lazy_paths
-        return source, leaf.variable_name, keys
+        return source, (leaf.variable_name, leaf.mask_and_scale), keys
     source = da.encoding.get("source")
     variable = getattr(leaf, "variable_name", None)
     if source and variable is not None:
@@ -2608,8 +2574,11 @@ def _collect_source_paths(obj: Any, *, lazy_only: bool = False) -> list[Path]:
         manifest = getattr(obj, "_mx_multifile_manifest", None)
         if manifest is not None:
             return [Path(p) for p in manifest.paths]
-        sources = [obj.encoding.get("source")] + [v.encoding.get("source") for v in obj.data_vars.values()]
-        return [Path(s) for s in sources if s]
+        source = obj.encoding.get("source")
+        paths = [Path(source)] if source else []
+        for var in obj.data_vars.values():
+            paths.extend(_collect_source_paths(var, lazy_only=lazy_only))
+        return list(dict.fromkeys(paths))
     if isinstance(obj, xr.DataArray):
         found: list[Path] = []
         if not obj.variable._in_memory and obj.chunks is None:
@@ -2621,30 +2590,15 @@ def _collect_source_paths(obj: Any, *, lazy_only: bool = False) -> list[Path]:
                 else:
                     found.append(Path(src))
         if not found and not (lazy_only and obj.variable._in_memory):
+            found.extend(obj.encoding.get("_mx_source_paths", ()))
             source = obj.encoding.get("source")
-            if source:
+            if not found and source:
                 found.append(Path(source))
         spec = get_lazy_mask_spec(obj)
         if spec is not None:
             found.extend(_collect_source_paths(spec, lazy_only=lazy_only))
         return found
     return []
-
-
-def _lazy_multifile_paths(data: Any, da: xr.DataArray | None = None) -> list[Path] | None:
-    """Return ordered source paths when `da` is backed by a multi-file lazy backend."""
-    manifest = getattr(data, "_mx_multifile_manifest", None)
-    if manifest is None and da is not None:
-        manifest = getattr(da, "_mx_multifile_manifest", None)
-    if manifest is not None:
-        return [Path(p) for p in manifest.paths]
-    if isinstance(data, xr.DataArray):
-        origin = _lazy_origin(data)
-        if origin is not None and isinstance(origin[0], (tuple, list)):
-            lazy_paths = [Path(p) for p in origin[0]]
-            if len(lazy_paths) > 1:
-                return lazy_paths
-    return None
 
 
 def _apply_region(

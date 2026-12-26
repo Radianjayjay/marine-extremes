@@ -146,17 +146,13 @@ _SPATIAL_STANDARD_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _is_spatial_dim(ds: xr.Dataset, dim: Any) -> bool:
-    sdim = _as_str(dim).strip().lower()
-    if sdim in _SPATIAL_DIM_NAMES:
-        return True
-    if dim in ds.coords:
-        attrs = ds.coords[dim].attrs
-        if _as_str(attrs.get("standard_name", "")).strip().lower() in _SPATIAL_STANDARD_NAMES:
-            return True
-        if _as_str(attrs.get("axis", "")).strip().upper() in {"X", "Y", "Z"}:
-            return True
-    return False
+def _is_time_bounds_dim(dim: Any, size: int, attrs: dict[str, Any]) -> bool:
+    return (
+        size <= 2
+        and _as_str(dim).strip().lower() not in _SPATIAL_DIM_NAMES
+        and _as_str(attrs.get("standard_name", "")).strip().lower() not in _SPATIAL_STANDARD_NAMES
+        and _as_str(attrs.get("axis", "")).strip().upper() not in {"X", "Y", "Z"}
+    )
 
 
 def _time_metadata_aux_vars(ds: xr.Dataset, data_var_names: set[str]) -> set[str]:
@@ -177,10 +173,10 @@ def _time_metadata_aux_vars(ds: xr.Dataset, data_var_names: set[str]) -> set[str
         other = [d for d in dims if d != t_dim]
         if len(other) > 1:
             continue
-        if any(_is_spatial_dim(ds, d) for d in other):
-            continue
-        if any(int(ds.sizes[d]) > 2 for d in other):
-            continue
+        if other:
+            d = other[0]
+            if not _is_time_bounds_dim(d, ds.sizes[d], ds.coords[d].attrs if d in ds.coords else {}):
+                continue
         aux.add(name)
     return aux
 
@@ -397,6 +393,15 @@ def is_kelvin_units(raw_units: Any) -> bool:
     return bool(u) and (u == "K" or "_".join(u.lower().split()) in _KELVIN_UNITS)
 
 
+def normalized_units(raw_units: Any) -> str:
+    units = _as_str(raw_units).strip() if raw_units is not None else ""
+    if is_kelvin_units(units):
+        return "K"
+    if "_".join(units.lower().split()) in _CELSIUS_UNITS:
+        return "C"
+    return units
+
+
 def warn_if_units_mismatch(da: xr.DataArray, lower_bound: float | None, *, stacklevel: int = 3) -> None:
     """Warn (without modifying values) when temperature ``units`` and ``lower_bound`` conflict."""
     if lower_bound is None or not math.isfinite(lb := float(lower_bound)):
@@ -412,7 +417,7 @@ def warn_if_units_mismatch(da: xr.DataArray, lower_bound: float | None, *, stack
             UserWarning,
             stacklevel=stacklevel,
         )
-    elif (units == "C" or "_".join(units.lower().split()) in _CELSIUS_UNITS) and lb > 150.0:
+    elif normalized_units(units) == "C" and lb > 150.0:
         warnings.warn(
             f"Input variable '{da.name or 'value'}' has units='{units}' (Celsius), "
             f"but lower_bound={lower_bound!r} looks like Kelvin (> 150). "

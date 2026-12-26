@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from marine_extremes.catalog import is_str_dtype, to_str_list, validate_csr_offsets
+from marine_extremes.catalog import _validate_csr_offsets_structure, is_str_dtype, to_str_list, validate_csr_offsets
 from marine_extremes.io.common import (
     _deserialize_spatial_coords,
 )
@@ -134,24 +134,15 @@ def _extract_shard_csr_slice(
     fmt_label: str,
 ) -> np.ndarray:
     raw = np.asarray(shard_off_raw)
-    if raw.ndim != 1 or raw.dtype.kind not in ("i", "u"):
-        raise ValueError(f"Invalid CSR grid_offsets array in {fmt_label} shard '{inf.path}'.")
-    if raw.dtype.kind == "u":
-        int64_max = np.iinfo(np.int64).max
-        if np.any(raw > int64_max):
-            raise ValueError(f"CSR grid_offsets exceed int64 max in {fmt_label} shard '{inf.path}'.")
-    raw_i64 = raw.astype(np.int64, copy=False)
     shard_n_pix = inf.flat_end - inf.flat_start
-    if raw_i64.size == shard_n_pix + 1:
-        sub_off = raw_i64
-    elif raw_i64.size == total_pixels + 1:
-        if int(raw_i64[0]) != 0 or np.any(raw_i64 < 0) or np.any(raw_i64[1:] < raw_i64[:-1]):
-            raise ValueError(f"Invalid global CSR grid_offsets before rebasing in {fmt_label} shard '{inf.path}'.")
-        sub_off = raw_i64[inf.flat_start : inf.flat_end + 1] - raw_i64[inf.flat_start]
-    else:
-        raise ValueError(f"Invalid CSR grid_offsets length in {fmt_label} shard '{inf.path}'.")
+    if raw.size == total_pixels + 1 and total_pixels != shard_n_pix:
+        try:
+            raw = _validate_csr_offsets_structure(raw, total_pixels)
+        except ValueError as exc:
+            raise ValueError(f"Invalid global CSR grid_offsets before rebasing in {fmt_label} shard '{inf.path}': {exc}") from exc
+        raw = raw[inf.flat_start : inf.flat_end + 1] - raw[inf.flat_start]
     try:
-        return validate_csr_offsets(sub_off, shard_n_pix, expected_rows)
+        return validate_csr_offsets(raw, shard_n_pix, expected_rows)
     except ValueError as exc:
         raise ValueError(f"Invalid CSR grid_offsets in {fmt_label} shard '{inf.path}': {exc}") from exc
 

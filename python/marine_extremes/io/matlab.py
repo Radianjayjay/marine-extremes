@@ -397,9 +397,9 @@ def _build_catalog_from_store(
     spatial_shape: tuple[int, ...],
     spatial_coords: dict[str, np.ndarray],
 ) -> EventCatalog:
-    return EventCatalog(
-        None, np.asarray(grid_offsets, dtype=np.int64).reshape(-1), spatial_dims, spatial_shape, spatial_coords, store=store
-    )
+    if grid_offsets.ndim == 2 and 1 in grid_offsets.shape:
+        grid_offsets = grid_offsets.ravel()
+    return EventCatalog(None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store)
 
 def _decode_matlab_empty(ds: Any) -> np.ndarray:
     cls = bytes(ds.attrs.get("MATLAB_class", b"double"))
@@ -470,7 +470,7 @@ class _MatV73Adapter:
 
             catalog = None
             if "events" in f and "grid_offsets" in f:
-                grid_offsets = np.asarray(f["grid_offsets"][:], dtype=np.int64).reshape(-1)
+                grid_offsets = f["grid_offsets"][...]
                 if events_in_memory:
                     store = MemoryEventStore(
                         _read_mat_v73_events_group(f["events"], calendar=cal, date_resolution=dres),

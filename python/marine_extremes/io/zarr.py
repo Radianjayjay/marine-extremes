@@ -349,7 +349,7 @@ class _ZarrAdapter:
         catalog = None
         if "events" in root and "grid_offsets" in root["events"]:
             ev_grp = root["events"]
-            grid_offsets = np.asarray(ev_grp["grid_offsets"][:], dtype=np.int64)
+            grid_offsets = ev_grp["grid_offsets"][...]
             if events_in_memory:
                 store = MemoryEventStore(
                     _read_zarr_events_group(ev_grp, calendar=cal, date_resolution=dres),

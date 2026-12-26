@@ -515,3 +515,37 @@ def test_csr_rejects_timedelta_and_uint64_overflow_and_avoids_parquet_rowgroup_r
     monkeypatch.setattr(pq.ParquetFile, "read_row_group", _forbid_row_group)
     with mx.open(out) as reopened:
         assert len(reopened.events) >= 0
+
+
+@pytest.mark.parametrize("csr", [b"invalid!", b"eJwDAAAAAAE=", None])
+@pytest.mark.parametrize("in_memory", [False, True])
+def test_parquet_invalid_index_never_reads_whole_column(tmp_path, monkeypatch, csr, in_memory):
+    path = tmp_path / "bad.parquet"
+    meta = {b"marine_extremes_meta": b'{"spatial_dims":["x"],"spatial_shape":[2]}'}
+    if csr is not None:
+        meta[b"marine_extremes_csr"] = csr
+        monkeypatch.setattr(pq.ParquetFile, "iter_batches", lambda *a, **kw: pytest.fail("unexpected scan"))
+    pq.write_table(pa.table({"pixel_idx": [1, 0]}, metadata=meta), path)
+    monkeypatch.setattr(pq, "read_table", lambda *a, **kw: pytest.fail("unbounded read"))
+    monkeypatch.setattr(pq.ParquetFile, "read", lambda *a, **kw: pytest.fail("unbounded read"))
+    with pytest.raises(ValueError, match="CSR|grid_offsets|pixel"):
+        mx.open(path, events_in_memory=in_memory)
+
+
+def test_legacy_parquet_ordered_batches_and_one_open_per_scan(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.parquet"
+    meta = {b"marine_extremes_meta": b'{"spatial_dims":["x"],"spatial_shape":[2]}'}
+    table = pa.table({"pixel_idx": [0, 0, 1], "value": [4, 5, 6]}, metadata=meta)
+    pq.write_table(table, path, row_group_size=2)
+    with mx.open(path) as result:
+        np.testing.assert_array_equal(result.events.grid_offsets, [0, 2, 3])
+        opens = []
+        original = pq.ParquetFile
+
+        def record(*args, **kwargs):
+            opens.append(args)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(pq, "ParquetFile", record)
+        assert pa.concat_tables(list(result.events.iter_chunks(1))).equals(table)
+        assert len(opens) == 1

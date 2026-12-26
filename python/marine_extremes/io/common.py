@@ -9,6 +9,7 @@ import os
 import shutil
 import uuid
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -348,6 +349,15 @@ class OutputSpec:
                     grid_sources.append((full, result.trend[short], spec.spatial_dims))
         return spec, grid_sources
 
+def _is_identity_local(active_local: np.ndarray, n_pixels: int) -> bool:
+    if active_local.size != n_pixels:
+        return False
+    if n_pixels <= 1:
+        return True
+    arr = np.asarray(active_local)
+    return int(arr[0]) == 0 and int(arr[-1]) == n_pixels - 1 and bool(np.all(arr[1:] == arr[:-1] + 1))
+
+
 def _staging_path(path: Path, owner: Any) -> Path:
     """Build a unique sibling temp path for atomic replacement on finalize."""
     return path.parent / f".{path.name}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}"
@@ -468,29 +478,34 @@ def _encode_csr_counts(grid_offsets: np.ndarray) -> str:
     counts = np.diff(np.asarray(grid_offsets, dtype=np.int64)).astype(np.int64, copy=False)
     return base64.b64encode(zlib.compress(counts.tobytes(), level=6)).decode("ascii")
 
-def _decode_csr_counts(encoded: str, max_bytes: int | None = None) -> np.ndarray:
+def _decode_csr_counts(encoded: str | bytes, max_bytes: int | None = None) -> np.ndarray:
     """Decode delta-compressed CSR counts back to cumulative int64 grid_offsets."""
-    raw = base64.b64decode(encoded.encode("ascii"))
-    if max_bytes is not None:
+    try:
+        raw = base64.b64decode(encoded, validate=True)
         dobj = zlib.decompressobj()
-        data = dobj.decompress(raw, max_bytes)
-        if dobj.unconsumed_tail:
-            raise ValueError("Compressed CSR metadata exceeds expected grid size.")
-    else:
-        data = zlib.decompress(raw)
-    counts = np.frombuffer(data, dtype=np.int64)
+        data = dobj.decompress(raw, max_bytes or 0)
+        if not dobj.eof or dobj.unused_data:
+            raise ValueError("Incomplete or oversized compressed stream")
+        counts = np.frombuffer(data, dtype=np.int64)
+    except (ValueError, zlib.error) as exc:
+        raise ValueError(f"Invalid compressed CSR metadata: {exc}") from exc
     offsets = np.empty(counts.size + 1, dtype=np.int64)
     offsets[0] = 0
     np.cumsum(counts, out=offsets[1:])
     return offsets
 
-def _offsets_from_pixel_idx(pixel_idx: np.ndarray, n_pixels: int) -> np.ndarray:
-    """Rebuild CSR grid_offsets from sorted per-event flat pixel indices."""
+def _offsets_from_pixel_idx(batches: Iterable[np.ndarray], n_pixels: int, start: int = 0) -> np.ndarray:
+    """Rebuild CSR from sorted batches, including ordering across batch boundaries."""
     offsets = np.zeros(n_pixels + 1, dtype=np.int64)
-    if pixel_idx.size > 0 and n_pixels > 0:
-        counts = np.bincount(pixel_idx.astype(np.int64, copy=False), minlength=n_pixels)
-        np.cumsum(counts[:n_pixels], out=offsets[1:])
-    return offsets
+    previous = start
+    for pix in batches:
+        if not pix.size:
+            continue
+        if pix.dtype.kind not in "iu" or pix[0] < previous or pix[-1] >= start + n_pixels or np.any(pix[1:] < pix[:-1]):
+            raise ValueError("Invalid pixel_idx order or range")
+        previous = int(pix[-1])
+        np.add.at(offsets, pix.astype(np.int64, copy=False) - start + 1, 1)
+    return offsets.cumsum(out=offsets)
 
 def _encode_event_col_numpy(
     fld: pa.Field, col: pa.ChunkedArray | pa.Array, *, bool_dtype: Any = np.bool_, str_max_bytes: int | None = None

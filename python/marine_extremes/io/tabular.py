@@ -27,6 +27,7 @@ from marine_extremes.catalog import (
     EventCatalog,
     MemoryEventStore,
     format_event_entries,
+    validate_csr_offsets,
 )
 from marine_extremes.io.common import (
     OutputSpec,
@@ -248,6 +249,11 @@ def _parquet_summary(
     return cached_summary
 
 
+class _ParquetEventStore(DiskEventStore):
+    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
+        return _ParquetAdapter._iter_columns(self._path, None, chunk_rows)
+
+
 class _ParquetAdapter:
     def create_writer(self, path: Path, spec: OutputSpec) -> _TabularWriter:
         return _TabularWriter(path, "parquet", spec)
@@ -273,17 +279,17 @@ class _ParquetAdapter:
         return pa.concat_tables(parts) if parts else pf.schema_arrow.empty_table()
 
     @staticmethod
-    def _iter_columns(path: Path, columns: Sequence[str], batch_size: int) -> Iterator[pa.Table]:
+    def _iter_columns(path: Path, columns: Sequence[str] | None, batch_size: int) -> Iterator[pa.Table]:
         if batch_size < 1:
             raise ValueError(f"chunk_rows must be >= 1, got {batch_size}")
-        pf = pq.ParquetFile(path)
-        avail = set(pf.schema_arrow.names)
-        cols = [c for c in columns if c in avail]
-        if pf.metadata.num_rows == 0:
-            yield pf.schema_arrow.empty_table().select(cols)
-            return
-        for batch in pf.iter_batches(batch_size=int(batch_size), columns=cols):
-            yield pa.Table.from_batches([batch])
+        with pq.ParquetFile(path) as pf:
+            names = pf.schema_arrow.names
+            cols = names if columns is None else [c for c in columns if c in names]
+            if pf.metadata.num_rows == 0:
+                yield pf.schema_arrow.empty_table().select(cols)
+                return
+            for batch in pf.iter_batches(batch_size=int(batch_size), columns=cols):
+                yield pa.Table.from_batches([batch])
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         pf = pq.ParquetFile(path)
@@ -298,31 +304,21 @@ class _ParquetAdapter:
         spatial_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
         n_pixels = int(math.prod(spatial_shape)) if spatial_shape else 1
 
-        grid_offsets: np.ndarray | None = None
-        if b"marine_extremes_csr" in file_meta:
-            try:
-                cand = _decode_csr_counts(file_meta[b"marine_extremes_csr"].decode("ascii"), max_bytes=(n_pixels + 1) * 16)
-                if (
-                    cand.size == n_pixels + 1
-                    and cand[0] == 0
-                    and np.all(np.diff(cand) >= 0)
-                    and int(cand[-1]) == pf.metadata.num_rows
-                ):
-                    grid_offsets = cand
-            except Exception:
-                grid_offsets = None
-        if grid_offsets is None:
-            pix = pq.read_table(path, columns=["pixel_idx"]).column("pixel_idx").to_numpy(zero_copy_only=False)
-            if metadata.get("shard_outer_start") is not None and metadata.get("shard_flat_start"):
-                pix = pix - int(metadata["shard_flat_start"])
-            grid_offsets = _offsets_from_pixel_idx(pix, n_pixels)
+        raw_csr = file_meta.get(b"marine_extremes_csr", schema_meta.get(b"marine_extremes_csr"))
+        if raw_csr is not None:
+            grid_offsets = _decode_csr_counts(raw_csr, max_bytes=(n_pixels + 1) * 8)
+        else:
+            start = int(metadata.get("shard_flat_start", 0)) if metadata.get("shard_outer_start") is not None else 0
+            batches = (b.column(0).to_numpy(zero_copy_only=False) for b in pf.iter_batches(columns=["pixel_idx"]))
+            grid_offsets = _offsets_from_pixel_idx(batches, n_pixels, start)
 
         cached_summary = _parquet_summary(file_meta, spatial_dims, spatial_shape, pf.metadata.num_rows)
 
         if events_in_memory:
-            store: Any = MemoryEventStore(pq.read_table(path), calendar=cal, date_resolution=dres)
+            validate_csr_offsets(grid_offsets, n_pixels, pf.metadata.num_rows)
+            store: Any = MemoryEventStore(pf.read(), calendar=cal, date_resolution=dres)
         else:
-            store = DiskEventStore(
+            store = _ParquetEventStore(
                 path,
                 slice_fn=lambda s, e: self._slice_events(path, s, e),
                 read_all_fn=lambda: pq.read_table(path),
@@ -383,7 +379,7 @@ class _FeatherAdapter:
         else:
             pix = np.zeros(tbl.num_rows, dtype=np.int64) if (not spatial_dims and tbl.num_rows > 0) else np.array([], dtype=np.int64)
         catalog = EventCatalog(
-            tbl, _offsets_from_pixel_idx(pix, n_pixels), spatial_dims, spatial_shape, spatial_coords,
+            tbl, _offsets_from_pixel_idx((pix,), n_pixels), spatial_dims, spatial_shape, spatial_coords,
             calendar=cal, date_resolution=dres,
         )
         return None, catalog, metadata, []
@@ -458,7 +454,7 @@ class _CsvAdapter:
             tbl = tbl.take(pa.array(order))
             pix = pix[order]
 
-        catalog = EventCatalog(tbl, _offsets_from_pixel_idx(pix, n_pixels), spatial_dims, spatial_shape, spatial_coords)
+        catalog = EventCatalog(tbl, _offsets_from_pixel_idx((pix,), n_pixels), spatial_dims, spatial_shape, spatial_coords)
         return None, catalog, {}, []
 
 

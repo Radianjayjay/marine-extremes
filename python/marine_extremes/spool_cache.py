@@ -163,7 +163,7 @@ def cache_identity(opened: OpenedInput, data: Any, dtype: np.dtype, region: Any,
     if isinstance(opened.mask, xr.DataArray) and opened.mask.chunks is not None:
         raise ValueError("Cannot identify lazy mask for cache_dir. Supply a file-backed or in-memory mask.")
     key = {
-        "format": 2,
+        "format": 3,
         "source": source,
         "variable": da.name,
         "dimensions": da.dims,
