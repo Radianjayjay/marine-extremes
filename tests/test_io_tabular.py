@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import xarray as xr
@@ -14,6 +15,51 @@ import marine_extremes as mx
 from conftest import make_grid as _make_grid
 from conftest import make_grid_da as _make_grid_da
 from conftest import make_sst_sic_grid as _make_sst_sic_grid
+
+
+@pytest.mark.parametrize(
+    ("offsets", "spatial_shape", "n_rows", "match"),
+    [
+        (np.array([1, 0]), (1,), 0, "start at 0"),
+        (np.array([0, 2]), (1,), 1, "event count"),
+        (np.array([0, -1]), (1,), 0, "non-negative"),
+        (np.array([0, 1, 0]), (2,), 1, "non-decreasing"),
+        (np.array([0, 0, 1]), (1,), 1, "length"),
+        (np.array([0.0, 1.0]), (1,), 1, "integers"),
+        (np.array([[0, 1]]), (1,), 1, "1D"),
+    ],
+)
+def test_event_catalog_rejects_invalid_csr_offsets(offsets, spatial_shape, n_rows, match):
+    table = pa.table({"value": np.arange(n_rows)})
+    with pytest.raises(ValueError, match=match):
+        mx.EventCatalog(
+            table,
+            offsets,
+            spatial_dims=("x",),
+            spatial_shape=spatial_shape,
+            spatial_coords={"x": np.arange(spatial_shape[0])},
+        )
+
+
+def test_event_catalog_disk_csr_count_uses_bounded_probe():
+    from marine_extremes.catalog import DiskEventStore
+
+    table = pa.table({"value": [1]})
+    store = DiskEventStore(
+        Path("unused.parquet"),
+        slice_fn=lambda start, stop: table.slice(start, stop - start),
+        read_all_fn=lambda: pytest.fail("CSR validation must not load the full disk table"),
+    )
+    kwargs = dict(
+        spatial_dims=("x",),
+        spatial_shape=(1,),
+        spatial_coords={"x": np.array([0])},
+        store=store,
+    )
+    catalog = mx.EventCatalog(None, np.array([0, 1]), **kwargs)
+    assert len(catalog) == 1
+    with pytest.raises(ValueError, match="event row count"):
+        mx.EventCatalog(None, np.array([0, 2]), **kwargs)
 
 
 def test_b7_csv_nan_coords_string_coords_and_shuffled(tmp_path: Path):

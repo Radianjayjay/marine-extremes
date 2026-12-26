@@ -549,6 +549,52 @@ class DiskEventStore:
 # ---------------------------------------------------------------------------
 
 
+def _validate_csr_offsets_structure(grid_offsets: np.ndarray, n_pixels: int) -> np.ndarray:
+    """Validate CSR offset shape and ordering without inspecting event rows."""
+    offsets = np.asarray(grid_offsets)
+    if offsets.ndim != 1:
+        raise ValueError(f"grid_offsets must be a 1D array; got a {offsets.ndim}D array")
+    if not np.issubdtype(offsets.dtype, np.integer):
+        raise ValueError(f"grid_offsets must contain integers; got dtype {offsets.dtype}")
+    expected_len = n_pixels + 1
+    if len(offsets) != expected_len:
+        raise ValueError(f"grid_offsets must have length {expected_len} (n_pixels + 1); got {len(offsets)}")
+    if int(offsets[0]) != 0:
+        raise ValueError(f"grid_offsets must start at 0; got {int(offsets[0])}")
+    negative = np.flatnonzero(offsets < 0)
+    if negative.size:
+        index = int(negative[0])
+        raise ValueError(f"grid_offsets must be non-negative; got {int(offsets[index])} at index {index}")
+    decreasing = np.flatnonzero(offsets[1:] < offsets[:-1])
+    if decreasing.size:
+        index = int(decreasing[0])
+        raise ValueError(
+            "grid_offsets must be monotonically non-decreasing; "
+            f"offset at index {index + 1} ({int(offsets[index + 1])}) is smaller than "
+            f"the previous offset ({int(offsets[index])})"
+        )
+    return offsets
+
+
+def validate_csr_offsets(grid_offsets: np.ndarray, n_pixels: int, n_events: int) -> np.ndarray:
+    """Validate all CSR axioms at a public or shard trust boundary."""
+    offsets = _validate_csr_offsets_structure(grid_offsets, n_pixels)
+    if int(offsets[-1]) != n_events:
+        raise ValueError(f"grid_offsets final offset {int(offsets[-1])} does not match event count {n_events}")
+    return offsets
+
+
+def _validate_disk_event_count(store: EventStore, n_events: int) -> None:
+    """Prove the terminal CSR count with a bounded read of at most two rows."""
+    probe = store.slice_rows(max(0, n_events - 1), n_events + 1)
+    expected_rows = int(n_events > 0)
+    if probe.num_rows != expected_rows:
+        raise ValueError(
+            f"grid_offsets final offset {n_events} does not match {store.storage_label} event row count "
+            f"(bounded probe returned {probe.num_rows} rows; expected {expected_rows})"
+        )
+
+
 def _filter_events_df(
     df: pd.DataFrame,
     *,
@@ -618,7 +664,6 @@ class EventCatalog:
         else:
             raise ValueError("EventCatalog requires either `table` or `store`.")
 
-        self.grid_offsets = np.asarray(grid_offsets, dtype=np.int64)
         self.geographic_coords: dict[str, xr.Variable] = {}
         self.spatial_dims = tuple(spatial_dims)
         self.spatial_shape = tuple(spatial_shape)
@@ -626,11 +671,12 @@ class EventCatalog:
         self._cached_summary: dict[str, Any] | None = copy.deepcopy(cached_summary) if cached_summary is not None else None
 
         expected_pixels = int(np.prod(self.spatial_shape)) if self.spatial_shape else 1
-        if self.grid_offsets.shape != (expected_pixels + 1,):
-            raise ValueError(
-                f"grid_offsets length {self.grid_offsets.shape[0]} does not match "
-                f"expected grid size {expected_pixels} + 1"
-            )
+        if self._store.is_disk_backed:
+            offsets = _validate_csr_offsets_structure(grid_offsets, expected_pixels)
+            _validate_disk_event_count(self._store, int(offsets[-1]))
+        else:
+            offsets = validate_csr_offsets(grid_offsets, expected_pixels, self._store.to_arrow().num_rows)
+        self.grid_offsets = offsets.astype(np.int64, copy=False)
 
     @property
     def n_pixels(self) -> int:

@@ -141,6 +141,10 @@ fn floor_val(v: f64, lb_opt: Option<f64>, bound_policy: BoundPolicy) -> f64 {
 }
 
 /// Check day-level exceedance while preventing high/low overlap under crossed or equal thresholds.
+///
+/// F3: crossed thresholds (`high < low - 1e-12`) suppress both directions, guaranteeing
+/// same-day non-overlap. `both` is intentionally not `union(high, low)` for crossed
+/// external curves; within `1e-12`, equality maps high events to I / low events to VI.
 #[inline]
 fn day_exceeds(v: f64, th: f64, is_high: bool, strict: bool, other_th: f64) -> bool {
     if other_th.is_finite() {
@@ -605,8 +609,10 @@ fn detect_direction(
             (f64::NAN, f64::NAN)
         };
 
-        // Onset and decline rates on anomalies (T - seas), positive magnitudes in units/step,
-        // applying Mask/Floor policies consistently when enabled.
+        // F1: onset and decline rates use adjacent raw anomalies (T - seas), positive
+        // magnitudes in units/step, applying Mask/Floor policies consistently when enabled.
+        // Abrupt time-varying thresholds can lower the anomaly while an event persists,
+        // so negative rates are valid and must not be clamped or rejected.
         let a_peak = floor_val(values[peak_idx], lb_opt, bound_policy)
             - floor_val(seas_t[peak_idx], lb_opt, bound_policy);
         let a_ev_start = floor_val(values[ev_start], lb_opt, bound_policy)

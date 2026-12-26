@@ -16,6 +16,17 @@ pub fn cmp_finite(a: &f64, b: &f64) -> Ordering {
     a.partial_cmp(b).unwrap_or(Ordering::Equal)
 }
 
+/// Interpolate finite endpoints without overflowing when their difference is infinite.
+#[inline]
+fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
+    let diff = b - a;
+    if diff.is_finite() {
+        a + frac * diff
+    } else {
+        (1.0 - frac) * a + frac * b
+    }
+}
+
 /// Compute `(lo, hi, frac)` interpolation indices for quantile `q` on a sorted slice of length `n >= 2`.
 #[inline]
 fn quantile_indices(n: usize, q: f64, method: QuantileMethod) -> (usize, usize, f64) {
@@ -60,7 +71,7 @@ pub fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
         return sorted[0];
     }
     let (lo, hi, frac) = quantile_indices(n, q, method);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    lerp_finite(sorted[lo], sorted[hi], frac)
 }
 
 /// Compute one or two quantiles in linear time, with a bounded small-sample sort for two tails.
@@ -103,13 +114,13 @@ pub fn quantiles_unsorted(
             let (lo, hi, frac) = quantile_indices(n, q_h, method);
             let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, cmp_finite);
             let vhi = if hi > lo { min_f64(right) } else { vlo };
-            (vlo + frac * (vhi - vlo), f64::NAN)
+            (lerp_finite(vlo, vhi, frac), f64::NAN)
         }
         (None, Some(q_l)) => {
             let (lo, hi, frac) = quantile_indices(n, q_l, method);
             let (_, &mut vlo, right) = buf.select_nth_unstable_by(lo, cmp_finite);
             let vhi = if hi > lo { min_f64(right) } else { vlo };
-            (f64::NAN, vlo + frac * (vhi - vlo))
+            (f64::NAN, lerp_finite(vlo, vhi, frac))
         }
         (Some(q_h), Some(q_l)) => {
             // A three-year window with the default ±5 days has at most 33 samples.
@@ -129,7 +140,7 @@ pub fn quantiles_unsorted(
 
             let (_, &mut va_lo, right_a) = buf.select_nth_unstable_by(lo_a, cmp_finite);
             let va_hi = if hi_a > lo_a { min_f64(right_a) } else { va_lo };
-            let val_a = va_lo + frac_a * (va_hi - va_lo);
+            let val_a = lerp_finite(va_lo, va_hi, frac_a);
 
             let val_b = if lo_b == lo_a {
                 let vb_hi = if hi_b > lo_b {
@@ -141,12 +152,12 @@ pub fn quantiles_unsorted(
                 } else {
                     va_lo
                 };
-                va_lo + frac_b * (vb_hi - va_lo)
+                lerp_finite(va_lo, vb_hi, frac_b)
             } else {
                 let rel = lo_b - (lo_a + 1);
                 let (_, &mut vb_lo, right_b) = right_a.select_nth_unstable_by(rel, cmp_finite);
                 let vb_hi = if hi_b > lo_b { min_f64(right_b) } else { vb_lo };
-                vb_lo + frac_b * (vb_hi - vb_lo)
+                lerp_finite(vb_lo, vb_hi, frac_b)
             };
 
             if swap {
@@ -237,6 +248,18 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_extreme_finite_interpolation() {
+        let sorted = [-1e308, 1e308];
+        for method in [QuantileMethod::Type5, QuantileMethod::Type7] {
+            assert_eq!(quantile_sorted(&sorted, 0.5, method), 0.0);
+
+            let mut unsorted = [1e308, -1e308];
+            let (high, _) = quantiles_unsorted(&mut unsorted, Some(0.5), None, method);
+            assert_eq!(high, 0.0);
         }
     }
 }
