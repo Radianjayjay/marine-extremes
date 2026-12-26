@@ -701,3 +701,229 @@ def test_multifile_end_to_end_lifecycle_and_failure_paths_leak_no_fds(tmp_path: 
             streaming_mod.open_path_dataset(str(bad_dir / "*.nc"))
         gc.collect()
         assert fd_count() == baseline_fds
+
+
+def _write_custom_mf_file(
+    path: Path,
+    times,
+    values,
+    *,
+    time_dtype: str = "f8",
+    time_units: str | None = "days since 2000-01-01",
+    var_dtype: str = "f8",
+    var_attrs: dict | None = None,
+    extra_vars: dict[str, np.ndarray] | None = None,
+) -> Path:
+    t = np.asarray(times)
+    arr = np.asarray(values, dtype=var_dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        with netCDF4.Dataset(path, "w") as nc:
+            nc.createDimension("time", len(t))
+            nc.createDimension("lat", 2)
+            nc.createDimension("lon", 2)
+            tv = nc.createVariable("time", time_dtype, ("time",))
+            tv[:] = t
+            if time_units is not None:
+                tv.units = time_units
+            lv = nc.createVariable("lat", "f8", ("lat",))
+            lv[:] = [0.0, 1.0]
+            lonv = nc.createVariable("lon", "f8", ("lon",))
+            lonv[:] = [0.0, 1.0]
+            dv = nc.createVariable("sst", var_dtype, ("time", "lat", "lon"))
+            dv[:] = arr.reshape(len(t), 2, 2)
+            for key, val in (var_attrs or {}).items():
+                setattr(dv, key, val)
+            for name, extra in (extra_vars or {}).items():
+                ev = nc.createVariable(name, extra.dtype, ("lat", "lon"))
+                ev[:] = extra
+    return path
+
+
+def test_large_static_variable_differences_are_hashed_in_chunks(tmp_path: Path) -> None:
+    n = 16385
+    base = np.arange(n, dtype=np.float64)
+    changed = base.copy()
+    changed[-1] += 1.0
+    p0 = _write_mf_grid(tmp_path / "a.nc", [0], static_vars={"big": (("x",), base)})
+    p1 = _write_mf_grid(tmp_path / "b.nc", [1], static_vars={"big": (("x",), changed)})
+    streaming_mod._PROBE_CACHE.clear()
+    with pytest.raises(ValueError, match="Static non-time variable 'big' differs"):
+        streaming_mod.open_path_dataset([p0, p1])
+    # Identical large static data still opens normally.
+    p2 = _write_mf_grid(tmp_path / "c.nc", [2], static_vars={"big": (("x",), base)})
+    streaming_mod._PROBE_CACHE.clear()
+    ds, _ = streaming_mod.open_path_dataset([p0, p2])
+    try:
+        np.testing.assert_array_equal(ds["big"].isel(x=[0, n - 1]).values, [base[0], base[-1]])
+    finally:
+        ds.close()
+
+
+def test_schema_mismatch_does_not_bypass_duplicate_timestamp_validation(tmp_path: Path) -> None:
+    p0 = _write_mf_grid(tmp_path / "a.nc", [0])
+    p1 = _write_mf_grid(tmp_path / "b.nc", [0])
+    p2 = _write_mf_grid(tmp_path / "c.nc", [1])
+    p3 = _write_mf_grid(
+        tmp_path / "d.nc",
+        [2],
+        static_vars={"extra": (("lat", "lon"), np.ones((2, 2)))},
+    )
+    streaming_mod._PROBE_CACHE.clear()
+    with pytest.raises(ValueError, match="Overlapping or duplicate timestamps"):
+        streaming_mod.open_path_dataset([p0, p1, p2, p3])
+
+
+def test_cf_dtype_promotion_and_valid_range_are_not_truncated(tmp_path: Path) -> None:
+    p0 = _write_custom_mf_file(
+        tmp_path / "a.nc",
+        [0, 1],
+        [[[1, 1], [1, 1]], [[2, 2], [2, 2]]],
+        var_dtype="i2",
+    )
+    p1 = _write_custom_mf_file(
+        tmp_path / "b.nc",
+        [2, 3],
+        [[[3, 3], [3, 3]], [[5, 5], [5, 5]]],
+        var_dtype="i2",
+        var_attrs={"scale_factor": 0.5},
+    )
+    p_valid = _write_custom_mf_file(
+        tmp_path / "valid.nc",
+        [0, 1],
+        [[[1, 1], [1, 1]], [[999, 999], [999, 999]]],
+        var_dtype="i2",
+        var_attrs={"valid_max": 10},
+    )
+    streaming_mod._PROBE_CACHE.clear()
+    ds, _ = streaming_mod.open_path_dataset([p0, p1])
+    try:
+        assert ds["sst"].dtype == np.dtype(np.float64)
+        np.testing.assert_array_equal(ds["sst"].values[:, 0, 0], [1.0, 2.0, 1.5, 2.5])
+    finally:
+        ds.close()
+    streaming_mod._PROBE_CACHE.clear()
+    ds_valid, _ = streaming_mod.open_path_dataset([p_valid])
+    try:
+        vals = ds_valid["sst"].values[:, 0, 0]
+        assert np.issubdtype(ds_valid["sst"].dtype, np.floating)
+        assert vals[0] == 1.0 and np.isnan(vals[1])
+    finally:
+        ds_valid.close()
+
+
+def test_probe_cache_is_context_aware_and_bounded(tmp_path: Path) -> None:
+    aux = np.ones((2, 2))
+    p0 = _write_mf_grid(tmp_path / "a1.nc", [0], static_vars={"aux": (("lat", "lon"), aux)})
+    p1 = _write_mf_grid(tmp_path / "a2.nc", [1], static_vars={"aux": (("lat", "lon"), aux)})
+    p_subset = _write_mf_grid(tmp_path / "subset.nc", [2])
+    streaming_mod._PROBE_CACHE.clear()
+    ds, _ = streaming_mod.open_path_dataset([p0, p1])
+    ds.close()
+    assert p1.resolve() in {Path(k[0]).resolve() for k in streaming_mod._PROBE_CACHE}
+    # Different template schema must not accept cached extra-variable probe as compatible.
+    res = streaming_mod._open_time_concatenated([p_subset, p1], mask_and_scale=True)
+    if res is not None:
+        res.close()
+        raise AssertionError("stale probe accepted extra variable")
+    # mask_and_scale is part of the probe cache key and must not mix decoded/raw probes.
+    raw_p = _write_custom_mf_file(
+        tmp_path / "packed.nc",
+        [0, 1],
+        [[[3, 3], [3, 3]], [[5, 5], [5, 5]]],
+        var_dtype="i2",
+        var_attrs={"scale_factor": 0.5},
+    )
+    streaming_mod._PROBE_CACHE.clear()
+    ds_scaled, _ = streaming_mod.open_path_dataset([raw_p], mask_and_scale=True)
+    ds_raw, _ = streaming_mod.open_path_dataset([raw_p], mask_and_scale=False)
+    try:
+        np.testing.assert_array_equal(ds_scaled["sst"].values[:, 0, 0], [1.5, 2.5])
+        np.testing.assert_array_equal(ds_raw["sst"].values[:, 0, 0], [3, 5])
+    finally:
+        ds_scaled.close()
+        ds_raw.close()
+    assert streaming_mod._PROBE_CACHE_MAX_ENTRIES == 65536
+
+
+def test_numeric_and_cf_fractional_time_are_preserved_and_strictly_increasing(
+    tmp_path: Path,
+) -> None:
+    p0 = _write_custom_mf_file(tmp_path / "n0.nc", [0], [[[1, 1], [1, 1]]], time_dtype="i4", time_units=None)
+    p1 = _write_custom_mf_file(
+        tmp_path / "n1.nc",
+        [1.5, 1.75],
+        [[[2, 2], [2, 2]], [[2, 2], [2, 2]]],
+        time_dtype="f8",
+        time_units=None,
+    )
+    streaming_mod._PROBE_CACHE.clear()
+    ds, _ = streaming_mod.open_path_dataset([p0, p1])
+    try:
+        assert ds["time"].dtype.kind == "f"
+        np.testing.assert_allclose(ds["time"].values, [0.0, 1.5, 1.75])
+    finally:
+        ds.close()
+    c0 = _write_mf_grid(tmp_path / "c0.nc", [0], units="seconds since 2000-01-01")
+    c1 = _write_mf_grid(tmp_path / "c1.nc", [1.5, 1.75], units="seconds since 2000-01-01")
+    streaming_mod._PROBE_CACHE.clear()
+    ds_cf, _ = streaming_mod.open_path_dataset([c0, c1])
+    try:
+        expected = np.array(["2000-01-01T00:00:00", "2000-01-01T00:00:01.5", "2000-01-01T00:00:01.75"], dtype="datetime64[ns]")
+        np.testing.assert_array_equal(ds_cf["time"].values.astype("datetime64[ns]"), expected)
+    finally:
+        ds_cf.close()
+
+
+def test_empty_sparse_selection_corrupt_error_and_parallel_32plus_probe(tmp_path: Path) -> None:
+    paths = []
+    for i in range(36):
+        paths.append(_write_mf_grid(tmp_path / f"p{i:02d}.nc", [i], values=np.full((1, 2, 2), float(i))))
+    streaming_mod._PROBE_CACHE.clear()
+    ds, _ = streaming_mod.open_path_dataset(paths)
+    try:
+        assert ds.sizes["time"] == 36
+        np.testing.assert_array_equal(ds["sst"].isel(time=[0, 35, 10]).values[:, 0, 0], [0.0, 35.0, 10.0])
+        empty = ds["sst"].isel(time=np.array([], dtype=int)).values
+        assert empty.shape == (0, 2, 2)
+        all_false = ds["sst"].isel(time=np.zeros(36, dtype=bool)).values
+        assert all_false.shape == (0, 2, 2)
+    finally:
+        ds.close()
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    good = _write_mf_grid(corrupt_dir / "good.nc", [0])
+    bad = corrupt_dir / "bad.nc"
+    bad.write_bytes(b"not a netcdf file")
+    monkeypatch_open = streaming_mod._open_mfdataset_fallback
+    called = {"n": 0}
+
+    def _forbid_fallback(*args, **kwargs):
+        called["n"] += 1
+        return monkeypatch_open(*args, **kwargs)
+
+    old = streaming_mod._open_mfdataset_fallback
+    streaming_mod._open_mfdataset_fallback = _forbid_fallback
+    try:
+        with pytest.raises(OSError, match="Failed to read input file"):
+            streaming_mod.open_path_dataset([good, bad])
+    finally:
+        streaming_mod._open_mfdataset_fallback = old
+    assert called["n"] == 0
+
+
+def test_pool_spawn_failure_falls_back_to_serial_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = [_write_mf_grid(tmp_path / f"s{i:02d}.nc", [i], values=np.full((1, 2, 2), float(i))) for i in range(32)]
+    streaming_mod._PROBE_CACHE.clear()
+
+    class _BrokenPool:
+        def __init__(self, *args, **kwargs):
+            raise OSError("spawn failed")
+
+    monkeypatch.setattr(streaming_mod.concurrent.futures, "ProcessPoolExecutor", _BrokenPool)
+    ds, _ = streaming_mod.open_path_dataset(paths)
+    try:
+        assert ds.sizes["time"] == 32
+        np.testing.assert_array_equal(ds["sst"].isel(time=[0, 31]).values[:, 0, 0], [0.0, 31.0])
+    finally:
+        ds.close()

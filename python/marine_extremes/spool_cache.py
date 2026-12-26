@@ -14,7 +14,12 @@ import xarray as xr
 
 from marine_extremes import geography
 from marine_extremes.masking import LazyMask
-from marine_extremes.streaming import OpenedInput, _collect_source_paths, _lazy_origin
+from marine_extremes.streaming import (
+    OpenedInput,
+    _collect_source_paths,
+    _lazy_multifile_paths,
+    _lazy_origin,
+)
 
 
 def _files(paths: list[Path]) -> list[tuple[str, int, int, int, int]]:
@@ -66,8 +71,24 @@ def _describe(value: Any) -> Any:
             if origin is None:
                 raise ValueError("Cannot identify original lazy variable. Supply a file-backed or in-memory array.")
             source, variable, keys = origin
-            decoding = {k: value.encoding[k] for k in ("scale_factor", "add_offset", "_FillValue", "missing_value", "_Unsigned") if k in value.encoding}
-            content = (str(source.resolve()), variable, decoding, keys)
+            sources = source if isinstance(source, (tuple, list)) else (source,)
+            decoding = {
+                k: value.encoding[k]
+                for k in (
+                    "scale_factor",
+                    "add_offset",
+                    "_FillValue",
+                    "missing_value",
+                    "_Unsigned",
+                    "units",
+                    "calendar",
+                )
+                if k in value.encoding
+            }
+            for k in ("valid_min", "valid_max", "valid_range"):
+                if k in value.attrs:
+                    decoding[k] = np.asarray(value.attrs[k]).tolist()
+            content = (tuple(str(Path(p).resolve()) for p in sources), variable, decoding, keys)
         return value.name, value.dims, value.dtype.str, coords, content
     raise ValueError(f"Cannot safely identify input of type {type(value).__name__}")
 
@@ -125,8 +146,11 @@ def baseline_identity(base: Any) -> str:
 def cache_identity(opened: OpenedInput, data: Any, dtype: np.dtype, region: Any, shard: Any) -> dict:
     da = opened.da
     paths = _collect_source_paths(data)
+    multi_paths = _lazy_multifile_paths(data, da)
     if opened.closers and paths:
         source = _files(paths)
+    elif multi_paths is not None:
+        source = _files(multi_paths)
     elif da.variable._in_memory:
         source = _array_key(np.asarray(da.values))
     else:
