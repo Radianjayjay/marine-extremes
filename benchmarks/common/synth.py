@@ -40,13 +40,15 @@ def synthetic_ar1_grid(
     """
     rng = np.random.default_rng(seed)
     nt = dates.size
-    seas = seasonal_cycle(dates)
     if inplace_ar:
+        doy = dates.dayofyear.to_numpy()
+        seas = 18.0 + 4.0 * np.sin(2.0 * np.pi * doy / 365.25)
         data = rng.standard_normal((nt, n_lat, n_lon), dtype=np.float32)
         data *= noise_sd
         for i in range(1, nt):
             data[i] += np.float32(ar) * data[i - 1]
     else:
+        seas = seasonal_cycle(dates)
         data = np.empty((nt, n_lat, n_lon), dtype=np.float32)
         state = rng.normal(0.0, state_sd, size=(n_lat, n_lon)).astype(np.float32)
         for t in range(nt):

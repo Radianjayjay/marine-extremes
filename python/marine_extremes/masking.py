@@ -1422,7 +1422,7 @@ def _align_condition(
             raise ValueError(f"Mask condition has unexpected dims {unknown}; expected subset of {ref_da.dims}.{hint}")
         return _align_da(ref_da, op, name, align_time=align_time)
     if op.ndim == 0:
-        return xr.DataArray(bool(op.item()))
+        return xr.DataArray(op.item())
     if op.shape == ref_da.shape:
         return xr.DataArray(op, dims=ref_da.dims, coords={d: ref_da.coords[d] for d in ref_da.dims if d in ref_da.coords})
     raise ValueError(

@@ -347,7 +347,7 @@ def _open_and_prepare_input(
             mask, opened, squeeze_singleton=squeeze_singleton, mem_bytes=mem_bytes, align_time=align_time
         )
         if warn_units:
-            warn_if_units_mismatch(opened.da, lower_bound, stacklevel=3)
+            warn_if_units_mismatch(opened.da, lower_bound, stacklevel=4)
         tile_dtype = resolve_working_dtype(opened.da, working_dtype)
         return opened, input_hash, shard_bounds, tile_dtype, full_spatial_coords
     except BaseException:

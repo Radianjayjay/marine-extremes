@@ -763,9 +763,9 @@ class _MatDetectcAdapter:
         cal, dres = blob["meta_calendar"], blob["date_resolution"]
         spatial_dims = tuple(blob.get("spatial_dims", []))
         spatial_shape = tuple(blob.get("spatial_shape", []))
-        time_dim = blob["time_dim"]
-        has_mov = blob["has_moving_years"]
-        spatial_coords = _deserialize_spatial_coords(blob["spatial_coords"]) if blob["spatial_coords"] else {}
+        time_dim = str(blob.get("time_dim", "time"))
+        has_mov = bool(blob.get("has_moving_years", False))
+        spatial_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
         for d, n in zip(spatial_dims, spatial_shape, strict=False):
             if d not in spatial_coords:
                 spatial_coords[d] = mat[d].reshape(-1) if d in mat else np.arange(n)

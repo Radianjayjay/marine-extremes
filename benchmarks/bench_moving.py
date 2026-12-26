@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from statistics import median
 
@@ -22,7 +23,7 @@ import pyarrow as pa
 import xarray as xr
 
 import marine_extremes as mx
-from common.runner import emit_json, timer
+from common.runner import emit_json
 from common.synth import date_range, synthetic_ar1_grid
 
 CASES = [(5, 3), (15, 5), (40, 11), (40, 31)]
@@ -44,24 +45,24 @@ def grid(years: int, rows: int) -> xr.DataArray:
 def measure(data: xr.DataArray, window: int, event: str, repeats: int) -> dict:
     elapsed, compute = [], []
     for i in range(repeats + 1):
-        with timer() as t:
-            with mx.detect(
-                data,
-                baseline=mx.MovingBaseline(window_years=window),
-                event=event,
-                return_clim=False,
-                return_intensity_ts=False,
-                return_daily_category_ts=False,
-            ) as result:
-                if i:  # Discard the warm-up.
-                    elapsed.append(t["seconds"])
-                    compute.append(result.metadata["timing_breakdown"]["compute_sec"])
-                if i == repeats:
-                    table = result.events.to_arrow().combine_chunks().replace_schema_metadata(None)
-                    buf = pa.BufferOutputStream()
-                    with pa.ipc.new_stream(buf, table.schema) as stream:
-                        stream.write_table(table)
-                    digest = hashlib.sha256(buf.getvalue()).hexdigest()
+        start = time.perf_counter()
+        with mx.detect(
+            data,
+            baseline=mx.MovingBaseline(window_years=window),
+            event=event,
+            return_clim=False,
+            return_intensity_ts=False,
+            return_daily_category_ts=False,
+        ) as result:
+            if i:  # Discard the warm-up.
+                elapsed.append(time.perf_counter() - start)
+                compute.append(result.metadata["timing_breakdown"]["compute_sec"])
+            if i == repeats:
+                table = result.events.to_arrow().combine_chunks().replace_schema_metadata(None)
+                buf = pa.BufferOutputStream()
+                with pa.ipc.new_stream(buf, table.schema) as stream:
+                    stream.write_table(table)
+                digest = hashlib.sha256(buf.getvalue()).hexdigest()
     return dict(seconds=median(elapsed), compute_sec=median(compute), events=len(table), sha256=digest)
 
 
