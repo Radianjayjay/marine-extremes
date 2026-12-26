@@ -1040,3 +1040,41 @@ def test_loaded_dataarray_survives_source_removal_and_keeps_overwrite_guard(tmp_
     guarded = xr.load_dataarray(source)
     with pytest.raises(ValueError, match="overlaps input dataset"):
         mx.detect(guarded, out=source)
+
+
+def test_multifile_spool_cache_identity_invalidation_and_overwrite_guard(tmp_path):
+    from marine_extremes import streaming as streaming_mod
+
+    data = _make_grid(n_years=3, n_lat=4, n_lon=4)
+    mid = data.sizes["time"] // 2
+    p0, p1 = tmp_path / "part0.nc", tmp_path / "part1.nc"
+    data.isel(time=slice(0, mid)).to_dataset(name="sst").to_netcdf(p0)
+    data.isel(time=slice(mid, None)).to_dataset(name="sst").to_netcdf(p1)
+    cache = tmp_path / "cache"
+    streaming_mod._PROBE_CACHE.clear()
+
+    with mx.open_spool([p0, p1], var="sst", cache_dir=cache) as sp:
+        assert not sp.cache_hit
+        first = sp.cache_path
+    assert first.is_dir()
+    with mx.open_spool([p0, p1], var="sst", cache_dir=cache) as sp:
+        assert sp.cache_hit
+        assert sp.cache_path == first
+
+    changed = data.isel(time=slice(mid, None)).copy()
+    changed.values[0, 1, 1] += 3.0
+    changed.to_dataset(name="sst").to_netcdf(p1)
+    with mx.open_spool([p0, p1], var="sst", cache_dir=cache) as sp:
+        assert not sp.cache_hit
+        assert sp.cache_path != first
+
+    for target in (p0, p1):
+        with pytest.raises(ValueError, match="overlaps input dataset"):
+            mx.detect([p0, p1], var="sst", out=target)
+    ds, _ = streaming_mod.open_path_dataset([p0, p1])
+    try:
+        for target in (p0, p1):
+            with pytest.raises(ValueError, match="overlaps input dataset"):
+                mx.detect(ds["sst"], out=target)
+    finally:
+        ds.close()
