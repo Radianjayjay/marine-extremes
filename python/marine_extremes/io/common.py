@@ -449,12 +449,27 @@ def _compute_bounded_chunks(
     itemsize: int,
     target_bytes: int = 4 * 1024 * 1024,
     max_last_axis: int = 4096,
+    spatial_ndim: int = 0,
 ) -> tuple[int, ...]:
-    """Compute HDF5/NetCDF/Zarr chunk shape bounded to ``<= target_bytes`` (strictly < 4 GiB HDF5 limit)."""
+    """Compute HDF5/NetCDF/Zarr chunk shape bounded to ``<= target_bytes`` (strictly < 4 GiB HDF5 limit).
+
+    When ``spatial_ndim > 0``, spatial chunk extents are chosen to match the streaming
+    tile partition (prefix spatial axes written one slice at a time, split axis written
+    in 16-row aligned strips, trailing spatial axes written in full).  This lets each
+    tile write complete HDF5/Zarr chunks without read-modify-write cycles.
+    """
     if not shape:
         return ()
     chunks = [max(1, min(int(s), 64)) for s in shape[:-1]]
     chunks.append(max(1, min(int(shape[-1]), max_last_axis)))
+    sp = min(max(0, int(spatial_ndim)), len(shape))
+    if sp == 1:
+        chunks[0] = max(1, min(int(shape[0]), 16))
+    elif sp >= 2:
+        for i in range(sp - 2):
+            chunks[i] = 1
+        chunks[sp - 2] = max(1, min(int(shape[sp - 2]), 16))
+        chunks[sp - 1] = max(1, min(int(shape[sp - 1]), 64))
     elem_size = max(1, int(itemsize))
     for i in range(len(chunks) - 1):
         while chunks[i] > 1 and math.prod(chunks) * elem_size > target_bytes:

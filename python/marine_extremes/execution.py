@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import time as time_mod
 import warnings
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -206,6 +208,61 @@ def prepare_output(
     return spec
 
 
+_ASYNC_SAFE_SINK_FORMATS: frozenset[str] = frozenset(
+    {"parquet", "feather", "csv", "csv_entries", "zarr", "npz", "mat", "mat_detectc", "netcdf"}
+)
+
+
+def _writer_hdf5_safe(sink: _BaseResultSink, clim_writer: ClimSideWriter | None, opened: OpenedInput) -> bool:
+    """Return True when background tile writes cannot race with libhdf5 on the main thread."""
+    fmt = getattr(sink, "fmt", None)
+    if fmt not in _ASYNC_SAFE_SINK_FORMATS:
+        return False
+    clim_fmt = getattr(clim_writer, "_fmt", None) if clim_writer is not None else None
+    uses_hdf5_writer = fmt == "netcdf" or clim_fmt == "netcdf"
+    if uses_hdf5_writer and getattr(opened, "spool", None) is None:
+        # NetCDF4/HDF5 is not thread-safe when another thread reads HDF5 inputs.
+        # Only allow overlap when the main thread reads Rust spool binary strips.
+        return False
+    return True
+
+
+def _can_overlap_writes(sink: _BaseResultSink, clim_writer: ClimSideWriter | None, opened: OpenedInput) -> bool:
+    env = os.environ.get("MX_ASYNC_WRITE")
+    if env is not None and env.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return _writer_hdf5_safe(sink, clim_writer, opened)
+
+
+def _run_tile_write(
+    tile: SpatialTile,
+    active_local: np.ndarray,
+    cal_det: Any,
+    sink: _BaseResultSink,
+    clim_writer: ClimSideWriter | None,
+    sink_kwargs: dict[str, Any] | None,
+) -> float:
+    """Execute one tile's sink + clim side-writer writes and return elapsed wall time."""
+    tw0 = time_mod.perf_counter()
+    if sink_kwargs is None:
+        sink.record_tile(tile, active_local, cal_det)
+        if clim_writer is not None:
+            clim_writer.record_tile(tile, active_local)
+    else:
+        sink.record_tile(tile, active_local, cal_det, **sink_kwargs)
+        if clim_writer is not None:
+            clim_writer.record_tile(
+                tile,
+                active_local,
+                clim=sink_kwargs.get("clim"),
+                thresh_high=sink_kwargs.get("thresh_high"),
+                thresh_low=sink_kwargs.get("thresh_low"),
+                n_valid=sink_kwargs.get("n_valid"),
+                trend=sink_kwargs.get("trend"),
+            )
+    return time_mod.perf_counter() - tw0
+
+
 def run_tiles(
     prepared: PreparedBaseline,
     tiles: list[SpatialTile],
@@ -226,76 +283,99 @@ def run_tiles(
     write_sec = 0.0
     t_loop_start = time_mod.perf_counter()
     last_log_t = t_loop_start
-    for tile_i, tile in enumerate(tiles, 1):
-        active_local, res_core = prepared.run_tile(tile)
-        io_sec += prepared.last_tile_io_sec
-        prep_sec += prepared.last_tile_prep_sec
-        compute_sec += prepared.last_tile_compute_sec
-        if opened.spool is not None and opened.owns_spool:
-            opened.spool.release_tile(tile.flat_start)
 
-        tw0 = time_mod.perf_counter()
-        if res_core is None:
-            sink.record_tile(tile, active_local, cal_det)
-            if clim_writer is not None:
-                clim_writer.record_tile(tile, active_local)
-        else:
-            crossed_steps += int(res_core.pop("crossed_threshold_steps", 0))
-            degenerate_steps += int(res_core.pop("degenerate_threshold_steps", 0))
-            clim_arr = res_core.pop("clim", None)
-            hi_arr = res_core.pop("thresh_high", None)
-            lo_arr = res_core.pop("thresh_low", None)
-            nv_arr = res_core.pop("n_valid", None)
-            trend_arr = res_core.pop("trend", None)
-            diagnostics = None
-            if prepared.ctx.return_diagnostics:
-                anomalies = res_core.pop("anomalies")
-                bits = res_core.pop("diagnostic_bits")
-                diagnostics = {"anomaly_ts": anomalies[:, 0], "standardized_anomaly_ts": anomalies[:, 1]}
-                for bit, name in enumerate(("valid_ts", "exceedance_high_ts", "exceedance_low_ts", "event_high_ts", "event_low_ts")):
-                    diagnostics[name] = (bits >> bit) & 1
-            sink.record_tile(
-                tile,
-                active_local,
-                cal_det,
-                diagnostics=diagnostics,
-                raw_events=res_core.pop("events"),
-                tile_summary=res_core.pop("tile_summary", None),
-                clim=clim_arr,
-                thresh_high=hi_arr,
-                thresh_low=lo_arr,
-                n_valid=nv_arr,
-                intensity_ts=res_core.pop("intensity_ts", None),
-                intensity_high_ts=res_core.pop("intensity_high_ts", None),
-                intensity_low_ts=res_core.pop("intensity_low_ts", None),
-                daily_category_ts=res_core.pop("daily_category_ts", None),
-                event_category_ts=res_core.pop("event_category_ts", None),
-                trend=trend_arr,
-            )
-            if clim_writer is not None:
-                clim_writer.record_tile(
-                    tile,
-                    active_local,
-                    clim=clim_arr,
-                    thresh_high=hi_arr,
-                    thresh_low=lo_arr,
-                    n_valid=nv_arr,
-                    trend=trend_arr,
+    executor: ThreadPoolExecutor | None = None
+    use_async = n_tiles > 1 and _can_overlap_writes(sink, clim_writer, opened)
+    if use_async:
+        try:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mx-writer")
+        except Exception:
+            executor = None
+    pending: Future[float] | None = None
+
+    def _drain_pending() -> None:
+        nonlocal pending, write_sec
+        if pending is not None:
+            fut = pending
+            pending = None
+            write_sec += fut.result()
+
+    try:
+        for tile_i, tile in enumerate(tiles, 1):
+            active_local, res_core = prepared.run_tile(tile)
+            io_sec += prepared.last_tile_io_sec
+            prep_sec += prepared.last_tile_prep_sec
+            compute_sec += prepared.last_tile_compute_sec
+            if opened.spool is not None and opened.owns_spool:
+                opened.spool.release_tile(tile.flat_start)
+
+            sink_kwargs: dict[str, Any] | None = None
+            if res_core is not None:
+                crossed_steps += int(res_core.pop("crossed_threshold_steps", 0))
+                degenerate_steps += int(res_core.pop("degenerate_threshold_steps", 0))
+                clim_arr = res_core.pop("clim", None)
+                hi_arr = res_core.pop("thresh_high", None)
+                lo_arr = res_core.pop("thresh_low", None)
+                nv_arr = res_core.pop("n_valid", None)
+                trend_arr = res_core.pop("trend", None)
+                diagnostics = None
+                if prepared.ctx.return_diagnostics:
+                    anomalies = res_core.pop("anomalies")
+                    bits = res_core.pop("diagnostic_bits")
+                    diagnostics = {"anomaly_ts": anomalies[:, 0], "standardized_anomaly_ts": anomalies[:, 1]}
+                    for bit, name in enumerate(
+                        ("valid_ts", "exceedance_high_ts", "exceedance_low_ts", "event_high_ts", "event_low_ts")
+                    ):
+                        diagnostics[name] = (bits >> bit) & 1
+                sink_kwargs = {
+                    "diagnostics": diagnostics,
+                    "raw_events": res_core.pop("events"),
+                    "tile_summary": res_core.pop("tile_summary", None),
+                    "clim": clim_arr,
+                    "thresh_high": hi_arr,
+                    "thresh_low": lo_arr,
+                    "n_valid": nv_arr,
+                    "intensity_ts": res_core.pop("intensity_ts", None),
+                    "intensity_high_ts": res_core.pop("intensity_high_ts", None),
+                    "intensity_low_ts": res_core.pop("intensity_low_ts", None),
+                    "daily_category_ts": res_core.pop("daily_category_ts", None),
+                    "event_category_ts": res_core.pop("event_category_ts", None),
+                    "trend": trend_arr,
+                }
+                del clim_arr, hi_arr, lo_arr, nv_arr, trend_arr
+            del res_core
+
+            if executor is not None:
+                # Wait for the previous in-flight write before submitting the next so at most
+                # one write future (and its tile arrays) is live at a time.
+                _drain_pending()
+                pending = executor.submit(
+                    _run_tile_write, tile, active_local, cal_det, sink, clim_writer, sink_kwargs
                 )
-            del clim_arr, hi_arr, lo_arr, nv_arr, trend_arr
-        del res_core
-        write_sec += time_mod.perf_counter() - tw0
+            else:
+                tw0 = time_mod.perf_counter()
+                _run_tile_write(tile, active_local, cal_det, sink, clim_writer, sink_kwargs)
+                write_sec += time_mod.perf_counter() - tw0
 
-        now = time_mod.perf_counter()
-        if tile_i == 1 or tile_i == n_tiles or (now - last_log_t) >= 1.0:
-            elapsed_loop = now - t_loop_start
-            eta = (elapsed_loop / tile_i) * (n_tiles - tile_i) if tile_i < n_tiles else 0.0
-            emit(
-                f"[marine_extremes] tile {tile_i}/{n_tiles} ({100.0 * tile_i / n_tiles:.1f}%) "
-                f"elapsed={now - t_total_start:.2f}s eta={eta:.2f}s "
-                f"io={io_sec:.2f}s prep={prep_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s"
-            )
-            last_log_t = now
+            now = time_mod.perf_counter()
+            if tile_i == 1 or tile_i == n_tiles or (now - last_log_t) >= 1.0:
+                elapsed_loop = now - t_loop_start
+                eta = (elapsed_loop / tile_i) * (n_tiles - tile_i) if tile_i < n_tiles else 0.0
+                emit(
+                    f"[marine_extremes] tile {tile_i}/{n_tiles} ({100.0 * tile_i / n_tiles:.1f}%) "
+                    f"elapsed={now - t_total_start:.2f}s eta={eta:.2f}s "
+                    f"io={io_sec:.2f}s prep={prep_sec:.2f}s compute={compute_sec:.2f}s write={write_sec:.2f}s"
+                )
+                last_log_t = now
+        _drain_pending()
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+        if pending is not None:
+            try:
+                _drain_pending()
+            except Exception:
+                pass
 
     if crossed_steps > 0:
         metadata["crossed_threshold_steps"] = crossed_steps
