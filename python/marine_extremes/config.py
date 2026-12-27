@@ -23,6 +23,7 @@ from marine_extremes.cf import resolve_time_dim, select_dataset_var
 from marine_extremes.compat import CompatProfile
 from marine_extremes.io import align_out_suffix, resolve_out_format
 from marine_extremes.masking import LazyMask, _normalize_values, _values_overlap, build_mask, get_lazy_mask_spec
+from marine_extremes.parameters import validate_int_param
 from marine_extremes.result import DetectResult
 from marine_extremes.streaming import (
     open_path_dataset,
@@ -76,17 +77,152 @@ def _as_optional_pair(val: Any, name: str) -> tuple[Any, Any] | None:
     raise ValueError(f"{name} must be a 2-element sequence, got {val!r}.")
 
 
+# Top-level and nested config keys whose values must be actual booleans.
+_BOOLEAN_CONFIG_KEYS = frozenset({
+    "return_clim",
+    "return_valid_count",
+    "return_intensity_ts",
+    "return_daily_category_ts",
+    "return_event_category_ts",
+    "return_diagnostics",
+    "progress",
+    "zarr_region",
+    "invert_mask",
+    "aux_nan_as_valid",
+    "deseasonalize",
+    "center",
+    "strict_inequality",
+})
+_AUX_INCLUSIVE_VALUES = frozenset({"both", "neither", "left", "right"})
+
+
+def _require_config_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"Config option {name!r} must be a boolean (true/false), got {value!r} "
+            f"({type(value).__name__}); quoted strings such as 'false'/'true' are not accepted."
+        )
+    return value
+
+
+def _validate_config_booleans(node: Any, path: str = "$") -> None:
+    """Reject string booleans (and other non-boolean values) for boolean config keys."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            child_path = f"{path}.{key}"
+            if key in _BOOLEAN_CONFIG_KEYS:
+                if key == "aux_nan_as_valid" and value is None:
+                    pass
+                else:
+                    _require_config_bool(value, child_path)
+            elif key == "aux_inclusive":
+                if isinstance(value, bool):
+                    pass
+                elif isinstance(value, str) and value in _AUX_INCLUSIVE_VALUES:
+                    pass
+                else:
+                    raise ValueError(
+                        f"Config option {child_path!r} must be a boolean or one of "
+                        f"{sorted(_AUX_INCLUSIVE_VALUES)}, got {value!r}."
+                    )
+            elif key == "squeeze_singleton" and isinstance(value, str) and value.strip().lower() in ("true", "false"):
+                raise ValueError(
+                    f"Config option {child_path!r} received the string boolean {value!r}; "
+                    "use an unquoted YAML/JSON boolean or a dimension name."
+                )
+            _validate_config_booleans(value, child_path)
+    elif isinstance(node, list):
+        for i, item in enumerate(node):
+            _validate_config_booleans(item, f"{path}[{i}]")
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """PyYAML SafeLoader that rejects duplicate explicit mapping keys.
+
+    YAML merge keys (``<<``) are handled per the YAML merge specification:
+    explicit keys override merged keys, while duplicate explicit keys (including
+    keys repeated across entries) raise ValueError with the key and line number.
+    """
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None, None, f"expected a mapping node, but found {node.id}", node.start_mark
+            )
+        explicit: dict[Any, Any] = {}
+        explicit_lines: dict[Any, int] = {}
+        merged: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                merged_value = self.construct_object(value_node, deep=True)
+                sources = merged_value if isinstance(merged_value, list) else [merged_value]
+                for src in sources:
+                    if not isinstance(src, dict):
+                        raise yaml.constructor.ConstructorError(
+                            "while constructing a mapping", node.start_mark,
+                            "merge key '<<' expects a mapping or list of mappings", value_node.start_mark,
+                        )
+                    for k, v in src.items():
+                        if k not in merged:
+                            merged[k] = v
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    "found unhashable key", key_node.start_mark,
+                ) from exc
+            if key in explicit:
+                first_line = explicit_lines.get(key)
+                line = key_node.start_mark.line + 1
+                column = key_node.start_mark.column + 1
+                detail = f" at line {line}, column {column}"
+                if first_line is not None:
+                    detail += f" (first defined at line {first_line})"
+                raise ValueError(f"duplicate key {key!r} in YAML mapping{detail}.")
+            explicit[key] = self.construct_object(value_node, deep=deep)
+            explicit_lines[key] = key_node.start_mark.line + 1
+        merged.update(explicit)
+        return merged
+
+
+class _JsonPairs(list):
+    pass
+
+
+def _json_pairs_hook(pairs: list[tuple[str, Any]]) -> _JsonPairs:
+    return _JsonPairs(pairs)
+
+
+def _reconstruct_unique_json(node: Any, path: str = "$") -> Any:
+    if isinstance(node, _JsonPairs):
+        result: dict[str, Any] = {}
+        for key, value in node:
+            if key in result:
+                child = f"{path}.{key}" if str(key).isidentifier() else f"{path}[{key!r}]"
+                raise ValueError(f"duplicate key {key!r} in JSON config at {child}.")
+            child = f"{path}.{key}" if str(key).isidentifier() else f"{path}[{key!r}]"
+            result[key] = _reconstruct_unique_json(value, child)
+        return result
+    if isinstance(node, list):
+        return [_reconstruct_unique_json(item, f"{path}[{i}]") for i, item in enumerate(node)]
+    return node
+
+
 def _load_config(path: str | Path) -> dict[str, Any]:
     p = Path(path)
     text = p.read_text(encoding="utf-8")
     if p.suffix in (".yaml", ".yml"):
-        loaded = yaml.safe_load(text)
+        loaded = yaml.load(text, Loader=_UniqueKeySafeLoader)
     elif p.suffix == ".json":
-        loaded = json.loads(text)
+        loaded = _reconstruct_unique_json(json.loads(text, object_pairs_hook=_json_pairs_hook))
     else:
         raise ValueError(f"Config must be .yaml, .yml, or .json, got {p.suffix}")
     if not isinstance(loaded, dict):
         raise ValueError(f"Config root must be a mapping (key: value), got {type(loaded).__name__}.")
+    _validate_config_booleans(loaded)
     return loaded
 
 
@@ -121,12 +257,14 @@ def _parse_baseline(raw: dict[str, Any] | Sequence[Any] | None) -> Any:
             start=raw.get("start"),
             end=raw.get("end"),
             fit_period=_as_optional_pair(raw.get("fit_period"), "baseline.fit_period"),
-            deseasonalize=raw.get("deseasonalize", True),
+            deseasonalize=_require_config_bool(raw.get("deseasonalize", True), "baseline.deseasonalize"),
         )
     if kind == "moving":
         return MovingBaseline(
-            window_years=raw.get("window_years", 31),
-            center=raw.get("center", True),
+            window_years=validate_int_param(
+                "baseline.window_years", raw.get("window_years", 31), minimum=1
+            ),
+            center=_require_config_bool(raw.get("center", True), "baseline.center"),
             boundary=raw.get("boundary", "clamp"),
             clim_data=raw.get("clim_data"),
             clim_time=raw.get("clim_time"),
@@ -376,17 +514,29 @@ def _parse_mask(
     aux = _slice_da_for_region(aux, region, mask_tdim)
     data = _slice_da_for_region(data, region, mask_tdim)
 
+    invert_mask = _require_config_bool(raw.get("invert_mask", False), "mask.invert_mask")
+    aux_nan_as_valid = raw.get("aux_nan_as_valid")
+    if aux_nan_as_valid is not None:
+        aux_nan_as_valid = _require_config_bool(aux_nan_as_valid, "mask.aux_nan_as_valid")
+    aux_inclusive = raw.get("aux_inclusive", True)
+    if not isinstance(aux_inclusive, bool) and not (
+        isinstance(aux_inclusive, str) and aux_inclusive in _AUX_INCLUSIVE_VALUES
+    ):
+        raise ValueError(
+            f"Config option 'mask.aux_inclusive' must be a boolean or one of "
+            f"{sorted(_AUX_INCLUSIVE_VALUES)}, got {aux_inclusive!r}."
+        )
     built = build_mask(
         data=data,
         mask=mask_arr,
-        invert_mask=raw.get("invert_mask", False),
+        invert_mask=invert_mask,
         aux=aux,
         aux_max=raw.get("aux_max"),
         aux_min=raw.get("aux_min"),
-        aux_inclusive=raw.get("aux_inclusive", True),
+        aux_inclusive=aux_inclusive,
         aux_exclude_value=aux_exclude_value,
         aux_na_value=aux_na_value,
-        aux_nan_as_valid=raw.get("aux_nan_as_valid"),
+        aux_nan_as_valid=aux_nan_as_valid,
         exclude_value=raw.get("exclude_value"),
         atol=mask_atol,
         exclude_range=raw.get("exclude_range"),
