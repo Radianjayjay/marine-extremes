@@ -30,10 +30,12 @@ from marine_extremes.catalog import is_str_dtype, to_str_list
 from marine_extremes.io.common import (
     ALL_GRID_VAR_NAMES,
     CATEGORY_MISSING,
+    _available_name,
     _cleanup_path,
     _compute_bounded_chunks,
     _deserialize_spatial_coords,
     _encode_csr_counts,
+    _output_lock,
     _serialize_spatial_coords,
     _staging_path,
     _str_to_s1_2d,
@@ -42,9 +44,9 @@ from marine_extremes.io.common import (
     resolve_out_format,
     validate_save_target,
 )
-from marine_extremes.io.netcdf import _set_nc_attrs, _write_nc_spatial_coords
+from marine_extremes.io.netcdf import _nc_events_group, _set_nc_attrs, _write_nc_spatial_coords
 from marine_extremes.io.tabular import _PARQUET_ROW_GROUP_ROWS, _parquet_writer_kwargs
-from marine_extremes.io.zarr import _create_zarr_grid_shell
+from marine_extremes.io.zarr import _create_zarr_grid_shell, _zarr_events_group
 from marine_extremes.streaming import _paths_overlap, iter_shard_tiles, validate_output_path
 
 from .catalog import _merge_parquet_summaries, parquet_index
@@ -490,10 +492,10 @@ def _merge_netcdf_shards(
                 for c in ("doy", "year", time_dim)
                 if c in nc.variables and c not in sp_set
             }
-            has_ev = "events" in nc.groups
+            grp = _nc_events_group(nc)
+            has_ev = grp is not None
             ev_str_max: dict[str, int] = {}
             if has_ev:
-                grp = nc.groups["events"]
                 for vname, v in grp.variables.items():
                     if vname != "grid_offsets" and v.dtype == np.dtype("S1") and v.ndim == 2:
                         ev_str_max[vname] = max(ev_str_max.get(vname, 1), int(v.shape[1]))
@@ -563,18 +565,13 @@ def _merge_netcdf_shards(
                 dims = tuple(sv.dimensions)
                 full_shape = tuple(int(dst.dimensions[d].size) for d in dims)
                 dt = np.dtype(sv.dtype)
-                chunks = _compute_bounded_chunks(full_shape, dt.itemsize) if dims else None
+                chunks = _compute_bounded_chunks(full_shape, dt.itemsize, spatial_ndim=len(ref.spatial_dims)) if dims else None
                 kw: dict[str, Any] = {"zlib": True, "complevel": 1} if dims else {}
                 if chunks:
                     kw["chunksizes"] = chunks
-                if dt == np.dtype(np.int8):
-                    dv = dst.createVariable(vname, "i1", dims, **kw)
-                elif dt == np.dtype(np.int32):
-                    dv = dst.createVariable(vname, "i4", dims, **kw)
-                else:
-                    code = "f4" if dt == np.dtype(np.float32) else "f8"
-                    fill = sv.getncattr("_FillValue") if "_FillValue" in sv.ncattrs() else np.nan
-                    dv = dst.createVariable(vname, code, dims, fill_value=fill, **kw)
+                if "_FillValue" in sv.ncattrs():
+                    kw["fill_value"] = sv.getncattr("_FillValue")
+                dv = dst.createVariable(vname, dt, dims, **kw)
                 for ak in sv.ncattrs():
                     if ak != "_FillValue":
                         dv.setncattr(ak, sv.getncattr(ak))
@@ -583,8 +580,10 @@ def _merge_netcdf_shards(
             dst_ev_grp: Any = None
             ev_var_names: list[str] = []
             if has_events:
-                src_ev = src0.groups["events"]
-                dst_ev_grp = dst.createGroup("events")
+                src_ev = _nc_events_group(src0)
+                group_name = _available_name("events", dst.variables)
+                dst.setncattr("marine_extremes_events_group", group_name)
+                dst_ev_grp = dst.createGroup(group_name)
                 dst_ev_grp.createDimension("event", None)
                 for vname, sv in src_ev.variables.items():
                     if vname == "grid_offsets":
@@ -613,14 +612,14 @@ def _merge_netcdf_shards(
                 )
 
         def _read_events(src: Any) -> tuple[np.ndarray, int]:
-            src_ev = src.groups["events"]
+            src_ev = _nc_events_group(src)
             return (
                 src_ev.variables["grid_offsets"][:],
                 int(src_ev.dimensions["event"].size),
             )
 
         def _write_chunk(src: Any, c0: int, c1: int, ev_cursor: int) -> None:
-            src_ev = src.groups["events"]
+            src_ev = _nc_events_group(src)
             sl_dst = slice(ev_cursor + c0, ev_cursor + c1)
             for vname in ev_var_names:
                 sv = src_ev.variables[vname]
@@ -878,9 +877,9 @@ def _merge_zarr_shards(
                 vsig[k] = (extra_sh, str(arr.dtype))
         has_grids = any(v in root for v in ALL_GRID_VAR_NAMES) or bool(vsig)
         non_sp = {c: np.asarray(root[c][:]) for c in ("doy", "year", time_dim) if c in root and c not in sp_set}
-        has_ev = "events" in root
+        events = _zarr_events_group(root)
+        has_ev = events is not None
         if has_ev and "shard_index" in meta:
-            events = root["events"]
             names = set(events.array_keys()) - {"grid_offsets"}
             columns = events.attrs.get("event_columns", list(names))
             if (
@@ -966,7 +965,7 @@ def _merge_zarr_shards(
                         else (np.int32(0) if dt == np.dtype(np.int32) else np.nan)
                     )
                     var_items.append((vname, dims, shape, dt, fill, dict(v.attrs)))
-                _create_zarr_grid_shell(tmp_path, var_items, coords, safe_attrs)
+                _create_zarr_grid_shell(tmp_path, var_items, coords, safe_attrs, spatial_ndim=len(ref.spatial_dims))
             dst_root = zarr.open_group(str(tmp_path), mode="r+")
         else:
             dst_root = zarr.open_group(str(tmp_path), mode="w")
@@ -976,8 +975,10 @@ def _merge_zarr_shards(
         dst_ev: Any = None
         ev_cols: list[str] = []
         if has_events:
-            src0_ev = src0_root["events"]
-            dst_ev = dst_root.create_group("events")
+            src0_ev = _zarr_events_group(src0_root)
+            group_name = _available_name("events", (*ref.spatial_dims, safe_attrs.get("marine_extremes_time_dim")))
+            dst_root.attrs["marine_extremes_events_group"] = group_name
+            dst_ev = dst_root.create_group(group_name)
             ev_cols = list(src0_ev.attrs.get("event_columns", [k for k in src0_ev.keys() if k != "grid_offsets"]))
             for cname in ev_cols:
                 dst_ev.create_array(cname, shape=(0,), chunks=(4096,), dtype=src0_ev[cname].dtype)
@@ -995,12 +996,12 @@ def _merge_zarr_shards(
                 )
 
         def _read_events(sr: Any) -> tuple[np.ndarray, int]:
-            s_ev = sr["events"]
+            s_ev = _zarr_events_group(sr)
             n_ev = int(s_ev[ev_cols[0]].shape[0]) if ev_cols else 0
             return s_ev["grid_offsets"][...], n_ev
 
         def _write_chunk(sr: Any, c0: int, c1: int, ev_cursor: int) -> None:
-            s_ev = sr["events"]
+            s_ev = _zarr_events_group(sr)
             for cname in ev_cols:
                 dst_ev[cname].append(np.asarray(s_ev[cname][c0:c1]))
 
@@ -1081,6 +1082,14 @@ def _destination_stage(tmp_path: Path, dst_path: Path) -> Path:
     return sibling
 
 
+def _shard_identity(path: Path) -> tuple[tuple[int, ...], ...]:
+    stats = [path.lstat()]
+    if path.is_dir():
+        metadata = path / ("zarr.json" if (path / "zarr.json").exists() else ".zattrs")
+        stats.append(metadata.lstat())
+    return tuple((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in stats)
+
+
 def merge_shards(
     inputs: str | Path | Sequence[str | Path],
     out: str | Path,
@@ -1098,6 +1107,7 @@ def merge_shards(
     clim_out_path = Path(clim_out) if clim_out is not None else None
     validate_output_path(out_path, paths)
 
+    identities = {p: _shard_identity(p) for p in paths} if delete_shards else {}
     formats = {detect_file_format(p) for p in paths}
     if len(formats) != 1:
         raise ValueError(f"All shard inputs must have the same format, got {sorted(formats)}.")
@@ -1150,6 +1160,8 @@ def merge_shards(
             raise FileNotFoundError(f"Companion clim_out shard path(s) do not exist: {missing_clim}")
         validate_output_path(out_path, clim_paths)
         validate_output_path(clim_out_path, clim_paths)
+        if delete_shards:
+            identities.update((p, _shard_identity(p)) for p in clim_paths)
         clim_fmts = {detect_file_format(cp) for cp in clim_paths}
         if len(clim_fmts) != 1:
             raise ValueError(f"All companion clim_out shards must have the same format, got {sorted(clim_fmts)}.")
@@ -1210,8 +1222,14 @@ def merge_shards(
         raise
 
     if delete_shards:
-        for p in (*ordered_paths, *clim_shard_paths):
-            _cleanup_path(p)
+        for p in sorted((*ordered_paths, *clim_shard_paths)):
+            try:
+                with _output_lock(p, transient=True):
+                    if _shard_identity(p) != identities[p]:
+                        raise ValueError("shard changed during merge")
+                    _cleanup_path(p)
+            except (OSError, ValueError) as exc:
+                warnings.warn(f"Skipping deletion of '{p}': {exc}", UserWarning, stacklevel=2)
 
     return out_path
 

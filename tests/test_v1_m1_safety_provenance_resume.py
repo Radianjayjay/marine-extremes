@@ -244,16 +244,16 @@ def test_sharded_minimal_provenance_reason_is_accurate(tmp_path: Path) -> None:
         assert "minimal" in reason
 
 
-def test_publish_staged_outputs_cleans_dangling_symlink(tmp_path: Path) -> None:
+def test_publish_staged_outputs_rejects_dangling_symlink(tmp_path: Path) -> None:
     from marine_extremes.io.common import publish_staged_outputs
 
     dangling = tmp_path / "dangling.parquet"
     dangling.symlink_to(tmp_path / "nonexistent_target.parquet")
     staged = tmp_path / ".staged.parquet"
     staged.write_bytes(b"payload")
-    publish_staged_outputs([(staged, dangling)])
-    assert dangling.is_file() and not dangling.is_symlink()
-    assert dangling.read_bytes() == b"payload"
+    with pytest.raises(ValueError, match="symlink"):
+        publish_staged_outputs([(staged, dangling)])
+    assert dangling.is_symlink() and staged.read_bytes() == b"payload"
 
 
 @pytest.mark.parametrize("region", [False, True])

@@ -147,6 +147,9 @@ def init_zarr_output(
     try:
         input_hash = input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
         if region is not None:
+            from marine_extremes.api import _region_squeeze
+
+            squeeze_singleton = _region_squeeze(opened, region, squeeze_singleton)
             _apply_region(opened, region, None, squeeze_singleton)
         if not opened.spatial_dims or opened.spatial_shape[0] < shard_count:
             raise ValueError(

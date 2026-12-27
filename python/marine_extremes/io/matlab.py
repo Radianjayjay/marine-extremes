@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import struct
 import warnings
 from pathlib import Path
@@ -40,6 +39,7 @@ from marine_extremes.io.common import (
     TREND_VAR_NAMES,
     TS_VAR_NAMES,
     OutputSpec,
+    _available_name,
     _cleanup_path,
     _common_meta_attrs,
     _compute_bounded_chunks,
@@ -48,6 +48,7 @@ from marine_extremes.io.common import (
     _serialize_spatial_coords,
     _staging_path,
     grid_var_attrs,
+    publish_staged_outputs,
 )
 from marine_extremes.io.sinks import _BufferedGridWriter
 from marine_extremes.streaming import SpatialTile
@@ -270,7 +271,9 @@ class _MatV73Writer:
 
     def _init_events_group(self, schema: pa.Schema) -> None:
         assert self._f is not None
-        grp = self._f.create_group("events")
+        group_name = _available_name("events", (*self.spec.spatial_dims, *self._f))
+        self._f.attrs["marine_extremes_events_group"] = group_name
+        grp = self._f.create_group(group_name)
         self._ev_grp = grp
         self._ev_field_dtypes = {}
         for fld in schema:
@@ -348,13 +351,15 @@ class _MatV73Writer:
                     _write_mat_v73_dataset(
                         self._ev_grp, fname, np.empty((0,), dtype=fdt), logical_dtype=fdt, compress=False
                     )
-            _write_mat_v73_dataset(self._f, "grid_offsets", grid_offsets.reshape(-1), compress=False)
+            offsets_name = _available_name("grid_offsets", (*self.spec.spatial_dims, *self._f))
+            self._f.attrs["marine_extremes_grid_offsets_name"] = offsets_name
+            _write_mat_v73_dataset(self._f, offsets_name, grid_offsets.reshape(-1), compress=False)
         self._f.attrs["marine_extremes_metadata_json"] = json.dumps(self.spec.attrs, default=str)
         self._f.close()
         self._f = None
         self._ev_grp = None
         _write_mat_v73_header(self._tmp_path)
-        os.replace(self._tmp_path, self.path)
+        publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
 
     def close(self) -> None:
@@ -449,7 +454,8 @@ class _MatV73Adapter:
             blob = _mat_meta_blob(f)
             cal = calendar if calendar is not None else blob["meta_calendar"]
             dres = date_resolution if date_resolution is not None else blob["date_resolution"]
-            return _read_mat_v73_events_group(f["events"], start=start, stop=stop, calendar=cal, date_resolution=dres)
+            group_name = f.attrs.get("marine_extremes_events_group", "events")
+            return _read_mat_v73_events_group(f[group_name], start=start, stop=stop, calendar=cal, date_resolution=dres)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         import h5py
@@ -469,11 +475,13 @@ class _MatV73Adapter:
             }
 
             catalog = None
-            if "events" in f and "grid_offsets" in f:
-                grid_offsets = f["grid_offsets"][...]
+            group_name = f.attrs.get("marine_extremes_events_group", "events")
+            offsets_name = f.attrs.get("marine_extremes_grid_offsets_name", "grid_offsets")
+            if group_name in f and isinstance(f[group_name], h5py.Group) and offsets_name in f:
+                grid_offsets = f[offsets_name][...]
                 if events_in_memory:
                     store = MemoryEventStore(
-                        _read_mat_v73_events_group(f["events"], calendar=cal, date_resolution=dres),
+                        _read_mat_v73_events_group(f[group_name], calendar=cal, date_resolution=dres),
                         calendar=cal,
                         date_resolution=dres,
                     )
@@ -706,7 +714,7 @@ class _MatDetectcWriter(_BufferedGridWriter):
                         _write_mat_v73_dataset(fh, name, arr)
                 _write_mat_v73_char(fh, "marine_extremes_meta_json", meta_json)
             _write_mat_v73_header(tmp_path)
-            os.replace(tmp_path, self.path)
+            publish_staged_outputs(((tmp_path, self.path),))
         except BaseException:
             _cleanup_path(tmp_path)
             raise

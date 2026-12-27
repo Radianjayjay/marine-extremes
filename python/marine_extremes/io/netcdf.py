@@ -28,15 +28,16 @@ from marine_extremes.io.common import (
     DIAGNOSTIC_NAMES,
     TREND_VAR_NAMES,
     OutputSpec,
+    _available_name,
     _cleanup_path,
     _common_meta_attrs,
     _compute_bounded_chunks,
     _encode_event_col_numpy,
     _is_identity_local,
-    _replace_directory,
     _staging_path,
     _str_to_s1_2d,
     grid_var_attrs,
+    publish_staged_outputs,
 )
 from marine_extremes.streaming import SpatialTile
 
@@ -163,9 +164,7 @@ class _NetCDFWriter:
 
     def _init_events_group(self, schema: pa.Schema) -> None:
         assert self._ds is not None
-        group_name = "events"
-        while group_name in self._ds.variables:
-            group_name = "_" + group_name
+        group_name = _available_name("events", self._ds.variables)
         if group_name != "events":
             self._ds.setncattr("marine_extremes_events_group", group_name)
         grp = self._ds.createGroup(group_name)
@@ -261,7 +260,7 @@ class _NetCDFWriter:
         self._ds.close()
         self._ds = None
         self._ev_grp = None
-        os.replace(self._tmp_path, self.path)
+        publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
 
     def close(self) -> None:
@@ -274,6 +273,10 @@ class _NetCDFWriter:
             self._ev_grp = None
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+
+
+def _nc_events_group(nc: Any) -> Any:
+    return nc.groups.get(getattr(nc, "marine_extremes_events_group", "events"))
 
 
 def _read_nc_events_group(
@@ -320,8 +323,7 @@ class _NetCDFAdapter:
             meta = json.loads(meta_json) if meta_json else {}
             cal = calendar if calendar is not None else meta.get("calendar")
             dres = date_resolution if date_resolution is not None else meta.get("date_resolution")
-            group_name = getattr(ds, "marine_extremes_events_group", "events")
-            return _read_nc_events_group(ds.groups[group_name], start=start, stop=stop, calendar=cal, date_resolution=dres)
+            return _read_nc_events_group(_nc_events_group(ds), start=start, stop=stop, calendar=cal, date_resolution=dres)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         import netCDF4 as nc4
@@ -340,9 +342,8 @@ class _NetCDFAdapter:
             has_grids = any(v in nc.variables for v in ALL_GRID_VAR_NAMES)
 
             catalog = None
-            group_name = getattr(nc, "marine_extremes_events_group", "events")
-            if group_name in nc.groups:
-                ev_grp = nc.groups[group_name]
+            ev_grp = _nc_events_group(nc)
+            if ev_grp is not None:
                 grid_offsets = ev_grp.variables["grid_offsets"][:]
                 if events_in_memory:
                     store = MemoryEventStore(
@@ -570,10 +571,9 @@ class ClimSideWriter:
             if self._ds is not None:
                 self._ds.close()
                 self._ds = None
-            os.replace(self._tmp_path, self.path)
         else:
             self._group = None
-            _replace_directory(self._tmp_path, self.path)
+        publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
         return self.path
 
