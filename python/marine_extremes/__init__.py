@@ -14,6 +14,7 @@ from marine_extremes.compat import PRESETS as COMPAT_PRESETS
 from marine_extremes.compat import CompatProfile, resolve_compat
 from marine_extremes.config import run_from_config
 from marine_extremes.masking import LazyMask, build_mask
+from marine_extremes.planning import ExecutionPlan, plan
 from marine_extremes.result import DetectResult
 from marine_extremes.sharding import ShardBounds, ShardSpec, init_zarr_output, merge_shards, open_shards, parse_shard
 from marine_extremes.spool import SpoolHandle
@@ -31,6 +32,7 @@ __all__ = [
     "DetrendedBaseline",
     "DetectResult",
     "EventCatalog",
+    "ExecutionPlan",
     "ExternalClimatology",
     "FixedBaseline",
     "FixedThreshold",
@@ -51,6 +53,7 @@ __all__ = [
     "open",
     "open_spool",
     "parse_shard",
+    "plan",
     "resolve_compat",
     "run_from_config",
 ]
