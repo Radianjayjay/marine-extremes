@@ -562,9 +562,10 @@ def run_from_config(
     *,
     shard: Any = None,
     zarr_region: bool | None = None,
+    resume: bool = False,
 ) -> DetectResult:
     """Run detection from a YAML or JSON configuration file."""
-    return _run_config(path, shard=shard, zarr_region=zarr_region)
+    return _run_config(path, shard=shard, zarr_region=zarr_region, resume=resume)
 
 
 @metadata_only()
@@ -573,7 +574,7 @@ def plan_from_config(config_path: str | Path, *, shard=None, zarr_region=False):
     return _run_config(config_path, shard=shard, zarr_region=True if zarr_region else None, dry_run=True)
 
 
-def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=False):
+def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=False, resume=False):
     cfg = _load_config(path)
     if "data" not in cfg or cfg["data"] is None:
         raise ValueError("Config must specify 'data'.")
@@ -671,7 +672,10 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
                 out = align_out_suffix(Path(out), fmt, out_fmt)
             for key in ("shard", "zarr_region", "progress", "memory_limit", "mat_layout", "clim_out", "io_strategy", "spool_dir", "cache_dir"):
                 detect_kwargs.pop(key, None)
-            return init_zarr_output(data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, **detect_kwargs)
+            return init_zarr_output(
+                data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, resume=resume, **detect_kwargs
+            )
+        detect_kwargs["resume"] = bool(resume)
         return detect(data, var=var, out=out, baseline=baseline, mask=mask, **detect_kwargs)
     finally:
         for obj in closers:
@@ -681,9 +685,9 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
                 pass
 
 
-def init_zarr_from_config(path: str | Path, *, shard_count: int) -> Path:
+def init_zarr_from_config(path: str | Path, *, shard_count: int, resume: bool = False) -> Path:
     """Pre-initialize the target ``.zarr`` output defined in a config file for concurrent shard writes."""
-    return _run_config(path, init_count=shard_count)
+    return _run_config(path, init_count=shard_count, resume=resume)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -703,6 +707,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--zarr-region",
         action="store_true",
         help="Write this shard directly into its exclusive region of a pre-initialized .zarr store.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip a shard only after its identity, bounds, and output artifacts are verified.",
     )
     parser.add_argument(
         "--init-zarr",
@@ -727,7 +736,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.error("--init-zarr requires --shards N (with N >= 1).")
         if args.shard is not None or args.zarr_region:
             parser.error("--init-zarr cannot be combined with --shard or --zarr-region.")
-        dest = init_zarr_from_config(args.config, shard_count=args.shards)
+        dest = init_zarr_from_config(args.config, shard_count=args.shards, resume=args.resume)
         print(f"Initialized Zarr store ({args.shards} shards) -> {dest}")
         return
     if args.shards is not None:
@@ -740,6 +749,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.config,
         shard=args.shard,
         zarr_region=True if args.zarr_region else None,
+        resume=args.resume,
     ) as result:
         dest = result.out_path if result.out_path is not None else "in-memory"
         n_events = len(result.events) if result.events is not None else 0

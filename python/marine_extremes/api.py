@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -48,6 +49,12 @@ from marine_extremes.io import (
     create_result_sink,
     resolve_out_format,
 )
+from marine_extremes.io.common import (
+    _cleanup_path,
+    _staging_path,
+    publish_staged_outputs,
+    validate_save_target,
+)
 from marine_extremes.masking import (
     LazyMask,
     _check_selected_coords,
@@ -74,6 +81,7 @@ from marine_extremes.sharding import (
     parse_shard,
     shard_metadata_dict,
     shard_output_path,
+    zarr_region_events_path,
 )
 from marine_extremes.spool import SpoolHandle, TileSpoolStore, check_spool_disk_space
 from marine_extremes.spool_cache import cache_identity, input_identity
@@ -489,6 +497,7 @@ def detect(
     io_strategy: Literal["auto", "tile", "preread", "transpose_spool"] = "auto",
     spool_dir: str | Path | None = None, cache_dir: str | Path | None = None,
     shard: str | tuple[int, int] | ShardSpec | None = None, zarr_region: bool = False,
+    provenance: Literal["full", "minimal", "off"] = "full", resume: bool = False,
 ) -> DetectResult:
     """Detect marine heatwaves, marine cold spells, or general marine extremes across 1D-4D data."""
     t_total_start = time_mod.perf_counter()
@@ -498,6 +507,12 @@ def detect(
         raise ValueError("zarr_region=True requires shard=... (e.g. shard='auto' or shard='0/16').")
     ev_mode = _normalize_event_mode(event)
     base = normalize_baseline(baseline)
+    if provenance not in ("full", "minimal", "off"):
+        raise ValueError("provenance must be 'full', 'minimal', or 'off'.")
+    if resume and (shard_spec is None or out is None):
+        raise ValueError("resume=True requires both shard=... and a sharded out=... target.")
+    if provenance == "off" and (shard_spec is not None or zarr_region or resume):
+        raise ValueError("Sharded/resumed detection requires experiment provenance; use provenance='full' or 'minimal'.")
     prof = resolve_compat(compat)
     if cache_dir is not None:
         if isinstance(data, SpoolHandle) or spool_dir is not None or io_strategy not in ("auto", "transpose_spool"):
@@ -563,12 +578,13 @@ def detect(
     opened, input_hash, shard_bounds, tile_dtype, full_spatial_coords = _open_and_prepare_input(
         data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton, mask=mask,
         align_time=align_time, region=region, working_dtype=working_dtype, mem_bytes=mem_bytes, shard_spec=shard_spec,
-        compute_hash=(shard_spec is not None or out_path is not None or clim_out_path is not None or isinstance(data, SpoolHandle)),
+        compute_hash=provenance == "full" or (provenance == "minimal" and shard_spec is not None),
         lower_bound=lower_bound, warn_units=True,
     )
     prepared = None
     sink = None
     clim_writer: ClimSideWriter | None = None
+    staged_pairs: list[tuple[Path, Path]] = []
     try:
         full_spatial_shape = shard_bounds.full_spatial_shape if shard_bounds else opened.spatial_shape
         shard_flat_filter = shard_bounds.flat_filter if shard_bounds else None
@@ -613,7 +629,77 @@ def detect(
         identity_dtype = tile_dtype if zarr_region else prepared.ctx.tile_dtype
         tile_dtype = prepared.ctx.tile_dtype
         science = _experiment_metadata(params, base, input_hash, cal_det, identity_dtype)
-        science.update(working_dtype=str(tile_dtype), decode_policy=opened.decode_policy, **prepared.science_attrs)
+        science.update(
+            working_dtype=str(tile_dtype),
+            decode_policy=opened.decode_policy,
+            provenance_mode=provenance,
+            hash_algorithm="sha256",
+            **prepared.science_attrs,
+        )
+        if provenance == "minimal":
+            science.setdefault("experiment_hash", None)
+            science.update(input_hash=None, baseline_hash=None)
+            science["hash_skipped_reason"] = "provenance='minimal': input and baseline hashes were not computed"
+        elif provenance == "off":
+            science.update(input_hash=None, baseline_hash=None, experiment_hash=None)
+            science["hash_skipped_reason"] = "provenance='off': provenance hashing was disabled"
+
+        if out_path is not None:
+            companion = zarr_region_events_path(out_path, shard_spec) if zarr_region else None
+            validate_save_target(
+                out_path,
+                fmt=resolved_fmt,
+                protected_paths=input_paths,
+                companion_paths=() if companion is None else (companion,),
+            )
+        if clim_out_path is not None:
+            validate_save_target(clim_out_path, protected_paths=input_paths)
+
+        if resume and zarr_region and out_path.exists():
+            import zarr
+
+            root = zarr.open_group(str(out_path), mode="r")
+            if root.attrs.get("experiment_hash") != science["experiment_hash"]:
+                # A changed input/configuration cannot reuse the old shard plan.
+                # Reinitialize first, which rotates run_id and clears stale markers.
+                from marine_extremes.sharding.zarr_init import init_zarr_output
+
+                init_zarr_output(
+                    data, out_path, shard_count=shard_spec.count, var=var, time=time,
+                    time_dim=time_dim, squeeze_singleton=squeeze_singleton, event=ev_mode,
+                    baseline=base, detect_period=detect_period, threshold_method=threshold_method,
+                    pctile_high=pctile_high, pctile_low=pctile_low, std_high=std_high,
+                    std_low=std_low, freq=freq, window_half_width=window_half_width,
+                    smooth_width=smooth_width, min_duration=min_duration, max_gap=max_gap,
+                    max_pad_length=max_pad_length, min_valid_fraction=min_valid_fraction,
+                    min_valid_count=min_valid_count, lower_bound=lower_bound,
+                    bound_policy=bound_policy, mask=mask, align_time=align_time, region=region,
+                    compat=prof, calendar=calendar, return_clim=return_clim,
+                    return_valid_count=return_valid_count, return_intensity_ts=return_intensity_ts,
+                    return_daily_category_ts=return_daily_category_ts,
+                    return_event_category_ts=return_event_category_ts,
+                    return_diagnostics=return_diagnostics, working_dtype=working_dtype,
+                    clim_dtype=clim_dtype, intensity_dtype=intensity_dtype,
+                    events_dtype=events_dtype,
+                    reinitialize=True,
+                )
+
+        if resume:
+            from marine_extremes.sharding.validation import open_verified_shard, verify_zarr_shard_resume
+
+            resumed = None
+            if zarr_region:
+                if verify_zarr_shard_resume(out_path, shard_bounds, science["experiment_hash"]):
+                    resumed = open_verified_shard(out_path, shard_bounds, science["experiment_hash"], zarr_region=True)
+            else:
+                resumed = open_verified_shard(
+                    out_path,
+                    shard_bounds,
+                    science["experiment_hash"],
+                    clim_out=clim_out_path,
+                )
+            if resumed is not None:
+                return resumed
 
         # 2. Size tiles to stay within memory_limit and choose I/O strategy (tile / preread / transpose_spool).
         moving_n_yrs = (
@@ -732,15 +818,32 @@ def detect(
             )
             metadata.update(shard_metadata_dict(shard_bounds, opened.spatial_dims, cfg_hash))
 
+        if zarr_region:
+            import zarr
+
+            root = zarr.open_group(str(out_path), mode="r")
+            run_id = root.attrs.get("run_id")
+            if run_id is not None:
+                metadata["run_id"] = run_id
+
         spec = prepare_output(
             prepared, metadata, full_spatial_coords, clim_out_dtype, int_out_dtype, ev_out_dtype,
             zarr_region=zarr_region, out_path=out_path, clim_out_path=clim_out_path, input_paths=input_paths,
         )
+        paired_publish = out_path is not None and clim_out_path is not None and not zarr_region
+        if paired_publish:
+            spec = dataclasses.replace(spec, defer_publish=True)
         sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
+        if paired_publish:
+            assert sink._staged_path is not None
+            staged_pairs.append((sink._staged_path, out_path))
         if clim_out_path is not None:
+            clim_write_path = _staging_path(clim_out_path, sink) if paired_publish else clim_out_path
+            if paired_publish:
+                staged_pairs.append((clim_write_path, clim_out_path))
             clim_attrs = {k: v for k, v in metadata.items() if k not in ("clim_out", "out_format", "zarr_region_events_path")}
             clim_writer = ClimSideWriter(
-                clim_out_path,
+                clim_write_path,
                 spatial_dims=opened.spatial_dims,
                 spatial_shape=opened.spatial_shape,
                 spatial_coords=opened.spatial_coords,
@@ -778,6 +881,29 @@ def detect(
         tw_sink = time_mod.perf_counter()
         result = sink.finalize(cal_det)
         write_sec += time_mod.perf_counter() - tw_sink
+        if staged_pairs:
+            # The primary result was opened from its closed staging artifact.
+            # Verify the companion independently before replacing either original.
+            staged_clim = DetectResult.open(staged_pairs[1][0])
+            staged_clim.close()
+            reopen_result = resolved_fmt not in ("csv", "csv_entries")
+            if reopen_result:
+                # Readers opened for verification must not pin staged paths or
+                # hold HDF5/NetCDF handles across atomic publication.
+                result.close()
+            try:
+                def verify_published_pair() -> None:
+                    for published_path in (out_path, clim_out_path):
+                        checked = DetectResult.open(published_path)
+                        checked.close()
+
+                publish_staged_outputs(staged_pairs, verify=verify_published_pair)
+            except BaseException:
+                result.close()
+                raise
+            if reopen_result:
+                result = DetectResult.open(out_path, events_in_memory=False)
+            result.out_path = out_path
         total_sec = time_mod.perf_counter() - t_total_start
         timing_breakdown["write_sec"] = round(write_sec, 4)
         timing_breakdown["total_sec"] = round(total_sec, 4)
@@ -796,6 +922,8 @@ def detect(
             clim_writer.close()
         if sink is not None:
             sink.close()
+        for staged_path, _ in staged_pairs:
+            _cleanup_path(staged_path)
         if prepared is not None:
             prepared.close()
         opened.close()

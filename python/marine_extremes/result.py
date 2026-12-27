@@ -122,6 +122,9 @@ class DetectResult:
         out_file = Path(path)
         fmt = resolve_out_format(out_file, out_format=out_format, mat_layout=mat_layout)
         out_file = align_out_suffix(out_file, fmt, out_format)
+        from marine_extremes.io.common import validate_save_target
+
+        out_file = validate_save_target(out_file, fmt=fmt)
 
         if fmt in TABULAR_ONLY_FORMATS:
             if self.events is None:
@@ -191,12 +194,28 @@ class DetectResult:
         }
 
     @classmethod
-    def open(cls, path: str | Path, events_in_memory: bool = False) -> DetectResult:
-        """Reopen any self-contained ``marine-extremes`` output."""
+    def open(
+        cls,
+        path: str | Path,
+        events_in_memory: bool = False,
+        *,
+        allow_incomplete: bool = False,
+    ) -> DetectResult:
+        """Reopen an output, optionally exposing a partial sharded Zarr store."""
         from marine_extremes.io import CLIM_VAR_NAMES, TREND_VAR_KEYS, TS_VAR_NAMES, open_single_file
+        from marine_extremes.io.common import detect_file_format
 
         p = Path(path)
-        ds, events, metadata, closers = open_single_file(p, events_in_memory=events_in_memory)
+        if detect_file_format(p) == "zarr":
+            from marine_extremes.io.zarr import _ZarrAdapter
+
+            ds, events, metadata, closers = _ZarrAdapter().open(
+                p, events_in_memory=events_in_memory, allow_incomplete=allow_incomplete
+            )
+        else:
+            if allow_incomplete:
+                raise ValueError("allow_incomplete=True is supported only for sharded Zarr stores.")
+            ds, events, metadata, closers = open_single_file(p, events_in_memory=events_in_memory)
 
         grids = {} if ds is None else {k: ds[k] for k in (*CLIM_VAR_NAMES, *TS_VAR_NAMES) if k in ds}
         trend_vars = {} if ds is None else {short: ds[full] for short, full in TREND_VAR_KEYS if full in ds}

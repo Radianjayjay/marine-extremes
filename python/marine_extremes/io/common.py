@@ -9,7 +9,7 @@ import os
 import shutil
 import uuid
 import zlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -164,6 +164,7 @@ class OutputSpec:
     event_spatial_coords: dict[str, np.ndarray] | None = None
     zarr_region_outer_start: int | None = None
     zarr_region_events_path: Path | None = None
+    defer_publish: bool = False
 
     @property
     def total_pixels(self) -> int:
@@ -360,7 +361,9 @@ def _is_identity_local(active_local: np.ndarray, n_pixels: int) -> bool:
 
 def _staging_path(path: Path, owner: Any) -> Path:
     """Build a unique sibling temp path for atomic replacement on finalize."""
-    return path.parent / f".{path.name}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}"
+    suffix = path.suffix
+    stem = path.name[: -len(suffix)] if suffix else path.name
+    return path.parent / f".{stem}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}{suffix}"
 
 def _cleanup_path(path: Path | None) -> None:
     """Best-effort removal of an uncommitted staging file or directory."""
@@ -374,26 +377,153 @@ def _cleanup_path(path: Path | None) -> None:
     except Exception:
         pass
 
-def _replace_directory(src_dir: Path, dst: Path) -> None:
-    """Swap a staged Zarr directory into place with rollback on replacement failure."""
-    backup: Path | None = None
-    if dst.exists():
-        if dst.is_dir():
-            backup = dst.parent / f".{dst.name}.old.{os.getpid()}.{id(src_dir)}.{uuid.uuid4().hex[:8]}"
-            if backup.exists():
-                shutil.rmtree(backup)
-            os.replace(dst, backup)
-        else:
-            dst.unlink()
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return whether two resolved paths are identical or nested."""
+    ar, br = a.resolve(strict=False), b.resolve(strict=False)
+    return ar == br or ar in br.parents or br in ar.parents
+
+
+def _zarr_store_is_owned(path: Path) -> bool:
+    """Recognize stores written by marine-extremes without opening them for writing."""
+    attrs: dict[str, Any] = {}
     try:
-        os.replace(src_dir, dst)
-    except BaseException:
-        if backup is not None and backup.exists() and not dst.exists():
-            os.replace(backup, dst)
+        if (path / "zarr.json").is_file():
+            raw = json.loads((path / "zarr.json").read_text(encoding="utf-8"))
+            attrs = raw.get("attributes", {}) if isinstance(raw, dict) else {}
+        elif (path / ".zattrs").is_file():
+            attrs = json.loads((path / ".zattrs").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return isinstance(attrs, dict) and any(
+        key in attrs
+        for key in ("experiment_hash", "marine_extremes_metadata_json", "marine_extremes_zarr_region_init")
+    )
+
+
+def validate_save_target(
+    path: str | Path,
+    *,
+    fmt: str | None = None,
+    protected_paths: Iterable[str | Path] = (),
+    companion_paths: Iterable[str | Path] = (),
+    overwrite: bool = True,
+) -> Path:
+    """Validate an output and its companions before creating staging artifacts.
+
+    The guard rejects input/output collisions, nested outputs, final-component symlinks,
+    plain directories, and existing Zarr stores not owned by marine-extremes. It never
+    mutates the target. Public ``EventCatalog.save()`` integrations should call this
+    helper immediately after converting their destination to ``Path``.
+    """
+    raw = Path(path).expanduser()
+    if raw.is_symlink():
+        raise ValueError(f"Output target '{raw}' is a symlink; refusing to replace it.")
+    resolved = raw.resolve(strict=False)
+    effective_fmt = fmt or _EXT_TO_FORMAT.get(raw.suffix.lower())
+    companions = tuple(Path(p).expanduser() for p in companion_paths)
+    protected = tuple(Path(p).expanduser().resolve(strict=False) for p in protected_paths)
+    targets = [resolved, *(p.resolve(strict=False) for p in companions)]
+    for i, target in enumerate(targets):
+        original = raw if i == 0 else companions[i - 1]
+        target_fmt = effective_fmt if i == 0 else _EXT_TO_FORMAT.get(original.suffix.lower())
+        if original.is_symlink():
+            raise ValueError(f"Output target '{original}' is a symlink; refusing to replace it.")
+        for pp in protected:
+            if _paths_overlap(target, pp):
+                raise ValueError(f"Output target '{target}' overlaps protected input/companion path '{pp}'.")
+        for previous in targets[:i]:
+            if _paths_overlap(target, previous):
+                raise ValueError(f"Output targets '{previous}' and '{target}' must not overlap.")
+        if not target.exists():
+            continue
+        if not overwrite:
+            raise FileExistsError(f"Output target already exists: '{target}'.")
+        if target.is_dir():
+            if target_fmt != "zarr":
+                raise ValueError(f"Output target '{target}' is a directory, not a {target_fmt or 'file'} output.")
+            if not _zarr_store_is_owned(target):
+                raise FileExistsError(
+                    f"Refusing to overwrite foreign or unrecognized Zarr directory '{target}'. "
+                    "Choose a fresh path or remove it explicitly after verifying its contents."
+                )
+        elif target_fmt == "zarr":
+            raise FileExistsError(f"Refusing to replace non-Zarr file '{target}' with a Zarr store.")
+    return resolved
+
+
+def _remove_published(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
+
+
+def publish_staged_outputs(
+    items: Iterable[tuple[str | Path, str | Path]],
+    *,
+    verify: Callable[[], None] | None = None,
+) -> None:
+    """Publish sibling staging paths as one recoverable transaction.
+
+    All originals are moved to unique backups before any new artifact is published.
+    On failure, published artifacts are removed and every original is restored. A
+    backup is deleted only after the whole transaction succeeds; failed restoration
+    leaves it in place and reports its exact recovery path.
+    """
+    pairs = [(Path(src), Path(dst)) for src, dst in items]
+    if not pairs:
+        return
+    for src, dst in pairs:
+        if src.parent.resolve(strict=False) != dst.parent.resolve(strict=False):
+            raise ValueError(f"Staged output '{src}' and destination '{dst}' must be on the same filesystem.")
+        if not src.exists():
+            raise FileNotFoundError(f"Staged output is missing or was not completely written: '{src}'.")
+    backups: list[tuple[Path, Path | None]] = []
+    published: list[Path] = []
+    try:
+        for _, dst in pairs:
+            backup: Path | None = None
+            if dst.exists() or dst.is_symlink():
+                backup = dst.parent / f".{dst.name}.old.{os.getpid()}.{uuid.uuid4().hex}"
+                os.replace(dst, backup)
+            backups.append((dst, backup))
+        for src, dst in pairs:
+            os.replace(src, dst)
+            published.append(dst)
+        for _, dst in pairs:
+            if not dst.exists():
+                raise OSError(f"Published output '{dst}' is missing after replacement.")
+        if verify is not None:
+            verify()
+    except BaseException as publish_error:
+        recovery_errors: list[str] = []
+        for dst in reversed(published):
+            try:
+                _remove_published(dst)
+            except BaseException as exc:
+                recovery_errors.append(f"remove new '{dst}': {exc}")
+        for dst, backup in reversed(backups):
+            if backup is None or not backup.exists():
+                continue
+            try:
+                os.replace(backup, dst)
+            except BaseException as exc:
+                recovery_errors.append(f"restore '{dst}' from backup '{backup}': {exc}")
+        if recovery_errors:
+            raise OSError(
+                f"Output publication failed: {publish_error}. Rollback also failed; "
+                f"original backups were retained where possible. " + "; ".join(recovery_errors)
+            ) from publish_error
         raise
-    finally:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+    else:
+        for _, backup in backups:
+            if backup is not None and backup.exists():
+                _cleanup_path(backup)
+
+
+def _replace_directory(src_dir: Path, dst: Path) -> None:
+    """Swap a staged directory into place with recoverable rollback."""
+    publish_staged_outputs(((src_dir, dst),))
 
 def _compute_bounded_chunks(
     shape: tuple[int, ...],

@@ -238,3 +238,114 @@ def _validate_and_order_shards(infos: list[_ShardInfo]) -> tuple[list[_ShardInfo
             full_coords[d] = ref.spatial_coords[d]
 
     return ordered, full_coords
+
+
+def _resume_bounds_match(metadata: dict[str, Any], bounds: Any) -> bool:
+    try:
+        return (
+            int(metadata["shard_index"]) == bounds.shard.index
+            and int(metadata["shard_count"]) == bounds.shard.count
+            and int(metadata["shard_flat_start"]) == bounds.flat_start
+            and int(metadata["shard_flat_end"]) == bounds.flat_end
+            and int(metadata["shard_total_pixels"]) == bounds.total_pixels
+            and metadata.get("shard_outer_start") == bounds.outer_start
+            and metadata.get("shard_outer_end") == bounds.outer_end
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def verify_zarr_shard_resume(store_path: Path, bounds: Any, experiment_hash: str) -> bool:
+    """Verify marker identity, bounds, and companion bytes before skipping work."""
+    import zarr
+
+    from marine_extremes.io.zarr import _shard_bounds_dict, file_sha256, shard_marker_path
+    from marine_extremes.sharding.partition import zarr_region_events_path
+
+    try:
+        root = zarr.open_group(str(store_path), mode="r")
+        run_id = root.attrs.get("run_id")
+        if not run_id or root.attrs.get("experiment_hash") != experiment_hash:
+            return False
+        marker_path = shard_marker_path(store_path, bounds.shard.index, bounds.shard.count)
+        with marker_path.open(encoding="utf-8") as handle:
+            marker = json.load(handle)
+        if (
+            marker.get("status") != "complete"
+            or marker.get("run_id") != run_id
+            or marker.get("experiment_hash") != experiment_hash
+            or marker.get("shard_bounds") != _shard_bounds_dict(bounds)
+        ):
+            return False
+        companion = zarr_region_events_path(store_path, bounds.shard)
+        if not companion.is_file() or Path(marker["companion_parquet"]) != companion.resolve():
+            return False
+        return (
+            companion.stat().st_size == int(marker["companion_size"])
+            and file_sha256(companion) == marker["companion_sha256"]
+        )
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def open_verified_shard(
+    out_path: Path,
+    bounds: Any,
+    experiment_hash: str,
+    *,
+    clim_out: Path | None = None,
+    zarr_region: bool = False,
+) -> Any | None:
+    """Open a reusable shard or return None so the caller recomputes it."""
+    from marine_extremes.io.common import detect_file_format
+    from marine_extremes.result import DetectResult
+
+    if not out_path.exists():
+        return None
+    result = None
+    clim_result = None
+    try:
+        if zarr_region:
+            result = DetectResult.open(out_path, allow_incomplete=True)
+        else:
+            fmt = detect_file_format(out_path)
+            if fmt not in ("parquet", "netcdf", "zarr"):
+                warnings.warn(
+                    f"resume=True does not support {fmt} shards; recomputing '{out_path}' explicitly.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return None
+            result = DetectResult.open(out_path)
+        identity_matches = result.metadata.get("experiment_hash") == experiment_hash
+        # Region-wide Zarr attrs describe the whole store; this shard's bounds
+        # were already verified from its completion marker above.
+        if not identity_matches or (not zarr_region and not _resume_bounds_match(result.metadata, bounds)):
+            result.close()
+            return None
+        if clim_out is not None:
+            clim_result = DetectResult.open(clim_out)
+            if (
+                clim_result.metadata.get("experiment_hash") != experiment_hash
+                or not _resume_bounds_match(clim_result.metadata, bounds)
+            ):
+                result.close()
+                clim_result.close()
+                return None
+            clim_result.close()
+        if zarr_region:
+            from marine_extremes.sharding.partition import zarr_region_events_path
+
+            companion = zarr_region_events_path(out_path, bounds.shard)
+            events = DetectResult.open(companion)
+            result.events = events.events
+            result._closers.extend(events._closers)
+        result.metadata["resumed"] = True
+        result.out_path = out_path
+        return result
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        if result is not None:
+            result.close()
+        if clim_result is not None:
+            clim_result.close()
+        return None
