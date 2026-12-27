@@ -864,7 +864,7 @@ proptest! {
                     MovingBoundary::Shrink if center => -width < 2 * delta && 2 * delta <= width,
                     MovingBoundary::Shrink => (0..width).contains(&-delta),
                     MovingBoundary::Clamp => {
-                        let span = i128::from(last - first + 1);
+                        let span = i128::from(last) - i128::from(first) + 1;
                         let len = width.min(span);
                         let end = (anchor + if center { len / 2 } else { 0 })
                             .clamp(i128::from(first) + len - 1, i128::from(last));
