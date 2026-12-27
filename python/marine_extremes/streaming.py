@@ -15,6 +15,8 @@ import re
 import stat as stat_mod
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -247,6 +249,43 @@ def resolve_config_input_paths(data: Any) -> list[Path]:
     return []
 
 
+_METADATA_ONLY = ContextVar("marine_extremes_metadata_only", default=False)
+
+
+@contextmanager
+def metadata_only():
+    """Keep dry-run probes local and avoid hashing static fields or populating the probe cache."""
+    token = _METADATA_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _METADATA_ONLY.reset(token)
+
+
+def _init_io_worker() -> None:
+    import os
+
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "RAYON_NUM_THREADS"):
+        os.environ[name] = "1"
+
+
+def _pool_limit(path: Path, resources: dict) -> tuple[int, bool, str]:
+    cpus = runtime.pool_cpu_count()
+    soft = resources.get("nofile_soft")
+    # Reserve handles for input, output, and the executor's control pipes.
+    fd_cap = max(1, (soft - 16) // 4) if soft and soft > 0 else 8
+    network, _ = runtime.is_network_filesystem(path)
+    memory = min(resources["avail_bytes"], resources.get("hard_cap_bytes") or resources["avail_bytes"])
+    # Spawn imports the scientific Python stack in every child.
+    ram_cap = max(1, memory // (256 * 1024**2))
+    limit = min(cpus, fd_cap, ram_cap, 4 if network else 8)
+    location = "network" if network else "local"
+    reason = f"{location} input, CPU/spawn cap {cpus}, FD cap {fd_cap}, RAM cap {ram_cap}"
+    if cpus == 1:
+        reason += " (single CPU or unguarded entry point)"
+    return limit, network, reason
+
+
 @dataclass
 class OpenedInput:
     """Normalized xarray.DataArray along with any file handles to close after execution."""
@@ -264,6 +303,17 @@ class OpenedInput:
     region_axes: dict[str, list[float]] | None = None
     region_squeeze: bool | str | Sequence[str] = False
     squeezed_coords: dict[str, np.ndarray] = dataclass_field(default_factory=dict)
+
+    io_workers: int = 1
+    io_detail: str = ""
+    preread_bytes: int = 0
+
+    @property
+    def source_file_count(self) -> int:
+        if self.spool is not None:
+            return self.spool.source_file_count
+        sources = self.da.encoding.get("_mx_source_paths")
+        return len(sources) if sources else int(bool(self.da.encoding.get("source")))
 
     @property
     def decode_policy(self) -> str:
@@ -878,6 +928,8 @@ def _probe_cache_key(
     hash_specs: dict[str, tuple[int, ...]],
     template_sig_key: tuple[Any, ...] = (),
 ) -> tuple[Any, ...] | None:
+    if _METADATA_ONLY.get():
+        return None
     try:
         st = path.stat()
     except OSError:
@@ -1214,7 +1266,10 @@ def _mask_decoded_range(da: xr.DataArray) -> xr.DataArray:
             result[result == (np.asarray(code, dtype=dtype) * scale + offset)] = np.nan
         return result
 
-    data = mask(da.values) if da.variable._in_memory else lazy_elemwise_func(da.variable._data, func=mask, dtype=dtype)
+    if _METADATA_ONLY.get() and da.variable._in_memory:
+        data = np.broadcast_to(np.zeros((), dtype=dtype), da.shape)
+    else:
+        data = mask(da.values) if da.variable._in_memory else lazy_elemwise_func(da.variable._data, func=mask, dtype=dtype)
     result = da.copy(data=data)
     result.encoding["_mx_decode_policy"] = DECODE_POLICY
     return result
@@ -1229,6 +1284,9 @@ def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: b
         "compat": "no_conflicts",
         "mask_and_scale": mask_and_scale,
     }
+    if _METADATA_ONLY.get():
+        # Combining static fields with no_conflicts can materialize every value.
+        kw.update(compat="override")
     if zarr:
         kw.update(engine="zarr", consolidated=False)
     elif mask_and_scale:
@@ -1382,11 +1440,12 @@ def _probe_paths(
             for _, p, _ in pending
         ]
         fresh: list[_FileProbe] | None = None
-        if parallel and len(args) >= 64 and (workers := min(12, runtime.pool_cpu_count())) >= 2:
+        if (parallel and not _METADATA_ONLY.get() and len(args) >= 64
+                and (workers := _pool_limit(paths[0], runtime.probe_host_resources())[0]) >= 2):
             chunksize = max(1, len(args) // (workers * 4))
             try:
                 mp_ctx = _mp.get_context("spawn")
-                with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as pool:
+                with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx, initializer=_init_io_worker) as pool:
                     fresh = list(pool.map(_probe_file_worker, args, chunksize=chunksize))
             except Exception:
                 # Worker probes catch all file-level errors themselves; an exception
@@ -1403,6 +1462,23 @@ def _probe_paths(
         assert probe is not None
         out.append(probe)
     return out
+
+
+def _read_direct_netcdf_slice(path, name, key, decode, mode):
+    """Worker-only basic hyperslab read, using the same CF decoder on just this variable."""
+    if _netCDF4 is None:
+        return _read_netcdf_slice(path, name, key, decode, mode)
+    with _NETCDF_LOCK, _netCDF4.Dataset(str(path), "r") as nc:
+        var = nc.variables[name]
+        var.set_auto_maskandscale(False)
+        values = np.asarray(var[key])
+        if not decode or mode == "netcdf":
+            return values
+        # Packing and fill codes may differ between files. Decode before promotion
+        # to the manifest dtype, exactly as for a lazy xarray file read.
+        attrs = {k: var.getncattr(k) for k in var.ncattrs()}
+        raw = xr.Variable(var.dimensions, values, attrs=attrs)
+    return np.asarray(_decode_netcdf(xr.Dataset({name: raw}))[name].values)
 
 
 def _read_netcdf_slice(path: str | Path, name: str, key: tuple[Any, ...], decode: bool, mode: str) -> np.ndarray:
@@ -1635,6 +1711,8 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
         for name, var in template_ds.variables.items():
             sname = str(name)
             if sname == time_dim or time_dim in var.dims:
+                continue
+            if _METADATA_ONLY.get() and sname not in coord_names:
                 continue
             hash_specs[sname] = tuple(int(s) for s in var.shape)
             template_hashes[sname] = _hash_variable(var)
@@ -1906,6 +1984,8 @@ def open_path_dataset(
         if not zarr and all(q.is_file() for q in paths):
             ds = _open_time_concatenated(paths, mask_and_scale=mask_and_scale)
         if ds is None:
+            if _METADATA_ONLY.get() and not zarr:
+                raise ValueError("Cannot safely plan a heterogeneous multi-file input without reading fields.")
             ds = _open_mfdataset_fallback(paths, mask_and_scale, zarr=zarr)
         sources = tuple(p.resolve() for p in paths)
         for var in ds.variables.values():
@@ -1946,7 +2026,7 @@ def open_data_input(
         elif isinstance(data, pd.Series):
             t_vals = time if time is not None else data.index
             da = xr.DataArray(
-                data.to_numpy(dtype=np.float64),
+                np.broadcast_to(0.0, data.shape) if _METADATA_ONLY.get() else data.to_numpy(dtype=np.float64),
                 dims=(synth_time_dim,),
                 coords={synth_time_dim: t_vals},
                 name=data.name or var or "value",
@@ -1962,7 +2042,10 @@ def open_data_input(
             closers.append(ds)
             da = select_dataset_var(ds, var, time_dim=time_dim)
         else:
-            arr = np.asarray(data)
+            if _METADATA_ONLY.get() and hasattr(data, "shape") and hasattr(data, "dtype"):
+                arr = np.broadcast_to(np.zeros((), dtype=data.dtype), data.shape)
+            else:
+                arr = np.asarray(data)
             if arr.ndim == 0:
                 raise ValueError("Input array must be at least 1D (got 0D scalar).")
             if time is None:
@@ -2540,7 +2623,8 @@ def preread_time_batched(
     tile_dtype: np.dtype,
     mem_bytes: int,
 ) -> int:
-    """Read ``opened.da`` once in sequential time batches into a time-last RAM array, baking in ``opened.mask``."""
+    """Read into a time-last RAM array, preserving the full timeline and baking in the mask."""
+    from marine_extremes.spool import read_direct_multifile
     # shortcut: always reads full 0..n_time so slice indices (det_slice/clim_slice/fit_mask) stay unchanged
     dt = np.dtype(tile_dtype)
     n_time = int(opened.da.sizes[opened.time_dim])
@@ -2553,10 +2637,17 @@ def preread_time_batched(
     batch_steps = _compute_time_batch_steps(
         total_pixels, n_time, np.dtype(opened.da.dtype).itemsize, dt.itemsize, batch_budget
     )
-    for t0 in range(0, n_time, batch_steps):
-        t1 = min(n_time, t0 + batch_steps)
-        arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(opened, full_tile, slice(t0, t1), dtype=dt)
 
+    def store(start, stop, slab):
+        arr_mem[:, start:stop] = slab.T
+
+    if not read_direct_multifile(opened, dt, mem_bytes, total_pixels, store):
+        for t0 in range(0, n_time, batch_steps):
+            t1 = min(n_time, t0 + batch_steps)
+            arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(opened, full_tile, slice(t0, t1), dtype=dt)
+
+    encoding = opened.da.encoding
+    opened.preread_bytes = int(arr_mem.nbytes)
     new_dims = (*opened.spatial_dims, opened.time_dim)
     coords = {k: v for k, v in opened.da.coords.items() if set(v.dims).issubset(set(new_dims))}
     opened.da = xr.DataArray(
@@ -2566,6 +2657,9 @@ def preread_time_batched(
         name=opened.da.name,
         attrs=opened.da.attrs,
     )
+    for key in ("source", "_mx_source_paths", "_mx_decode_policy"):
+        if key in encoding:
+            opened.da.encoding[key] = encoding[key]
     opened.finish_preload()
     return int(arr_mem.nbytes)
 

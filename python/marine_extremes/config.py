@@ -26,6 +26,7 @@ from marine_extremes.masking import LazyMask, _normalize_values, _values_overlap
 from marine_extremes.parameters import validate_int_param
 from marine_extremes.result import DetectResult
 from marine_extremes.streaming import (
+    metadata_only,
     open_path_dataset,
     resolve_config_input_paths,
     resolve_region_dim,
@@ -566,7 +567,13 @@ def run_from_config(
     return _run_config(path, shard=shard, zarr_region=zarr_region)
 
 
-def _run_config(path, *, shard=None, zarr_region=None, init_count=None):
+@metadata_only()
+def plan_from_config(config_path: str | Path, *, shard=None, zarr_region=False):
+    """Validate and estimate the same config as run_from_config without writing anything."""
+    return _run_config(config_path, shard=shard, zarr_region=True if zarr_region else None, dry_run=True)
+
+
+def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=False):
     cfg = _load_config(path)
     if "data" not in cfg or cfg["data"] is None:
         raise ValueError("Config must specify 'data'.")
@@ -647,6 +654,10 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None):
             if mask_cfg is not None
             else None
         )
+        if dry_run:
+            from marine_extremes.planning import plan
+
+            return plan(data, var=var, out=out, baseline=baseline, mask=mask, **detect_kwargs)
         if init_count is not None:
             from marine_extremes.sharding import init_zarr_output
 
@@ -704,7 +715,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=None,
         help="Total shard count N (required with --init-zarr).",
     )
+    parser.add_argument("--dry-run", action="store_true", help="Estimate resources without reading fields or writing outputs.")
+    parser.add_argument("--json", action="store_true", help="Print the dry-run plan as JSON.")
     args = parser.parse_args(argv)
+    if args.json and not args.dry_run:
+        parser.error("--json requires --dry-run.")
+    if args.dry_run and args.init_zarr:
+        parser.error("--dry-run cannot be combined with --init-zarr.")
     if args.init_zarr:
         if args.shards is None or args.shards < 1:
             parser.error("--init-zarr requires --shards N (with N >= 1).")
@@ -715,6 +732,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
     if args.shards is not None:
         parser.error("--shards is only valid with --init-zarr (use --shard INDEX/COUNT to run a shard).")
+    if args.dry_run:
+        estimate = plan_from_config(args.config, shard=args.shard, zarr_region=args.zarr_region)
+        print(json.dumps(estimate.to_dict(), indent=2) if args.json else estimate.summary())
+        return
     with run_from_config(
         args.config,
         shard=args.shard,

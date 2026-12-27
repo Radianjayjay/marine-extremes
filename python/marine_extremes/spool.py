@@ -29,11 +29,14 @@ from marine_extremes.streaming import (
     _active_box,
     _compute_time_batch_steps,
     _full_spatial_tile,
+    _init_io_worker,
     _LazyMultiFileArray,
     _load_tile_2d,
-    _read_netcdf_slice,
+    _pool_limit,
+    _read_direct_netcdf_slice,
     _scatter_box,
     _static_tile_selection,
+    detect_compressed_fullframe_netcdf,
     iter_shard_tiles,
 )
 
@@ -49,7 +52,6 @@ _MAX_CACHED_STRIP_BYTES = 256 * 1024 * 1024
 # Thresholds for the multi-process direct NetCDF4 spool reader fast-path.
 _SPOOL_FAST_MIN_FILES = 8
 _SPOOL_FAST_MIN_BYTES = 16 * 1024 * 1024
-_SPOOL_FAST_MAX_WORKERS = 12
 
 
 class _UnsupportedIndexing(Exception):
@@ -122,7 +124,7 @@ def _unwrap_lazy_multifile(
         raise _UnsupportedIndexing("indexer arity does not match inner array")
     key_name = type(key).__name__
 
-    if key_name == "BasicIndexer":
+    if key_name in ("BasicIndexer", "OuterIndexer"):
         outer: list[tuple[int, slice, int]] = []
         seen: set[int] = set()
         for j, k in enumerate(key_tuple):
@@ -245,7 +247,7 @@ def _plan_direct_multifile(
         return None
     try:
         import netCDF4  # noqa: F401
-    except Exception:
+    except ImportError:
         return None
 
     time_sel = leaf_sel.get(leaf_time_ax)
@@ -366,7 +368,7 @@ def _spool_direct_worker(task: tuple[Any, ...]) -> np.ndarray:
             key_list.append(slice(int(s0), int(s1), 1))
     key = tuple(key_list)
 
-    arr = _read_netcdf_slice(path_str, variable_name, key, mask_and_scale, mode)
+    arr = _read_direct_netcdf_slice(path_str, variable_name, key, mask_and_scale, mode)
     if arr.dtype != leaf_dtype:
         arr = arr.astype(leaf_dtype, copy=False)
     arr = np.transpose(arr, perm)
@@ -377,6 +379,149 @@ def _spool_direct_worker(task: tuple[Any, ...]) -> np.ndarray:
             f"Direct spool slice produced shape {slab.shape}, expected {(n_t, int(expected_pixels))}"
         )
     return slab
+
+
+def direct_reader_limits(
+    opened: OpenedInput, budget: int, array_bytes: int, *, resources: dict | None = None,
+) -> tuple[int, int, str]:
+    """Return workers, steps per task and a diagnostic shared by planning and execution."""
+    count = opened.source_file_count
+    if count < 2 or opened.da._in_memory:
+        return 1, 0, ""
+    paths = opened.da.encoding.get("_mx_source_paths")
+    if not paths or not isinstance(paths[0], Path) or paths[0].is_dir():
+        return 1, 0, "not a NetCDF time collection"
+    try:
+        override = int(os.environ.get("MX_SPOOL_WORKERS", ""))
+    except ValueError:
+        override = None
+    if override is not None and override < 2:
+        return 1, 0, "parallel reading disabled by MX_SPOOL_WORKERS"
+    if count < _SPOOL_FAST_MIN_FILES and override is None:
+        return 1, 0, f"small collection ({count} files)"
+    cap, network, reason = _pool_limit(paths[0], resources or runtime.probe_host_resources())
+    # Tiny local slices can cost less than spawn even across hundreds of files.
+    # Charge compressed frames and remote opens a higher cost than local slices.
+    compressed = detect_compressed_fullframe_netcdf(opened.da, opened.time_dim)
+    threshold = 64 if compressed or network else 1024
+    if array_bytes >= _SPOOL_FAST_MIN_BYTES:
+        threshold = _SPOOL_FAST_MIN_FILES
+    if override is None and count < threshold:
+        return 1, 0, f"{count} files below parallel threshold {threshold} ({array_bytes} bytes, {reason})"
+    n_time = opened.da.sizes[opened.time_dim]
+    frame = max(array_bytes // n_time, opened.da.nbytes // n_time, 1)
+    # Allow for decoded slabs, IPC copies and queued results. One file per task,
+    # split long files so each worker has a bounded amount of outstanding work.
+    workers = min(cap, count, override or max(2, count // 128), budget // (8 * frame))
+    detail = f"{count} files, {array_bytes} bytes, {reason}"
+    if workers < 2:
+        return 1, 0, f"serial reader (worker or frame budget limit, {detail})"
+    steps = max(1, min(64 * 1024**2, budget // (8 * workers)) // frame)
+    return workers, steps, detail
+
+
+def _direct_tasks(plan, steps, pixels, dtype):
+    cursor = 0
+    for fi, _, _, lo, hi, start, stop in plan["intersecting"]:
+        if start != cursor or stop - start != hi - lo or stop <= start or stop > plan["n_time"]:
+            raise ValueError(f"Gap or overlap in direct NetCDF time axis at index {cursor}")
+        for t in range(lo, hi, steps):
+            end = min(hi, t + steps)
+            task = (
+                str(plan["paths"][fi]), plan["variable_name"], plan["mask_and_scale"],
+                plan["file_modes"][fi], plan["selectors"], plan["leaf_time_ax"], t, end,
+                plan["perm"], str(plan["leaf_dtype"]), str(dtype), pixels,
+            )
+            yield cursor, cursor + end - t, task
+            cursor += end - t
+    if cursor != plan["n_time"]:
+        raise ValueError(f"Incomplete direct NetCDF time axis at index {cursor}")
+
+
+def read_direct_multifile(
+    opened: OpenedInput, dtype: np.dtype, budget: int, pixels: int,
+    store: Callable[[int, int, np.ndarray], None], *, keep_open: bool = True,
+) -> bool:
+    """Submit disjoint hyperslabs, delivering indexed results in manifest order to RAM or spool."""
+    size = pixels * opened.da.sizes[opened.time_dim] * dtype.itemsize
+    workers, steps, opened.io_detail = direct_reader_limits(opened, budget, size)
+    if workers < 2:
+        return False
+    if not keep_open:
+        opened.io_detail = "serial reader (spool handle limit)"
+        return False
+    plan = _plan_direct_multifile(opened, pixels, dtype)
+    if plan is None:
+        opened.io_detail = "serial reader (selection cannot use direct hyperslabs)"
+        return False
+    tile = _full_spatial_tile(opened)
+    keep, static = _static_keep_mask(opened, tile, pixels)
+    box = None
+    read_pixels = pixels
+    if keep is not None and not keep.all():
+        box = _active_box(keep.reshape(opened.spatial_shape))
+        if box is None:
+            opened.io_detail = "empty mask"
+            return False
+        selectors = list(plan["selectors"])
+        for axis, sl in zip(plan["perm"][1:], box, strict=False):
+            origin = selectors[axis][0]
+            selectors[axis] = (origin + sl.start, origin + sl.stop)
+        plan["selectors"] = tuple(selectors)
+        read_pixels = math.prod(sl.stop - sl.start for sl in box)
+
+    # For dynamic rules keep the decoded source precision until the mask has been applied.
+    tasks = _direct_tasks(plan, steps, read_pixels, dtype if static else plan["leaf_dtype"])
+    try:
+        pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"), initializer=_init_io_worker)
+    except (OSError, RuntimeError, ImportError) as exc:
+        opened.io_detail = f"serial reader (spawn unavailable: {exc})"
+        return False
+    pending = deque()
+    opened.io_workers = workers
+    try:
+        while True:
+            while len(pending) < workers * 2:
+                item = next(tasks, None)
+                if item is None:
+                    break
+                start, stop, task = item
+                try:
+                    future = pool.submit(_spool_direct_worker, task)
+                except (OSError, RuntimeError) as exc:
+                    if start != 0:
+                        raise
+                    opened.io_workers = 1
+                    opened.io_detail = f"serial reader (spawn unavailable: {exc})"
+                    return False
+                pending.append((start, stop, future))
+            if not pending:
+                break
+            start, stop, future = pending.popleft()
+            # Never retry failed reads, even if the first worker fails before any writes.
+            slab = future.result()
+            if slab.shape != (stop - start, read_pixels):
+                raise ValueError(f"Unexpected NetCDF slab shape {slab.shape} for time [{start}, {stop})")
+            if not static:
+                mask = opened.mask
+                if opened.time_dim in mask.dims:
+                    sliced = mask.isel({opened.time_dim: slice(start, stop)})
+                    if getattr(mask, "reuse_primary_data", False):
+                        sliced._reuse_primary_data = True
+                    mask = sliced
+                data = xr.DataArray(slab.reshape(stop - start, *opened.spatial_shape),
+                                    dims=(opened.time_dim, *opened.spatial_dims))
+                slab = _load_tile_2d(data, tile, opened.time_dim, None, dtype, mask,
+                                     time_first=True, region_mask=opened.region_mask)
+            elif box is not None:
+                if read_pixels < pixels:
+                    slab = _scatter_box(slab, opened.spatial_shape, box, time_first=True)
+                slab[:, ~keep] = np.nan
+            store(start, stop, slab)
+            del slab, future
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    return True
 
 
 def _align_dask_time_batch_steps(
@@ -414,6 +559,7 @@ class TileSpoolStore:
         cache_key: Callable[[], dict] | None = None,
     ) -> None:
         # shortcut: spools full 0..n_time so slice indices (det_slice/clim_slice/fit_mask) stay unchanged
+        self.source_file_count = opened.source_file_count
         self.decode_policy = opened.decode_policy
         self._dtype = np.dtype(tile_dtype)
         self._n_time = int(opened.da.sizes[opened.time_dim])
@@ -539,131 +685,12 @@ class TileSpoolStore:
                     del batch_t_px
                     _log_progress(t1)
 
-            # ME-12: multi-process direct NetCDF4 hyperslab fast-path for multi-file inputs.
-            env_raw = os.environ.get("MX_SPOOL_WORKERS")
-            env_override = False
-            env_workers: int | None = None
-            if env_raw is not None and env_raw.strip() != "":
-                try:
-                    env_workers = int(env_raw.strip())
-                    env_override = True
-                except ValueError:
-                    env_workers = None
+            def _write_slab(start, stop, slab):
+                writer.submit_batch(slab)
+                _log_progress(stop)
 
-            fast_done = False
-            fast_committed = False
-            skip_fast = env_workers is not None and env_workers <= 0
-            if keep_open and not skip_fast:
-                plan = _plan_direct_multifile(opened, spooled_pixels, self._dtype)
-                if plan is not None:
-                    keep, static_mask = _static_keep_mask(opened, full_tile, total_pixels)
-                    keep_all = keep is None or bool(keep.all())
-                    box = () if keep_all else _active_box(keep.reshape(opened.spatial_shape))
-                    read_pixels = spooled_pixels
-                    if box:
-                        selectors = list(plan["selectors"])
-                        for axis, sl in zip(plan["perm"][1:], box, strict=False):
-                            axis_start = selectors[axis][0]
-                            selectors[axis] = (axis_start + sl.start, axis_start + sl.stop)
-                        plan["selectors"] = tuple(selectors)
-                        read_pixels = math.prod(sl.stop - sl.start for sl in box)
-                    if static_mask and box is not None and (
-                        keep_all or np.issubdtype(self._dtype, np.floating)
-                    ):
-                        intersecting = plan["intersecting"]
-                        use_fast = env_override or (
-                            len(intersecting) >= _SPOOL_FAST_MIN_FILES
-                            and total_bytes >= _SPOOL_FAST_MIN_BYTES
-                        )
-                        if use_fast and intersecting:
-                            itemsize = self._dtype.itemsize
-                            bytes_per_step = max(1, spooled_pixels * itemsize)
-                            mem_eff = max(1, int(mem_bytes))
-                            task_budget = max(1, min(256 * 1024**2, mem_eff // 12))
-                            max_task_t = max(1, task_budget // bytes_per_step)
-                            max_local_span = max(int(e[4] - e[3]) for e in intersecting)
-                            per_task_t = min(max_local_span, max_task_t)
-                            per_file_slab_bytes = bytes_per_step * max(1, per_task_t)
-                            mem_cap = (mem_eff // 3) // max(1, per_file_slab_bytes)
-                            cpus = runtime.pool_cpu_count()
-                            desired = env_workers if env_workers is not None else min(_SPOOL_FAST_MAX_WORKERS, max(2, cpus // 2))
-                            workers = min(desired, cpus, mem_cap) if cpus >= 2 else 0
-                            if not env_override and workers < 2:
-                                workers = 0
-                            if workers >= 1:
-                                specs: list[tuple[tuple[Any, ...], int]] = []
-                                for fi, _g0, _g1, l0, l1, s0, _s1 in intersecting:
-                                    local_len = int(l1 - l0)
-                                    cur = 0
-                                    while cur < local_len:
-                                        step = min(max_task_t, local_len - cur)
-                                        task = (
-                                            str(plan["paths"][fi]),
-                                            plan["variable_name"],
-                                            plan["mask_and_scale"],
-                                            plan["file_modes"][fi],
-                                            plan["selectors"],
-                                            plan["leaf_time_ax"],
-                                            int(l0 + cur),
-                                            int(l0 + cur + step),
-                                            plan["perm"],
-                                            str(plan["leaf_dtype"]),
-                                            str(plan["out_dtype"]),
-                                            int(read_pixels),
-                                        )
-                                        specs.append((task, int(s0 + cur + step)))
-                                        cur += step
-                                if specs:
-                                    pool: ProcessPoolExecutor | None = None
-                                    try:
-                                        pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"))
-                                        pending: deque[tuple[Any, int]] = deque()
-                                        next_idx = 0
-                                        max_inflight = max(1, workers * 2)
-                                        try:
-                                            while next_idx < len(specs) or pending:
-                                                while (
-                                                    next_idx < len(specs)
-                                                    and len(pending) < max_inflight
-                                                ):
-                                                    task, spool_t1 = specs[next_idx]
-                                                    pending.append(
-                                                        (
-                                                            pool.submit(
-                                                                _spool_direct_worker, task
-                                                            ),
-                                                            spool_t1,
-                                                        )
-                                                    )
-                                                    next_idx += 1
-                                                fut, done_t = pending.popleft()
-                                                slab = fut.result()
-                                                if read_pixels < spooled_pixels:
-                                                    slab = _scatter_box(slab, opened.spatial_shape, box, time_first=True)
-                                                if keep is not None and not keep_all:
-                                                    slab[:, ~keep] = np.nan
-                                                writer.submit_batch(slab)
-                                                fast_committed = True
-                                                del slab
-                                                _log_progress(done_t)
-                                            fast_done = True
-                                        except Exception:
-                                            if fast_committed:
-                                                raise
-                                        finally:
-                                            if pool is not None:
-                                                try:
-                                                    pool.shutdown(
-                                                        wait=True,
-                                                        cancel_futures=not fast_done,
-                                                    )
-                                                except Exception:
-                                                    pass
-                                                pool = None
-                                    except Exception:
-                                        if fast_committed:
-                                            raise
-            if not fast_done:
+            if not read_direct_multifile(opened, self._dtype, mem_bytes, spooled_pixels, _write_slab,
+                                         keep_open=keep_open):
                 _run_fallback()
 
             writer.finish()

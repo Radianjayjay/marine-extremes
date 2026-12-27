@@ -5,10 +5,10 @@ from __future__ import annotations
 import os
 import time as time_mod
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sized
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import xarray as xr
@@ -26,7 +26,7 @@ from marine_extremes.sharding import (
     validate_zarr_region_store,
     zarr_region_events_path,
 )
-from marine_extremes.spool import check_spool_disk_space
+from marine_extremes.spool import _plan_direct_multifile, check_spool_disk_space, direct_reader_limits
 from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
@@ -47,21 +47,24 @@ def warn_if_network_spool(spool_root: Path, is_net: bool, fs_type: str | None) -
         )
 
 
+class _Tiles(Iterable[SpatialTile], Sized, Protocol):
+    """Both execution's concrete list and the planner's lazy layout."""
+
+
 def choose_io_strategy(
     opened: OpenedInput,
     requested: str,
     fmt: OutFormat | None,
     budget: int,
     array_bytes: int,
-    tiles: Sequence[SpatialTile],
+    tiles: _Tiles,
+    *, resources: dict | None = None, selected_pixels: int | None = None,
 ) -> tuple[str, str]:
     if opened.spool is not None:
         return "reuse", "reusing open spool"
     if not tiles:
         return "tile", "empty shard"
     if requested == "preread":
-        if not opened.spatial_dims:
-            return "tile", "no spatial dimensions"
         if array_bytes > int(budget * 0.85):
             raise MemoryError(
                 f"io_strategy='preread' requires ~{array_bytes / (1024**2):.1f} MiB in RAM, "
@@ -71,8 +74,23 @@ def choose_io_strategy(
         return requested, "explicit strategy"
     if requested != "auto":
         return requested, "explicit strategy"
-    if opened.da._in_memory or not opened.spatial_dims or len(tiles) == 1:
-        return "tile", "in memory or fits one tile"
+    if opened.da._in_memory:
+        return "tile", "in memory"
+    workers, _, detail = direct_reader_limits(opened, budget, array_bytes, resources=resources)
+    if workers > 1:
+        pixels = selected_pixels if selected_pixels is not None else sum(t.n_pixels for t in tiles)
+        if _plan_direct_multifile(opened, pixels, opened.da.dtype) is None:
+            detail = "selection cannot use direct NetCDF hyperslabs"
+        elif len(tiles) == 1:
+            if array_bytes <= int(budget * 0.50):
+                return "preread", f"parallel single tile fits half the memory budget ({detail})"
+            return "transpose_spool", f"single tile exceeds half the memory budget ({detail})"
+        elif detect_compressed_fullframe_netcdf(opened.da, opened.time_dim):
+            return "transpose_spool", f"compressed full-frame input across multiple tiles ({detail})"
+        elif array_bytes > int(budget * 0.50):
+            return "transpose_spool", f"multi-file input exceeds half the memory budget ({detail})"
+    if len(tiles) == 1:
+        return "tile", detail or "fits one tile"
     # A tile boundary on a source chunk boundary never decompresses that chunk twice.
     # Crops may have an unknown origin, so only use this shortcut for the original shape.
     enc = opened.da.encoding
@@ -118,7 +136,7 @@ def available_spool_root(
             f"~{required / 2**20:.1f} MiB required for transpose_spool"
         )
     warnings.warn(
-        f"Compressed full-frame NetCDF detected ({n_tiles} tiles) but {reason}; falling back to io_strategy='tile'. "
+        f"NetCDF spool requested ({n_tiles} tiles) but {reason}; falling back to io_strategy='tile'. "
         "Pass spool_dir=... on an accessible local disk to avoid repeated decompression.",
         UserWarning,
         stacklevel=3,
@@ -141,6 +159,16 @@ def prepare_output(
 ) -> OutputSpec:
     ctx = prepared.ctx
     opened, ev_mode, shard_bounds = ctx.opened, ctx.ev_mode, ctx.shard_bounds
+    if opened.spool is not None:
+        strategy = "transpose_spool"
+    elif opened.preread_bytes:
+        strategy = "preread"
+    else:
+        strategy = "tile"
+    metadata.update(io_strategy=strategy, io_workers=opened.io_workers,
+                    source_file_count=opened.source_file_count)
+    if opened.io_detail and opened.io_detail not in metadata.get("io_reason", ""):
+        metadata["io_reason"] = f"{metadata.get('io_reason', strategy)} ({opened.io_detail})"
     primary_write_clim = ctx.eff_return_clim and prepared.produces_clim
     primary_write_nv = ctx.eff_return_n_valid and ctx.writes_grids and prepared.produces_clim
     event_pixel_base = (
@@ -274,6 +302,7 @@ def run_tiles(
 ) -> tuple[float, float, float, float]:
     opened, cal_det = prepared.ctx.opened, prepared.ctx.cal_det
     n_tiles = len(tiles)
+    metadata["n_tiles"] = n_tiles
     # Compound lazy rules are evaluated by the reader, including any static operand.
     region_mask = getattr(opened, "region_mask", None)
     mask = getattr(opened, "mask", None)
