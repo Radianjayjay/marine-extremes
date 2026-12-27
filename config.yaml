@@ -527,9 +527,10 @@ memory_limit: auto
 # Provenance hashing mode (attached at detect() time for both out=... and in-memory runs)
 # 来源指纹记录模式（在 detect() 阶段统一生成，兼容直接落盘与内存后保存）
 # Options 可选值:
-#   full     compute input_hash, baseline_hash, experiment_hash | 完整计算输入/基线/实验指纹
-#   minimal  skip expensive content hashes and record hash_skipped_reason | 跳过高开销内容指纹并记录原因
-#   off      disable content hashing and record hash_skipped_reason | 关闭内容指纹并记录原因
+#   full     fingerprint file paths and stat metadata or in-memory data | 使用文件路径与状态信息或内存数据生成指纹
+#   minimal  skip input and baseline hashes unless sharded | 非分片任务跳过输入与基线指纹
+#            compute them temporarily for shard verification | 分片任务临时计算指纹以核验身份
+#   "off"    disable hashing for unsharded runs only | 仅非分片任务可关闭指纹，须保留引号
 # provenance: full
 
 # Skip already-verified completed shards on restart (sharded runs only)

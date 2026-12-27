@@ -233,7 +233,7 @@ def _experiment_metadata(params, base, input_hash, cal_det, tile_dtype) -> dict[
         "det_time_len": len(cal_det.raw_time),
     }
     if input_hash is not None:
-        fields.update(input_hash=input_hash, baseline_hash=baseline_identity(base))
+        fields.update(input_hash=input_hash, baseline_hash=baseline_identity(base, cal_det))
         fields["experiment_hash"] = compute_shard_config_hash(fields)
     return fields
 

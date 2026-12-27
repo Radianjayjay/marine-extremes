@@ -203,26 +203,22 @@ def _cpu_quota() -> int | None:
     cap = aff if aff is not None else (total if total > 0 else None)
     local_tasks = _local_tasks_per_node()
 
-    # Explicit per-task Slurm or per-chunk PBS CPU quota takes precedence.
-    for var in ("SLURM_CPUS_PER_TASK", "NCPUS"):
-        val = _parse_leading_positive_int(os.environ.get(var))
-        if val is not None:
-            return min(val, cap) if cap is not None else val
+    quota = _parse_leading_positive_int(os.environ.get("SLURM_CPUS_PER_TASK"))
+    if quota is None:
+        node = (_parse_leading_positive_int(os.environ.get("SLURM_CPUS_ON_NODE"))
+                or _parse_leading_positive_int(os.environ.get("NCPUS")))
+        if node is None:
+            job = _parse_leading_positive_int(os.environ.get("PBS_NP"))
+            if job:
+                node = job // (_parse_leading_positive_int(os.environ.get("PBS_NUM_NODES")) or 1)
+            elif local_tasks > 1:
+                node = total or None
+        if node is not None:
+            quota = max(1, node // local_tasks)
+    if quota is not None:
+        return min(quota, cap) if cap else quota
 
-    # PBS_NP is job-wide across nodes; divide by PBS_NUM_NODES when multi-node, and by local tasks.
-    pbs_np = _parse_leading_positive_int(os.environ.get("PBS_NP"))
-    if pbs_np is not None:
-        pbs_nodes = _parse_leading_positive_int(os.environ.get("PBS_NUM_NODES")) or 1
-        per_node = max(1, pbs_np // pbs_nodes)
-        per_task = max(1, per_node // local_tasks)
-        return min(per_task, cap) if cap is not None else per_task
-
-    if local_tasks > 1:
-        node_cpus = _parse_leading_positive_int(os.environ.get("SLURM_CPUS_ON_NODE")) or cap
-        if node_cpus is not None:
-            return max(1, min(node_cpus, cap or node_cpus) // local_tasks)
-
-    if aff is not None and 0 < aff < total:
+    if aff is not None and (not total or aff < total):
         return aff
     return None
 
@@ -421,14 +417,18 @@ def _compute_auto_memory_budget(available: int, hard_cap: int | None) -> int:
     return max(int(available * 0.8), 512 * 1024**2)
 
 
-def probe_host_resources() -> dict[str, int | None]:
-    """Probe host memory, authoritative hard caps, auto memory budget, CPU and NOFILE limits."""
+def _memory_limits() -> tuple[int, int | None, int | None, int | None]:
     host_available = _available_memory_bytes()
     cgroup_cap, cgroup_avail = _cgroup_memory_limits()
     available = min(host_available, cgroup_avail) if cgroup_avail is not None else host_available
     scheduler_cap = _scheduler_memory_bytes()
     caps = [cap for cap in (cgroup_cap, scheduler_cap) if cap is not None]
     hard_cap = min(caps) if caps else None
+    return available, hard_cap, scheduler_cap, cgroup_cap
+
+
+def probe_host_resources() -> dict[str, int | None]:
+    available, hard_cap, scheduler_cap, cgroup_cap = _memory_limits()
     soft, hard = _nofile_limits()
     return {
         "avail_bytes": available,
@@ -443,12 +443,7 @@ def probe_host_resources() -> dict[str, int | None]:
 
 
 def _auto_memory_bytes() -> int:
-    host_available = _available_memory_bytes()
-    cgroup_cap, cgroup_avail = _cgroup_memory_limits()
-    available = min(host_available, cgroup_avail) if cgroup_avail is not None else host_available
-    scheduler_cap = _scheduler_memory_bytes()
-    caps = [cap for cap in (cgroup_cap, scheduler_cap) if cap is not None]
-    hard_cap = min(caps) if caps else None
+    available, hard_cap, _, _ = _memory_limits()
     return _compute_auto_memory_budget(available, hard_cap)
 
 

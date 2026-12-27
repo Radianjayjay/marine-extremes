@@ -23,7 +23,7 @@ from marine_extremes.baselines import (
 )
 from marine_extremes.calendar import effective_feb29_mode, encode_time_axis
 from marine_extremes.compat import _normalize_event_mode, _resolve_float_dtype, resolve_compat
-from marine_extremes.execution import _ASYNC_SAFE_SINK_FORMATS, choose_io_strategy, prepare_output
+from marine_extremes.execution import _ASYNC_SAFE_SINK_FORMATS, _TileLayout, choose_io_strategy, prepare_output
 from marine_extremes.io import GRID_CAPABLE_FORMATS, align_out_suffix, resolve_out_format
 from marine_extremes.masking import LazyMask, unwrap_lazy_mask_spec
 from marine_extremes.parameters import _detection_params
@@ -132,73 +132,6 @@ def _scratch_path(spool_dir, out, size):
     available = [p for p in paths if p.is_dir() and runtime._safe_spool_space_ok(p, size)]
     return next((p for p in available if not runtime.is_network_filesystem(p)[0]),
                 available[0] if available else paths[0])
-
-
-class _TileLayout:
-    """Count regular and flat-shard tiles in O(ndim) without materializing slice dictionaries."""
-
-    def __init__(self, spec, cap, flat):
-        self.args = (spec.spatial_dims, spec.spatial_shape, cap)
-        self.start, self.stop = flat or (0, spec.total_pixels)
-        self.regular = self.start == 0 and self.stop == spec.total_pixels
-        if self.regular:
-            first = next(iter(self))
-            self.largest = first.n_pixels
-            # All but the last step on each axis have the first tile's extent.
-            self.count = math.prod((n + width - 1) // width for n, width in
-                                   zip(spec.spatial_shape, first.tile_shape, strict=True))
-        else:
-            self.count, self.largest = _count_shard_tiles(spec.spatial_shape, cap, self.start, self.stop)
-
-    def __iter__(self):
-        if self.regular:
-            return streaming.iter_spatial_tiles(*self.args)
-        return streaming.iter_shard_tiles(*self.args, self.start, self.stop)
-
-    def __len__(self):
-        return self.count
-
-
-def _count_shard_tiles(spatial_shape: tuple[int, ...], max_tile_pixels: int, flat_start: int, flat_end: int) -> tuple[int, int]:
-    """Compute exact (tile_count, largest_tile_pixels) matching streaming.iter_shard_tiles in O(ndim)."""
-    if flat_start >= flat_end:
-        return 0, 0
-    if not spatial_shape:
-        return (1, 1) if (flat_start == 0 and flat_end == 1) else (0, 0)
-    cap = max(1, int(max_tile_pixels))
-    ndim = len(spatial_shape)
-    strides = [1] * ndim
-    for a in range(ndim - 2, -1, -1):
-        strides[a] = strides[a + 1] * spatial_shape[a + 1]
-
-    cur = int(flat_start)
-    end = int(flat_end)
-    count = 0
-    largest = 0
-    while cur < end:
-        rem = end - cur
-        coords = [0] * ndim
-        tmp = cur
-        for a in range(ndim):
-            coords[a], tmp = divmod(tmp, strides[a])
-        split_axis = ndim - 1
-        for a in range(ndim):
-            if all(coords[j] == 0 for j in range(a + 1, ndim)) and strides[a] <= rem and strides[a] <= cap:
-                split_axis = a
-                break
-        stride = strides[split_axis]
-        tile_steps = max(1, cap // stride)
-        avail_steps = min(spatial_shape[split_axis] - coords[split_axis], rem // stride)
-        full = avail_steps // tile_steps
-        if full >= 1:
-            count += full
-            largest = max(largest, tile_steps * stride)
-            cur += full * tile_steps * stride
-        else:
-            count += 1
-            largest = max(largest, avail_steps * stride)
-            cur += avail_steps * stride
-    return count, largest
 
 
 def _tiles(prepared, spec, budget):
@@ -468,7 +401,7 @@ def plan(
             writes_grids=grids, full_spatial_coords=coords, auto_dtype=working_dtype == "auto",
             eff_return_n_valid=return_valid_count and (grids or side is not None), has_clim_out=side is not None,
             shard_outer_slice=outer, full_spatial_shape=bounds.full_spatial_shape if bounds else opened.spatial_shape,
-            shard_bounds=bounds,
+            shard_bounds=bounds, planning_warnings=warnings,
         )
         # Construct calendar schedules only. Do not inherit/materialize a mask on an external spool.
         aligned_mask, opened.mask = opened.mask, None

@@ -242,7 +242,7 @@ def test_timeline_and_spool_threshold(inputs, monkeypatch):
 
 
 def test_plan_moving_baseline_no_clim_matches_detect_tiles(tmp_path):
-    from marine_extremes.planning import _count_shard_tiles
+    from marine_extremes.execution import _count_shard_tiles
 
     t = xr.date_range("2000-01-01", periods=365 * 4, freq="D")
     da = xr.DataArray(
@@ -276,3 +276,83 @@ def test_plan_moving_baseline_no_clim_matches_detect_tiles(tmp_path):
     huge_count, huge_largest = _count_shard_tiles((10_000, 10_000), 1, 123, 99_999_876)
     assert huge_count == 99_999_876 - 123
     assert huge_largest == 1
+
+
+@pytest.mark.parametrize("years", [0, 10])
+def test_short_detection_external_reference_budget(monkeypatch, tmp_path, years):
+    host = runtime.probe_host_resources()
+    host.update(hard_cap_bytes=2**30, avail_bytes=2**30)
+    monkeypatch.setattr(runtime, "probe_host_resources", lambda: host)
+    data = xr.DataArray(np.broadcast_to(1., (5, 3600, 7200)), dims=("time", "y", "x"),
+                        coords={"time": xr.date_range("2001", periods=5)})
+    curve = xr.DataArray(np.ones(366), dims="doy")
+    if years:
+        curve = curve.expand_dims(year=np.arange(2000, 2000 + years))
+    estimate = mx.plan(data, baseline=mx.ExternalClimatology(curve, curve, curve),
+                       memory_limit="128MiB", out=tmp_path / "events.parquet")
+    slots = 2 * years * 366 + 3 * 5 if years else 4 * 366
+    assert estimate.n_tiles >= 3600 * 7200 * slots * 8 / 2**27
+    assert estimate.baseline_and_mask_bytes >= 3600 * 7200 / estimate.n_tiles * slots * 8
+    assert estimate.baseline_and_mask_bytes <= 2**27
+    assert estimate.feasible and estimate.estimated_peak_rss_bytes <= 2**30
+
+
+def test_climatology_tile_reserves_grid_and_masks(monkeypatch):
+    from marine_extremes import baselines
+
+    data = _grid().astype("f8")
+    outputs = 12 * 366 * 3 * 8
+    mask = xr.ones_like(data, dtype=bool)
+    minimum = (2 * 64 * 8 + 16 + 366 * 3 * 8) * 3 // 2
+    with pytest.raises(MemoryError, match="minimum tile"):
+        mx.compute_climatology(data, mask=mask, memory_limit=outputs + mask.size + minimum - 1)
+
+    sizes = []
+    load = baselines.load_tile_as_pixels_x_time
+
+    def record(opened, tile, *args, **kwargs):
+        sizes.append(tile.n_pixels)
+        return load(opened, tile, *args, **kwargs)
+
+    monkeypatch.setattr(baselines, "load_tile_as_pixels_x_time", record)
+    mx.compute_climatology(data, mask=mask, memory_limit=outputs + mask.size + minimum)
+    assert sizes == [1] * 12
+
+
+def test_plan_defers_lazy_scalar_ordering():
+    da = pytest.importorskip("dask.array")
+    from dask import delayed
+
+    calls = []
+
+    @delayed
+    def high():
+        calls.append(True)
+        return np.array(1.)
+
+    base = mx.FixedThreshold(xr.DataArray(da.from_delayed(high(), shape=(), dtype=float)), 2.)
+    estimate = mx.plan(_grid(), event="both", baseline=base)
+    assert not calls and any("scalar threshold" in warning for warning in estimate.warnings)
+    with pytest.raises(ValueError, match="threshold_high"):
+        mx.detect(_grid(), event="both", baseline=base)
+    assert calls
+
+
+def test_lazy_execution_layout_and_alignment(monkeypatch):
+    from marine_extremes import execution
+
+    da = pytest.importorskip("dask.array")
+    data = xr.DataArray(da.zeros((5, 10000, 10000), chunks=(5, 10000, 10000)), dims=("time", "y", "x"),
+                        coords={"time": xr.date_range("2001", periods=5)})
+    data.encoding.update(original_shape=data.shape, preferred_chunks={"y": 1, "x": 1})
+    opened = streaming.open_data_input(data)
+    flat = execution._TileLayout(opened, 3, (9998, 10005))
+    assert json.dumps([tile.flat_end for tile in flat]) == "[10000, 10003, 10005]"
+    layout = execution._TileLayout(opened, 1, None)
+    assert len(layout) == 100_000_000
+    assert layout[0].flat_start == 0 and layout[-1].flat_end == len(layout)
+    monkeypatch.setattr(execution, "direct_reader_limits", lambda *a, **kw: (1, 0, ""))
+    monkeypatch.setattr(execution._TileLayout, "__iter__", lambda self: pytest.fail("enumerated tiles"))
+    assert execution.choose_io_strategy(opened, "auto", None, 100, 1, layout)[0] == "tile"
+    data.encoding["preferred_chunks"]["x"] = 2
+    assert execution.choose_io_strategy(opened, "auto", None, 100, 1, layout)[0] == "preread"

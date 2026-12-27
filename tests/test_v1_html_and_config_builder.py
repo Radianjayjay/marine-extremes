@@ -417,3 +417,13 @@ console.log(JSON.stringify({{error}}));
     path.write_text(duplicate, encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate"):
         config_backend._load_config(path)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is required")
+@pytest.mark.parametrize("event,value,unused", [("high", "5", "low"), ("low", "95", "high")])
+def test_one_sided_percentile(tmp_path, event, value, unused):
+    result = _run_builder(data=str(_synthetic_netcdf(tmp_path)), out=str(tmp_path / "events.nc"),
+                          event=event, **{f"pctile_{event}": value})
+    assert not result["blocked"], result["warns"]
+    assert f"pctile_{unused}: null" in result["yaml"]
+    config_backend.plan_from_config(_write_yaml(tmp_path, result))

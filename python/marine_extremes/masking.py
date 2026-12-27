@@ -12,8 +12,8 @@ from typing import Any, Literal
 import numpy as np
 import xarray as xr
 
-from marine_extremes import _core
-from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim
+from marine_extremes import _core, geography
+from marine_extremes.cf import resolve_time_dim
 from marine_extremes.runtime import configure_runtime_threads, parse_memory_limit
 from marine_extremes.streaming import (
     _REGION_ALIAS_GROUPS,
@@ -336,15 +336,16 @@ def _extract_ymd_codes(vals: np.ndarray, *, force_yyyymmdd: bool = False) -> np.
 
 def _check_physical_coords(ref: xr.DataArray, other: xr.DataArray, name: str) -> None:
     """Compare shared auxiliary coordinates after dimension indexes have been aligned."""
-    def coords(da, aliases, standard):
+    def coords(da, standard, axis):
         return [
             c for key, c in da.coords.items() if key not in da.dims and c.ndim <= 2
-            and (str(key).lower() in aliases or c.attrs.get("standard_name") == standard)
+            and (geography.coord_role(key, c.attrs).get("role") == standard
+                 or _matches_region_axis(da, key, (), standard, axis))
         ]
 
-    for aliases, standard in ((LAT_DIM_NAMES, "latitude"), (LON_DIM_NAMES, "longitude")):
-        for a in coords(ref, aliases, standard):
-            for b in coords(other, aliases, standard):
+    for standard, axis in (("latitude", "Y"), ("longitude", "X")):
+        for a in coords(ref, standard, axis):
+            for b in coords(other, standard, axis):
                 if a.variable is b.variable:
                     continue
                 error = f"{name} auxiliary {standard} coordinate '{b.name}' does not match the input grid."

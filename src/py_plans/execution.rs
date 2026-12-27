@@ -31,6 +31,7 @@ pub(super) struct TileFlags {
     lo: bool,
     n_valid: bool,
     trend: bool,
+    pub(super) replay: bool,
     intensity: bool,
     intensity_high: bool,
     intensity_low: bool,
@@ -56,6 +57,7 @@ impl TileFlags {
             lo: false,
             n_valid: false,
             trend: false,
+            replay: false,
             intensity,
             intensity_high: is_both,
             intensity_low: is_both,
@@ -134,7 +136,7 @@ pub(super) struct PixelOuts<'a> {
     pub(super) hi: Option<&'a mut [f64]>,
     pub(super) lo: Option<&'a mut [f64]>,
     pub(super) n_valid: Option<&'a mut [i32]>,
-    pub(super) trend: Option<(&'a mut [f64], &'a mut ReplayRow)>,
+    pub(super) trend: Option<(&'a mut [f64], Option<&'a mut ReplayRow>)>,
     pub(super) intensity: Option<&'a mut [f64]>,
     pub(super) intensity_high: Option<&'a mut [f64]>,
     pub(super) intensity_low: Option<&'a mut [f64]>,
@@ -216,7 +218,7 @@ where
     let mut lo = optional_buf(flags.lo, clim_len, f64::NAN);
     let mut n_valid = optional_buf(flags.n_valid, clim_len, 0i32);
     let mut trend = optional_buf(flags.trend, n_active * 3, f64::NAN);
-    let mut replay = optional_buf(flags.trend, n_active, ReplayRow::default());
+    let mut replay = optional_buf(flags.replay, n_active, ReplayRow::default());
     let mut intensity = optional_buf(flags.intensity, det_len, f64::NAN);
     let mut intensity_high = optional_buf(flags.intensity_high, det_len, f64::NAN);
     let mut intensity_low = optional_buf(flags.intensity_low, det_len, f64::NAN);
@@ -241,7 +243,7 @@ where
         let nv_slots = opt_chunks_mut(&mut n_valid, flags.clim_stride, n_active);
         let t_slots = opt_chunks_mut(&mut trend, 3, n_active)
             .zip(opt_chunks_mut(&mut replay, 1, n_active))
-            .map(|(tr, rows)| tr.zip(rows.map(|r| &mut r[0])));
+            .map(|(tr, rows)| tr.map(|t| (t, rows.map(|r| &mut r[0]))));
         let i_slots = opt_chunks_mut(&mut intensity, n_det, n_active);
         let ih_slots = opt_chunks_mut(&mut intensity_high, n_det, n_active);
         let il_slots = opt_chunks_mut(&mut intensity_low, n_det, n_active);
@@ -430,8 +432,10 @@ impl TileOutBufs {
                 )?;
             }
         }
-        if flags.trend {
+        if flags.replay {
             export_replay(&out, &self.replay)?;
+        }
+        if flags.trend {
             out.set_item(
                 "trend",
                 vec_to_opt_array2(py, self.trend, (n_active, 3), true)?,
