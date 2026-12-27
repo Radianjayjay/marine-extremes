@@ -744,12 +744,10 @@ def _assert_event_frames_close(
     *,
     atol: float = 1e-9,
     rtol: float = 1e-9,
-    rows_atol: float = 1e-8,
 ) -> None:
-    cols = [
-        c for c in expected.columns
-        if c in actual.columns and c not in DATE_COLS and c not in {"site", "lat", "lon", "lat_idx", "lon_idx"}
-    ]
+    missing = expected.columns.difference(actual.columns)
+    assert missing.empty, f"missing event columns: {missing.tolist()}"
+    cols = list(expected.columns)
     assert len(actual) == len(expected), (
         f"event row mismatch: actual={len(actual)} expected={len(expected)}\n"
         f"actual={actual[cols]}\nexpected={expected[cols]}"
@@ -759,7 +757,7 @@ def _assert_event_frames_close(
     a = actual[cols].reset_index(drop=True)
     e = expected[cols].reset_index(drop=True)
     for c in cols:
-        if c in STR_COLS:
+        if c in STR_COLS or c in DATE_COLS:
             assert a[c].astype(str).tolist() == e[c].astype(str).tolist(), f"column {c} mismatch"
         elif c in BOOL_COLS:
             assert a[c].astype(bool).tolist() == e[c].astype(bool).tolist(), f"column {c} mismatch"
@@ -774,9 +772,6 @@ def _assert_event_frames_close(
                 f"column {c} mismatch at {np.flatnonzero(~ok)[:5]}: "
                 f"actual={av[~ok][:5]} expected={ev[~ok][:5]}"
             )
-    for c in DATE_COLS:
-        if c in actual.columns and c in expected.columns:
-            assert actual[c].astype(str).tolist() == expected[c].astype(str).tolist()
 
 
 # =============================================================================
@@ -1526,11 +1521,12 @@ def test_invariance_coordinate_flip_file_reorder_threads_and_sharding(tmp_path):
     shards_rev = mx.open_shards([str(p) for p in sorted(tmp_path.glob("shard_*.shard_*.parquet"), reverse=True)])
     assert len(shards_rev) == len(sharded)
 
-    # Lossless roundtrip via NetCDF and Parquet
+    # Lossless NetCDF round trip
     nc_path = tmp_path / "roundtrip.nc"
     ref.save(nc_path)
-    reopened = mx.detect(da, baseline=base, event="both", out=nc_path)
-    assert len(reopened.events) == len(ref.events)
+    with mx.open(nc_path) as reopened:
+        pd.testing.assert_frame_equal(reopened.events.to_pandas(), ref.events.to_pandas(), check_exact=True)
+        xr.testing.assert_equal(reopened.to_dataset(), ref.to_dataset())
 
 
 def test_invariance_cache_hit_cold_and_lossless_reopen(tmp_path):
@@ -1543,14 +1539,12 @@ def test_invariance_cache_hit_cold_and_lossless_reopen(tmp_path):
     assert len(cold.events) == len(hit.events)
     _assert_event_frames_close(cold.events.to_pandas(), hit.events.to_pandas())
 
-    # Lossless format reopen: Parquet and NetCDF/Zarr should preserve rows
-    pq_path = tmp_path / "o.parquet"
-    cold.save(pq_path)
-    res_pq = mx.detect(da, baseline=base, event="both", out=pq_path)
-    nc_path = tmp_path / "o.nc"
-    res_nc = mx.detect(da, baseline=base, event="both", out=nc_path)
-    _assert_event_frames_close(cold.events.to_pandas(), res_pq.events.to_pandas())
-    _assert_event_frames_close(cold.events.to_pandas(), res_nc.events.to_pandas())
+    for ext in ("parquet", "nc", "zarr"):
+        path = cold.save(tmp_path / f"o.{ext}")
+        with mx.open(path) as reopened:
+            pd.testing.assert_frame_equal(reopened.events.to_pandas(), cold.events.to_pandas(), check_exact=True)
+            if ext != "parquet":
+                xr.testing.assert_equal(reopened.to_dataset(), cold.to_dataset())
 
 
 # =============================================================================
@@ -1713,24 +1707,25 @@ def test_validator_catches_one_row_and_one_ulp_and_threshold_boundary(tmp_path, 
 
 def test_validator_catches_csr_and_seam_discrepancies(tmp_path, small_grid_da):
     paths = _make_outputs(tmp_path, small_grid_da)
-    (_, ref_pq), (_, _cand_pq) = paths["ref"], paths["cand"]
+    from marine_extremes.io.common import _encode_csr_counts
+
+    ref_nc, ref_pq = paths["ref"]
     table = pq.read_table(ref_pq)
-    names = table.schema.names
-    idx_pix = names.index("pixel_idx")
-    arr = table.column(idx_pix).to_numpy(zero_copy_only=False).copy()
-    # Move the last row to a different pixel -> changes CSR pixel counts / offsets
-    last = len(arr) - 1
-    arr[last] = 0 if arr[last] != 0 else 1
-    cols = [table.column(i) for i in range(table.num_columns)]
-    cols[idx_pix] = pa.array(arr, type=table.schema.field(idx_pix).type)
+
+    metadata = pq.read_metadata(ref_pq).metadata.copy()
+    offsets = mx.EventCatalog.open(ref_pq).grid_offsets.copy()
+    offsets[1] -= 1
+    metadata[b"marine_extremes_csr"] = _encode_csr_counts(offsets).encode()
     csr_pq = tmp_path / "csr.parquet"
-    pq.write_table(pa.Table.from_arrays(cols, schema=table.schema), csr_pq)
-    rep = vp.verify_parity(ref_pq, csr_pq, level="grid")
-    assert not rep["passed"]
-    csr_sec = rep["sections"].get("csr_grid_offsets", {})
-    assert csr_sec.get("diffs", 0) > 0 or any(
-        str(d).startswith("csr_grid_offsets") for d in [rep["first_diff"].get("section")]
-    ) or rep["first_diff"] is not None
+    pq.write_table(table.replace_schema_metadata(metadata), csr_pq)
+    intact = tmp_path / "intact.parquet"
+    shutil.copyfile(ref_pq, intact)
+    for path in (intact, csr_pq):
+        shutil.copyfile(ref_nc, path.with_suffix(".nc"))
+    rep = vp.verify_parity(intact, csr_pq, level="grid")
+    assert rep["counts"]["grid_sections"] > 0
+    assert rep["first_diff"]["section"] == "csr_grid_offsets", rep
+    assert rep["sections"]["csr_grid_offsets"]["diffs"] == 1
 
     # Sharded output: 2 shards vs unsharded should pass, then corrupt one shard row -> caught at spot/event
     base = mx.FixedBaseline("2000-01-01", "2002-12-31")
@@ -1773,3 +1768,166 @@ def test_validator_single_zarr_and_csv_formats(tmp_path, small_grid_da):
     mx.detect(small_grid_da, baseline=base, event="both", out=ccand)
     report_csv = vp.verify_parity(cref, ccand, level="event")
     assert report_csv["passed"], report_csv
+
+
+def test_oracle_rejects_missing_columns_even_when_empty():
+    expected = pd.DataFrame(columns=["duration", "date_start"])
+    with pytest.raises(AssertionError, match="date_start"):
+        _assert_event_frames_close(expected.drop(columns="date_start"), expected)
+
+
+def test_validator_multiaxis_tiles():
+    from itertools import islice
+
+    shape = (50, 3600, 7200, 17106)
+    tiles = vp._iter_chunk_slices(shape, 1_000_000)
+    volumes = [math.prod(s.stop - s.start for s in block) for _, block in islice(tiles, 256)]
+    assert 0 < max(volumes) <= 1_000_000
+    visits = np.zeros((3, 4, 5, 6), dtype=int)
+    for start, block in vp._iter_chunk_slices(visits.shape, 13):
+        assert start == tuple(s.start for s in block)
+        assert visits[block].size <= 13
+        visits[block] += 1
+    assert np.all(visits == 1)
+
+
+def test_validator_reservoir_is_independent_of_chunk_boundaries():
+    values = np.repeat([0.0, 1.0], 50_000)
+    for data in (values, values[::-1]):
+        whole = vp._Diagnostics()
+        whole.observe_abs(data)
+        split = vp._Diagnostics()
+        for chunk in np.split(data, [11, 50_000, 99_999]):
+            split.observe_abs(chunk)
+        assert split._reservoir == whole._reservoir
+        assert split.error_distribution()["p95_abs_diff"] == 1.0
+
+
+def test_validator_curvilinear_shift_and_time_origin(tmp_path, small_grid_da):
+    import netCDF4
+
+    da = small_grid_da.rename(lat="j", lon="i").assign_coords(
+        lat=(("j", "i"), [[10., 11.], [20., 21.]]),
+        lon=(("j", "i"), [[120., 130.], [121., 131.]]),
+    )
+    base = mx.FixedBaseline("2000-01-01", "2002-12-31")
+    for i in (0, 1):
+        mx.detect(da.assign_coords(lat=da.lat + i), baseline=base, out=tmp_path / f"{i}.parquet")
+    report = vp.verify_parity(tmp_path / "0.parquet", tmp_path / "1.parquet")
+    assert report["first_diff"]["section"] == "geographic_coords", report
+    assert report["first_diff"]["column"] == "lat"
+
+    ref, cand = tmp_path / "original.nc", tmp_path / "shifted.nc"
+    mx.detect(da, baseline=base, return_intensity_ts=True, out=ref).close()
+    shutil.copyfile(ref, cand)
+    with netCDF4.Dataset(cand, "r+") as root:
+        time = root.variables["time"]
+        assert "1970" in time.units
+        time.units = time.units.replace("1970", "1971")
+    report = vp.verify_parity(ref, cand)
+    assert report["first_diff"]["section"] == "grid_coords", report
+    assert report["first_diff"]["column"] == "time"
+
+
+def test_validator_grid_requires_scientific_data(tmp_path, small_grid_da):
+    result = mx.detect(small_grid_da, baseline=mx.FixedBaseline("2000-01-01", "2002-12-31"))
+    path = result.events.save(tmp_path / "only.zarr")
+    report = vp.verify_parity(path, path, level="grid")
+    assert not report["passed"]
+    assert report["counts"]["grid_sections"] == 0
+    assert report["first_diff"]["section"] == "grid_values"
+    full = result.save(tmp_path / "full.nc")
+    report = vp.verify_parity(full, full, level="grid", grid_chunk_elements=91)
+    assert report["passed"], report
+    expected = {name: var.size for name, var in result.to_dataset().data_vars.items()}
+    assert report["sections"]["grid_values"]["variables"] == expected
+    assert report["counts"]["grid_sections"] == len(expected)
+
+
+def test_validator_protects_inputs_and_stages_report(tmp_path, small_grid_da, monkeypatch):
+    path = tmp_path / "original.parquet"
+    companion = tmp_path / "different.nc"
+    mx.detect(small_grid_da, baseline=mx.FixedBaseline("2000-01-01", "2002-12-31"), out=path, clim_out=companion)
+    before = path.read_bytes()
+    alias = tmp_path / "alias"
+    alias.symlink_to(path)
+    hardlink = tmp_path / "hardlink"
+    hardlink.hardlink_to(path)
+    for target in (path, companion, alias, hardlink):
+        with pytest.raises(ValueError, match="overlap|symlink"):
+            vp.verify_parity(path, path, json_path=target)
+    assert path.read_bytes() == before
+    dest = tmp_path / "old.json"
+    dest.write_text("old")
+    files = set(tmp_path.iterdir())
+
+    def fail_replace(src, dst):
+        assert Path(src).parent == dst.parent and json.loads(Path(src).read_text())["passed"]
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(vp.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        vp.verify_parity(path, path, json_path=dest)
+    assert dest.read_text() == "old"
+    assert set(tmp_path.iterdir()) == files
+
+
+def test_validator_nonzero_shard_and_complete_seam_pixel(tmp_path):
+    values = np.tile([2.] * 6 + [0.] * 4, 600)
+    da = xr.DataArray(
+        np.broadcast_to(values[:, None], (len(values), 8)), dims=("time", "site"),
+        coords={"time": pd.date_range("2000-01-01", periods=len(values)), "site": np.arange(8)},
+    )
+    base = mx.FixedThreshold(threshold_high=1, climatology=0)
+    ref = tmp_path / "ref.parquet"
+    stem = tmp_path / "part.parquet"
+    mx.detect(da, event="high", baseline=base, out=ref)
+    for rank in (0, 1):
+        with mx.detect(da, event="high", baseline=base, out=stem, shard=(rank, 2)) as part:
+            path = part.out_path
+    report = vp.verify_parity(path, path, level="event", chunk_rows=97, max_spot_rows=3)
+    assert report["passed"], report
+    assert report["scanned_rows"] == 2400
+    with pytest.raises(ValueError, match="overlap"):
+        vp.verify_parity(stem, ref, json_path=path)
+    table = pq.read_table(path)
+    metadata = pq.read_metadata(path).metadata
+    duration = table["duration"].to_numpy().copy()
+    duration[550] += 1
+    table = table.set_column(table.schema.get_field_index("duration"), table.schema.field("duration"), pa.array(duration))
+    pq.write_table(table.replace_schema_metadata(metadata), path)
+    report = vp.verify_parity(ref, stem, level="spot", chunk_rows=97, max_spots=1, max_spot_rows=1)
+    assert report["first_diff"]["row"] == 4 * 600 + 550, report
+    assert report["first_diff"]["pixel"] == 4
+    assert report["spot"]["seam_pixels_checked"] == report["spot"]["sampled_pixels"] == 2
+    assert report["spot"]["sampled_rows"] == report["scanned_rows"] == 1204
+
+
+def test_validator_csv_streams_and_projects_counts(tmp_path, monkeypatch):
+    ref, cand = tmp_path / "a.csv", tmp_path / "b.csv"
+    data = pd.DataFrame({"pixel_idx": np.zeros(37, dtype=int), "event_type": ["high"] * 37, "duration": [5] * 37})
+    data.to_csv(ref, index=False)
+    data.loc[35, "duration"] = 7
+    data.to_csv(cand, index=False)
+    monkeypatch.setattr(pd, "read_csv", lambda *a, **kw: pytest.fail("eager CSV read"))
+    cat = vp._CsvCatalog(ref, 7)
+    assert [len(t) for t in cat.iter_chunks(7)] == [7] * 5 + [2]
+    def projected(chunk_rows, columns):
+        assert columns == ["event_type"]
+        return vp._CsvCatalog.iter_chunks(cat, chunk_rows, columns)
+
+    monkeypatch.setattr(cat, "iter_chunks", projected)
+    assert vp._event_type_breakdown(cat, 7) == {"high": 37}
+    report = vp.verify_parity(ref, cand, level="event", chunk_rows=7)
+    assert report["first_diff"]["row"] == 35, report
+
+
+def test_validator_auxiliary_grid_coordinate_metadata():
+    ref = xr.Dataset(coords={"lat": (("j", "i"), [[1., 2.], [3., 4.]], {"standard_name": "latitude",
+                                                                        "units": "degrees_north"})})
+    for lat in (ref.lat.transpose(), ref.lat.assign_attrs(units="radians"),
+                ref.lat.assign_attrs(standard_name="longitude"), ref.lat.copy(data=ref.lat.values + 1)):
+        diag = vp._Diagnostics()
+        vp._compare_grid_metadata(ref, xr.Dataset(coords={"lat": lat}), diag, 2)
+        assert diag.first_diff["section"] == "grid_coords"
+        assert diag.first_diff["column"] == "lat"

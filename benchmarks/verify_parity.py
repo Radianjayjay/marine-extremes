@@ -30,7 +30,10 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
+import os
 import sys
+import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -171,28 +174,13 @@ class _Diagnostics:
         cap = self._reservoir_size
         start_seen = self._seen_numeric
         self._seen_numeric += n
-        # Fill the reservoir first, then weighted reservoir replacement.
-        room = cap - len(self._reservoir)
-        if room > 0:
-            take = min(room, n)
-            # Deterministic spread over large arrays to preserve tail information.
-            if n <= take:
-                self._reservoir.extend(float(x) for x in arr)
-            else:
-                idx = np.linspace(0, n - 1, take).astype(np.int64)
-                self._reservoir.extend(float(x) for x in arr[idx])
-        if self._seen_numeric > cap:
-            # Classic reservoir sampling over a stream of grouped values: draw
-            # uniformly from the current chunk with probability proportional to
-            # the fraction of new stream positions that belong to this chunk.
-            for _ in range(min(8, n)):
-                j = int(self._rng.integers(0, self._seen_numeric))
-                if j >= start_seen and (j - start_seen) < n:
-                    if len(self._reservoir) < cap:
-                        self._reservoir.append(float(arr[j - start_seen]))
-                    else:
-                        slot = int(self._rng.integers(0, cap))
-                        self._reservoir[slot] = float(arr[j - start_seen])
+        # Algorithm R, drawing one independent slot per remaining stream position.
+        take = min(cap - len(self._reservoir), n)
+        self._reservoir.extend(arr[:take].tolist())
+        if take < n:
+            slots = self._rng.integers(np.arange(start_seen + take + 1, self._seen_numeric + 1))
+            for i in np.flatnonzero(slots < cap):
+                self._reservoir[slots[i]] = float(arr[take + i])
 
     def observe_scalar(self, abs_diff: float, rel_diff: float) -> None:
         if np.isfinite(abs_diff):
@@ -212,7 +200,7 @@ class _Diagnostics:
             "p95_abs_diff": p95,
             "max_rel_diff": float(self.max_rel_diff),
             "observed_numeric_values": int(self._seen_numeric),
-            "p95_method": "exact" if self._seen_numeric <= self._reservoir_size else "reservoir_16384",
+            "p95_method": "exact" if self._seen_numeric <= self._reservoir_size else f"reservoir_{self._reservoir_size}",
         }
 
 
@@ -227,9 +215,16 @@ class _Side:
     raw_path: str
     event_single: Path | None = None
     event_shards: list[Path] | None = None
-    grid_source: Any = None  # Path or ("single", Path)
-    catalog: Any = None
+    grid_source: Path | None = None
     grid_ds: Any = None
+    metadata: dict[str, Any] | None = None
+
+    def shard_metadata(self) -> Iterator[dict[str, Any]]:
+        import pyarrow.parquet as pq
+
+        for path in self.event_shards or []:
+            footer = pq.read_metadata(path).metadata or {}
+            yield json.loads(footer.get(b"marine_extremes_meta", b"{}")).get("metadata", {})
 
 
 def _looks_like_zarr(path: Path) -> bool:
@@ -405,16 +400,89 @@ def _resolve_side(label: str, raw_path: str) -> _Side:
     return side
 
 
-def _open_events(side: _Side) -> Any:
-    if side.catalog is not None:
-        return side.catalog
+class _CsvCatalog:
+    """Scan the CSV in file order, retaining only axis coordinates and pixel counts."""
+
+    def __init__(self, path: Path, chunk_rows: int) -> None:
+        import pyarrow.csv as csv
+
+        from marine_extremes.catalog import CSV_STANDARD_DTYPES, DATE_EVENT_COLS
+        from marine_extremes.io.tabular import _CsvAdapter
+
+        self.path = path
+        self.types = {k: pa.from_numpy_dtype(v) for k, v in CSV_STANDARD_DTYPES.items()}
+        self.types.update(dict.fromkeys([*DATE_EVENT_COLS, "event_type"], pa.string()))
+        with csv.open_csv(path) as reader:
+            self.names = names = reader.schema.names
+        self.spatial_dims, mapping = _CsvAdapter._resolve_csv_spatial_cols(names)
+        axes = {dim: {} for dim in mapping}
+        cols = [c for coord, idx in mapping.values() for c in (coord, idx) if c]
+        for coord, idx in mapping.values():
+            self.types[idx] = pa.int32()
+            if coord:
+                self.types[coord] = pa.string()
+        counts: Counter[int] = Counter()
+        if "pixel_idx" in names:
+            cols.append("pixel_idx")
+        for table in self.iter_chunks(chunk_rows, cols or names[:1]):
+            if not table.num_rows:
+                continue
+            for dim, (coord, idx) in mapping.items():
+                indices, first = np.unique(table[idx].to_numpy(), return_index=True)
+                values = table[coord].take(first).to_pylist() if coord else indices
+                axes[dim].update(zip(indices, values, strict=True))
+            if "pixel_idx" in names:
+                for pair in pc.value_counts(table["pixel_idx"]).to_pylist():
+                    counts[pair["values"]] += pair["counts"]
+            else:
+                counts[0] += table.num_rows
+        self.spatial_shape = tuple(int(max(axis, default=-1)) + 1 for axis in axes.values())
+        self.spatial_coords = {
+            dim: np.array([axis.get(i) for i in range(size)], dtype=object)
+            for (dim, axis), size in zip(axes.items(), self.spatial_shape, strict=True)
+        }
+        self.n_pixels = max(math.prod(self.spatial_shape), max(counts, default=-1) + 1)
+        self.grid_offsets = np.zeros(self.n_pixels + 1, dtype=np.int64)
+        for pixel, count in counts.items():
+            self.grid_offsets[pixel + 1] = count
+        self.grid_offsets.cumsum(out=self.grid_offsets)
+
+    def __len__(self) -> int:
+        return int(self.grid_offsets[-1])
+
+    def iter_chunks(self, chunk_rows: int, columns: Sequence[str] | None = None) -> Iterator[Any]:
+        import pyarrow.csv as csv
+
+        if columns is not None:
+            columns = [name for name in columns if name in self.names]
+        opts = csv.ConvertOptions(column_types=self.types, include_columns=columns)
+        with csv.open_csv(self.path, convert_options=opts) as reader:
+            empty = True
+            for batch in reader:
+                empty = False
+                for start in range(0, batch.num_rows, chunk_rows):
+                    yield pa.Table.from_batches([batch.slice(start, chunk_rows)])
+            if empty:
+                yield reader.schema.empty_table()
+
+
+def _open_events(side: _Side, chunk_rows: int) -> Any:
     mx = _import_mx()
     if side.event_single is not None:
-        side.catalog = mx.EventCatalog.open(side.event_single)
-        return side.catalog
+        if side.event_single.suffix.lower() == ".csv":
+            return _CsvCatalog(side.event_single, chunk_rows)
+        from marine_extremes import geography
+
+        with mx.open(side.event_single) as result:
+            side.metadata = result.metadata
+            if result.events is None:
+                raise ValueError("Missing event catalog")
+            result.events.apply_persisted_metadata(
+                roles=geography.unpack_coord_roles(result.metadata.get(geography.COORD_ROLES_ATTR)),
+            )
+            return result.events
     if side.event_shards:
-        side.catalog = mx.open_shards([str(p) for p in side.event_shards])
-        return side.catalog
+        return mx.open_shards([str(p) for p in side.event_shards])
     raise FileNotFoundError(f"No event catalog found for {side.label} input '{side.raw_path}'")
 
 
@@ -427,12 +495,10 @@ def _open_grid(side: _Side) -> Any:
     import xarray as xr
 
     suf = path.suffix.lower()
-    if path.is_dir() and _looks_like_zarr(path):
-        ds = xr.open_zarr(path, consolidated=False, decode_cf=False)
-    elif suf == ".zarr":
-        ds = xr.open_zarr(path, consolidated=False, decode_cf=False)
+    if suf == ".zarr" or _looks_like_zarr(path):
+        ds = xr.open_zarr(path, consolidated=False, mask_and_scale=False)
     elif suf in {".nc", ".nc4", ".cdf"}:
-        ds = xr.open_dataset(path, decode_cf=False, mask_and_scale=False, engine=None)
+        ds = xr.open_dataset(path, mask_and_scale=False)
     else:
         # MATLAB / NPZ grids: reuse package adapter if available.
         from marine_extremes.io import open_single_file
@@ -440,6 +506,17 @@ def _open_grid(side: _Side) -> Any:
         ds, _cat, _meta, _closers = open_single_file(path)
         if ds is None:
             return None
+    aux = [name for name, var in ds.data_vars.items()
+           if name in {"lat", "lon", "latitude", "longitude"}
+           or var.attrs.get("standard_name") in {"latitude", "longitude"}]
+    if aux:
+        ds = ds.set_coords(aux)
+    if path != side.event_single:
+        from marine_extremes import geography
+
+        metadata = json.loads(ds.attrs.get("marine_extremes_metadata_json", "{}"))
+        if "_geography" in metadata:
+            ds = geography.restore_coords(ds.assign_attrs(_geography=metadata["_geography"]))
     side.grid_ds = ds
     return ds
 
@@ -525,7 +602,6 @@ def _compare_spatial_coords(ref_vals: dict[str, np.ndarray], cand_vals: dict[str
             continue
         a = np.asarray(ref_vals[key])
         b = np.asarray(cand_vals[key])
-        diag.section(section)["checked"] += 1
         if a.shape != b.shape:
             diag.add_structural(section, {"column": key, "ref": f"shape={a.shape}", "cand": f"shape={b.shape}"})
             continue
@@ -566,44 +642,25 @@ def _spatial_shape_coords_from_catalog(cat: Any) -> tuple[tuple[str, ...], tuple
     }
 
 
-def _grid_spatial_info(ds: Any) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Infer spatial dimensions and coordinates from a gridded dataset."""
-
-    non_spatial = {"time", "year", "doy", "month", "day", "bnds", "nv", "string", "strlen"}
-    dims = []
-    for name, var in ds.data_vars.items():
-        if name in {"crs", "spatial_ref"}:
+def _compare_coords(ref: Any, cand: Any, diag: _Diagnostics, section: str, limit: int) -> None:
+    for name in dict.fromkeys([*ref, *cand]):
+        if name not in ref or name not in cand:
+            diag.add_structural(section, {"column": name, "ref": name in ref, "cand": name in cand})
             continue
-        for d in var.dims:
-            if d not in non_spatial and d not in dims:
-                dims.append(d)
-    # Drop auxiliary dimensions that only appear as trailing extras if a core clim variable exists.
-    core_dims: list[str] = []
-    for cname in ("clim", "thresh_high", "thresh_low", "n_valid"):
-        if cname in ds.data_vars:
-            for d in ds[cname].dims:
-                if d not in non_spatial and d not in core_dims:
-                    core_dims.append(d)
-    if core_dims:
-        dims = [d for d in core_dims if d in dims] or core_dims
-    spatial_dims = tuple(d for d in dims if d in ds.dims)
-    shape = tuple(int(ds.sizes[d]) for d in spatial_dims)
-    coords: dict[str, np.ndarray] = {}
-    for d in spatial_dims:
-        if d in ds.coords:
-            coords[d] = np.asarray(ds.coords[d].values)
-        else:
-            coords[d] = np.arange(int(ds.sizes[d]))
-    all_coords: dict[str, np.ndarray] = {}
-    for name in ds.coords:
-        try:
-            all_coords[name] = np.asarray(ds.coords[name].values)
-        except Exception:
-            pass
-    return spatial_dims, shape, coords, all_coords
+        a, b = ref[name], cand[name]
+
+        def signature(var: Any) -> tuple[Any, ...]:
+            keys = ("standard_name", "axis", "units", "calendar")
+            return (var.dims, var.shape, *(var.attrs.get(k, var.encoding.get(k)) for k in keys))
+
+        if signature(a) != signature(b):
+            diag.add_structural(section, {"column": name, "ref": signature(a), "cand": signature(b)})
+            continue
+        for _, slices in _iter_chunk_slices(a.shape, limit):
+            _compare_spatial_coords({name: a[slices].values}, {name: b[slices].values}, diag, section)
 
 
-def _compare_grid_metadata(ref_ds: Any, cand_ds: Any, diag: _Diagnostics) -> None:
+def _compare_grid_metadata(ref_ds: Any, cand_ds: Any, diag: _Diagnostics, limit: int) -> None:
     """Count-level grid schema/shape/coord comparison."""
     if ref_ds is None and cand_ds is None:
         return
@@ -636,45 +693,15 @@ def _compare_grid_metadata(ref_ds: Any, cand_ds: Any, diag: _Diagnostics) -> Non
             diag.add_structural("grid_schema", {
                 "column": name, "ref": f"dtype={rv.dtype}", "cand": f"dtype={cv.dtype}",
             })
-    # All coordinates and their values (bounded; coordinates are 1D axes).
-    all_coords = list(dict.fromkeys(list(ref_ds.coords) + list(cand_ds.coords)))
-    diag.section("grid_coords")["checked"] = len(all_coords)
-    for name in all_coords:
-        if name not in ref_ds.coords:
-            diag.add_structural("grid_coords", {"column": name, "ref": "<missing>", "cand": "present"})
-            continue
-        if name not in cand_ds.coords:
-            diag.add_structural("grid_coords", {"column": name, "ref": "present", "cand": "<missing>"})
-            continue
-        a = np.asarray(ref_ds.coords[name].values)
-        b = np.asarray(cand_ds.coords[name].values)
-        if a.shape != b.shape:
-            diag.add_structural("grid_coords", {"column": name, "ref": f"shape={a.shape}", "cand": f"shape={b.shape}"})
-            continue
-        if a.dtype.kind in "biufc" and b.dtype.kind in "biufc":
-            af = a.astype(np.float64)
-            bf = b.astype(np.float64)
-            equal = (af == bf) | (np.isnan(af) & np.isnan(bf))
-            if not np.all(equal):
-                bad_flat = np.flatnonzero(~equal.ravel())
-                for i in bad_flat[:1000]:
-                    diag.add_diff("grid_coords", {
-                        "column": name, "index": int(i),
-                        "ref": _to_jsonable(a.ravel()[i]), "cand": _to_jsonable(b.ravel()[i]),
-                    })
-                if bad_flat.size > 1000:
-                    diag.diff_count += int(bad_flat.size - 1000)
-                    diag.section("grid_coords")["diffs"] += int(bad_flat.size - 1000)
-        elif not np.array_equal(a, b):
-            for i in range(a.size):
-                if a.ravel()[i] != b.ravel()[i]:
-                    diag.add_diff("grid_coords", {
-                        "column": name, "index": int(i),
-                        "ref": _to_jsonable(a.ravel()[i]), "cand": _to_jsonable(b.ravel()[i]),
-                    })
+    _compare_coords(ref_ds.coords, cand_ds.coords, diag, "grid_coords", limit)
 
 
-def _compare_catalog_spatial(ref_cat: Any, cand_cat: Any, diag: _Diagnostics) -> None:
+def _compare_catalog_spatial(ref_cat: Any, cand_cat: Any, diag: _Diagnostics, limit: int) -> None:
+    _compare_coords(getattr(ref_cat, "geographic_coords", {}), getattr(cand_cat, "geographic_coords", {}),
+                    diag, "geographic_coords", limit)
+    roles = [getattr(cat, "coord_roles", {}) for cat in (ref_cat, cand_cat)]
+    if roles[0] != roles[1]:
+        diag.add_structural("spatial_coords", {"column": "coord_roles", "ref": roles[0], "cand": roles[1]})
     ref_dims, ref_shape, ref_coords = _spatial_shape_coords_from_catalog(ref_cat)
     cand_dims, cand_shape, cand_coords = _spatial_shape_coords_from_catalog(cand_cat)
     diag.section("spatial_shape")["checked"] = 1
@@ -724,19 +751,10 @@ def _compare_csr(ref_cat: Any, cand_cat: Any, diag: _Diagnostics) -> None:
 
 def _event_type_breakdown(cat: Any, chunk_rows: int) -> dict[str, int]:
     counts: Counter[str] = Counter()
-    for chunk in cat.iter_chunks(chunk_rows=chunk_rows):
-        if chunk.num_rows == 0 or "event_type" not in chunk.column_names:
-            continue
-        col = chunk.column("event_type")
-        # normalize codepoints / strings / ints to stable JSON keys
-        try:
-            values = col.to_pylist()
-        except Exception:
-            values = col.to_pandas().tolist()
-        for v in values:
-            if isinstance(v, (bytes, bytearray)):
-                v = v.decode("utf-8", errors="replace")
-            counts[str(v)] += 1
+    for chunk in cat.iter_chunks(chunk_rows=chunk_rows, columns=["event_type"]):
+        if "event_type" in chunk.column_names:
+            for pair in pc.value_counts(chunk.column("event_type")).to_pylist():
+                counts[str(_to_jsonable(pair["values"]))] += pair["counts"]
     return dict(sorted(counts.items()))
 
 
@@ -797,10 +815,7 @@ def _compare_column_values(
         exact_equal = (a == b) | both_nan
         diff = np.abs(a - b)
         allowed = atol + rtol * np.abs(a)
-        within = np.where(finite_pair, diff <= allowed, exact_equal)
-        mismatch = ~(within | (exact_equal & ~finite_pair & ~both_nan & (a == b)))
-        # recompute cleanly: nonfinite values only match if identical (or both NaN)
-        mismatch = ~(both_nan | ((a == b) & ~nan_a & ~nan_b) | (finite_pair & (diff <= allowed)))
+        mismatch = ~(exact_equal | (finite_pair & (diff <= allowed)))
         if emit_matches and np.any(finite_pair):
             safe_denom = np.where(np.abs(a) > 0.0, np.abs(a), np.nan)
             rel = np.where(finite_pair, diff / safe_denom, 0.0)
@@ -885,10 +900,9 @@ def _compare_dataframes(
     row_ids = np.arange(row_base, row_base + n, dtype=np.int64)
     all_cols = list(dict.fromkeys(list(ref_df.columns) + list(cand_df.columns)))
     for col in all_cols:
-        diag.section(section)["checked"] += 1
         if col not in ref_df.columns or col not in cand_df.columns:
             diag.add_structural(section, {
-                "column": col, "row": 0, "pixel": None,
+                "column": col, "row": row_base, "pixel": None,
                 "ref": "<present>" if col in ref_df.columns else "<missing>",
                 "cand": "<present>" if col in cand_df.columns else "<missing>",
             })
@@ -936,42 +950,37 @@ def _float_event_columns(cat: Any) -> set[str]:
 
 
 def _compare_all_event_rows(ref_cat: Any, cand_cat: Any, diag: _Diagnostics,
-                            atol: float, rtol: float, chunk_rows: int) -> int:
+                            atol: float, rtol: float, chunk_rows: int,
+                            metadata: dict[str, Any] | None = None) -> int:
     ref_float_cols = _float_event_columns(ref_cat)
-    diag.section("events")["checked"] = len(ref_cat)
     scanned = 0
-    last_pixel = None
+    metadata = metadata or {}
+    start = int(metadata.get("shard_flat_start", 0))
+    end = int(metadata.get("shard_flat_end", cand_cat.n_pixels))
+    origin = start if metadata.get("shard_outer_start") is not None else 0
+    offsets = cand_cat.grid_offsets
     for base, rt, ct in _aligned_arrow_pairs(ref_cat, cand_cat, chunk_rows):
         rdf = rt.to_pandas()
         cdf = ct.to_pandas()
         # verify candidate pixel order/bounds alongside value comparisons
         if "pixel_idx" in cdf.columns and len(cdf):
             pix = cdf["pixel_idx"].to_numpy(dtype=np.int64)
-            n_pixels = int(cand_cat.n_pixels)
-            if np.any(pix < 0) or np.any(pix >= max(n_pixels, 1)):
+            local = pix - origin
+            rows = np.arange(base, base + pix.size)
+            expected = np.searchsorted(offsets, rows, side="right") - 1
+            bad = np.flatnonzero((pix < start) | (pix >= end) | (local != expected))
+            if bad.size:
+                i = int(bad[0])
                 diag.add_structural("event_order", {
-                    "column": "pixel_idx", "row": base, "pixel": _to_jsonable(pix[0]),
-                    "ref": f"0..{max(n_pixels, 1) - 1}", "cand": int(pix[0]),
+                    "column": "pixel_idx", "row": base + i, "pixel": int(pix[i]),
+                    "ref": int(expected[i] + origin), "cand": int(pix[i]),
                 })
-            if last_pixel is not None:
-                if pix.size and pix[0] < last_pixel:
-                    diag.add_structural("event_order", {
-                        "column": "pixel_idx", "row": base, "pixel": _to_jsonable(pix[0]),
-                        "ref": f">={last_pixel}", "cand": int(pix[0]),
-                    })
-            if pix.size and (np.any(pix[1:] < pix[:-1])):
-                bad = np.flatnonzero(pix[1:] < pix[:-1])
-                diag.add_structural("event_order", {
-                    "column": "pixel_idx", "row": base + int(bad[0]) + 1, "pixel": _to_jsonable(pix[bad[0] + 1]),
-                    "ref": f">={int(pix[bad[0]])}", "cand": int(pix[bad[0] + 1]),
-                })
-            if pix.size:
-                last_pixel = int(pix[-1])
         n = _compare_dataframes(
             rdf, cdf, float_columns=ref_float_cols, atol=atol, rtol=rtol,
             diag=diag, section="events", row_base=base,
         )
         scanned += n
+    diag.section("events")["checked"] = scanned
     return scanned
 
 
@@ -980,86 +989,19 @@ def _compare_all_event_rows(ref_cat: Any, cand_cat: Any, diag: _Diagnostics,
 # ---------------------------------------------------------------------------
 
 
-def _sample_rows_streaming(cat: Any, targets: list[int], chunk_rows: int) -> Iterator[tuple[int, Any]]:
-    """Yield (global row index, one-row Arrow table) for sorted target row indices."""
-    if not targets:
-        return
-    target_set = list(targets)
-    pos = 0
-    base = 0
-    for chunk in cat.iter_chunks(chunk_rows=chunk_rows):
-        if chunk.num_rows == 0:
-            continue
-        chunk_end = base + chunk.num_rows
-        while pos < len(target_set) and target_set[pos] < chunk_end:
-            row = target_set[pos]
-            yield row, chunk.slice(row - base, 1)
-            pos += 1
-        base = chunk_end
-
-
-def _compare_sampled_rows(
-    ref_cat: Any, cand_cat: Any, row_indices: list[int], diag: _Diagnostics,
-    atol: float, rtol: float, chunk_rows: int,
-) -> tuple[int, set[int]]:
-    ref_float_cols = _float_event_columns(ref_cat)
-    if not row_indices or len(ref_cat) == 0 or len(cand_cat) == 0:
-        return 0, set()
-    n = min(len(ref_cat), len(cand_cat))
-    targets = sorted({int(i) for i in row_indices if 0 <= int(i) < n})
-    diag.section("spot_rows")["checked"] = len(targets)
-    scanned_rows: set[int] = set()
-    ref_gen = _sample_rows_streaming(ref_cat, targets, chunk_rows)
-    cand_gen = _sample_rows_streaming(cand_cat, targets, chunk_rows)
-    for (r_idx, rt), (c_idx, ct) in zip(ref_gen, cand_gen, strict=False):
-        assert r_idx == c_idx
-        rdf = rt.to_pandas()
-        cdf = ct.to_pandas()
-        row_ids = np.array([r_idx], dtype=np.int64)
-        pixel_ids = rdf["pixel_idx"].to_numpy(dtype=np.int64) if "pixel_idx" in rdf.columns else None
-        for col in list(dict.fromkeys(list(rdf.columns) + list(cdf.columns))):
-            diag.section("spot_rows")["checked"] += 1
-            if col not in rdf.columns or col not in cdf.columns:
-                diag.add_structural("spot_rows", {
-                    "column": col, "row": r_idx, "pixel": None,
-                    "ref": "<present>" if col in rdf.columns else "<missing>",
-                    "cand": "<present>" if col in cdf.columns else "<missing>",
-                })
-                continue
-            is_float = col in ref_float_cols
-            _compare_column_values(
-                col, rdf[col].to_numpy(), cdf[col].to_numpy(), float_col=is_float,
-                atol=atol, rtol=rtol, diag=diag, row_ids=row_ids,
-                pixel_ids=pixel_ids, section="spot_rows",
-            )
-        scanned_rows.add(r_idx)
-    return len(scanned_rows), scanned_rows
-
-
-def _pixel_object_indices(dims: tuple[str, ...], shape: tuple[int, ...], flat: int) -> dict[str, int]:
-    if not dims:
-        return {}
-    idx = np.unravel_index(int(flat), shape)
-    return {d: int(i) for d, i in zip(dims, idx, strict=True)}
-
-
 def _sample_pixels(n_pixels: int, max_spots: int, seed: int, extra: Sequence[int] = ()) -> list[int]:
     if n_pixels <= 0:
         return []
-    deterministic = {0, n_pixels - 1, n_pixels // 2}
-    for div in (4, 8):
-        deterministic.add((n_pixels // div) if n_pixels >= div else 0)
-        deterministic.add(((n_pixels * (div - 1)) // div) if n_pixels >= div else n_pixels - 1)
-    deterministic.update(int(p) for p in extra if 0 <= int(p) < n_pixels)
-    rng = np.random.default_rng(int(seed))
-    remaining = max(0, int(max_spots) - len(deterministic))
-    if remaining > 0:
-        if remaining >= n_pixels:
-            deterministic.update(range(n_pixels))
-        else:
-            draw = rng.choice(n_pixels, size=min(remaining, n_pixels - len(deterministic)), replace=False)
-            deterministic.update(int(x) for x in draw)
-    return sorted(deterministic)[:max(int(max_spots), len([p for p in extra if 0 <= int(p) < n_pixels]))]
+    selected = {int(p) for p in extra if 0 <= p < n_pixels}
+    target = min(n_pixels, max_spots)
+    for p in (0, n_pixels - 1, n_pixels // 2, n_pixels // 4, 3 * n_pixels // 4, n_pixels // 8, 7 * n_pixels // 8):
+        if len(selected) >= target:
+            break
+        selected.add(p)
+    rng = np.random.default_rng(seed)
+    while len(selected) < target:
+        selected.add(int(rng.integers(n_pixels)))
+    return sorted(selected)
 
 
 def _shard_seams(side: _Side, cat: Any) -> tuple[list[int], list[int], int]:
@@ -1075,92 +1017,55 @@ def _shard_seams(side: _Side, cat: Any) -> tuple[list[int], list[int], int]:
             boundary_rows.add(int(end))
         if 0 <= end - 1 < len(cat):
             boundary_rows.add(int(end - 1))
-    for end in ends:
-        if 0 <= end - 1 < len(cat):
-            boundary_rows.add(int(end - 1))
     boundary_pixels: set[int] = set()
-    # Derive pixel seams from shard parquet metadata (bounded, read only footers).
-    try:
-        from marine_extremes.sharding.catalog import parquet_index
-
-        infos, _coords, _schema, _offsets = parquet_index([Path(p) for p in paths])
-        for info in infos:
-            for p in (int(info.flat_start), int(info.flat_end) - 1):
-                if 0 <= p < int(cat.n_pixels):
-                    boundary_pixels.add(p)
-            for p in (int(info.flat_start) - 1, int(info.flat_end)):
-                if 0 <= p < int(cat.n_pixels):
-                    boundary_pixels.add(p)
-    except Exception:
-        pass
+    for meta in side.shard_metadata():
+        end = int(meta["shard_flat_end"])
+        if 0 < end < cat.n_pixels:
+            boundary_pixels.update((end - 1, end))
     return sorted(boundary_rows), sorted(boundary_pixels), max(0, len(paths) - 1)
 
 
-def _compare_sampled_pixels(
-    ref_cat: Any, cand_cat: Any, pixels: list[int], diag: _Diagnostics,
-    atol: float, rtol: float, chunk_rows: int, section: str = "spot_pixels",
-) -> tuple[int, set[int]]:
-    ref_float_cols = _float_event_columns(ref_cat)
-    ref_dims, ref_shape, _ = _spatial_shape_coords_from_catalog(ref_cat)
-    cand_dims, cand_shape, _ = _spatial_shape_coords_from_catalog(cand_cat)
-    if ref_dims != cand_dims or ref_shape != cand_shape:
-        return 0, set()
-    scanned_rows: set[int] = set()
-    for flat in pixels:
-        if not 0 <= int(flat) < int(ref_cat.n_pixels):
+def _compare_spots(
+    ref_cat: Any, cand_cat: Any, rows: list[int], pixels: list[int], diag: _Diagnostics,
+    atol: float, rtol: float, chunk_rows: int,
+) -> int:
+    """Compare the union of sorted row targets and complete CSR intervals once."""
+    floats = _float_event_columns(ref_cat)
+    ranges = [(int(ref_cat.grid_offsets[p]), int(ref_cat.grid_offsets[p + 1])) for p in pixels]
+    ranges.extend((r, r + 1) for r in rows)
+    intervals: list[tuple[int, int]] = []
+    for start, stop in sorted(ranges):
+        if start == stop:
             continue
-        diag.section(section)["checked"] += 1
-        indexers = _pixel_object_indices(ref_dims, ref_shape, int(flat))
-        try:
-            rdf = ref_cat.isel(**indexers)
-            cdf = cand_cat.isel(**indexers)
-        except Exception as exc:  # structural indexing failure is a parity diff
-            diag.add_structural(section, {
-                "column": "<isel>", "row": None, "pixel": int(flat),
-                "ref": "ok", "cand": f"error: {exc}",
-            })
-            continue
-        if len(rdf) != len(cdf):
-            diag.add_diff(section, {
-                "column": "<pixel_event_count>", "row": None, "pixel": int(flat),
-                "ref": int(len(rdf)), "cand": int(len(cdf)),
-            })
-        # Bound per-pixel work for pathological pixels while preserving seam coverage.
-        max_rows = 500
-        if len(rdf) > max_rows or len(cdf) > max_rows:
-            rdf_c = rdf.iloc[:max_rows]
-            cdf_c = cdf.iloc[:max_rows]
+        if intervals and start <= intervals[-1][1]:
+            intervals[-1] = (intervals[-1][0], max(stop, intervals[-1][1]))
         else:
-            rdf_c, cdf_c = rdf, cdf
-        row_ids = np.asarray(rdf_c.index, dtype=np.int64) if len(rdf_c) else np.array([], dtype=np.int64)
-        if len(rdf_c) and row_ids.min() >= 0:
-            scanned_rows.update(int(x) for x in row_ids)
-        for local_i, global_row in enumerate(row_ids):
-            r_one = rdf_c.iloc[[local_i]].reset_index(drop=True)
-            c_one = cdf_c.iloc[[local_i]].reset_index(drop=True) if local_i < len(cdf_c) else cdf_c.iloc[0:0]
-            if local_i >= len(cdf_c):
+            intervals.append((start, stop))
+    scanned = 0
+    pos = 0
+    for base, rt, ct in _aligned_arrow_pairs(ref_cat, cand_cat, chunk_rows):
+        end = base + rt.num_rows
+        while pos < len(intervals) and intervals[pos][0] < end:
+            lo, hi = intervals[pos]
+            start = max(lo, base)
+            length = min(hi, end) - start
+            scanned += _compare_dataframes(
+                rt.slice(start - base, length).to_pandas(), ct.slice(start - base, length).to_pandas(),
+                float_columns=floats, atol=atol, rtol=rtol, diag=diag, section="spot_rows", row_base=start,
+            )
+            if hi > end:
                 break
-            pixel_ids = np.array([int(flat)], dtype=np.int64)
-            r_ids = np.array([int(global_row)], dtype=np.int64)
-            for col in list(dict.fromkeys(list(r_one.columns) + list(c_one.columns))):
-                diag.section(section)["checked"] += 1
-                if col not in r_one.columns or col not in c_one.columns:
-                    diag.add_structural(section, {
-                        "column": col, "row": int(global_row), "pixel": int(flat),
-                        "ref": "<present>" if col in r_one.columns else "<missing>",
-                        "cand": "<present>" if col in c_one.columns else "<missing>",
-                    })
-                    continue
-                _compare_column_values(
-                    col, r_one[col].to_numpy(), c_one[col].to_numpy(),
-                    float_col=col in ref_float_cols, atol=atol, rtol=rtol,
-                    diag=diag, row_ids=r_ids, pixel_ids=pixel_ids, section=section,
-                )
-    return len(scanned_rows), scanned_rows
+            pos += 1
+        if pos == len(intervals):
+            break
+    if pos < len(intervals):
+        diag.add_structural("spot_rows", {"column": "<incomplete scan>", "row": intervals[pos][0]})
+    diag.section("spot_rows")["checked"] = scanned
+    return scanned
 
 
 def _spot_row_candidates(n: int, max_spot_rows: int = 2048) -> list[int]:
-    if n <= 0:
+    if n <= 0 or max_spot_rows <= 0:
         return []
     if n <= max_spot_rows:
         return list(range(n))
@@ -1176,19 +1081,18 @@ def _spot_row_candidates(n: int, max_spot_rows: int = 2048) -> list[int]:
 
 
 def _iter_chunk_slices(shape: tuple[int, ...], target_elements: int) -> Iterator[tuple[tuple[int, ...], tuple[slice, ...]]]:
-    if not shape:
-        yield (), ()
+    if target_elements < 1:
+        raise ValueError("target_elements must be positive")
+    if 0 in shape:
         return
-    total = int(np.prod(shape)) if all(s > 0 for s in shape) else 0
-    if total == 0:
-        return
-    row_elems = int(np.prod(shape[1:])) if len(shape) > 1 else 1
-    block = max(1, int(target_elements) // max(1, row_elems))
-    block = min(block, shape[0])
-    for start in range(0, shape[0], block):
-        stop = min(shape[0], start + block)
-        start_idx = (start, *([0] * (len(shape) - 1)))
-        yield start_idx, (slice(start, stop), *([slice(None)] * (len(shape) - 1)))
+    steps = [1] * len(shape)
+    for i in reversed(range(len(shape))):
+        steps[i] = min(shape[i], target_elements)
+        target_elements //= steps[i]
+    blocks = tuple((size - 1) // step + 1 for size, step in zip(shape, steps, strict=True))
+    for index in np.ndindex(blocks):
+        start = tuple(i * step for i, step in zip(index, steps, strict=True))
+        yield start, tuple(slice(i, min(i + step, size)) for i, step, size in zip(start, steps, shape, strict=True))
 
 
 def _flat_index_to_tuple(flat: int, shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -1202,7 +1106,6 @@ def _compare_grid_array(
     atol: float, rtol: float, chunk_elements: int,
     spatial_dims: tuple[str, ...], spatial_shape: tuple[int, ...],
 ) -> None:
-    diag.section("grid_values")["checked"] += 1
     rshape = tuple(ref_da.shape)
     cshape = tuple(cand_da.shape)
     if rshape != cshape or tuple(ref_da.dims) != tuple(cand_da.dims):
@@ -1210,8 +1113,6 @@ def _compare_grid_array(
             "column": name, "ref": f"dims={ref_da.dims},shape={rshape}",
             "cand": f"dims={cand_da.dims},shape={cshape}",
         })
-        return
-    if tuple(ref_da.dims) != tuple(cand_da.dims):
         return
     rdtype = np.dtype(ref_da.dtype)
     cdtype = np.dtype(cand_da.dtype)
@@ -1238,7 +1139,11 @@ def _compare_grid_array(
         else:
             a = np.asarray(ref_da.values)
             b = np.asarray(cand_da.values)
-        diag.section("grid_values")["checked"] += int(a.size if a.ndim else 1)
+        section = diag.section("grid_values")
+        section["checked"] += a.size
+        if a.size:
+            variables = section.setdefault("variables", {})
+            variables[name] = variables.get(name, 0) + a.size
         if is_float:
             af = a.astype(np.float64, copy=False)
             bf = b.astype(np.float64, copy=False)
@@ -1358,10 +1263,9 @@ def _compare_grid_arrays(
         return
     ref_ds = _normalized_grid(ref_ds)
     cand_ds = _normalized_grid(cand_ds)
-    for name in list(dict.fromkeys(list(ref_ds.data_vars) + list(cand_ds.data_vars))):
-        if name not in ref_ds.data_vars or name not in cand_ds.data_vars:
-            # reported in grid_schema during count
-            continue
+    from marine_extremes.io.common import ALL_GRID_VAR_NAMES
+
+    for name in sorted(ALL_GRID_VAR_NAMES.intersection(ref_ds.data_vars, cand_ds.data_vars)):
         _compare_grid_array(
             ref_ds[name], cand_ds[name], name, diag, atol=atol, rtol=rtol,
             chunk_elements=chunk_elements, spatial_dims=spatial_dims, spatial_shape=spatial_shape,
@@ -1371,6 +1275,31 @@ def _compare_grid_arrays(
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def _report_target(path: Path, sides: Sequence[_Side]) -> Path:
+    from marine_extremes.io.common import validate_save_target
+
+    protected: set[Path] = set()
+    for side in sides:
+        protected.update(side.event_shards or [])
+        for src in (Path(side.raw_path), side.event_single, side.grid_source):
+            if src is not None:
+                protected.add(src)
+        for meta in side.shard_metadata() if side.event_shards else (side.metadata,):
+            if meta and meta.get("clim_out"):
+                companion = Path(meta["clim_out"])
+                protected.add(companion)
+                protected.add(Path(side.raw_path).parent / companion)
+        if side.grid_source and side.grid_source.is_dir():
+            for marker in (side.grid_source / ".mx_shards").glob("shard_*.json"):
+                companion = json.loads(marker.read_text()).get("companion_parquet")
+                if companion:
+                    protected.add(Path(companion))
+    target = validate_save_target(path, fmt="json", protected_paths=protected)
+    if target.exists() and any(src.exists() and target.samefile(src) for src in protected):
+        raise ValueError(f"JSON report overlaps an input: {target}")
+    return target
 
 
 def verify_parity(
@@ -1426,11 +1355,11 @@ def verify_parity(
         ref_cat_error = None
         cand_cat_error = None
         try:
-            ref_cat = _open_events(ref_side)
+            ref_cat = _open_events(ref_side, chunk_rows)
         except Exception as exc:
             ref_cat_error = str(exc)
         try:
-            cand_cat = _open_events(cand_side)
+            cand_cat = _open_events(cand_side, chunk_rows)
         except Exception as exc:
             cand_cat_error = str(exc)
         if ref_cat is None or cand_cat is None:
@@ -1442,38 +1371,17 @@ def verify_parity(
         else:
             # ---- count level ---------------------------------------------
             _compare_event_schema(ref_cat, cand_cat, diag)
-            _compare_catalog_spatial(ref_cat, cand_cat, diag)
+            _compare_catalog_spatial(ref_cat, cand_cat, diag, grid_chunk_elements)
             _compare_csr(ref_cat, cand_cat, diag)
             _compare_event_counts(ref_cat, cand_cat, diag, chunk_rows)
             ref_ds = _open_grid(ref_side)
             cand_ds = _open_grid(cand_side)
-            _compare_grid_metadata(ref_ds, cand_ds, diag)
-            if ref_ds is not None and cand_ds is not None:
-                # Cross-check gridded spatial metadata against event catalog spatial metadata.
-                try:
-                    r_dims, r_shape, r_coords, _ = _grid_spatial_info(ref_ds)
-                    c_dims, c_shape, c_coords, _ = _grid_spatial_info(cand_ds)
-                    _compare_spatial_coords(r_coords, c_coords, diag, section="grid_spatial_coords")
-                    if r_dims != c_dims or r_shape != c_shape:
-                        diag.add_structural("grid_spatial_shape", {
-                            "column": "spatial",
-                            "ref": {"dims": r_dims, "shape": r_shape},
-                            "cand": {"dims": c_dims, "shape": c_shape},
-                        })
-                except Exception as exc:
-                    extra.setdefault("warnings", []).append(f"grid spatial metadata check skipped: {exc}")
+            _compare_grid_metadata(ref_ds, cand_ds, diag, grid_chunk_elements)
             scanned_scope_parts.append("metadata+schema+csr+event_counts+grid_metadata")
-
-            # Determine spatial info for grid-value reporting.
             spatial_dims, spatial_shape = _spatial_shape_coords_from_catalog(ref_cat)[:2]
-            if not spatial_dims and ref_ds is not None and cand_ds is not None:
-                try:
-                    spatial_dims, spatial_shape, _, _ = _grid_spatial_info(ref_ds)
-                except Exception:
-                    spatial_dims, spatial_shape = (), ()
 
             # ---- spot level ----------------------------------------------
-            if level_idx >= _LEVEL_INDEX["spot"]:
+            if level == "spot":
                 n = min(len(ref_cat), len(cand_cat))
                 spot_rows = _spot_row_candidates(n, max_spot_rows)
                 # shard seam rows/pixels from either side
@@ -1485,32 +1393,28 @@ def verify_parity(
                     seam_rows.extend(r_seam)
                     seam_pixels.extend(p_seam)
                     seam_boundaries = max(seam_boundaries, nb)
-                all_spot_rows = sorted(set(spot_rows) | set(seam_rows))
-                n_scanned_rows, rows_set = _compare_sampled_rows(
-                    ref_cat, cand_cat, all_spot_rows, diag,
-                    atol=atol, rtol=rtol, chunk_rows=chunk_rows,
-                )
-                pixels = _sample_pixels(int(ref_cat.n_pixels), max_spots, seed, extra=seam_pixels)
-                n_scanned_pix, pix_rows = _compare_sampled_pixels(
-                    ref_cat, cand_cat, pixels, diag, atol=atol, rtol=rtol,
-                    chunk_rows=chunk_rows, section="spot_pixels",
-                )
-                scanned_rows = len(rows_set | pix_rows)
+                rows = sorted(r for r in set(spot_rows) | set(seam_rows) if r < n)
+                pixels = _sample_pixels(min(ref_cat.n_pixels, cand_cat.n_pixels), max_spots, seed, extra=seam_pixels)
+                if diag.sections["csr_grid_offsets"]["diffs"]:
+                    pixels = []
+                scanned_rows = _compare_spots(ref_cat, cand_cat, rows, pixels, diag, atol, rtol, chunk_rows)
+                diag.section("spot_pixels")["checked"] = len(pixels)
                 extra["spot"] = {
                     "sampled_pixels": len(pixels),
-                    "sampled_rows": len(all_spot_rows),
+                    "sampled_rows": scanned_rows,
                     "shard_boundaries": seam_boundaries,
-                    "seam_rows_checked": len(seam_rows),
-                    "seam_pixels_checked": len(seam_pixels),
+                    "seam_rows_checked": len(set(rows).intersection(seam_rows)),
+                    "seam_pixels_checked": len(set(pixels).intersection(seam_pixels)),
                 }
                 scanned_scope_parts.append(
-                    f"sampled_rows={len(all_spot_rows)}+sampled_pixels={len(pixels)}+shard_seams={seam_boundaries}"
+                    f"sampled_rows={scanned_rows}+sampled_pixels={len(pixels)}+shard_seams={seam_boundaries}"
                 )
 
             # ---- event level ---------------------------------------------
             if level_idx >= _LEVEL_INDEX["event"]:
                 scanned_rows = _compare_all_event_rows(
                     ref_cat, cand_cat, diag, atol=atol, rtol=rtol, chunk_rows=chunk_rows,
+                    metadata=cand_side.metadata,
                 )
                 scanned_scope_parts = [f"all_event_rows={scanned_rows}"]
 
@@ -1528,14 +1432,14 @@ def verify_parity(
                         chunk_elements=grid_chunk_elements,
                         spatial_dims=spatial_dims, spatial_shape=spatial_shape,
                     )
-                # Re-assert CSR integrity at the deepest evidence level.
-                _compare_csr(ref_cat, cand_cat, diag)
+                if not diag.section("grid_values")["checked"]:
+                    diag.add_structural("grid_values", {"column": "<no shared scientific grid variables>"})
                 scanned_scope_parts.append("all_shared_grid_arrays+csr_integrity")
 
             extra["counts"] = {
                 "ref_events": len(ref_cat),
                 "cand_events": len(cand_cat),
-                "grid_sections": diag.sections.get("grid_values", {"checked": 0}).get("checked", 0),
+                "grid_sections": len(diag.sections.get("grid_values", {}).get("variables", {})),
             }
             extra["sources"] = {
                 "ref": {
@@ -1576,8 +1480,15 @@ def verify_parity(
         if str(json_path) == "-":
             print(text)
         else:
-            Path(json_path).parent.mkdir(parents=True, exist_ok=True)
-            Path(json_path).write_text(text + "\n", encoding="utf-8")
+            target = _report_target(Path(json_path), (ref_side, cand_side))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8")
+            try:
+                with tmp:
+                    tmp.write(text + "\n")
+                os.replace(tmp.name, target)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
     return report
 
 
