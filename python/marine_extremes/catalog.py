@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -53,6 +54,121 @@ EVENT_FIXED_COLS: tuple[tuple[str, Any], ...] = (
 )
 
 CSV_STANDARD_DTYPES: dict[str, Any] = {"pixel_idx": np.int64, **dict(EVENT_FIXED_COLS)}
+
+#: Columns ``aggregate()`` needs; every other event column is skipped by the store pushdown.
+AGGREGATE_EVENT_COLS: tuple[str, ...] = ("event_type", "duration", "date_start", "int_max")
+
+#: Canonical event columns that spatial coordinates/index columns must never overwrite (G02).
+RESERVED_EVENT_COLUMNS: frozenset[str] = frozenset(
+    {"pixel_idx", "event_type", *DATE_EVENT_COLS, *(name for name, _ in EVENT_FIXED_COLS)}
+)
+
+#: File-attribute name persisting the G02 spatial column mapping across catalog reopen.
+SPATIAL_COLUMNS_ATTR = "_spatial_columns"
+
+
+def pack_spatial_columns(mapping: dict[str, tuple[str, str]] | None) -> str:
+    """Serialize the G02 spatial column mapping into one JSON attribute value."""
+    return json.dumps({str(k): [str(v[0]), str(v[1])] for k, v in (mapping or {}).items()}, sort_keys=True)
+
+
+def unpack_spatial_columns(payload: Any) -> dict[str, tuple[str, str]]:
+    """Parse a persisted G02 spatial column mapping (tolerating missing/foreign payloads)."""
+    if not payload:
+        return {}
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8")
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return {}
+    if not isinstance(payload, dict):
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for key, value in payload.items():
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            out[str(key)] = (str(value[0]), str(value[1]))
+    return out
+
+
+def spatial_event_columns(spatial_dims: Sequence[str]) -> dict[str, tuple[str, str]]:
+    """Map each spatial dim to ``(coordinate column, index column)`` without touching reserved names.
+
+    ``pixel_idx`` and ``event_type`` (and every other canonical event column) always keep their
+    canonical meaning; a colliding spatial name is reversibly renamed to ``coord_<dim>`` /
+    ``coord_<dim>_idx`` and the mapping is exposed on the catalog.
+    """
+    used = set(RESERVED_EVENT_COLUMNS)
+    mapping: dict[str, tuple[str, str]] = {}
+    for dim in spatial_dims:
+        name = str(dim)
+        coord_col, attempt = name, 0
+        while coord_col in used:
+            coord_col = f"coord_{name}" if attempt == 0 else f"coord_{name}_{attempt}"
+            attempt += 1
+        used.add(coord_col)
+        idx_col, attempt = f"{name}_idx", 0
+        while idx_col in used:
+            idx_col = f"coord_{name}_idx" if attempt == 0 else f"coord_{name}_idx_{attempt}"
+            attempt += 1
+        used.add(idx_col)
+        mapping[name] = (coord_col, idx_col)
+    return mapping
+
+
+def _attach_coord_roles(
+    table: pa.Table, mapping: dict[str, tuple[str, str]], roles: dict[str, dict[str, str]] | None,
+) -> pa.Table:
+    """Persist CF coordinate roles as Arrow field metadata on the spatial coordinate columns."""
+    if not roles or not mapping:
+        return table
+    by_column = {coord_col: dim for dim, (coord_col, _idx_col) in mapping.items() if dim in roles}
+    if not by_column:
+        return table
+    fields = []
+    changed = False
+    for field in table.schema:
+        dim = by_column.get(field.name)
+        meta = geography.role_field_metadata(roles[dim]) if dim is not None else None
+        if meta:
+            fields.append(field.with_metadata({**(field.metadata or {}), **meta}))
+            changed = True
+        else:
+            fields.append(field)
+    if not changed:
+        return table
+    return pa.Table.from_arrays(table.columns, schema=pa.schema(fields, metadata=table.schema.metadata))
+
+
+def _parquet_chunks_for_runs(
+    path: Path, columns: Sequence[str] | None, runs: Sequence[tuple[int, int]],
+) -> Iterator[tuple[int, pa.Table, int]]:
+    """Read only the Parquet row groups intersecting ``runs``, projected to ``columns``.
+
+    Yields ``(first_row_index, table, row_groups_read)`` in ascending row order.
+    """
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(path) as pf:
+        names = list(pf.schema_arrow.names)
+        cols = list(names) if columns is None else [c for c in columns if c in names]
+        spans: list[tuple[int, int, int]] = []
+        offset = 0
+        for rg in range(pf.num_row_groups):
+            rows = int(pf.metadata.row_group(rg).num_rows)
+            spans.append((rg, offset, offset + rows))
+            offset += rows
+        for row_start, row_stop in runs:
+            for rg, begin, end in spans:
+                if end <= row_start or begin >= row_stop:
+                    continue
+                table = pf.read_row_group(rg, columns=cols)
+                first = max(0, row_start - begin)
+                last = min(end - begin, row_stop - begin)
+                if last > first:
+                    yield begin + first, table.slice(first, last - first), 1
+
 
 def is_str_dtype(dt: Any) -> bool:
     """Return True for Unicode, byte-string, object, or NumPy 2 StringDType ('T') dtypes."""
@@ -118,24 +234,27 @@ def _add_spatial_event_cols(
     spatial_dims: tuple[str, ...],
     spatial_shape: tuple[int, ...],
     spatial_coords: dict[str, np.ndarray],
+    columns: dict[str, tuple[str, str]] | None = None,
 ) -> None:
     """Unravel flat pixel indices into per-dimension integer indices and physical coordinate values."""
     if not spatial_shape:
         return
     n_ev = pixel_idx.shape[0]
+    mapping = columns if columns is not None else spatial_event_columns(spatial_dims)
     unraveled = (
         np.unravel_index(pixel_idx, spatial_shape)
         if n_ev > 0
         else tuple(np.array([], dtype=np.int64) for _ in spatial_shape)
     )
     for dim, idx_arr in zip(spatial_dims, unraveled, strict=False):
-        cols[f"{dim}_idx"] = idx_arr.astype(np.int32, copy=False)
+        coord_col, idx_col = mapping[str(dim)]
+        cols[idx_col] = idx_arr.astype(np.int32, copy=False)
         coord_vals = spatial_coords[dim]
         if is_str_dtype(coord_vals.dtype):
             vals = to_str_list(coord_vals[idx_arr]) if n_ev > 0 else []
-            cols[dim] = pa.array(vals, type=pa.string())
+            cols[coord_col] = pa.array(vals, type=pa.string())
         else:
-            cols[dim] = coord_vals[idx_arr] if n_ev > 0 else np.array([], dtype=coord_vals.dtype)
+            cols[coord_col] = coord_vals[idx_arr] if n_ev > 0 else np.array([], dtype=coord_vals.dtype)
 
 def build_arrow_table_from_core(
     raw_events: dict[str, np.ndarray],
@@ -145,6 +264,7 @@ def build_arrow_table_from_core(
     spatial_coords: dict[str, np.ndarray],
     pixel_offset_base: int = 0,
     float_dtype: np.dtype | type = np.float64,
+    coord_roles: dict[str, dict[str, str]] | None = None,
 ) -> pa.Table:
     """Convert Rust SoA output dict into a richly typed PyArrow Table with coordinates and dates."""
     f_dt = np.dtype(float_dtype)
@@ -153,7 +273,8 @@ def build_arrow_table_from_core(
         "pixel_idx": pixel_idx,
         "event_type": event_type_to_arrow_dict(raw_events["event_type"]),
     }
-    _add_spatial_event_cols(cols, pixel_idx, spatial_dims, spatial_shape, spatial_coords)
+    mapping = spatial_event_columns(spatial_dims)
+    _add_spatial_event_cols(cols, pixel_idx, spatial_dims, spatial_shape, spatial_coords, columns=mapping)
     cols["date_start"] = format_date_column(cal.raw_time, raw_events["index_start"], cal.is_cftime)
     cols["date_peak"] = format_date_column(cal.raw_time, raw_events["index_peak"], cal.is_cftime)
     cols["date_end"] = format_date_column(cal.raw_time, raw_events["index_end"], cal.is_cftime)
@@ -162,7 +283,8 @@ def build_arrow_table_from_core(
         if col_dt is np.float64 and f_dt != np.float64:
             arr = arr.astype(f_dt, copy=False)
         cols[name] = arr
-    return pa.table(cols)
+    roles = coord_roles if coord_roles is not None else geography.lookup_coord_roles(spatial_dims, spatial_coords)
+    return _attach_coord_roles(pa.table(cols), mapping, roles)
 
 def _fmt_lat(v: float) -> str:
     if not np.isfinite(v):
@@ -184,19 +306,21 @@ def format_event_entries(
     spatial_dims: tuple[str, ...],
     *,
     sort_by: str = "time",
+    spatial_columns: dict[str, tuple[str, str]] | None = None,
 ) -> pd.DataFrame:
     """Format an Arrow event table as chronological human-readable entries (e.g. '20010101-20010106', '5°N, 170°W')."""
     if sort_by not in ("time", "pixel"):
         raise ValueError(f"sort_by must be 'time' or 'pixel', got {sort_by!r}")
     df = table.to_pandas()
-    lat_dim = next(
-        (d for d in spatial_dims if d.lower() in LAT_DIM_NAMES and d in df.columns and pd.api.types.is_numeric_dtype(df[d].dtype)),
-        None,
-    )
-    lon_dim = next(
-        (d for d in spatial_dims if d.lower() in LON_DIM_NAMES and d in df.columns and pd.api.types.is_numeric_dtype(df[d].dtype)),
-        None,
-    )
+    mapping = spatial_columns if spatial_columns is not None else spatial_event_columns(spatial_dims)
+    coord_col = {d: mapping[str(d)][0] for d in spatial_dims}
+
+    def _numeric_coord(dim: str) -> bool:
+        col = coord_col[dim]
+        return col in df.columns and pd.api.types.is_numeric_dtype(df[col].dtype)
+
+    lat_dim = next((d for d in spatial_dims if d.lower() in LAT_DIM_NAMES and _numeric_coord(d)), None)
+    lon_dim = next((d for d in spatial_dims if d.lower() in LON_DIM_NAMES and _numeric_coord(d)), None)
     has_loc = lat_dim is not None or lon_dim is not None
 
     n = len(df)
@@ -225,22 +349,23 @@ def format_event_entries(
     }
     if has_loc:
         if lat_dim is not None and lon_dim is not None:
-            lats = df[lat_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
-            lons = df[lon_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
+            lats = df[coord_col[lat_dim]].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
+            lons = df[coord_col[lon_dim]].to_numpy(dtype=np.float64, copy=False) if n > 0 else ()
             out["location"] = [f"{_fmt_lat(la)}, {_fmt_lon(lo)}" for la, lo in zip(lats, lons, strict=False)]
         elif lat_dim is not None:
-            out["location"] = [_fmt_lat(la) for la in (df[lat_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ())]
+            out["location"] = [_fmt_lat(la) for la in (df[coord_col[lat_dim]].to_numpy(dtype=np.float64, copy=False) if n > 0 else ())]
         else:
             assert lon_dim is not None
-            out["location"] = [_fmt_lon(lo) for lo in (df[lon_dim].to_numpy(dtype=np.float64, copy=False) if n > 0 else ())]
+            out["location"] = [_fmt_lon(lo) for lo in (df[coord_col[lon_dim]].to_numpy(dtype=np.float64, copy=False) if n > 0 else ())]
 
     out["date_start"] = d_start
     out["date_end"] = d_end
     if d_peak is not None:
         out["date_peak"] = d_peak
     for d in spatial_dims:
-        if d in df.columns:
-            out[d] = df[d].to_numpy()
+        col = coord_col[d]
+        if col in df.columns:
+            out[d] = df[col].to_numpy()
     for col in ("duration", "int_max", "int_mean", "int_cum", "category_max"):
         if col in df.columns:
             out[col] = df[col].to_numpy()
@@ -287,7 +412,9 @@ class EventStore(Protocol):
 
     def to_arrow(self) -> pa.Table: ...
 
-    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]: ...
+    def iter_chunks(
+        self, n_rows: int, chunk_rows: int = 200_000, columns: Sequence[str] | None = None,
+    ) -> Iterator[pa.Table]: ...
 
 class _BaseEventStore:
     """Shared calendar metadata and chunk iteration for EventStore adapters."""
@@ -306,14 +433,23 @@ class _BaseEventStore:
     def slice_rows(self, start: int, stop: int) -> pa.Table:
         raise NotImplementedError
 
-    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
+    def iter_chunks(
+        self, n_rows: int, chunk_rows: int = 200_000, columns: Sequence[str] | None = None,
+    ) -> Iterator[pa.Table]:
         if chunk_rows < 1:
             raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
         if n_rows <= 0:
-            yield self.slice_rows(0, 0)
+            yield self._project(self.slice_rows(0, 0), columns)
             return
         for s0 in range(0, n_rows, chunk_rows):
-            yield self.slice_rows(s0, min(s0 + chunk_rows, n_rows))
+            yield self._project(self.slice_rows(s0, min(s0 + chunk_rows, n_rows)), columns)
+
+    @staticmethod
+    def _project(table: pa.Table, columns: Sequence[str] | None) -> pa.Table:
+        if columns is None:
+            return table
+        wanted = [c for c in columns if c in table.column_names]
+        return table.select(wanted) if len(wanted) != table.num_columns else table
 
 class MemoryEventStore(_BaseEventStore):
     """In-memory Arrow-table adapter for EventStore."""
@@ -339,8 +475,10 @@ class MemoryEventStore(_BaseEventStore):
     def to_arrow(self) -> pa.Table:
         return self._table
 
-    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
-        return super().iter_chunks(self._table.num_rows, chunk_rows=chunk_rows)
+    def iter_chunks(
+        self, n_rows: int, chunk_rows: int = 200_000, columns: Sequence[str] | None = None,
+    ) -> Iterator[pa.Table]:
+        return super().iter_chunks(self._table.num_rows, chunk_rows=chunk_rows, columns=columns)
 
 SUMMARY_EVENT_COLS: tuple[str, ...] = ("event_type", "category_max", "date_start", "duration", "int_max")
 
@@ -503,10 +641,16 @@ class DiskEventStore(_BaseEventStore):
     def to_arrow(self) -> pa.Table:
         return self._read_all_fn()
 
-    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
+    def iter_chunks(
+        self, n_rows: int, chunk_rows: int = 200_000, columns: Sequence[str] | None = None,
+    ) -> Iterator[pa.Table]:
         if self._iter_columns_fn is not None and self._num_rows in (None, n_rows) and chunk_rows > 0:
-            return self._iter_columns_fn(self.slice_rows(0, 0).column_names, chunk_rows)
-        return super().iter_chunks(n_rows, chunk_rows=chunk_rows)
+            names = self.slice_rows(0, 0).column_names
+            wanted = list(columns) if columns is not None else list(names)
+            if all(c in names for c in wanted):
+                # Column projection + batch/row-group filtering pushed down to the file reader.
+                return self._iter_columns_fn(wanted, chunk_rows)
+        return super().iter_chunks(n_rows, chunk_rows=chunk_rows, columns=columns)
 
 # ---------------------------------------------------------------------------
 # Deep CSR-indexed EventCatalog
@@ -610,6 +754,8 @@ class EventCatalog:
         self, table: pa.Table | None, grid_offsets: np.ndarray, spatial_dims: tuple[str, ...], spatial_shape: tuple[int, ...],
         spatial_coords: dict[str, np.ndarray], *, store: EventStore | None = None, calendar: str | None = None,
         date_resolution: str | None = None, cached_summary: dict[str, Any] | None = None,
+        coord_roles: dict[str, dict[str, str]] | None = None,
+        spatial_columns: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         if store is not None:
             self._store: EventStore = store
@@ -624,6 +770,18 @@ class EventCatalog:
         self.spatial_coords = {k: np.asarray(v) for k, v in spatial_coords.items()}
         self._cached_summary: dict[str, Any] | None = copy.deepcopy(cached_summary) if cached_summary is not None else None
 
+        # G02: reversible, deterministic spatial column mapping that never shadows a reserved column.
+        derived = spatial_event_columns(self.spatial_dims)
+        self.spatial_columns: dict[str, tuple[str, str]] = self._resolve_spatial_columns(spatial_columns, derived)
+
+        # G01: recover CF coordinate roles (explicit > persisted field metadata > registry > names).
+        self.coord_roles = self._resolve_coord_roles(coord_roles)
+        self.longitude_dims: frozenset[str] = frozenset(
+            d for d, role in self.coord_roles.items() if geography.role_is_longitude(role)
+        )
+        self.query_stats: dict[str, Any] = {}
+        self._reset_query_stats()
+
         expected_pixels = int(np.prod(self.spatial_shape)) if self.spatial_shape else 1
         if not self._store.is_disk_backed:
             offsets = validate_csr_offsets(grid_offsets, expected_pixels, self._store.to_arrow().num_rows)
@@ -633,6 +791,302 @@ class EventCatalog:
             offsets = _validate_csr_offsets_structure(grid_offsets, expected_pixels)
             _validate_disk_event_count(self._store, int(offsets[-1]))
         self.grid_offsets = offsets.astype(np.int64, copy=False)
+
+    # -- G02 spatial column mapping -----------------------------------------
+
+    def _resolve_spatial_columns(
+        self, explicit: dict[str, tuple[str, str]] | None, derived: dict[str, tuple[str, str]],
+    ) -> dict[str, tuple[str, str]]:
+        """Recover the G02 coordinate/index column names, including renamed (reserved-colliding) ones."""
+        if explicit and {str(k) for k in explicit} == set(self.spatial_dims):
+            return {str(k): (str(v[0]), str(v[1])) for k, v in explicit.items()}
+        mapping = dict(derived)
+        try:
+            available = set(self._store.slice_rows(0, 0).column_names)
+        except Exception:  # pragma: no cover - exotic stores
+            return mapping
+        if not available:
+            return mapping
+        for dim in self.spatial_dims:
+            coord_col, idx_col = mapping[dim]
+            if coord_col in available and idx_col in available:
+                continue
+            name = str(dim)
+            coord_hits = [c for c in (coord_col, f"coord_{name}", *(f"coord_{name}_{i}" for i in range(1, 4))) if c in available]
+            idx_hits = [c for c in (idx_col, f"coord_{name}_idx", *(f"coord_{name}_idx_{i}" for i in range(1, 4))) if c in available]
+            if coord_hits or idx_hits:
+                mapping[dim] = (coord_hits[0] if coord_hits else coord_col, idx_hits[0] if idx_hits else idx_col)
+        return mapping
+
+    # -- G01 coordinate roles ------------------------------------------------
+
+    def _resolve_coord_roles(self, explicit: dict[str, dict[str, str]] | None) -> dict[str, dict[str, str]]:
+        roles: dict[str, dict[str, str]] = {}
+        for dim, role in (explicit or {}).items():
+            if role:
+                roles[str(dim)] = dict(role)
+        dim_columns = {d: self.spatial_columns[d][0] for d in self.spatial_dims if d in self.spatial_columns}
+        try:
+            schema = self._store.slice_rows(0, 0).schema
+        except Exception:  # pragma: no cover - exotic stores
+            schema = None
+        for dim, role in geography.roles_from_schema(schema, dim_columns).items():
+            roles.setdefault(dim, role)
+        for dim, role in geography.lookup_coord_roles(self.spatial_dims, self.spatial_coords).items():
+            roles.setdefault(dim, role)
+        for dim in self.spatial_dims:
+            if dim not in roles:
+                role = geography.coord_role(dim, None)
+                if role:
+                    roles[dim] = role
+        return roles
+
+    def is_longitude_dim(self, dim: str) -> bool:
+        """True when ``dim`` carries longitude semantics (name or persisted CF metadata)."""
+        return str(dim) in self.longitude_dims
+
+    def apply_persisted_metadata(
+        self, *, roles: dict[str, dict[str, str]] | None = None,
+        spatial_columns: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
+        """Re-apply persisted G01/G02 file attributes after a reopen (they override name guesses)."""
+        if spatial_columns and {str(k) for k in spatial_columns} == set(self.spatial_dims):
+            self.spatial_columns = {str(k): (str(v[0]), str(v[1])) for k, v in spatial_columns.items()}
+        if roles:
+            merged = dict(self.coord_roles)
+            for dim, role in roles.items():
+                if role:
+                    merged[str(dim)] = dict(role)
+            self.coord_roles = merged
+        self.longitude_dims = frozenset(
+            d for d, role in self.coord_roles.items() if geography.role_is_longitude(role)
+        )
+
+    def _resolve_dim_key(self, key: str) -> str | None:
+        """Resolve a region/selector key to a spatial dim via CF-aware lat/lon/depth aliases."""
+        if key in self.spatial_dims:
+            return key
+        lowered = str(key).strip().lower()
+        groups = (
+            (geography.LATITUDE_COORD_NAMES | {"y"}, "latitude", "Y"),
+            (geography.LONGITUDE_COORD_NAMES | {"x"}, "longitude", "X"),
+            (frozenset({"depth", "lev", "zlev", "z", "deptht", "olevel"}), "depth", "Z"),
+        )
+        for names, standard_name, axis in groups:
+            if lowered not in names:
+                continue
+            hits = [d for d in self.spatial_dims if self._dim_matches_axis(d, names, standard_name, axis)]
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                raise ValueError(f"Ambiguous coordinate alias '{key}' matching dims {hits}; use an exact dim name.")
+        return None
+
+    def _dim_matches_axis(self, dim: str, names: frozenset[str], standard_name: str, axis: str) -> bool:
+        if str(dim).strip().lower() in names:
+            return True
+        role = self.coord_roles.get(dim, {})
+        if str(role.get("standard_name", "")).strip().lower() == standard_name:
+            return True
+        if str(role.get("axis", "")).strip().upper() == axis:
+            return True
+        units = str(role.get("units", "")).strip().lower().replace("_", "")
+        return (axis == "Y" and units in {"degreesnorth", "degreenorth", "degreesn", "degreen"}) or (
+            axis == "X" and units in {"degreeseast", "degreeeast", "degreese", "degreee"}
+        )
+
+    def _axis_mask(self, dim: str, bounds: Any) -> np.ndarray:
+        """Inclusive boolean mask over one spatial coordinate, cyclic for longitude dims."""
+        from marine_extremes.streaming import _region_bounds
+
+        b0, b1 = _region_bounds(dim, bounds)
+        arr = np.asarray(self.spatial_coords[dim])
+        if arr.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(f"Region slicing requires a numeric coordinate for '{dim}', got dtype {arr.dtype}.")
+        vals = arr.astype(np.float64, copy=False)
+        if self.is_longitude_dim(dim):
+            idx, _wrap = geography.cyclic_lon_selection(vals, b0, b1)
+            mask = np.zeros(vals.size, dtype=bool)
+            mask[idx] = True
+        else:
+            lo, hi = sorted((b0, b1))
+            mask = (vals >= lo) & (vals <= hi)
+        if not mask.any():
+            raise ValueError(f"Region {list(bounds)} selected 0 grid points along '{dim}'.")
+        return mask
+
+    def region_pixel_mask(self, region: dict[str, list[float]] | None) -> np.ndarray | None:
+        """Flat per-pixel boolean mask for ``region`` (None when no region is given)."""
+        if not region:
+            return None
+        from marine_extremes.streaming import split_region
+
+        axes, bounds = split_region(region, self.geographic_coords)
+        n_pixels = self.n_pixels
+        keep: np.ndarray | None = None
+        if bounds:
+            geo_mask = geography.region_mask(self.geographic_coords, bounds, self.spatial_dims, self.spatial_shape)
+            keep = np.asarray(geo_mask, dtype=bool).reshape(n_pixels)
+        for key, limits in axes.items():
+            dim = self._resolve_dim_key(key)
+            if dim is None:
+                raise ValueError(f"Region dimension '{key}' not in catalog spatial dims {self.spatial_dims}")
+            mask = self._axis_mask(dim, limits)
+            if not self.spatial_dims:
+                keep = mask.reshape(n_pixels)
+                continue
+            shape = [1] * len(self.spatial_dims)
+            shape[self.spatial_dims.index(dim)] = -1
+            broad = np.broadcast_to(mask.reshape(shape), self.spatial_shape)
+            keep = broad if keep is None else (np.asarray(keep, dtype=bool).reshape(self.spatial_shape) & broad)
+            keep = np.asarray(keep, dtype=bool).reshape(n_pixels)
+        return keep
+
+    def _row_runs(self, keep_flat: np.ndarray) -> list[tuple[int, int]]:
+        """Contiguous CSR row ranges covering exactly the pixels selected by ``keep_flat``."""
+        selected = np.flatnonzero(keep_flat)
+        if selected.size == 0:
+            return []
+        breaks = np.flatnonzero(np.diff(selected) != 1)
+        starts = np.concatenate(([0], breaks + 1))
+        ends = np.concatenate((breaks, [selected.size - 1]))
+        runs: list[tuple[int, int]] = []
+        for a, b in zip(starts.tolist(), ends.tolist(), strict=True):
+            row_start = int(self.grid_offsets[selected[a]])
+            row_stop = int(self.grid_offsets[selected[b] + 1])
+            if row_stop > row_start:
+                runs.append((row_start, row_stop))
+        return runs
+
+    def _available_columns(self) -> list[str]:
+        try:
+            return list(self._store.slice_rows(0, 0).column_names)
+        except Exception:  # pragma: no cover - exotic stores
+            return []
+
+    # -- M4.2 query pushdown ------------------------------------------------
+
+    def _reset_query_stats(self) -> None:
+        """Start a fresh pushdown accounting window (columns/rows/row groups actually read)."""
+        self.query_stats = {"queries": 0, "columns_read": 0, "rows_read": 0, "row_groups_read": 0, "full_scan": False}
+
+    def _record_read(self, table: pa.Table, *, row_groups: int = 0, full_scan: bool = False) -> None:
+        stats = self.query_stats
+        stats["queries"] += 1
+        stats["columns_read"] = max(int(stats["columns_read"]), int(table.num_columns))
+        stats["rows_read"] += int(table.num_rows)
+        stats["row_groups_read"] += int(row_groups)
+        stats["full_scan"] = bool(stats["full_scan"] or full_scan)
+
+    def _parquet_path(self) -> Path | None:
+        """Single-file Parquet backing path, when the store exposes one."""
+        path = getattr(self._store, "_path", None)
+        if path is None:
+            return None
+        candidate = Path(path)
+        if candidate.suffix.lower() not in (".parquet", ".pq"):
+            return None
+        try:
+            return candidate if candidate.is_file() else None
+        except OSError:  # pragma: no cover - unreadable path
+            return None
+
+    @staticmethod
+    def _filter_columns(
+        *, event_type: Any = None, min_duration: Any = None, min_category: Any = None,
+        exclude_truncated: bool = False, exclude_near_lower_bound: bool = False,
+    ) -> list[str]:
+        """Minimal event columns required to evaluate the row filters."""
+        cols = ["pixel_idx"]
+        if event_type is not None:
+            cols.append("event_type")
+        if min_duration is not None:
+            cols.append("duration")
+        if min_category is not None:
+            cols.append("category_max")
+        if exclude_truncated:
+            cols += ["truncated_start", "truncated_end"]
+        if exclude_near_lower_bound:
+            cols.append("near_lower_bound")
+        return cols
+
+    def _projection(self, columns: Sequence[str] | None) -> list[str] | None:
+        if columns is None:
+            return None
+        available = self._available_columns()
+        wanted = list(dict.fromkeys(columns))
+        return [c for c in wanted if c in available] if available else wanted
+
+    def _read_rows(self, start: int, stop: int, columns: Sequence[str] | None = None) -> pa.Table:
+        """Read one CSR row range, pushing row groups and column projection into Parquet when possible."""
+        if stop <= start:
+            return _BaseEventStore._project(self._store.slice_rows(0, 0), columns)
+        parquet_path = self._parquet_path()
+        if parquet_path is not None:
+            parts: list[pa.Table] = []
+            row_groups = 0
+            for _first, table, groups in _parquet_chunks_for_runs(parquet_path, columns, [(int(start), int(stop))]):
+                parts.append(table)
+                row_groups += groups
+            if parts:
+                merged = parts[0] if len(parts) == 1 else pa.concat_tables(parts)
+                self._record_read(merged, row_groups=row_groups)
+                return merged
+            empty = _BaseEventStore._project(self._store.slice_rows(0, 0), columns)
+            self._record_read(empty)
+            return empty
+        table = _BaseEventStore._project(self._store.slice_rows(int(start), int(stop)), columns)
+        self._record_read(table)
+        return table
+
+    def _iter_full_chunks(
+        self, columns: Sequence[str] | None, chunk_rows: int,
+    ) -> Iterator[tuple[int, pa.Table]]:
+        """Full-catalog scan with column projection pushed into the store when it supports it."""
+        total = len(self)
+        names = self._available_columns()
+        wanted = list(columns) if columns is not None else list(names)
+        iter_columns = getattr(self._store, "_iter_columns_fn", None)
+        if iter_columns is not None and chunk_rows > 0 and (not wanted or all(c in names for c in wanted)):
+            row_groups = 0
+            parquet_path = self._parquet_path()
+            if parquet_path is not None:
+                import pyarrow.parquet as pq
+
+                with pq.ParquetFile(parquet_path) as pf:
+                    row_groups = int(pf.num_row_groups)
+            offset = 0
+            first_chunk = True
+            for chunk in iter_columns(wanted, chunk_rows):
+                self._record_read(chunk, row_groups=row_groups if first_chunk else 0, full_scan=True)
+                first_chunk = False
+                yield offset, chunk
+                offset += int(chunk.num_rows)
+            return
+        offset = 0
+        for chunk in self._store.iter_chunks(total, chunk_rows=chunk_rows):
+            projected = _BaseEventStore._project(chunk, columns)
+            self._record_read(projected, full_scan=True)
+            yield offset, projected
+            offset += int(chunk.num_rows)
+
+    def _iter_query_chunks(
+        self, columns: Sequence[str] | None, chunk_rows: int, runs: Sequence[tuple[int, int]] | None,
+    ) -> Iterator[tuple[int, pa.Table]]:
+        """Yield ``(first_row_index, table)`` for a full scan or only the CSR runs of a region."""
+        if runs is None:
+            yield from self._iter_full_chunks(columns, chunk_rows)
+            return
+        parquet_path = self._parquet_path()
+        if parquet_path is not None:
+            for first, table, groups in _parquet_chunks_for_runs(parquet_path, columns, runs):
+                self._record_read(table, row_groups=groups)
+                yield first, table
+            return
+        for row_start, row_stop in runs:
+            table = self._read_rows(row_start, row_stop, columns)
+            for s0 in range(0, table.num_rows, chunk_rows):
+                yield row_start + s0, table.slice(s0, chunk_rows)
 
     @property
     def n_pixels(self) -> int:
@@ -649,15 +1103,18 @@ class EventCatalog:
         shape_str = ", ".join(f"{d}={n}" for d, n in zip(self.spatial_dims, self.spatial_shape, strict=False)) if self.spatial_dims else "1D"
         return f"EventCatalog(n_events={len(self):,}, grid=({shape_str}), storage={self._store.storage_label})"
 
-    def iter_chunks(self, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
+    def iter_chunks(self, chunk_rows: int = 200_000, columns: Sequence[str] | None = None) -> Iterator[pa.Table]:
         """Yield Arrow table chunks without loading disk-backed catalogs fully into memory."""
-        return self._store.iter_chunks(len(self), chunk_rows=chunk_rows)
+        if columns is None:
+            return self._store.iter_chunks(len(self), chunk_rows=chunk_rows)
+        return (table for _start, table in self._iter_full_chunks(columns, chunk_rows))
 
-    def _slice_rows(self, start: int, stop: int) -> pd.DataFrame:
-        return self._store.slice_rows(start, stop).to_pandas()
+    def _slice_rows(self, start: int, stop: int, columns: Sequence[str] | None = None) -> pd.DataFrame:
+        return self._read_rows(start, stop, columns).to_pandas()
 
     def isel(self, **indexers: int) -> pd.DataFrame:
         """O(1) event lookup for a single grid cell by integer indices via CSR grid_offsets."""
+        self._reset_query_stats()
         if not self.spatial_dims:
             if indexers:
                 raise ValueError(f"1D catalog takes no spatial indexers, got {list(indexers)}")
@@ -679,7 +1136,12 @@ class EventCatalog:
         return self._slice_rows(int(self.grid_offsets[flat]), int(self.grid_offsets[flat + 1]))
 
     def sel(self, method: str = "nearest", **coords: Any) -> pd.DataFrame:
-        """Look up a cell by dimension coordinates or spherical auxiliary lat/lon."""
+        """Look up a cell by dimension coordinates or spherical auxiliary lat/lon.
+
+        Longitude dimensions recognized through CF metadata use shortest angular distance for
+        ``method="nearest"`` and periodic equality for ``method="exact"``.
+        """
+        self._reset_query_stats()
         if not self.spatial_dims:
             if coords:
                 raise ValueError(f"1D catalog takes no coordinate selectors, got {list(coords)}")
@@ -694,13 +1156,25 @@ class EventCatalog:
                 raise KeyError("Choose geographic coordinates or horizontal dimension coordinates.")
             cell = geography.locate(self.geographic_coords, float(coords.pop("lat")), float(coords.pop("lon")), method)
             indexers.update(zip(axes, cell, strict=True))
-        missing = [d for d in self.spatial_dims if d not in coords and d not in indexers]
-        extra = [d for d in coords if d not in self.spatial_dims]
+
+        resolved: dict[str, Any] = {}
+        extra: list[str] = []
+        for key, target in coords.items():
+            dim = self._resolve_dim_key(key)
+            if dim is None:
+                extra.append(key)
+            elif dim in resolved or dim in indexers:
+                raise KeyError(f"Duplicate selectors for spatial dim '{dim}'")
+            else:
+                resolved[dim] = target
+        missing = [d for d in self.spatial_dims if d not in resolved and d not in indexers]
         if missing or extra:
             raise KeyError(f"Expected coordinates for exact spatial dims {self.spatial_dims}; missing={missing}, unexpected={extra}")
-        for dim, target in coords.items():
+
+        for dim, target in resolved.items():
             arr = self.spatial_coords[dim]
             is_str_coord = is_str_dtype(arr.dtype)
+            is_lon = self.is_longitude_dim(dim)
             if method == "exact" or is_str_coord:
                 if is_str_coord:
                     target_s = target.decode("utf-8") if isinstance(target, (bytes, bytearray)) else str(target)
@@ -708,15 +1182,19 @@ class EventCatalog:
                         x is not None and (x.decode("utf-8") if isinstance(x, (bytes, bytearray)) else str(x)) == target_s
                         for x in arr.tolist()
                     ])
+                elif is_lon:
+                    matches = np.flatnonzero(geography.cyclic_angle_distance(arr.astype(np.float64), float(target)) <= 1e-9)
                 else:
                     matches = np.where(arr == target)[0]
                 if matches.size == 0:
                     raise KeyError(f"Value {target!r} not found in coordinate '{dim}'")
                 indexers[dim] = int(matches[0])
             else:
-                diffs = np.abs(arr.astype(np.float64) - float(target))
+                vals = arr.astype(np.float64)
+                diffs = geography.cyclic_angle_distance(vals, float(target)) if is_lon else np.abs(vals - float(target))
                 if not np.any(np.isfinite(diffs)):
                     raise KeyError(f"Coordinate '{dim}' has no finite values to match {target!r}")
+                # np.nanargmin keeps the first (lowest index) candidate on ties: deterministic.
                 indexers[dim] = int(np.nanargmin(diffs))
         return self.isel(**indexers)
 
@@ -736,13 +1214,19 @@ class EventCatalog:
 
     def count_map(self, **filters: Any) -> xr.DataArray:
         """Count events per cell. Unfiltered counts use the index without reading event rows."""
-        if filters:
+        self._reset_query_stats()
+        row_filters = {k: v for k, v in filters.items() if k != "region"}
+        if not row_filters:
+            # CSR offsets already hold the per-cell counts: zero event rows and zero columns read.
+            counts = np.diff(self.grid_offsets).astype(np.int64, copy=True)
+            keep = self.region_pixel_mask(filters.get("region"))
+            if keep is not None:
+                counts = np.where(keep, counts, 0)
+        else:
             counts = np.zeros(self.n_pixels, dtype=np.int64)
-            for frame in self.iter_filtered(**filters):
+            for frame in self.iter_filtered(columns=["pixel_idx"], **filters):
                 if not frame.empty:
                     np.add.at(counts, self._local_pixels(frame), 1)
-        else:
-            counts = np.diff(self.grid_offsets)
         if not self.spatial_dims:
             return xr.DataArray(int(counts[0]), name="event_count")
         return xr.DataArray(
@@ -777,7 +1261,7 @@ class EventCatalog:
 
     def to_entries(self, *, sort_by: str = "time") -> pd.DataFrame:
         """Return a chronological human-readable entry table ('YYYYMMDD-YYYYMMDD', '5°N, 170°W')."""
-        return format_event_entries(self.to_arrow(), self.spatial_dims, sort_by=sort_by)
+        return format_event_entries(self.to_arrow(), self.spatial_dims, sort_by=sort_by, spatial_columns=self.spatial_columns)
 
     def filter(
         self, *, event_type: str | None = None, min_duration: int | None = None, min_category: int | None = None,
@@ -796,44 +1280,43 @@ class EventCatalog:
         min_category: int | None = None, exclude_truncated: bool = False,
         exclude_near_lower_bound: bool = False, chunk_rows: int = 200_000,
         region: dict[str, list[float]] | None = None,
+        columns: Sequence[str] | None = None,
     ) -> Iterator[pd.DataFrame]:
-        """Yield matching rows in source order, retaining their original row indices."""
+        """Yield matching rows in source order, retaining their original row indices.
+
+        Region queries read only the CSR row ranges of the selected pixels, and ``columns``
+        limits both the columns read from the store and the columns of the yielded frames.
+        """
         if chunk_rows < 1:
             raise ValueError("chunk_rows must be >= 1")
-        selected, geo_mask = {}, None
-        if region:
-            from marine_extremes.streaming import slice_region, split_region
-
-            region, bounds = split_region(region, self.geographic_coords)
-            geo_mask = geography.region_mask(self.geographic_coords, bounds, self.spatial_dims, self.spatial_shape)
-            grid = xr.DataArray(np.broadcast_to(0, self.spatial_shape), dims=self.spatial_dims, coords=self.spatial_coords)
-            subset = slice_region(grid, region, time_dim=None)
-            for dim in self.spatial_dims:
-                if subset.sizes[dim] != grid.sizes[dim]:
-                    selected[dim] = np.isin(self.spatial_coords[dim], subset[dim].values)
+        self._reset_query_stats()
         et = _normalize_event_mode(event_type) if event_type is not None else None
-        offset = 0
+        keep_flat = self.region_pixel_mask(region)
+        runs = self._row_runs(keep_flat) if keep_flat is not None else None
+        needed = self._filter_columns(
+            event_type=event_type, min_duration=min_duration, min_category=min_category,
+            exclude_truncated=exclude_truncated, exclude_near_lower_bound=exclude_near_lower_bound,
+        )
+        read_cols = None if columns is None else list(dict.fromkeys([*needed, *columns]))
+        projection = self._projection(read_cols)
         emitted = False
-        for chunk in self.iter_chunks(chunk_rows):
-            frame = chunk.to_pandas()
+        for offset, table in self._iter_query_chunks(projection, chunk_rows, runs):
+            frame = table.to_pandas()
             frame.index = pd.RangeIndex(offset, offset + len(frame))
-            offset += len(frame)
             matches = _filter_events_df(
                 frame, event_type_norm=None if et == "both" else et,
                 min_duration=min_duration, min_category=min_category,
                 exclude_truncated=exclude_truncated, exclude_near_lower_bound=exclude_near_lower_bound,
             )
-            if (selected or geo_mask is not None) and not matches.empty:
-                positions = np.unravel_index(self._local_pixels(matches), self.spatial_shape)
-                keep = geo_mask[positions] if geo_mask is not None else np.ones(len(matches), dtype=bool)
-                for dim, allowed in selected.items():
-                    keep &= allowed[positions[self.spatial_dims.index(dim)]]
-                matches = matches.loc[keep]
+            if keep_flat is not None and not matches.empty:
+                matches = matches.loc[keep_flat[self._local_pixels(matches)]]
+            if columns is not None and not matches.empty:
+                matches = matches[[c for c in columns if c in matches.columns]]
             if not matches.empty:
                 emitted = True
                 yield matches
         if not emitted:
-            yield self._slice_rows(0, 0)
+            yield self._read_rows(0, 0, projection).to_pandas()
 
     def aggregate(
         self, by: Literal["year", "season", "all"] = "year", **filters: Any,
@@ -844,7 +1327,7 @@ class EventCatalog:
         keys = ["event_type"] if by == "all" else [by, "event_type"]
         reducers = {"n_events": "sum", "duration_total": "sum", "duration_max": "max", "max_abs_intensity": "max"}
         totals = None
-        for frame in self.iter_filtered(**filters):
+        for frame in self.iter_filtered(columns=AGGREGATE_EVENT_COLS, **filters):
             if frame.empty:
                 continue
             values = frame[["event_type", "duration"]].copy()
@@ -888,6 +1371,8 @@ class EventCatalog:
         out_path = align_out_suffix(out_path, out_fmt, fmt)
         attrs: dict[str, Any] = dict(metadata) if metadata else {}
         attrs.update(geography.pack(self.geographic_coords, self.spatial_dims))
+        attrs.update(geography.pack_coord_roles(self.coord_roles))
+        attrs[SPATIAL_COLUMNS_ATTR] = pack_spatial_columns(self.spatial_columns)
         attrs["out_format"] = out_fmt
         if self._store.calendar:
             attrs.setdefault("calendar", self._store.calendar)
@@ -934,6 +1419,10 @@ class EventCatalog:
             if catalog is None:
                 raise ValueError(f"File '{path}' does not contain an event catalog.")
             catalog.geographic_coords = geography.unpack(metadata.get("_geography"), catalog.spatial_dims, catalog.spatial_shape)
+            catalog.apply_persisted_metadata(
+                roles=geography.unpack_coord_roles(metadata.get(geography.COORD_ROLES_ATTR)),
+                spatial_columns=unpack_spatial_columns(metadata.get(SPATIAL_COLUMNS_ATTR)),
+            )
             return catalog
         finally:
             for c in closers:
