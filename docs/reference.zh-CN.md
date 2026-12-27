@@ -419,12 +419,13 @@ marine-extremes-run config.yaml --dry-run --json
 
 ```python
 events = mx.open_shards("events.shard_*_of_0002.parquet")
-print(events.sel(lat=0, lon=0).query_stats)
+_ = events.sel(lat=0, lon=0)
+print(events.query_stats)
 ```
 
 ### 保留事件列与坐标消歧
 
-当输入坐标或辅助字段与事件表保留列重名时，事件表将坐标存放在 `coord_<dim>`（如 `coord_lat` / `coord_lon`），不会覆盖事件字段（`G02`）。选择时请使用文档规定的 `coord_<dim>` 名称。
+当空间维或辅助坐标与事件表保留列（如 `pixel_idx`、`event_type`、`duration`）重名时，事件表保留规范事件列，并将冲突的空间坐标/索引列以 `coord_<dim>` / `coord_<dim>_idx`（如 `coord_event_type`、`coord_duration`、`coord_pixel_idx`）可逆消歧（`G02`）。常规空间坐标（如 `lat`、`lon`、`depth`）列名保持不变。
 
 ### CSV 字符串坐标与无损重开
 
@@ -464,11 +465,11 @@ python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level
 
 | 编号 | v0.2.x 触发症状 | 1.0.0rc1 行为变化 | 建议检查 / 操作 |
 | --- | --- | --- | --- |
-| `S01` | 外部气候态在检测期边界丢失收缩窗口的填充。 | 外部收缩窗口在两端均正确应用。 | 重跑使用 `ExternalClimatology` 且缩小窗口的任务；用 `verify_parity.py` 对比边缘事件。 |
+| `S01` | `MovingBaseline(..., boundary="shrink", clim_data=...)` 在检测年份位于外部参考期之外时丢年。 | 收缩窗口使用饱和 `i64` 精确取 `R ∩ [y - floor((w-1)/2), y + floor(w/2)]`。 | 重跑检测年份超出外部参考期的 `MovingBaseline(..., boundary="shrink")` 任务，并用 `verify_parity.py` 对比。 |
 | `S02` | 打包 NetCDF/Zarr 有效值与 `valid_range` 不一致，或缓存顺序影响有效性。 | `valid_range` 掩膜与缓存顺序一致（`cf-packed-validity-v1`）。 | 清理旧 spool 缓存；核对打包输入的被掩膜计数/事件。 |
 | `S03` | 曲线 `(y, x)` 网格配合 2D 掩膜时静默错掩或跳过校验。 | 曲线 2D 掩膜会校验形状与坐标。 | 重跑曲线网格掩膜任务；修复报告的掩膜维度/顺序错误。 |
 | `S04` | 单例深度维在 `squeeze_singleton=True` 时丢失或错序。 | 单例深度身份得以保留。 | 检查 `squeeze_singleton=True` 时输出维度名与坐标。 |
-| `S05` | `360_day`/`noleap` 与含 2 月 29 日的格里高利数据错位或报错。 | 跨日历 2 月 29 日日期保持一致处理。 | 重跑多日历输入；核对闰日气候态/事件。 |
+| `S05` | 跨日历参考（如 `all_leap` 与格里高利）在直接计算和预计算复用间 2 月 29 日不一致，或混用不兼容日历。 | `all_leap` → 格里高利保持 2 月 29 日一致；不兼容组合（如 `360_day` 与格里高利）提前拒绝。 | 重跑跨日历输入；核对闰日气候态/事件。 |
 | `S06` | 混合 float32/float64 或整型 dtype 截断或报错。 | 混合 dtype 自动提升且不丢精度。 | 重跑混合 dtype 输入；核对元数据中的 `working_dtype`。 |
 | `S07` | 不支持的日历被静默转换或接受。 | 仅接受明确支持的日历，其他清晰报错。 | 将 `calendar=...` 设为受支持日历或规范输入日历。 |
 | `S08` | 变量/辅助输入混用 `K`、`°C`、`°F` 而无提示。 | 温度单位冲突会明确报错。 | 统一输入/阈值/气候态单位；检查元数据单位。 |
@@ -481,6 +482,6 @@ python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level
 | `I01` | `detect()` 失败会留下部分文件或触碰外来输出目录。 | 保护外来输出目录，失败写入安全回滚。 | 将失败任务重跑到全新/专用输出路径；查看回滚告警。 |
 | `I02` | 写 `out` 或 `clim_out` 失败留下不匹配的成对文件。 | 成对 `out`/`clim_out` 发布原子化并支持回滚。 | 重跑成对输出；确认两者存在且元数据/实验哈希一致。 |
 | `I03` | worker 崩溃后分片 Zarr 看似完整；续跑会重算已完成分片。 | 写入 `.mx_shards/` 完成标记；不完整存储默认拒绝，除非 `allow_incomplete=True`。 | 用新 stem + `--init-zarr`/`--zarr-region`；仅在标记已验证时用 `--resume`。 |
-| `I04` | 直接、分片与重开流程的 provenance 元数据不一致。 | 检测时 `provenance` 一致；支持 `"full"`/`"minimal"`/`"off"`。 | 重跑并对比各输出的 `metadata["provenance"]`；显式选择级别。 |
+| `I04` | 直接 `out=` 与内存 `detect()` + `.save()` 流程的 provenance 元数据不一致。 | 检测时统一写入 `input_hash`、`baseline_hash`、`experiment_hash` 与 `provenance_mode`（`"full"`/`"minimal"`/`"off"`）。 | 核对 `metadata["experiment_hash"]` 与 `metadata["provenance_mode"]`；按需显式指定级别。 |
 | `I05` | YAML/JSON 重复键静默取后值。 | 重复键（含嵌套）被拒绝。 | 删除配置中的重复键；用 `marine-extremes-run --dry-run` 校验。 |
 | `R01` | `memory_limit="auto"` 忽略或被 cgroup/PBS/Slurm 硬限额覆盖。 | 硬内存上限优先于 80% 启发式/512 MiB 保底。 | 在受限节点重跑；用 `mx.plan()` / `--dry-run --json` 确认计划配额。 |

@@ -419,12 +419,13 @@ marine-extremes-run config.yaml --dry-run --json
 
 ```python
 events = mx.open_shards("events.shard_*_of_0002.parquet")
-print(events.sel(lat=0, lon=0).query_stats)
+_ = events.sel(lat=0, lon=0)
+print(events.query_stats)
 ```
 
 ### Reserved event columns and coordinate disambiguation
 
-If an input coordinate or auxiliary field collides with a reserved event-table column, the event table stores the coordinate under `coord_<dim>` (for example `coord_lat` / `coord_lon`) rather than overwriting event fields (`G02`). Select using the documented `coord_<dim>` name.
+If a spatial dimension or auxiliary coordinate collides with a reserved event-table column (such as `pixel_idx`, `event_type`, or `duration`), the event table preserves the canonical event column and stores the colliding spatial column under `coord_<dim>` / `coord_<dim>_idx` (for example `coord_event_type`, `coord_duration`, or `coord_pixel_idx`) (`G02`). Normal spatial coordinates such as `lat`, `lon`, and `depth` keep their original column names.
 
 ### CSV string coordinates and lossless reopen
 
@@ -464,11 +465,11 @@ Evidence levels: `count` (row/count totals), `spot` (deterministic sampled rows 
 
 | ID | Trigger symptom in v0.2.x | Behavioral change in 1.0.0rc1 | Recommended check / action |
 | --- | --- | --- | --- |
-| `S01` | External climatology near the detection-period boundary loses padding from the shrink window. | External shrink window is applied correctly on both ends. | Re-run runs using `ExternalClimatology` with reduced windows; compare edge events with `verify_parity.py`. |
+| `S01` | `MovingBaseline(..., boundary="shrink", clim_data=...)` dropped reference years when a detection year fell outside the reference span. | Shrink window selects exact `R ∩ [y - floor((w-1)/2), y + floor(w/2)]` using saturating `i64` arithmetic. | Re-run external-reference `MovingBaseline(..., boundary="shrink")` jobs where detection years extend outside the reference span; compare with `verify_parity.py`. |
 | `S02` | Packed NetCDF/Zarr valid values differ from `valid_range` or cache order changes validity. | `valid_range` masking and cache ordering are consistent (`cf-packed-validity-v1`). | Clear old spool cache; verify masked counts/events on packed inputs. |
 | `S03` | Curvilinear `(y, x)` grids with 2D masks silently mis-mask or skip validation. | Curvilinear 2D masks are shape/coordinate validated. | Re-run curvilinear masked jobs; fix mask dimension/order errors reported. |
 | `S04` | Singleton depth dimension is lost or reordered across `squeeze_singleton=True`. | Singleton depth identity is preserved. | Check output dimension names/coords when `squeeze_singleton=True`. |
-| `S05` | `360_day`/`noleap` vs Gregorian data containing Feb 29 misaligns or errors. | Cross-calendar Feb 29 dates are aligned/handled consistently. | Re-run multi-calendar inputs; check leap-day climatology/events. |
+| `S05` | Cross-calendar references (e.g. `all_leap` vs Gregorian) disagreed on Feb 29 between direct and precomputed reuse, or mixed incompatible calendars. | `all_leap` → Gregorian preserves Feb 29 consistently; incompatible calendar pairs (e.g. `360_day` vs Gregorian) are rejected up front. | Re-run cross-calendar inputs; check leap-day climatology/events. |
 | `S06` | Mixing float32/float64 or integer dtypes truncates or errors. | Mixed dtypes promote automatically without precision loss. | Re-run mixed-dtype inputs; confirm `working_dtype` in metadata. |
 | `S07` | Unsupported calendar silently coerced or accepted. | Only explicitly supported calendars are accepted; others fail clearly. | Set `calendar=...` to a supported calendar or normalize input calendar. |
 | `S08` | Variables/auxiliary inputs mix `K`, `°C`, and `°F` silently. | Conflicting temperature units raise a clear error. | Standardize input/threshold/climatology units; inspect metadata units. |
@@ -481,6 +482,6 @@ Evidence levels: `count` (row/count totals), `spot` (deterministic sampled rows 
 | `I01` | Failed `detect()` can leave partial files or touch a foreign output directory. | Foreign output directories are protected and failed writes roll back safely. | Re-run failed jobs into a fresh/dedicated output path; inspect rollback warnings. |
 | `I02` | Failure writing `out` or `clim_out` leaves mismatched paired files. | Paired `out`/`clim_out` publication is atomic with rollback. | Re-run paired outputs; verify both exist and match metadata/experiment hash. |
 | `I03` | Sharded Zarr looks complete after a crashed worker; resume reruns completed shards. | `.mx_shards/` completion markers are written; incomplete stores rejected unless `allow_incomplete=True`. | Use fresh stem + `--init-zarr`/`--zarr-region`; use `--resume` only on verified markers. |
-| `I04` | Provenance metadata differs between direct, shard, and reopen workflows. | Detect-time `provenance` is consistent; `"full"`/`"minimal"`/`"off"` supported. | Re-run and compare `metadata["provenance"]` across outputs; choose verbosity explicitly. |
+| `I04` | Provenance metadata differs between direct `out=` and in-memory `detect()` + `.save()` workflows. | Detect-time `provenance` (`"full"`/`"minimal"`/`"off"`) attaches consistent `input_hash`, `baseline_hash`, `experiment_hash`, and `provenance_mode`. | Compare `metadata["experiment_hash"]` and `metadata["provenance_mode"]` across outputs; choose provenance mode explicitly. |
 | `I05` | Duplicate YAML/JSON keys silently use the last value. | Duplicate keys (including nested) are rejected. | Remove duplicate keys from config files; validate with `marine-extremes-run --dry-run`. |
 | `R01` | `memory_limit="auto"` ignores or is overridden by hard cgroup/PBS/Slurm caps. | Hard memory cap precedence is enforced before the 80% heuristic/512 MiB floor. | Re-run on constrained nodes; confirm planned quota via `mx.plan()` / `--dry-run --json`. |
