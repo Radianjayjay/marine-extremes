@@ -149,6 +149,7 @@ def test_r01_hard_cap_never_exceeded_when_available_memory_is_tiny(
         float("-inf"),
         "nan",
         "inf",
+        "1" * 400 + "GB",
         "-1GB",
         "0",
         "automatic",
@@ -159,6 +160,53 @@ def test_r01_hard_cap_never_exceeded_when_available_memory_is_tiny(
 def test_r01_parse_memory_limit_rejects_invalid_values(value: Any) -> None:
     with pytest.raises(ValueError):
         runtime.parse_memory_limit(value)
+
+
+def test_r01_nested_cgroup_usage_and_multitask_quotas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_scheduler_env(monkeypatch)
+    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
+
+    gib = 1024**3
+    cgroup_files = {
+        "/proc/self/cgroup": "0::/kubepods.slice/pod123\n",
+        "/sys/fs/cgroup/memory.max": "max\n",
+        "/sys/fs/cgroup/kubepods.slice/memory.max": str(10 * gib) + "\n",
+        "/sys/fs/cgroup/kubepods.slice/memory.current": str(9 * gib) + "\n",
+        "/sys/fs/cgroup/kubepods.slice/pod123/memory.max": "max\n",
+    }
+
+    def fake_read_text(self: Path, **kwargs: Any) -> str:
+        key = str(self)
+        if key in cgroup_files:
+            return cgroup_files[key]
+        raise OSError(key)
+
+    monkeypatch.setattr(runtime.Path, "read_text", fake_read_text)
+    probe = runtime.probe_host_resources()
+    assert probe["cgroup_cap_bytes"] == 10 * gib
+    assert probe["avail_bytes"] == 1 * gib
+    assert probe["auto_budget_bytes"] == int(1 * gib * 0.8)
+
+    # SLURM_MEM_PER_NODE=0MB acts as unlimited sentinel (does not fall back to SLURM_MEM_PER_CPU).
+    monkeypatch.setenv("SLURM_MEM_PER_NODE", "0MB")
+    monkeypatch.setenv("SLURM_MEM_PER_CPU", "512")
+    assert runtime._scheduler_memory_bytes() is None
+
+    # Multi-task PBS / Slurm CPU division avoids oversubscription.
+    _clear_scheduler_env(monkeypatch)
+    monkeypatch.setattr(runtime.os, "cpu_count", lambda: 64)
+    if hasattr(runtime.os, "sched_getaffinity"):
+        monkeypatch.setattr(runtime.os, "sched_getaffinity", lambda pid: set(range(32)))
+    monkeypatch.setenv("SLURM_NTASKS_PER_NODE", "4")
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "32")
+    assert runtime._cpu_quota() == 8
+
+    _clear_scheduler_env(monkeypatch)
+    monkeypatch.setenv("PBS_NP", "56")
+    monkeypatch.setenv("PBS_NUM_NODES", "2")
+    assert runtime._cpu_quota() == 28
 
 
 def test_r01_unconstrained_auto_budget_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

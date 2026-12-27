@@ -135,7 +135,7 @@ def _scratch_path(spool_dir, out, size):
 
 
 class _TileLayout:
-    """Count regular tiles without retaining a potentially enormous list of slice dictionaries."""
+    """Count regular and flat-shard tiles in O(ndim) without materializing slice dictionaries."""
 
     def __init__(self, spec, cap, flat):
         self.args = (spec.spatial_dims, spec.spatial_shape, cap)
@@ -148,10 +148,7 @@ class _TileLayout:
             self.count = math.prod((n + width - 1) // width for n, width in
                                    zip(spec.spatial_shape, first.tile_shape, strict=True))
         else:
-            self.count = self.largest = 0
-            for tile in self:
-                self.count += 1
-                self.largest = max(self.largest, int(tile.n_pixels))
+            self.count, self.largest = _count_shard_tiles(spec.spatial_shape, cap, self.start, self.stop)
 
     def __iter__(self):
         if self.regular:
@@ -162,16 +159,61 @@ class _TileLayout:
         return self.count
 
 
+def _count_shard_tiles(spatial_shape: tuple[int, ...], max_tile_pixels: int, flat_start: int, flat_end: int) -> tuple[int, int]:
+    """Compute exact (tile_count, largest_tile_pixels) matching streaming.iter_shard_tiles in O(ndim)."""
+    if flat_start >= flat_end:
+        return 0, 0
+    if not spatial_shape:
+        return (1, 1) if (flat_start == 0 and flat_end == 1) else (0, 0)
+    cap = max(1, int(max_tile_pixels))
+    ndim = len(spatial_shape)
+    strides = [1] * ndim
+    for a in range(ndim - 2, -1, -1):
+        strides[a] = strides[a + 1] * spatial_shape[a + 1]
+
+    cur = int(flat_start)
+    end = int(flat_end)
+    count = 0
+    largest = 0
+    while cur < end:
+        rem = end - cur
+        coords = [0] * ndim
+        tmp = cur
+        for a in range(ndim):
+            coords[a], tmp = divmod(tmp, strides[a])
+        split_axis = ndim - 1
+        for a in range(ndim):
+            if all(coords[j] == 0 for j in range(a + 1, ndim)) and strides[a] <= rem and strides[a] <= cap:
+                split_axis = a
+                break
+        stride = strides[split_axis]
+        tile_steps = max(1, cap // stride)
+        avail_steps = min(spatial_shape[split_axis] - coords[split_axis], rem // stride)
+        full = avail_steps // tile_steps
+        if full >= 1:
+            count += full
+            largest = max(largest, tile_steps * stride)
+            cur += full * tile_steps * stride
+        else:
+            count += 1
+            largest = max(largest, avail_steps * stride)
+            cur += avail_steps * stride
+    return count, largest
+
+
 def _tiles(prepared, spec, budget):
     """Use detect's current tile sizing, including its single-tail budgeting convention."""
     ctx = prepared.ctx
     moving = prepared.moving_years
+    moving_n_years = (
+        0 if moving is None or not (prepared.want_clim_out or prepared.want_n_valid_out) else len(moving)
+    )
     cap = streaming.estimate_max_tile_pixels(
         budget, prepared.n_clim_eff, len(ctx.cal_det.years),
         return_clim=prepared.want_clim_out, return_valid_count=prepared.want_n_valid_out,
         return_intensity_ts=ctx.eff_return_int, return_daily_category_ts=ctx.eff_return_dcat,
         return_event_category_ts=ctx.eff_return_ecat, return_diagnostics=ctx.return_diagnostics,
-        moving_n_years=0 if moving is None else len(moving), year_len=spec.year_len,
+        moving_n_years=moving_n_years, year_len=spec.year_len,
         input_itemsize=ctx.tile_dtype.itemsize, clim_itemsize=spec.clim_dtype.itemsize,
         intensity_itemsize=spec.intensity_dtype.itemsize, n_intensity_arrays=3 if ctx.ev_mode == "both" else 1,
         extra_curves_count=prepared.extra_curves_count, n_input_time=prepared.n_input_eff,
@@ -288,9 +330,11 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
     offsets = 8 * (spec.total_pixels + 1)
     peak = work + baseline_mask + resident + queue + offsets
     if spool:
-        # Spooling precedes grid allocation. A full spatial frame is the smallest
-        # serial batch even when the detection tiles themselves are much smaller.
-        frame = spec.total_pixels * max(dtype.itemsize, opened.da.dtype.itemsize)
+        # Spooling precedes grid allocation. Match _compute_time_batch_steps's
+        # serial-fallback per-step memory (raw + working + mask/index overhead).
+        raw_item = opened.da.dtype.itemsize
+        tile_item = dtype.itemsize
+        frame = spec.total_pixels * (max(raw_item, tile_item) + tile_item + 4)
         batch_budget = min(2 * 1024**3, max(8 * 1024**2, budget // 4))
         peak = max(peak, mask_bytes + max(frame, min(2 * size, batch_budget)))
     cap = host.get("hard_cap_bytes")

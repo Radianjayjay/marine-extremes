@@ -56,13 +56,34 @@ def _parse_scheduler_mem(raw: str | None, *, default_unit: str) -> int | None:
     m = _MEM_RE.match(s)
     if not m:
         return None
-    num = float(m.group(1))
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return None
+    if not math.isfinite(num):
+        return None
     unit = (m.group(2) or default_unit).lower()
     mult = _MEM_UNITS.get(unit)
     if mult is None:
         return None
-    val = int(num * mult)
+    try:
+        val = int(num * mult)
+    except OverflowError:
+        return None
     return val if val > 0 else None
+
+
+def _is_zero_mem_sentinel(raw: str) -> bool:
+    """Return True for Slurm unlimited-memory zero sentinels like '0', '0M', '0MB', '0G'."""
+    m = _MEM_RE.match(raw.strip())
+    if not m:
+        return False
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return False
+    unit = (m.group(2) or "m").lower()
+    return math.isfinite(num) and num == 0.0 and unit in _MEM_UNITS
 
 
 def _parse_leading_positive_int(raw: str | None) -> int | None:
@@ -126,8 +147,8 @@ def _scheduler_memory_bytes() -> int | None:
     local_tasks = _local_tasks_per_node()
 
     raw_slurm_node = os.environ.get("SLURM_MEM_PER_NODE", "").strip()
-    if raw_slurm_node == "0":
-        # Slurm sets SLURM_MEM_PER_NODE=0 to mean "all memory on node"; do not fall back to SLURM_MEM_PER_CPU.
+    if raw_slurm_node and _is_zero_mem_sentinel(raw_slurm_node):
+        # Slurm sets SLURM_MEM_PER_NODE=0 (or 0M/0MB) to mean "all memory on node"; do not fall back to SLURM_MEM_PER_CPU.
         pass
     else:
         slurm_node = _parse_scheduler_mem(raw_slurm_node, default_unit="m")
@@ -180,11 +201,27 @@ def _cpu_quota() -> int | None:
             aff = None
     total = os.cpu_count() or 0
     cap = aff if aff is not None else (total if total > 0 else None)
-    # Prefer per-node/per-chunk NCPUS over total-job PBS_NP on multi-node PBS allocations.
-    for var in ("SLURM_CPUS_PER_TASK", "NCPUS", "PBS_NP"):
+    local_tasks = _local_tasks_per_node()
+
+    # Explicit per-task Slurm or per-chunk PBS CPU quota takes precedence.
+    for var in ("SLURM_CPUS_PER_TASK", "NCPUS"):
         val = _parse_leading_positive_int(os.environ.get(var))
         if val is not None:
             return min(val, cap) if cap is not None else val
+
+    # PBS_NP is job-wide across nodes; divide by PBS_NUM_NODES when multi-node, and by local tasks.
+    pbs_np = _parse_leading_positive_int(os.environ.get("PBS_NP"))
+    if pbs_np is not None:
+        pbs_nodes = _parse_leading_positive_int(os.environ.get("PBS_NUM_NODES")) or 1
+        per_node = max(1, pbs_np // pbs_nodes)
+        per_task = max(1, per_node // local_tasks)
+        return min(per_task, cap) if cap is not None else per_task
+
+    if local_tasks > 1:
+        node_cpus = _parse_leading_positive_int(os.environ.get("SLURM_CPUS_ON_NODE")) or cap
+        if node_cpus is not None:
+            return max(1, min(node_cpus, cap or node_cpus) // local_tasks)
+
     if aff is not None and 0 < aff < total:
         return aff
     return None
@@ -254,11 +291,19 @@ def parse_memory_limit(memory_limit: str | int | float) -> int:
     m = _MEM_RE.match(memory_limit)
     if not m:
         raise ValueError(f"Invalid memory_limit specification: {memory_limit!r}")
-    num = float(m.group(1))
+    try:
+        num = float(m.group(1))
+    except ValueError as exc:
+        raise ValueError(f"Invalid memory_limit specification: {memory_limit!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError("memory_limit must be finite")
     unit = (m.group(2) or "").lower()
     if unit not in _MEM_UNITS:
         raise ValueError(f"Unsupported memory unit '{unit}' in {memory_limit!r}")
-    out = int(num * _MEM_UNITS[unit])
+    try:
+        out = int(num * _MEM_UNITS[unit])
+    except OverflowError as exc:
+        raise ValueError("memory_limit must be finite") from exc
     if out <= 0:
         raise ValueError("memory_limit must be positive")
     return out
@@ -285,23 +330,75 @@ def _available_memory_bytes() -> int:
     return int(available)
 
 
-def _cgroup_memory_cap_bytes() -> int | None:
+def _read_cgroup_int(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    # Ignore kernel "unlimited" sentinels such as 9223372036854771712.
+    return val if 0 < val < (1 << 60) else None
+
+
+def _cgroup_memory_dirs(*, proc_cgroup: Path = Path("/proc/self/cgroup")) -> list[tuple[Path, str, str]]:
+    """Return candidate (cgroup_dir, limit_filename, current_filename) pairs from leaf to root."""
+    entries: list[tuple[Path, str, str]] = []
+    seen: set[tuple[Path, str]] = set()
+
+    def _add_hierarchy(root: Path, rel: str, limit_name: str, usage_name: str) -> None:
+        parts = [p for p in rel.strip("/").split("/") if p]
+        for depth in range(len(parts), -1, -1):
+            d = root.joinpath(*parts[:depth]) if depth else root
+            key = (d, limit_name)
+            if key not in seen:
+                seen.add(key)
+                entries.append((d, limit_name, usage_name))
+
+    try:
+        lines = proc_cgroup.read_text(encoding="ascii").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        _, controllers, rel = fields
+        if controllers == "":
+            _add_hierarchy(Path("/sys/fs/cgroup"), rel, "memory.max", "memory.current")
+        else:
+            ctrl_set = {c.strip() for c in controllers.split(",")}
+            if "memory" in ctrl_set:
+                _add_hierarchy(Path("/sys/fs/cgroup/memory"), rel, "memory.limit_in_bytes", "memory.usage_in_bytes")
+
+    # Always include root fallbacks so minimal container layouts & unit tests remain covered.
+    _add_hierarchy(Path("/sys/fs/cgroup"), "", "memory.max", "memory.current")
+    _add_hierarchy(Path("/sys/fs/cgroup/memory"), "", "memory.limit_in_bytes", "memory.usage_in_bytes")
+    return entries
+
+
+def _cgroup_memory_limits() -> tuple[int | None, int | None]:
+    """Return (hard_cap_bytes, remaining_avail_bytes) across this process's cgroup hierarchy."""
     caps: list[int] = []
-    for limit_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        try:
-            raw = Path(limit_path).read_text(encoding="ascii").strip()
-        except OSError:
+    avails: list[int] = []
+    for d, limit_name, usage_name in _cgroup_memory_dirs():
+        cap = _read_cgroup_int(d / limit_name)
+        if cap is None:
             continue
-        if not raw or raw == "max":
-            continue
-        try:
-            cap = int(raw)
-        except ValueError:
-            continue
-        # Ignore kernel "unlimited" sentinels such as 9223372036854771712.
-        if 0 < cap < (1 << 60):
-            caps.append(cap)
-    return min(caps) if caps else None
+        caps.append(cap)
+        usage = _read_cgroup_int(d / usage_name)
+        if usage is not None:
+            avails.append(max(1, cap - usage))
+    return (min(caps) if caps else None), (min(avails) if avails else None)
+
+
+def _cgroup_memory_cap_bytes() -> int | None:
+    cap, _ = _cgroup_memory_limits()
+    return cap
 
 
 def _nofile_limits() -> tuple[int | None, int | None]:
@@ -326,8 +423,9 @@ def _compute_auto_memory_budget(available: int, hard_cap: int | None) -> int:
 
 def probe_host_resources() -> dict[str, int | None]:
     """Probe host memory, authoritative hard caps, auto memory budget, CPU and NOFILE limits."""
-    available = _available_memory_bytes()
-    cgroup_cap = _cgroup_memory_cap_bytes()
+    host_available = _available_memory_bytes()
+    cgroup_cap, cgroup_avail = _cgroup_memory_limits()
+    available = min(host_available, cgroup_avail) if cgroup_avail is not None else host_available
     scheduler_cap = _scheduler_memory_bytes()
     caps = [cap for cap in (cgroup_cap, scheduler_cap) if cap is not None]
     hard_cap = min(caps) if caps else None
@@ -345,8 +443,9 @@ def probe_host_resources() -> dict[str, int | None]:
 
 
 def _auto_memory_bytes() -> int:
-    available = _available_memory_bytes()
-    cgroup_cap = _cgroup_memory_cap_bytes()
+    host_available = _available_memory_bytes()
+    cgroup_cap, cgroup_avail = _cgroup_memory_limits()
+    available = min(host_available, cgroup_avail) if cgroup_avail is not None else host_available
     scheduler_cap = _scheduler_memory_bytes()
     caps = [cap for cap in (cgroup_cap, scheduler_cap) if cap is not None]
     hard_cap = min(caps) if caps else None

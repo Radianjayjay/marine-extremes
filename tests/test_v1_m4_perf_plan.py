@@ -239,3 +239,40 @@ def test_timeline_and_spool_threshold(inputs, monkeypatch):
             list(spool._direct_tasks(direct, 1, 12, np.dtype("f4")))
     finally:
         opened.close()
+
+
+def test_plan_moving_baseline_no_clim_matches_detect_tiles(tmp_path):
+    from marine_extremes.planning import _count_shard_tiles
+
+    t = xr.date_range("2000-01-01", periods=365 * 4, freq="D")
+    da = xr.DataArray(
+        np.ones((len(t), 8, 8), dtype="f4"),
+        dims=("time", "lat", "lon"),
+        coords={"time": t, "lat": np.arange(8.0), "lon": np.arange(8.0)},
+        name="sst",
+    )
+    opts = dict(
+        baseline=mx.MovingBaseline(window_years=3),
+        return_clim=False,
+        return_valid_count=False,
+        return_intensity_ts=False,
+        return_daily_category_ts=False,
+        memory_limit="2MB",
+    )
+    est = mx.plan(da, **opts)
+    with mx.detect(da, **opts) as res:
+        assert est.n_tiles == res.metadata["timing_breakdown"]["n_tiles"]
+
+    # Analytical O(ndim) flat-shard tile counter matches iter_shard_tiles exactly and scales to 100M tiles.
+    for shape, cap, lo, hi in [
+        ((5, 7), 4, 3, 31),
+        ((3, 4, 5), 7, 5, 53),
+        ((10, 10), 15, 0, 100),
+    ]:
+        tiles = list(streaming.iter_shard_tiles(("a", "b", "c")[: len(shape)], shape, cap, lo, hi))
+        c, largest = _count_shard_tiles(shape, cap, lo, hi)
+        assert c == len(tiles)
+        assert largest == max(tile.n_pixels for tile in tiles)
+    huge_count, huge_largest = _count_shard_tiles((10_000, 10_000), 1, 123, 99_999_876)
+    assert huge_count == 99_999_876 - 123
+    assert huge_largest == 1
