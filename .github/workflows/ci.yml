@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  MPLBACKEND: Agg
+
 permissions:
   contents: read
 
@@ -27,12 +30,12 @@ jobs:
         run: cargo fmt --check
       - name: Run Rust clippy
         run: cargo clippy --lib -- -D warnings
-      - name: Build and install marine-extremes wheel
+      - name: Build and install marine-extremes wheel with full extras
         run: |
-          python -m pip install --upgrade pip maturin
+          python -m pip install --upgrade pip maturin ruff
           maturin build --release --out dist
-          WHEEL=$(ls dist/marine_extremes-*.whl)
-          python -m pip install "${WHEEL}[io,mcp,dev]"
+          WHEEL=$(python -c 'import glob; fs = glob.glob("dist/marine_extremes-*.whl"); assert len(fs) == 1, fs; print(fs[0])')
+          python -m pip install "${WHEEL}[io,plot,mcp,dev]"
       - name: Run Rust unit tests
         run: cargo test --lib
       - name: Run Ruff lint checks
