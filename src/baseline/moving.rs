@@ -38,10 +38,12 @@ pub fn build_moving_schedule(
     let y_min = *clim_years.iter().min().unwrap_or(&0) as i64;
     let y_max = *clim_years.iter().max().unwrap_or(&0) as i64;
     let total_span = (y_max - y_min + 1).max(1);
-    let max_shrink_win = total_span.saturating_mul(2).max(1);
-    let eff_win: i64 = match boundary {
-        MovingBoundary::Clamp => (window_years.max(1) as u128).min(total_span as u128) as i64,
-        MovingBoundary::Shrink => (window_years.max(1) as u128).min(max_shrink_win as u128) as i64,
+    // Even half of i64::MAX exceeds every possible distance between i32 years.
+    // A reference-span cap, however, loses years for external detection periods.
+    let requested = i64::try_from(window_years.max(1)).unwrap_or(i64::MAX);
+    let eff_win = match boundary {
+        MovingBoundary::Clamp => requested.min(total_span),
+        MovingBoundary::Shrink => requested,
     };
 
     let half_left = if center {
@@ -62,8 +64,8 @@ pub fn build_moving_schedule(
 
     for &y in &det_unique_years {
         let y64 = y as i64;
-        let mut ws = y64 - half_left;
-        let mut we = y64 + half_right;
+        let mut ws = y64.saturating_sub(half_left);
+        let mut we = y64.saturating_add(half_right);
         match boundary {
             MovingBoundary::Clamp => {
                 if ws < y_min {
@@ -80,6 +82,10 @@ pub fn build_moving_schedule(
             MovingBoundary::Shrink => {
                 ws = ws.max(y_min);
                 we = we.min(y_max);
+                if ws > we {
+                    // All disjoint requests share a single empty plan.
+                    (ws, we) = (1, 0);
+                }
             }
         }
         let (ws_i32, we_i32) = (ws as i32, we as i32);
@@ -167,6 +173,41 @@ mod tests {
     use super::*;
     use crate::compat::SmoothNanPolicy;
     use crate::quantile::QuantileMethod;
+
+    #[test]
+    fn shrink_external_2015_keeps_all_ten_reference_years() {
+        let years: Vec<_> = (2005..=2014).collect();
+        let schedule = build_moving_schedule(
+            &years,
+            &[1; 10],
+            &[2015, 2016, 2015],
+            1,
+            31,
+            true,
+            MovingBoundary::Shrink,
+            0,
+            Feb29Mode::WindowDirect,
+        );
+        assert_eq!(schedule.plans.len(), 1);
+        assert_eq!(schedule.window_det_positions[0], [0, 1, 2]);
+        let values: Vec<_> = (0..10).map(f64::from).collect();
+        let mut sc = ClimatologyScratch::new(1);
+        compute_pixel_climatology_into(
+            &values,
+            &schedule.plans[0],
+            0.9,
+            0.1,
+            ThresholdMethod::Percentile,
+            1,
+            0.0,
+            0,
+            &CompatConfig::default(),
+            &mut sc,
+        );
+        assert_eq!(sc.n_valid, [10]);
+        assert_eq!(sc.seas, [4.5]);
+        assert!((sc.thresh_high[0] - 8.1).abs() < 1e-12);
+    }
 
     #[test]
     fn test_moving_dispatch_matches_independent_windows() {

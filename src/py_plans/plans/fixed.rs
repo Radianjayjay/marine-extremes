@@ -1,3 +1,4 @@
+use super::super::execution::{export_replay, ReplayRow};
 use super::super::*;
 
 /// Compiled fixed/detrended execution plan caching `WindowPlan` across all spatial tiles.
@@ -328,12 +329,15 @@ impl FixedPlan {
         ))
     }
 
-    #[pyo3(signature = (full_data, *, return_valid_count=false))]
+    /// Pass a dict as replay_out to collect the same per-pixel trend parameters
+    /// as run_detrended_tile while preserving the five-element result tuple.
+    #[pyo3(signature = (full_data, *, return_valid_count=false, replay_out=None))]
     fn compute_detrended_climatology<'py>(
         &self,
         py: Python<'py>,
         full_data: FloatArray2<'py>,
         return_valid_count: bool,
+        replay_out: Option<Bound<'py, PyDict>>,
     ) -> PyResult<DetrendedClimResult2D<'py>> {
         let mat = full_data.as_matrix("full_data")?;
         if self.fit_mask.is_empty() || mat.ncols() != self.fit_mask.len() {
@@ -345,6 +349,11 @@ impl FixedPlan {
         let yl = self.year_len;
         let (c0, c1) = self.clim_slice;
         let det_doys_opt = self.detrend_doys();
+        let mut replay = if replay_out.is_some() {
+            vec![ReplayRow::default(); n_pixels]
+        } else {
+            Vec::new()
+        };
         let (s, h, l, tr, nv) = py.detach(|| {
             let mut s = vec![f64::NAN; n_pixels * yl];
             let mut h = vec![f64::NAN; n_pixels * yl];
@@ -356,12 +365,15 @@ impl FixedPlan {
                 Vec::new()
             };
             if n_pixels > 0 {
-                let nv_slots = opt_chunks_mut(&mut nv, yl, n_pixels);
-                s.par_chunks_mut(yl)
-                    .zip(h.par_chunks_mut(yl))
-                    .zip(l.par_chunks_mut(yl))
-                    .zip(tr.par_chunks_mut(3))
-                    .zip(nv_slots)
+                (
+                    s.par_chunks_mut(yl),
+                    h.par_chunks_mut(yl),
+                    l.par_chunks_mut(yl),
+                    tr.par_chunks_mut(3),
+                    opt_chunks_mut(&mut replay, 1, n_pixels),
+                    opt_chunks_mut(&mut nv, yl, n_pixels),
+                )
+                    .into_par_iter()
                     .enumerate()
                     .for_each_init(
                         || {
@@ -371,7 +383,7 @@ impl FixedPlan {
                                 Vec::<f64>::with_capacity(mat.ncols()),
                             )
                         },
-                        |(clim_sc, det_sc, row_buf), (p, ((((so, ho), lo), to), nvo))| {
+                        |(clim_sc, det_sc, row_buf), (p, (so, ho, lo, to, row, nvo))| {
                             let coeffs = detrend_pixel_into(
                                 mat.row_f64(p, row_buf),
                                 &self.fit_mask,
@@ -382,6 +394,9 @@ impl FixedPlan {
                                 det_sc,
                             );
                             to.copy_from_slice(&coeffs);
+                            if let Some(row) = row {
+                                row[0] = ReplayRow::from(&*det_sc);
+                            }
                             compute_pixel_climatology_into(
                                 &det_sc.out[c0..c1],
                                 &self.plan,
@@ -405,6 +420,9 @@ impl FixedPlan {
             }
             (s, h, l, tr, nv)
         });
+        if let Some(out) = replay_out {
+            export_replay(&out, &replay)?;
+        }
         Ok((
             Array2::from_shape_vec((n_pixels, yl), s)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
@@ -655,7 +673,8 @@ impl FixedPlan {
                         true,
                         det_sc,
                     );
-                    if let Some(tr) = outs.trend.take() {
+                    if let Some((tr, row)) = outs.trend.take() {
+                        *row = ReplayRow::from(&*det_sc);
                         tr.copy_from_slice(&coeffs);
                     }
                     self.run_clim_and_detect_pixel(

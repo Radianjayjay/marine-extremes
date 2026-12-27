@@ -2,10 +2,26 @@
 
 use crate::compat::DetrendOrder;
 
+/// Parameters of the actual subtraction, including the normalized quadratic
+/// coefficients before rounding to per-step units. Raw OLS and FWL evaluate
+/// the same centered polynomial in different floating-point orders.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TrendCenter {
+    pub n_fit: usize,
+    pub t_mean: f64,
+    pub scale: f64,
+    pub a1: f64,
+    pub a2: f64,
+    pub u2_mean: f64,
+    pub fit_mean: f64,
+    pub raw_quadratic: bool,
+}
+
 /// Reusable per-worker buffers for `detrend_pixel_into` (eliminates per-pixel heap allocations).
 #[derive(Debug, Default)]
 pub struct DetrendScratch {
     pub out: Vec<f64>,
+    pub center: TrendCenter,
     d_cnt: Vec<usize>,
     d_m1: Vec<f64>,
     d_m2: Vec<f64>,
@@ -16,6 +32,7 @@ impl DetrendScratch {
     pub fn new(n: usize, year_len: usize) -> Self {
         Self {
             out: Vec::with_capacity(n),
+            center: TrendCenter::default(),
             d_cnt: Vec::with_capacity(year_len),
             d_m1: Vec::with_capacity(year_len),
             d_m2: Vec::with_capacity(year_len),
@@ -50,6 +67,11 @@ pub fn detrend_pixel_into(
     scratch: &mut DetrendScratch,
 ) -> [f64; 3] {
     let n = values.len();
+    // Workers reuse scratch across pixels, including failed and downgraded fits.
+    scratch.center = TrendCenter {
+        scale: 1.0,
+        ..TrendCenter::default()
+    };
     let valid_doys = doys.filter(|d| {
         year_len > 0
             && d.len() == n
@@ -115,7 +137,11 @@ fn detrend_linear_into(
             sum_y += values[t];
         }
     }
+    scratch.center.n_fit = count;
     if count < 2 {
+        scratch.center.t_mean = f64::NAN;
+        scratch.center.fit_mean = f64::NAN;
+        scratch.center.a1 = f64::NAN;
         scratch.out.clear();
         scratch.out.resize(n, f64::NAN);
         return [f64::NAN, f64::NAN, 0.0];
@@ -124,6 +150,8 @@ fn detrend_linear_into(
     let mean_t = sum_t / nf;
     let mean_y = sum_y / nf;
 
+    scratch.center.t_mean = mean_t;
+    scratch.center.fit_mean = mean_y;
     let mut s_tt = 0.0f64;
     let mut s_ty = 0.0f64;
     if let Some(d_arr) = doys.filter(|_| year_len > 0) {
@@ -172,6 +200,7 @@ fn detrend_linear_into(
     }
 
     let slope = s_ty / s_tt;
+    scratch.center.a1 = slope;
     scratch.out.clear();
     scratch.out.resize(n, f64::NAN);
     for t in 0..n {
@@ -274,6 +303,16 @@ fn detrend_quadratic_into(
         }
         let mean_u2 = sum_u2 / nf;
         let a0 = mean_y - a2 * mean_u2;
+        scratch.center = TrendCenter {
+            n_fit: count,
+            t_mean: mean_t,
+            scale,
+            a1,
+            a2,
+            u2_mean: mean_u2,
+            fit_mean: mean_y,
+            raw_quadratic: false,
+        };
         scratch.out.clear();
         scratch.out.resize(n, f64::NAN);
         for t in 0..n {
@@ -320,6 +359,16 @@ fn detrend_quadratic_into(
 
     // Mean of fitted polynomial over valid fit_mask equals sy0 / s0 by OLS normal equations.
     let trend_ref = sy0 / s0;
+    scratch.center = TrendCenter {
+        n_fit: count,
+        t_mean: mean_t,
+        scale,
+        a1,
+        a2,
+        u2_mean: s2 / s0,
+        fit_mean: trend_ref,
+        raw_quadratic: true,
+    };
 
     scratch.out.clear();
     scratch.out.resize(n, f64::NAN);
@@ -432,6 +481,97 @@ mod tests {
         let (_det_raw, c_raw) = detrend_pixel(&vals, &mask, DetrendOrder::Linear, None, 0);
         assert!((c_fwl[1] - 0.05).abs() < 1e-12);
         assert!((c_raw[1] - 0.05).abs() > 0.05);
+    }
+
+    #[test]
+    fn replay_center_matches_each_fit_with_missing_values_and_partial_period() {
+        let n = 84;
+        let doys: Vec<_> = (0..n).map(|t| (t % 12 + 1) as u16).collect();
+        let mask: Vec<_> = (0..n).map(|t| u8::from((8..65).contains(&t))).collect();
+        let values: Vec<_> = (0..n)
+            .map(|t| {
+                if t == 28 || (t < 37 && doys[t] > 8) {
+                    f64::NAN
+                } else {
+                    let x = t as f64;
+                    10.0 + 0.03 * x + 0.002 * x * x + f64::from(doys[t])
+                }
+            })
+            .collect();
+        let fit: Vec<_> = (8..65).filter(|&t| values[t].is_finite()).collect();
+        let nf = fit.len() as f64;
+        let mean_t = fit.iter().map(|&t| t as f64).sum::<f64>() / nf;
+        let mean_y = fit.iter().map(|&t| values[t]).sum::<f64>() / nf;
+        let mut sc = DetrendScratch::new(n, 12);
+        for order in [DetrendOrder::Quadratic, DetrendOrder::Linear] {
+            for seasonal in [Some(doys.as_slice()), None] {
+                let [intercept, slope, quad] =
+                    detrend_pixel_into(&values, &mask, order, seasonal, 12, true, &mut sc);
+                let c = sc.center;
+                assert_eq!(c.n_fit, fit.len());
+                assert_eq!(c.t_mean, mean_t);
+                assert_eq!(c.fit_mean, mean_y);
+                assert_eq!(
+                    c.raw_quadratic,
+                    order == DetrendOrder::Quadratic && seasonal.is_none()
+                );
+                if order == DetrendOrder::Quadratic {
+                    assert_ne!(quad, 0.0);
+                    let u2_mean = fit
+                        .iter()
+                        .map(|&t| ((t as f64 - mean_t) / c.scale).powi(2))
+                        .sum::<f64>()
+                        / nf;
+                    assert!((c.u2_mean - u2_mean).abs() < 1e-12);
+                } else {
+                    assert_eq!((c.scale, c.a2, quad), (1.0, 0.0, 0.0));
+                }
+                for (t, &v) in values.iter().enumerate() {
+                    if v.is_nan() {
+                        assert!(sc.out[t].is_nan());
+                        continue;
+                    }
+                    let dt = t as f64 - c.t_mean;
+                    let centered = intercept + slope * dt + quad * dt * dt - c.fit_mean;
+                    assert!((v - sc.out[t] - centered).abs() < 1e-12);
+                    let u = dt / c.scale;
+                    let removed = if c.raw_quadratic {
+                        (intercept + c.a1 * u + c.a2 * u * u) - c.fit_mean
+                    } else {
+                        c.a1 * u + c.a2 * (u * u - c.u2_mean)
+                    };
+                    assert_eq!((v - removed).to_bits(), sc.out[t].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_center_tracks_fallbacks_and_failed_fits() {
+        let values = [1.0, 3.0, 4.0, 7.0];
+        let mut sc = DetrendScratch::new(4, 4);
+        for count in [4, 2, 1, 0] {
+            let mask: Vec<_> = (0..4).map(|t| u8::from(t < count)).collect();
+            let coeffs = detrend_pixel_into(
+                &values,
+                &mask,
+                DetrendOrder::Quadratic,
+                Some(&[1, 2, 3, 4]),
+                4,
+                true,
+                &mut sc,
+            );
+            let c = sc.center;
+            assert_eq!(c.n_fit, count);
+            assert_eq!(c.raw_quadratic, count == 4);
+            if count == 2 {
+                assert_eq!((c.t_mean, c.a1, c.a2, c.scale), (0.5, 2.0, 0.0, 1.0));
+                assert_eq!(coeffs, [2.0, 2.0, 0.0]);
+            } else if count < 2 {
+                assert!(c.t_mean.is_nan() && c.a1.is_nan() && c.fit_mean.is_nan());
+                assert!(sc.out.iter().all(|x| x.is_nan()));
+            }
+        }
     }
 
     #[test]
