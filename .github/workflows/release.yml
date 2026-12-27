@@ -144,11 +144,11 @@ jobs:
               raise SystemExit("Publish blocked: workflow_dispatch requires a non-empty release_tag to publish")
           PY
       - name: Run Rust unit tests
-        run: cargo test --lib
+        run: cargo test --lib --locked
       - name: Build wheel and run Python tests
         run: |
           python -m pip install --upgrade pip maturin
-          maturin build --release --out dist
+          maturin build --release --locked --out dist
           WHEEL=$(python -c 'import glob; fs = glob.glob("dist/marine_extremes-*.whl"); assert len(fs) == 1, fs; print(fs[0])')
           python -m pip install "${WHEEL}[io,plot,mcp,dev]"
           pytest -q
@@ -162,11 +162,11 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64
-            manylinux: auto
+            manylinux: "2014"
             macos_target: ""
           - os: ubuntu-24.04-arm
             target: aarch64
-            manylinux: auto
+            manylinux: "2014"
             macos_target: ""
           - os: macos-15
             target: aarch64
@@ -192,7 +192,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist
+          args: --release --locked --out dist
           manylinux: ${{ matrix.manylinux }}
       - name: Install and smoke-test built wheel
         shell: bash

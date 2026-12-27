@@ -29,15 +29,15 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --check
       - name: Run Rust clippy
-        run: cargo clippy --lib -- -D warnings
+        run: cargo clippy --lib --locked -- -D warnings
       - name: Build and install marine-extremes wheel with full extras
         run: |
           python -m pip install --upgrade pip maturin ruff
-          maturin build --release --out dist
+          maturin build --release --locked --out dist
           WHEEL=$(python -c 'import glob; fs = glob.glob("dist/marine_extremes-*.whl"); assert len(fs) == 1, fs; print(fs[0])')
           python -m pip install "${WHEEL}[io,plot,mcp,dev]"
       - name: Run Rust unit tests
-        run: cargo test --lib
+        run: cargo test --lib --locked
       - name: Run Ruff lint checks
         run: ruff check python tests examples benchmarks
       - name: Run Python test suite
