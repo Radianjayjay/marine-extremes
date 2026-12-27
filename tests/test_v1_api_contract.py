@@ -287,7 +287,7 @@ def test_public_all_exports_are_locked_and_documented() -> None:
     for name in mx.__all__:
         obj = getattr(mx, name)
         assert getattr(obj, "__doc__", None), f"exported symbol {name!r} lacks a docstring"
-    assert re.match(r"^\d+\.\d+\.\d+(?:[.\-+][A-Za-z0-9.\-+]+)?$", mx.__version__)
+    assert re.match(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+|(?:\.post\d+)|(?:\.dev\d+)|[.\-+][A-Za-z0-9.\-+]+)?$", mx.__version__)
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_SIGNATURES))

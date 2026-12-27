@@ -763,7 +763,8 @@ process.stdout.write(JSON.stringify(results));
     assert res["shardManualZarr"]["hints"][0][1].endswith("--init-zarr --shards 4")
     assert "res.shard_*_of_0004.parquet" in res["shardManualZarr"]["hints"][-1][1]
     assert res["shardAutoZarr"]["hints"][0][1].endswith("--init-zarr --shards N")
-    assert res["shardExplicit"]["hints"][0][1] == "marine-extremes-run config.yaml"
+    assert res["shardExplicit"]["hints"][0][1] == "marine-extremes-run config.yaml --dry-run"
+    assert res["shardExplicit"]["hints"][1][1] == "marine-extremes-run config.yaml"
     assert "res.shard_*_of_0016.parquet" in res["shardExplicit"]["hints"][-1][1]
     parsed_sz = yaml.safe_load(res["shardAutoZarr"]["yamlText"])
     assert not res["shardAutoZarr"]["warns"]

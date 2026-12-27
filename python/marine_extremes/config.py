@@ -679,10 +679,13 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
                 if fmt != "zarr":
                     raise ValueError("--init-zarr requires a .zarr output.")
                 out = align_out_suffix(Path(out), fmt, out_fmt)
-            for key in ("shard", "zarr_region", "progress", "memory_limit", "mat_layout", "clim_out", "io_strategy", "spool_dir", "cache_dir"):
+            for key in ("shard", "zarr_region", "progress", "memory_limit", "mat_layout", "clim_out", "io_strategy", "spool_dir", "cache_dir", "provenance"):
                 detect_kwargs.pop(key, None)
+            cfg_resume = detect_kwargs.pop("resume", False)
+            if not isinstance(cfg_resume, bool):
+                raise TypeError("Config field 'resume' must be a boolean.")
             return init_zarr_output(
-                data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, resume=resume, **detect_kwargs
+                data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, resume=bool(resume or cfg_resume), **detect_kwargs
             )
         detect_kwargs["resume"] = bool(resume)
         return detect(data, var=var, out=out, baseline=baseline, mask=mask, **detect_kwargs)

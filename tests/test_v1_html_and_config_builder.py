@@ -330,10 +330,6 @@ def test_provenance_resume_and_cli_hints(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(NODE is None, reason="Node.js is required")
-@pytest.mark.xfail(
-    reason="config.py forwards execution-only provenance/resume to mx.plan during --dry-run",
-    strict=False,
-)
 def test_unmodified_generated_config_cli_dry_run(tmp_path: Path) -> None:
     result = _valid_builder_config(tmp_path)
     path = _write_yaml(tmp_path, result)

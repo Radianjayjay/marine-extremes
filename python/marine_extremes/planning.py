@@ -385,7 +385,7 @@ def plan(
     return_event_category=None, return_diagnostics=False, return_valid_count=False, zarr_region=False,
     time=None, time_dim="auto", squeeze_singleton=False, detect_period=None, compat="standard", calendar=None,
     align_time="exact", mat_layout="v73", clim_dtype="float64", intensity_dtype="float64", events_dtype="float64",
-    progress=False, **kwargs,
+    progress=False, provenance="full", resume=False, **kwargs,
 ) -> ExecutionPlan:
     """Estimate a detection run from coordinates and metadata, without opening any output.
 
@@ -403,6 +403,14 @@ def plan(
     shard = api._input_shard(data, parse_shard(shard))
     mode = _normalize_event_mode(event)
     base = normalize_baseline(baseline)
+    if provenance not in ("full", "minimal", "off"):
+        raise ValueError("provenance must be 'full', 'minimal', or 'off'.")
+    if not isinstance(resume, bool):
+        raise TypeError("resume must be a boolean.")
+    if resume and (shard is None or out is None):
+        raise ValueError("resume=True requires both shard=... and a sharded out=... target.")
+    if provenance == "off" and (shard is not None or zarr_region or resume):
+        raise ValueError("Sharded/resumed detection requires experiment provenance; use provenance='full' or 'minimal'.")
     prof = resolve_compat(compat)
     if io_strategy not in api._IO_STRATEGIES:
         raise ValueError(f"Unknown io_strategy {io_strategy!r}")
