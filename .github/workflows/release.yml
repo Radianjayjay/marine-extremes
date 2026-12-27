@@ -26,8 +26,8 @@ jobs:
     outputs:
       release_tag: ${{ steps.version_guard.outputs.release_tag }}
       is_prerelease: ${{ steps.version_guard.outputs.is_prerelease }}
-      py_version: ${{ steps.version_guard.outputs.py_version }}
-      cargo_version: ${{ steps.version_guard.outputs.cargo_version }}
+      py_version: ${{ steps.version_guard.outputs.py_version || steps.manifest_versions.outputs.py_version }}
+      cargo_version: ${{ steps.version_guard.outputs.cargo_version || steps.manifest_versions.outputs.cargo_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +36,19 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
+      - name: Emit manifest versions for build-only verification
+        id: manifest_versions
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"py_version={py_ver}\n")
+              fh.write(f"cargo_version={cargo_ver}\n")
+          PY
       - name: Check exact tag, commit, and version mapping
         id: version_guard
         if: github.event_name == 'release' || inputs.release_tag != ''
@@ -300,7 +313,11 @@ jobs:
           python - <<'PY'
           import importlib.metadata, os
           import marine_extremes as mx
-          assert mx.__version__ == importlib.metadata.version("marine-extremes") == os.environ["EXPECTED_PY_VERSION"]
+          installed = importlib.metadata.version("marine-extremes")
+          assert mx.__version__ == installed, (mx.__version__, installed)
+          expected = os.environ.get("EXPECTED_PY_VERSION", "").strip()
+          if expected:
+              assert installed == expected, (installed, expected)
           PY
       - name: Generate SHA-256 checksum for sdist
         shell: bash

@@ -2348,6 +2348,8 @@ def estimate_max_tile_pixels(
     n_intensity_arrays: int = 1,
     extra_curves_count: int = 0,
     n_input_time: int | None = None,
+    min_duration: int = 5,
+    n_event_dirs: int = 1,
 ) -> int:
     """Estimate safe tile pixel count staying comfortably within ``memory_limit_bytes``."""
     n_pair = n_clim_time + n_det_time
@@ -2360,6 +2362,10 @@ def estimate_max_tile_pixels(
         bytes_per_pixel = input_itemsize * n_pair * 2
     if extra_curves_count > 0:
         bytes_per_pixel += 8 * extra_curves_count * n_det_time
+    # Bound worst-case Rust packed event columns (~144 B/event; alternating high/low bounded by min_duration).
+    step_span = max(1, int(min_duration)) + 1
+    max_events_per_pixel = max(1, int(n_event_dirs)) * ((int(n_det_time) + step_span - 1) // step_span)
+    bytes_per_pixel += 144 * max_events_per_pixel
     n_clim_slots = (moving_n_years if moving_n_years > 0 else 1) * year_len
     if return_clim:
         # Rust emits f64 clim/thresholds before optional float32 cast on scatter
@@ -2625,6 +2631,13 @@ def load_tile_as_pixels_x_time(
             selected = opened.region_mask[tuple(tile.isel_dict[d] for d in opened.spatial_dims)]
             values[~selected.reshape(-1)] = np.nan
         return values
+    outer_off = getattr(opened, "_preread_outer_offset", 0)
+    if outer_off and opened.spatial_dims:
+        outer_d = opened.spatial_dims[0]
+        sl = tile.isel_dict[outer_d]
+        shifted = dict(tile.isel_dict)
+        shifted[outer_d] = slice(sl.start - outer_off, sl.stop - outer_off)
+        tile = SpatialTile(shifted, tile.flat_start, tile.flat_end, tile.tile_shape)
     return _load_tile_2d(
         opened.da, tile, opened.time_dim, time_slice, dtype, opened.mask,
         time_first=False, region_mask=opened.region_mask,
@@ -2666,19 +2679,47 @@ def _full_spatial_tile(opened: OpenedInput) -> SpatialTile:
     )
 
 
+def _bounding_rows_tile(
+    opened: OpenedInput, flat_bounds: tuple[int, int] | None = None
+) -> tuple[SpatialTile, int, int]:
+    """Return (bounding_outer_rows_tile, base_flat_index, outer_row_start) for a full grid or flat shard."""
+    total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
+    if (
+        flat_bounds is None
+        or not opened.spatial_dims
+        or not opened.spatial_shape
+        or flat_bounds == (0, total_pixels)
+        or flat_bounds[0] >= flat_bounds[1]
+    ):
+        return _full_spatial_tile(opened), 0, 0
+    stride = int(math.prod(opened.spatial_shape[1:])) if len(opened.spatial_shape) > 1 else 1
+    r0 = max(0, int(flat_bounds[0]) // stride)
+    r1 = min(int(opened.spatial_shape[0]), (int(flat_bounds[1]) + stride - 1) // stride)
+    if r0 == 0 and r1 == int(opened.spatial_shape[0]):
+        return _full_spatial_tile(opened), 0, 0
+    isel = {d: slice(0, n) for d, n in zip(opened.spatial_dims, opened.spatial_shape, strict=False)}
+    isel[opened.spatial_dims[0]] = slice(r0, r1)
+    tile_shape = (r1 - r0, *opened.spatial_shape[1:])
+    base_flat = r0 * stride
+    n_pix = (r1 - r0) * stride
+    return SpatialTile(isel, base_flat, base_flat + n_pix, tile_shape), base_flat, r0
+
+
 def preread_time_batched(
     opened: OpenedInput,
     tile_dtype: np.dtype,
     mem_bytes: int,
+    *,
+    flat_bounds: tuple[int, int] | None = None,
 ) -> int:
     """Read into a time-last RAM array, preserving the full timeline and baking in the mask."""
     from marine_extremes.spool import read_direct_multifile
     # shortcut: always reads full 0..n_time so slice indices (det_slice/clim_slice/fit_mask) stay unchanged
     dt = np.dtype(tile_dtype)
     n_time = int(opened.da.sizes[opened.time_dim])
-    total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
+    read_tile, _base_flat, outer_off = _bounding_rows_tile(opened, flat_bounds)
+    total_pixels = read_tile.n_pixels
     arr_mem = np.empty((total_pixels, n_time), dtype=dt)
-    full_tile = _full_spatial_tile(opened)
 
     remaining = max(mem_bytes - int(arr_mem.nbytes), 8 * 1024**2)
     batch_budget = min(512 * 1024**2, max(8 * 1024**2, int(remaining * 0.20)))
@@ -2689,17 +2730,27 @@ def preread_time_batched(
     def store(start, stop, slab):
         arr_mem[:, start:stop] = slab.T
 
-    if not read_direct_multifile(opened, dt, remaining, total_pixels, store):
+    is_full = read_tile.tile_shape == opened.spatial_shape and outer_off == 0
+    if not (is_full and read_direct_multifile(opened, dt, remaining, total_pixels, store)):
         for t0 in range(0, n_time, batch_steps):
             t1 = min(n_time, t0 + batch_steps)
-            arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(opened, full_tile, slice(t0, t1), dtype=dt)
+            arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(opened, read_tile, slice(t0, t1), dtype=dt)
 
     encoding = opened.da.encoding
     opened.preread_bytes = int(arr_mem.nbytes)
+    opened._preread_outer_offset = outer_off
     new_dims = (*opened.spatial_dims, opened.time_dim)
-    coords = {k: v for k, v in opened.da.coords.items() if set(v.dims).issubset(set(new_dims))}
+    outer_dim = opened.spatial_dims[0] if opened.spatial_dims else None
+    coords = {}
+    for k, v in opened.da.coords.items():
+        if not set(v.dims).issubset(set(new_dims)):
+            continue
+        if not is_full and outer_dim is not None and outer_dim in v.dims:
+            coords[k] = v.isel({outer_dim: read_tile.isel_dict[outer_dim]})
+        else:
+            coords[k] = v
     opened.da = xr.DataArray(
-        arr_mem.reshape((*opened.spatial_shape, n_time)),
+        arr_mem.reshape((*read_tile.tile_shape, n_time)),
         dims=new_dims,
         coords=coords,
         name=opened.da.name,

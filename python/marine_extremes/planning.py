@@ -150,6 +150,7 @@ def _tiles(prepared, spec, budget):
         input_itemsize=ctx.tile_dtype.itemsize, clim_itemsize=spec.clim_dtype.itemsize,
         intensity_itemsize=spec.intensity_dtype.itemsize, n_intensity_arrays=3 if ctx.ev_mode == "both" else 1,
         extra_curves_count=prepared.extra_curves_count, n_input_time=prepared.n_input_eff,
+        min_duration=ctx.min_dur, n_event_dirs=2 if ctx.ev_mode == "both" else 1,
     )
     flat = ctx.shard_bounds.flat_filter if ctx.shard_bounds else None
     return _TileLayout(spec, cap, flat)
@@ -162,7 +163,9 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
     dtype = ctx.tile_dtype
     nt = len(ctx.cal_full.years)
     nd = len(ctx.cal_det.years)
-    size = spec.total_pixels * nt * dtype.itemsize
+    flat_bounds = ctx.shard_bounds.flat_filter if ctx.shard_bounds else None
+    read_tile, _, _ = streaming._bounding_rows_tile(opened, flat_bounds)
+    size = read_tile.n_pixels * nt * dtype.itemsize
     tiles = _tiles(prepared, spec, budget)
     selected = tiles.stop - tiles.start
     feasible = True

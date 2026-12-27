@@ -2163,8 +2163,8 @@
               </div>
               <div class="sub hidden" id="b-threshold">
                 <div class="row2">
-                  <div><span class="mini-label"><span class="en">Upper threshold</span><span class="zh">上阈值</span> <span class="f-key">threshold_high</span></span><input type="number" id="b-thi" value="29.0" step="any" /></div>
-                  <div><span class="mini-label"><span class="en">Lower threshold</span><span class="zh">下阈值</span> <span class="f-key">threshold_low</span></span><input type="number" id="b-tlo" value="15.0" step="any" /></div>
+                  <div id="fld-b-thi"><span class="mini-label"><span class="en">Upper threshold</span><span class="zh">上阈值</span> <span class="f-key">threshold_high</span></span><input type="number" id="b-thi" value="29.0" step="any" /></div>
+                  <div id="fld-b-tlo"><span class="mini-label"><span class="en">Lower threshold</span><span class="zh">下阈值</span> <span class="f-key">threshold_low</span></span><input type="number" id="b-tlo" value="15.0" step="any" /></div>
                 </div>
                 <div style="margin-top:8px"><span class="mini-label"><span class="en">Intensity reference</span><span class="zh">强度计算基准值</span> <span class="f-key">climatology</span></span><input type="number" id="b-tclim" value="27.0" step="any" /></div>
               </div>
@@ -2498,11 +2498,11 @@
               <div class="row2">
                 <div>
                   <label class="f-label" for="window_half_width"><span class="zh">气候态取样半窗</span><span class="en">Clim half-window</span> <span class="f-key">window_half_width</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="window_half_width" aria-label="Help: window_half_width">?</button></label>
-                  <input type="number" id="window_half_width" placeholder="5 (daily)" step="1" min="0" />
+                  <input type="number" id="window_half_width" placeholder="5 (daily)" step="1" min="0" max="65535" />
                 </div>
                 <div>
                   <label class="f-label" for="smooth_width"><span class="zh">阈值平滑窗宽</span><span class="en">Smoothing width</span> <span class="f-key">smooth_width</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="smooth_width" aria-label="Help: smooth_width">?</button></label>
-                  <input type="number" id="smooth_width" placeholder="31 (daily)" step="1" min="1" />
+                  <input type="number" id="smooth_width" placeholder="31 (daily)" step="1" min="1" max="65535" />
                 </div>
               </div>
             </div>
@@ -3213,6 +3213,7 @@ function yScalar(s) {
 }
 function pathBase(p) { return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1); }
 
+let importedPassthrough = null;
 function buildConfig() {
   const cfg = {};
   const warns = [];
@@ -3261,6 +3262,8 @@ function buildConfig() {
     else stop("rg-on", "region 的四个边界都得填上数字。", "Enter numbers for all four region bounds.");
   }
 
+  const wantHigh = cfg.event !== "low";
+  const wantLow = cfg.event !== "high";
   const kind = monthly ? "fixed" : val("bkind");
   const b = { kind };
   if (kind === "fixed") {
@@ -3279,28 +3282,27 @@ function buildConfig() {
     if (val("b-dend")) b.end = val("b-dend");
   } else if (kind === "threshold") {
     const thi = num("b-thi"), tlo = num("b-tlo"), tclim = num("b-tclim");
-    if (thi !== null && Number.isFinite(thi)) b.threshold_high = thi;
-    if (tlo !== null && Number.isFinite(tlo)) b.threshold_low = tlo;
+    if (wantHigh && thi !== null && Number.isFinite(thi)) b.threshold_high = thi;
+    if (wantLow && tlo !== null && Number.isFinite(tlo)) b.threshold_low = tlo;
     if (tclim !== null && Number.isFinite(tclim) && tclim !== 0) b.climatology = tclim;
-    if (b.threshold_high === undefined && b.threshold_low === undefined) {
-      stop("bkind", "固定阈值基线至少需要填一个上阈值或下阈值。", "Fixed threshold baseline needs at least one of threshold_high or threshold_low.");
+    if ((wantHigh && b.threshold_high === undefined) || (wantLow && b.threshold_low === undefined)) {
+      stop("bkind", "固定阈值基线需要填写所选方向的阈值。", "Fixed threshold baseline requires threshold values for the selected event direction(s).");
     }
   } else if (kind === "external") {
     if (val("b-seas")) b.seas = val("b-seas");
     else stop("b-seas", "选了 external 基线，还得填写 seas 气候态文件路径。", "External baseline needs the path to your seas climatology file.");
-    if (val("b-xhi")) b.thresh_high = val("b-xhi");
-    if (val("b-xlo")) b.thresh_low = val("b-xlo");
-    if (cfg.event !== "low" && !b.thresh_high)
+    if (wantHigh && val("b-xhi")) b.thresh_high = val("b-xhi");
+    if (wantLow && val("b-xlo")) b.thresh_low = val("b-xlo");
+    if (wantHigh && !b.thresh_high)
       stop("b-xhi", "高值检测需要上阈值文件 thresh_high。", "High events require a thresh_high file.");
-    if (cfg.event !== "high" && !b.thresh_low)
+    if (wantLow && !b.thresh_low)
       stop("b-xlo", "低值检测需要下阈值文件 thresh_low。", "Low events require a thresh_low file.");
   }
+  if (importedPassthrough?.baseline) Object.assign(b, importedPassthrough.baseline);
   cfg.baseline = b;
 
   cfg.freq = val("freq");
   const usesClimRule = kind !== "threshold" && kind !== "external";
-  const wantHigh = cfg.event !== "low";
-  const wantLow = cfg.event !== "high";
   const tm = val("threshold_method") || "percentile";
   if (usesClimRule) {
     if (tm === "std") {
@@ -3383,8 +3385,10 @@ function buildConfig() {
           "mask.aux_na_value and mask.aux_exclude_value must not overlap (within 2*atol).",
         );
       }
+      if (importedPassthrough?.mask) Object.assign(m, importedPassthrough.mask);
       const hasAuxRule =
         m.aux_max !== undefined ||
+        m.aux_min !== undefined ||
         m.aux_exclude_value !== undefined ||
         (m.aux_na_value !== undefined && !m.aux_nan_as_valid);
       if (!hasAuxRule) {
@@ -3543,13 +3547,17 @@ function buildConfig() {
   }
   if (!Number.isInteger(cfg.min_duration) || cfg.min_duration < 1 || (!monthly && (!Number.isInteger(cfg.max_gap) || cfg.max_gap < 0)))
     stop(!Number.isInteger(cfg.min_duration) || cfg.min_duration < 1 ? "min_duration" : "max_gap", "持续期须为正整数，间隔须为非负整数。","Enter a positive integer duration and a nonnegative integer gap.");
-  for (const [key, minimum] of [["window_half_width", 0], ["smooth_width", 1], ["max_pad_length", 0]]) {
-    if (cfg[key] !== undefined && (!Number.isInteger(cfg[key]) || cfg[key] < minimum))
-      stop(key, key + " 必须是整数且不小于 " + minimum + "。", key + " must be an integer >= " + minimum + ".");
+  for (const [key, minimum, maximum] of [["window_half_width", 0, 65535], ["smooth_width", 1, 65535], ["max_pad_length", 0, Infinity]]) {
+    if (cfg[key] !== undefined && (!Number.isInteger(cfg[key]) || cfg[key] < minimum || cfg[key] > maximum))
+      stop(
+        key,
+        key + " 必须是整数且在 " + minimum + (Number.isFinite(maximum) ? " 到 " + maximum + " 之间。" : " 以上。"),
+        key + " must be an integer >= " + minimum + (Number.isFinite(maximum) ? " and <= " + maximum + "." : ".")
+      );
   }
   if (kind === "threshold") warns.push(["请核实绝对阈值与强度参考值的单位和原始变量一致，网页不转换单位。","Check that cutoffs and intensity reference use the input variable’s units. No conversion is applied."]);
-  if (kind === "threshold" && ((wantHigh && b.threshold_high == null) || (wantLow && b.threshold_low == null) || b.threshold_low >= b.threshold_high))
-    stop("bkind", "为所选方向填写阈值，低值须小于高值。","Supply the selected thresholds, with low below high.");
+  if (kind === "threshold" && ((wantHigh && b.threshold_high == null) || (wantLow && b.threshold_low == null) || (cfg.event === "both" && b.threshold_low >= b.threshold_high)))
+    stop("bkind", "为所选方向填写阈值，双尾检测时低值须小于高值。","Supply the selected thresholds, with low below high when event is both.");
   return { cfg, invalid, warns: [...errors, ...warns], blocked: errors.length > 0 };
 }
 
@@ -3868,9 +3876,13 @@ function importYaml(text) {
     const baseline = {kind:"bkind",start:detrend?"b-dstart":"b-start",end:detrend?"b-dend":"b-end",
       method:"b-method",deseasonalize:"b-deseas",window_years:"b-window",center:"b-center",boundary:"b-boundary",
       threshold_high:"b-thi",threshold_low:"b-tlo",climatology:"b-tclim",seas:"b-seas",thresh_high:"b-xhi",thresh_low:"b-xlo"};
+    const baselinePassthrough = new Set(["clim_data","clim_time","clim_var"]);
     const mask = {aux:"m-aux-var",aux_file:"m-aux-file",aux_max:"m-aux-max",aux_inclusive:"m-aux-inc",
       aux_na_value:"m-aux-naval",aux_exclude_value:"m-aux-exval",aux_nan_as_valid:"m-aux-nan",scope:"m-scope",
       max_excluded_fraction:"m-maxex",exclude_value:"m-exval",data_var:"m-datavar",file:"m-file-path",var:"m-file-var",invert_mask:"m-invert"};
+    const maskPassthrough = new Set(["aux_min","atol","time_dim","align_time"]);
+    const passthrough = {baseline:{}, mask:{}};
+    importedPassthrough = null;
     for (const [k,v] of Object.entries(cfg)) {
       if (k === "baseline" || k === "mask") {
         if (k === "mask") put("mask-mode",v.aux ? "aux" : v.file ? "file" : "values");
@@ -3879,7 +3891,11 @@ function importYaml(text) {
           else if (k === "mask" && key === "valid_range") pair(["m-vr0","m-vr1"],item);
           else {
             const ids = k === "mask" ? mask : baseline;
-            if (!Object.hasOwn(ids,key)) throw Error(k+"."+key);
+            const extra = k === "mask" ? maskPassthrough : baselinePassthrough;
+            if (!Object.hasOwn(ids,key)) {
+              if (extra.has(key)) { passthrough[k][key] = item; continue; }
+              throw Error(k+"."+key);
+            }
             if (Array.isArray(item) && item.some(x => typeof x !== "number")) throw Error(key);
             put(ids[key],Array.isArray(item) ? item.join(",") : item);
           }
@@ -3890,8 +3906,11 @@ function importYaml(text) {
         put("rg-on",true); pair(["rg-lat0","rg-lat1"],v.lat); pair(["rg-lon0","rg-lon1"],v.lon);
       } else if (k === "lower_bound") {
         put("lb-on",true); put("lb-val",v);
+      } else if (k === "working_dtype" && v === "auto") {
+        put("working_dtype","");
       } else put(k,v);
     }
+    importedPassthrough = passthrough;
     const result = buildConfig();
     function check(input,output,path,depth) {
       if (depth > 3 || (Array.isArray(input) && input.some(x => x !== null && typeof x === "object"))) throw Error(path);
@@ -3903,12 +3922,21 @@ function importYaml(text) {
     const effective = {progress:false, return_clim:true, return_intensity_ts:true, return_daily_category_ts:true,
       return_event_category_ts:false, return_diagnostics:false, return_valid_count:false, zarr_region:false,
       min_valid_fraction:0, min_valid_count:0, squeeze_singleton:false, align_time:"exact", time_dim:"auto",
-      io_strategy:"auto", clim_dtype:"float64", intensity_dtype:"float64", events_dtype:"float64", ...result.cfg};
+      io_strategy:"auto", working_dtype:"auto", clim_dtype:"float64", intensity_dtype:"float64", events_dtype:"float64", ...result.cfg};
+    const eb = { ...result.cfg.baseline, ...passthrough.baseline };
+    if (eb.kind === "moving") { eb.center ??= true; eb.boundary ??= "clamp"; }
+    if (eb.kind === "detrended") { eb.deseasonalize ??= true; }
+    if (eb.kind === "threshold") { eb.climatology ??= 0; }
+    effective.baseline = eb;
+    if (result.cfg.mask || Object.keys(passthrough.mask).length) {
+      effective.mask = { invert_mask: false, ...(result.cfg.mask || {}), ...passthrough.mask };
+    }
     if (monthly) effective.max_gap = 0;
     if (!["threshold","external"].includes(effective.baseline.kind)) effective.threshold_method ??= "percentile";
     check(cfg,effective,"config",0);
     if (result.blocked) throw Error(result.warns.map(w => w[document.documentElement.lang==="en"?1:0]).join(" "));
   } catch (error) {
+    importedPassthrough = null;
     restore(before);
     syncVisibility();
     render();
@@ -3997,6 +4025,8 @@ function syncVisibility() {
   const wantLow = ev !== "high";
   $("req-high").hidden = !wantHigh;
   $("req-low").hidden = !wantLow;
+  $("fld-b-thi").classList.toggle("hidden", !wantHigh);
+  $("fld-b-tlo").classList.toggle("hidden", !wantLow);
   const usesClimRule = bkind !== "threshold" && bkind !== "external";
   const isStd = val("threshold_method") === "std";
   $("fld-threshold-method").classList.toggle("hidden", !usesClimRule);

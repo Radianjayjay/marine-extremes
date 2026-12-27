@@ -412,9 +412,39 @@ def encode_time_axis(
                 years, months, days = _extract_ymd_from_objects(raw, raw.size)
         elif isinstance(first, (str, bytes, bytearray, np.bytes_)) or raw.dtype.kind in ("U", "S", "T"):
             strs = [x.decode("utf-8") if isinstance(x, (bytes, bytearray, np.bytes_)) else str(x) for x in raw]
-            raw = _parse_iso_strings_to_dt64(strs)
-            _check_strictly_increasing(raw, vectorized=True)
-            years, months, days = _ymd_from_datetime64(raw)
+            cal_hint = detected_cal.lower() if detected_cal is not None else None
+            if cal_hint in ("360_day", "noleap", "365_day", "all_leap", "366_day", "julian"):
+                import cftime
+
+                cftime_objs = []
+                for s in strs:
+                    s_clean = s.strip()
+                    m = _DATE_RE.match(s_clean)
+                    if not m:
+                        raise ValueError(f"Could not parse ISO date string '{s}' for calendar '{cal_hint}'")
+                    if m.group(1) is not None:
+                        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    else:
+                        y = int(m.group(4))
+                        mo = int(m.group(5)) if m.group(5) is not None else 1
+                        d = int(m.group(6)) if m.group(6) is not None else 1
+                    hh = mm = ss = 0
+                    if "T" in s_clean or " " in s_clean:
+                        time_part = s_clean.split("T", 1)[1] if "T" in s_clean else s_clean.split(" ", 1)[1]
+                        t_parts = time_part.rstrip("Z").split(":")
+                        if len(t_parts) >= 2:
+                            hh, mm = int(t_parts[0]), int(t_parts[1])
+                            ss = int(float(t_parts[2])) if len(t_parts) >= 3 else 0
+                    cftime_objs.append(cftime.datetime(y, mo, d, hh, mm, ss, calendar=cal_hint))
+                raw = np.empty(len(cftime_objs), dtype=object)
+                raw[:] = cftime_objs
+                is_cftime = True
+                _check_strictly_increasing(raw, vectorized=False)
+                years, months, days = _extract_ymd_from_objects(raw, raw.size)
+            else:
+                raw = _parse_iso_strings_to_dt64(strs)
+                _check_strictly_increasing(raw, vectorized=True)
+                years, months, days = _ymd_from_datetime64(raw)
         else:
             idx = pd.DatetimeIndex(raw)
             if idx.isna().any():
@@ -499,8 +529,11 @@ def date_to_ymd_key(val: Any, *, is_end: bool = False) -> int:
     if isinstance(val, np.datetime64):
         if np.isnat(val):
             raise ValueError("Date bound cannot be NaT")
-        parts = str(np.datetime_as_string(val, unit="D")).lstrip("+").split("-")
-        return int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2])
+        s = str(np.datetime_as_string(val, unit="D")).lstrip("+")
+        neg = s.startswith("-")
+        parts = (s[1:] if neg else s).split("-")
+        y = -int(parts[0]) if neg else int(parts[0])
+        return y * 10000 + int(parts[1]) * 100 + int(parts[2])
     if hasattr(val, "year") and hasattr(val, "month") and hasattr(val, "day"):
         return int(val.year) * 10000 + int(val.month) * 100 + int(val.day)
     raise TypeError(f"Unsupported date bound type: {type(val)!r}")

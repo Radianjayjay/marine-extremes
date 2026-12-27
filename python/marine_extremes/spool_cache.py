@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -20,15 +21,51 @@ from marine_extremes.streaming import (
     _lazy_origin,
 )
 
+_ZARR_META_FILES = frozenset({"zarr.json", ".zmetadata", ".zgroup", ".zarray", ".zattrs"})
 
-def _files(paths: list[Path]) -> list[tuple[str, int, int, int, int]]:
-    result = []
+
+def _is_zarr_dir(path: Path) -> bool:
+    return any((path / name).is_file() for name in ("zarr.json", ".zgroup", ".zmetadata", ".zarray"))
+
+
+def _fingerprint_dir(path: Path) -> tuple[str, str, str]:
+    """Fingerprint a directory in O(1) memory, skipping Zarr chunk subtrees to avoid MDS stat storms."""
+    h = hashlib.sha256()
+    zarr_dir = _is_zarr_dir(path)
+    root_st = path.stat()
+    h.update(f"root:{root_st.st_ino}:{root_st.st_mtime_ns}\0".encode())
+    for cur_root, dirnames, filenames in os.walk(path):
+        dirnames.sort()
+        filenames.sort()
+        if zarr_dir:
+            # Prune Zarr v3 chunk trees (`c/`), shard markers, and v2 chunk subdirs under array nodes.
+            if ".zarray" in filenames:
+                dirnames.clear()
+            else:
+                dirnames[:] = [d for d in dirnames if d not in ("c", ".mx_shards")]
+            files_iter = (f for f in filenames if f in _ZARR_META_FILES)
+        else:
+            files_iter = iter(filenames)
+        rel_dir = os.path.relpath(cur_root, path)
+        for fname in files_iter:
+            fpath = os.path.join(cur_root, fname)
+            try:
+                st = os.stat(fpath)
+            except OSError:
+                continue
+            h.update(f"{rel_dir}/{fname}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\0".encode())
+    return (str(path), "zarr_meta_sha256" if zarr_dir else "dir_sha256", h.hexdigest())
+
+
+def _files(paths: list[Path]) -> list[tuple[Any, ...]]:
+    result: list[tuple[Any, ...]] = []
     for path in paths:
         path = path.resolve(strict=True)
-        for f in sorted(path.rglob("*")) if path.is_dir() else [path]:
-            if f.is_file():
-                st = f.stat()
-                result.append((str(f), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        if path.is_dir():
+            result.append(_fingerprint_dir(path))
+        elif path.is_file():
+            st = path.stat()
+            result.append((str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     return result
 
 
@@ -104,7 +141,14 @@ def _digest(value: Any) -> str:
 
 
 def input_identity(
-    opened: OpenedInput, data: Any, mask: Any, align_time: str, region: Any = None, *, working_dtype: str = "auto",
+    opened: OpenedInput,
+    data: Any,
+    mask: Any,
+    align_time: str,
+    region: Any = None,
+    *,
+    working_dtype: str = "auto",
+    effective_dtype: np.dtype | str | None = None,
 ) -> str:
     """Fingerprint the unsplit domain. File identity uses metadata, never a full data scan."""
     from marine_extremes.masking import unwrap_lazy_mask_spec
@@ -116,8 +160,13 @@ def input_identity(
         return _digest((digest, "force_float32")) if working_dtype == "float32" else digest
 
     if isinstance(data, SpoolHandle):
-        # Widening a rounded strip cannot recover the original values.
-        if working_dtype == "float64" and data.tile_dtype == np.float32 and not np.can_cast(data.source_dtype, np.float32):
+        # Widening a rounded float32 strip (explicit float64 or auto promotion) cannot recover float64 values.
+        eff_is_f64 = (
+            str(np.dtype(effective_dtype)) == "float64"
+            if effective_dtype is not None
+            else working_dtype == "float64"
+        )
+        if eff_is_f64 and data.tile_dtype == np.float32 and not np.can_cast(data.source_dtype, np.float32):
             return _digest((data.input_hash, "via_float32"))
         return precision_identity(data.input_hash)
     da = opened.da

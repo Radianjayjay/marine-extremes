@@ -134,7 +134,13 @@ pub fn compute_pixel_climatology_into(
             continue;
         }
 
-        let mean = sum / (valid as f64);
+        let first = sc.samples[0];
+        let all_equal = sc.samples.iter().all(|&v| v == first);
+        let mean = if all_equal {
+            first
+        } else {
+            sum / (valid as f64)
+        };
         sc.raw_seas[d] = mean;
         if need_high || need_low {
             match threshold_method {
@@ -154,15 +160,19 @@ pub fn compute_pixel_climatology_into(
                 }
                 ThresholdMethod::Std => {
                     if valid > compat.var_ddof {
-                        let sum_sq: f64 = sc
-                            .samples
-                            .iter()
-                            .map(|&v| {
-                                let dv = v - mean;
-                                dv * dv
-                            })
-                            .sum();
-                        let sd = (sum_sq / ((valid - compat.var_ddof) as f64)).sqrt();
+                        let sd = if all_equal {
+                            0.0
+                        } else {
+                            let sum_sq: f64 = sc
+                                .samples
+                                .iter()
+                                .map(|&v| {
+                                    let dv = v - mean;
+                                    dv * dv
+                                })
+                                .sum();
+                            (sum_sq / ((valid - compat.var_ddof) as f64)).sqrt()
+                        };
                         if need_high {
                             sc.raw_high[d] = mean + param_high * sd;
                         }

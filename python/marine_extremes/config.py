@@ -10,7 +10,6 @@ from typing import Any
 import xarray as xr
 import yaml
 
-from marine_extremes import geography
 from marine_extremes.api import detect
 from marine_extremes.baselines import (
     DetrendedBaseline,
@@ -19,7 +18,7 @@ from marine_extremes.baselines import (
     FixedThreshold,
     MovingBaseline,
 )
-from marine_extremes.cf import resolve_time_dim, select_dataset_var
+from marine_extremes.cf import select_dataset_var
 from marine_extremes.compat import CompatProfile
 from marine_extremes.io import align_out_suffix, resolve_out_format
 from marine_extremes.masking import LazyMask, _normalize_values, _values_overlap, build_mask, get_lazy_mask_spec
@@ -29,9 +28,6 @@ from marine_extremes.streaming import (
     metadata_only,
     open_path_dataset,
     resolve_config_input_paths,
-    resolve_region_dim,
-    slice_region,
-    split_region,
     validate_output_path,
 )
 
@@ -334,6 +330,8 @@ def _extract_unscaled_int_fill_values(da: xr.DataArray) -> list[int] | None:
         return None  # already compact integer or non-float; only optimize mask_and_scale float widening
     if enc.get("_Unsigned") is not None or da.attrs.get("_Unsigned") is not None:
         return None
+    if any(k in enc or k in da.attrs for k in ("valid_min", "valid_max", "valid_range")):
+        return None
     scale = enc.get("scale_factor")
     if scale is not None:
         sf = _scalar_finite_float(scale)
@@ -435,30 +433,12 @@ def _open_aux_and_select(
     return da, aux_na_value
 
 
-def _slice_da_for_region(arr: Any, region: dict[str, list[float]] | None, time_dim: str | None) -> Any:
-    """Pre-slice a lazy DataArray by `region` before eager mask evaluation."""
-    if region is None or not isinstance(arr, xr.DataArray):
-        return arr
-    t_dim = time_dim if (time_dim and time_dim != "auto") else ("time" if "time" in arr.dims else None)
-    sub_reg: dict[str, list[float]] = {}
-    for raw_d, b in region.items():
-        if raw_d == t_dim:
-            continue
-        try:
-            d = str(resolve_region_dim(arr, raw_d, time_dim=t_dim))
-        except ValueError:
-            continue
-        sub_reg[d] = b
-    return slice_region(arr, sub_reg, time_dim=t_dim) if sub_reg else arr
-
-
 def _parse_mask(
     raw: dict[str, Any] | None,
     ds: Any = None,
     data: Any = None,
     *,
     default_var: str | None = None,
-    region: dict[str, list[float]] | None = None,
     time_dim: str | None = "auto",
     align_time: str = "exact",
     closers: list[Any] | None = None,
@@ -521,9 +501,6 @@ def _parse_mask(
                 data_is_primary = False
 
     mask_tdim = raw.get("time_dim", time_dim if time_dim is not None else "auto")
-    mask_arr = _slice_da_for_region(mask_arr, region, mask_tdim)
-    aux = _slice_da_for_region(aux, region, mask_tdim)
-    data = _slice_da_for_region(data, region, mask_tdim)
 
     invert_mask = _require_config_bool(raw.get("invert_mask", False), "mask.invert_mask")
     aux_nan_as_valid = raw.get("aux_nan_as_valid")
@@ -616,7 +593,6 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
     closers: list[Any] = []
     try:
         ds = None
-        mask_region = detect_kwargs.get("region")
         if isinstance(mask_cfg, dict):
             # Guard against out/clim_out overwriting mask.file or mask.aux_file (even if region concat strips encoding.source).
             mask_in_paths: list[Path] = []
@@ -642,22 +618,15 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
                 or (isinstance(mask_cfg.get("mask"), str) and mask_cfg.get("file") is None)
                 or any(mask_cfg.get(k) is not None for k in ("exclude_value", "exclude_range", "valid_range"))
             )
-            if needs_input_ds or mask_region:
+            if needs_input_ds:
                 ds, _ = open_path_dataset(data)
                 closers.append(ds)
-            if mask_region:
-                time_dim = detect_kwargs.get("time_dim", "auto")
-                target = select_dataset_var(ds, var, time_dim=time_dim)
-                time_axis = resolve_time_dim(target, time_dim)
-                geo = geography.geographic_variables(target, tuple(d for d in target.dims if d != time_axis))
-                mask_region, _ = split_region(mask_region, geo)
         mask = (
             _parse_mask(
                 mask_cfg,
                 ds,
                 data=None,
                 default_var=var,
-                region=mask_region,
                 time_dim=detect_kwargs.get("time_dim", "auto"),
                 align_time=detect_kwargs.get("align_time", "exact"),
                 closers=closers,
@@ -675,6 +644,11 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
 
             if out is None:
                 raise ValueError("Config must specify 'out' (a .zarr path) for --init-zarr.")
+            if detect_kwargs.get("provenance") == "off":
+                raise ValueError(
+                    "Sharded/resumed detection requires experiment provenance; "
+                    "provenance='off' cannot be used with --init-zarr."
+                )
             out_fmt = detect_kwargs.pop("out_format", None)
             if out_fmt is not None:
                 fmt = resolve_out_format(Path(out), out_format=out_fmt, mat_layout=cfg.get("mat_layout", "v73"))

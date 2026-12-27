@@ -32,6 +32,7 @@ from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
     _apply_region,
+    _mask_decoded_range,
     _squeeze_singleton_dims,
     iter_shard_tiles,
     iter_spatial_tiles,
@@ -400,6 +401,7 @@ def _prepare_baseline_array(obj: Any, ctx: RunContext) -> Any:
     outer_dim, outer_sl = ctx.shard_outer_slice or (None, None)
     expected_outer_len = ctx.full_spatial_shape[0] if ctx.full_spatial_shape else None
     if isinstance(obj, xr.DataArray):
+        obj = _mask_decoded_range(obj)
         # A retained shard axis must already match the full regional grid.
         if outer_dim in obj.dims and obj.sizes[outer_dim] != expected_outer_len:
             raise ValueError(
@@ -1418,7 +1420,7 @@ class _PreparedExternalClimatology(PreparedBaseline):
                     return None
                 if not isinstance(obj, (str, Path, xr.Dataset)):
                     models[id(base._trend)] = base._trend
-                    return obj
+                    return _mask_decoded_range(obj) if isinstance(obj, xr.DataArray) else obj
                 key = id(obj) if isinstance(obj, xr.Dataset) else Path(obj).resolve()
                 if key not in sources:
                     if isinstance(obj, xr.Dataset):
@@ -1431,7 +1433,7 @@ class _PreparedExternalClimatology(PreparedBaseline):
                     sources[key] = source, _trend_model(source)
                 source, model = sources[key]
                 models[id(model)] = model
-                return _external_variable(source, hints)
+                return _mask_decoded_range(_external_variable(source, hints))
 
             self._seas = curve(base.seas, "seas", "clim")
             self._hi = curve(base.thresh_high, "thresh_high")

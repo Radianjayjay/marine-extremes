@@ -255,7 +255,7 @@ def open_spool(
     )
     spool: TileSpoolStore | None = None
     try:
-        input_hash = input_identity(opened, data, mask, align_time, region)
+        input_hash = input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
         if region is not None:
             squeeze_singleton = _region_squeeze(opened, region, squeeze_singleton)
             mask = _apply_region(opened, region, mask, squeeze_singleton)
@@ -630,6 +630,11 @@ def detect(
         )
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
+        if isinstance(data, SpoolHandle) and working_dtype == "auto":
+            input_hash = input_identity(
+                opened, data, mask, align_time, region,
+                working_dtype=working_dtype, effective_dtype=prepared.ctx.tile_dtype,
+            )
         # Region manifests fingerprint the target dtype and the reference separately.
         # Workers must use that same identity, then report and budget the joint precision.
         identity_dtype = tile_dtype if zarr_region else prepared.ctx.tile_dtype
@@ -744,6 +749,7 @@ def detect(
             "clim_itemsize": clim_out_dtype.itemsize, "intensity_itemsize": int_out_dtype.itemsize,
             "n_intensity_arrays": n_int_arrays, "extra_curves_count": prepared.extra_curves_count,
             "n_input_time": prepared.n_input_eff,
+            "min_duration": min_dur, "n_event_dirs": 2 if ev_mode == "both" else 1,
         }
 
         def _build_tiles(cap: int) -> _TileLayout:
@@ -752,9 +758,11 @@ def detect(
         max_tile = estimate_max_tile_pixels(mem_bytes, prepared.n_clim_eff, int(cal_det.years.size), **budget_kw)
         tiles = _build_tiles(max_tile)
 
-        total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
+        from marine_extremes.streaming import _bounding_rows_tile
+
+        read_tile, _, _ = _bounding_rows_tile(opened, shard_flat_filter)
         n_time_full = int(opened.da.sizes[opened.time_dim])
-        arr_mem_bytes = total_pixels * n_time_full * tile_dtype.itemsize
+        arr_mem_bytes = read_tile.n_pixels * n_time_full * tile_dtype.itemsize
         spool_bytes = (tiles.stop - tiles.start) * n_time_full * tile_dtype.itemsize
         pre_read_bytes = 0
         preread_sec = 0.0
@@ -775,7 +783,7 @@ def detect(
             )
         if strategy == "preread":
             t_pre = time_mod.perf_counter()
-            pre_read_bytes = preread_time_batched(opened, tile_dtype, mem_bytes)
+            pre_read_bytes = preread_time_batched(opened, tile_dtype, mem_bytes, flat_bounds=shard_flat_filter)
             preread_sec = time_mod.perf_counter() - t_pre
             active_io_strategy = "preread"
             max_tile = estimate_max_tile_pixels(

@@ -28,6 +28,7 @@ from marine_extremes.streaming import (
     OpenedInput,
     SpatialTile,
     _active_box,
+    _bounding_rows_tile,
     _compute_time_batch_steps,
     _full_spatial_tile,
     _init_io_worker,
@@ -602,12 +603,12 @@ class TileSpoolStore:
         self._dir = Path(tempfile.mkdtemp(prefix=".mx_spool_", dir=str(spool_root)))
         writer: Any = None
         try:
-            total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
             spooled_pixels = sum(t.n_pixels for t in tiles)
-            full_tile = _full_spatial_tile(opened)
+            flat_bounds = (int(tiles[0].flat_start), int(tiles[-1].flat_end)) if len(tiles) else None
+            read_tile, base_flat, _ = _bounding_rows_tile(opened, flat_bounds)
             batch_budget = min(2 * 1024**3, max(8 * 1024**2, int(mem_bytes * 0.25)))
             batch_steps = _compute_time_batch_steps(
-                total_pixels,
+                read_tile.n_pixels,
                 self._n_time,
                 np.dtype(opened.da.dtype).itemsize,
                 self._dtype.itemsize,
@@ -643,7 +644,7 @@ class TileSpoolStore:
                 self._tile_paths[tile.flat_start] = (p, tile.n_pixels)
                 self._strips.append((tile.flat_start, tile.flat_end, p))
                 strip_paths.append(str(p))
-                strip_bounds.append((tile.flat_start, tile.flat_end))
+                strip_bounds.append((tile.flat_start - base_flat, tile.flat_end - base_flat))
 
             total_bytes = spooled_pixels * self._n_time * self._dtype.itemsize
             t_start = time_mod.perf_counter()
@@ -685,7 +686,7 @@ class TileSpoolStore:
                 for t0 in range(0, self._n_time, batch_steps):
                     t1 = min(self._n_time, t0 + batch_steps)
                     batch_t_px = _load_tile_2d(
-                        opened.da, full_tile, opened.time_dim, slice(t0, t1), self._dtype, opened.mask,
+                        opened.da, read_tile, opened.time_dim, slice(t0, t1), self._dtype, opened.mask,
                         time_first=True, region_mask=opened.region_mask,
                     )
                     writer.submit_batch(batch_t_px)
@@ -696,8 +697,11 @@ class TileSpoolStore:
                 writer.submit_batch(slab)
                 _log_progress(stop)
 
-            if not read_direct_multifile(opened, self._dtype, mem_bytes, spooled_pixels, _write_slab,
-                                         keep_open=keep_open):
+            is_full_grid = base_flat == 0 and read_tile.tile_shape == opened.spatial_shape
+            if not (
+                is_full_grid
+                and read_direct_multifile(opened, self._dtype, mem_bytes, spooled_pixels, _write_slab, keep_open=keep_open)
+            ):
                 _run_fallback()
 
             writer.finish()

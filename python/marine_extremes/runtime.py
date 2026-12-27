@@ -377,6 +377,25 @@ def _cgroup_memory_dirs(*, proc_cgroup: Path = Path("/proc/self/cgroup")) -> lis
     return entries
 
 
+def _read_cgroup_anon_bytes(d: Path, *, is_v2: bool) -> int | None:
+    """Read non-reclaimable anonymous/RSS memory from cgroup memory.stat when available."""
+    stat_path = d / "memory.stat"
+    try:
+        lines = stat_path.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return None
+    stats: dict[str, int] = {}
+    for line in lines:
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            stats[parts[0]] = int(parts[1])
+    keys = ("anon",) if is_v2 else ("total_rss", "rss")
+    for key in keys:
+        if key in stats:
+            return stats[key]
+    return None
+
+
 def _cgroup_memory_limits() -> tuple[int | None, int | None]:
     """Return (hard_cap_bytes, remaining_avail_bytes) across this process's cgroup hierarchy."""
     caps: list[int] = []
@@ -386,7 +405,10 @@ def _cgroup_memory_limits() -> tuple[int | None, int | None]:
         if cap is None:
             continue
         caps.append(cap)
-        usage = _read_cgroup_int(d / usage_name)
+        # Prefer anon/rss so reclaimable Linux page cache does not collapse memory_limit='auto'.
+        usage = _read_cgroup_anon_bytes(d, is_v2=(usage_name == "memory.current"))
+        if usage is None:
+            usage = _read_cgroup_int(d / usage_name)
         if usage is not None:
             avails.append(max(1, cap - usage))
     return (min(caps) if caps else None), (min(avails) if avails else None)
@@ -527,6 +549,35 @@ def _safe_spool_space_ok(root: Path, expected_bytes: int) -> bool:
         return False
 
 
+def sweep_stale_spools(spool_root: Path, *, max_age_seconds: float = 86400.0) -> int:
+    """Best-effort cleanup of abandoned temporary .mx_spool_* directories older than max_age_seconds."""
+    import shutil
+    import time
+
+    removed = 0
+    now = time.time()
+    try:
+        entries = list(spool_root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(".mx_spool_") or entry.is_symlink() or not entry.is_dir():
+            continue
+        # Never touch persistent cache_dir entries containing a manifest.
+        if (entry / "manifest.json").exists():
+            continue
+        try:
+            st = entry.stat()
+            if (now - st.st_mtime) < max_age_seconds:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def resolve_spool_root(
     spool_dir: str | Path | None,
     out_path: Path | None,
@@ -535,6 +586,7 @@ def resolve_spool_root(
     """Choose the fastest spool directory with sufficient space, preferring HPC local scratch then local temp."""
     if spool_dir is not None:
         p = Path(spool_dir)
+        sweep_stale_spools(p)
         is_net, fs = is_network_filesystem(p)
         return p, is_net, fs
 
