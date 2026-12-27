@@ -396,6 +396,26 @@ class _CsvAdapter:
         return _TabularWriter(path, "csv", spec)
 
     @staticmethod
+    def _is_plain_numeric_coord_series(series: pd.Series) -> bool:
+        non_empty = [str(v) for v in series.tolist() if v != ""]
+        if not non_empty:
+            return False
+        for text in non_empty:
+            stripped = text.strip()
+            if not stripped:
+                return False
+            body = stripped[1:] if stripped[0] in "+-" else stripped
+            if len(body) > 1 and body[0] == "0" and body[1].isdigit():
+                return False
+            try:
+                val = float(stripped)
+            except ValueError:
+                return False
+            if not math.isfinite(val):
+                return False
+        return True
+
+    @staticmethod
     def read_events(
         path: Path,
         *,
@@ -405,22 +425,70 @@ class _CsvAdapter:
         keep_default_na: bool | None = None,
     ) -> pa.Table:
         read_kwargs: dict[str, Any] = {}
+        auto_coord_cols: set[str] = set()
+        if dtype is None and keep_default_na is None:
+            header_cols = list(pd.read_csv(path, nrows=0).columns)
+            header_set = set(header_cols)
+            auto_coord_cols = {
+                c[:-4]
+                for c in header_cols
+                if c.endswith("_idx")
+                and c != "pixel_idx"
+                and c[:-4] in header_set
+                and c[:-4] not in CSV_STANDARD_DTYPES
+                and c[:-4] != "event_type"
+                and c[:-4] not in DATE_EVENT_COLS
+            }
+        string_cols = {
+            col for col, dt in (dtype or {}).items()
+            if dt is str or dt in ("str", "string", "object")
+        }
+        effective_dtype: dict[str, Any] = {}
+        if auto_coord_cols:
+            effective_dtype.update({c: str for c in auto_coord_cols})
         if dtype is not None:
-            read_kwargs["dtype"] = dtype
+            effective_dtype.update(dtype)
+        if effective_dtype:
+            read_kwargs["dtype"] = effective_dtype
         if keep_default_na is not None:
             read_kwargs["keep_default_na"] = keep_default_na
+        elif string_cols or auto_coord_cols:
+            read_kwargs["keep_default_na"] = False
         df = pd.read_csv(path, **read_kwargs)
         raw_dates: dict[str, pd.Series] = {}
+        na_disabled = read_kwargs.get("keep_default_na") is False
         for col_name in list(df.columns):
+            if col_name in string_cols:
+                continue
+            if col_name in auto_coord_cols:
+                if len(df) == 0:
+                    df[col_name] = df[col_name].astype("string")
+                elif _CsvAdapter._is_plain_numeric_coord_series(df[col_name]):
+                    df[col_name] = pd.to_numeric(df[col_name].replace("", np.nan), errors="raise")
+                continue
             if col_name in CSV_STANDARD_DTYPES:
-                df[col_name] = df[col_name].astype(CSV_STANDARD_DTYPES[col_name])
+                target_dt = CSV_STANDARD_DTYPES[col_name]
+                series = df[col_name]
+                if na_disabled and (series.dtype == object or pd.api.types.is_string_dtype(series.dtype)):
+                    if np.issubdtype(np.dtype(target_dt), np.floating):
+                        series = pd.to_numeric(series.replace("", np.nan), errors="coerce")
+                    elif np.dtype(target_dt) == np.bool_:
+                        series = series.map({"True": True, "true": True, "1": True, "False": False, "false": False, "0": False})
+                    elif np.issubdtype(np.dtype(target_dt), np.integer):
+                        series = pd.to_numeric(series.replace("", np.nan), errors="raise")
+                df[col_name] = series.astype(target_dt)
             elif col_name.endswith("_idx"):
-                df[col_name] = df[col_name].astype(np.int32)
+                series = df[col_name]
+                if na_disabled and (series.dtype == object or pd.api.types.is_string_dtype(series.dtype)):
+                    series = pd.to_numeric(series.replace("", np.nan), errors="raise")
+                df[col_name] = series.astype(np.int32)
             elif col_name == "event_type":
-                df[col_name] = pd.Categorical(df[col_name], categories=["low", "high"])
+                series = df[col_name].replace("", np.nan) if na_disabled else df[col_name]
+                df[col_name] = pd.Categorical(series, categories=["low", "high"])
             elif col_name in DATE_EVENT_COLS:
-                raw_dates[col_name] = df[col_name].copy()
-                df[col_name] = parse_csv_date_series(df[col_name], calendar=calendar, date_resolution=date_resolution)
+                series = df[col_name].replace("", np.nan) if na_disabled else df[col_name]
+                raw_dates[col_name] = series.copy()
+                df[col_name] = parse_csv_date_series(series, calendar=calendar, date_resolution=date_resolution)
             elif len(df) == 0 and df[col_name].dtype == object:
                 df[col_name] = df[col_name].astype("string")
         if calendar is None and date_resolution is None and raw_dates:

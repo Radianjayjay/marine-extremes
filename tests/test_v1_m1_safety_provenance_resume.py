@@ -173,3 +173,78 @@ def test_post_publish_pair_verification_restores_both_originals(tmp_path: Path) 
     for destination in destinations:
         assert destination.read_bytes() == b"original " + destination.name.encode()
     assert not list(tmp_path.glob("*.old.*"))
+
+
+def test_csv_string_coords_roundtrip_and_nullable_cells(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    values = rng.normal(25.0, 1.0, size=(30, 2)).astype(np.float32)
+    da = xr.DataArray(
+        values,
+        dims=("time", "station"),
+        coords={
+            "time": np.arange("2001-01-01", "2001-01-31", dtype="datetime64[D]"),
+            "station": np.array(["001", "NA"]),
+        },
+        name="sst",
+    )
+    out = tmp_path / "stations.csv"
+    with mx.detect(da, out=out, **_options(return_intensity_ts=False)) as direct:
+        assert direct.events.to_pandas()["station"].tolist() == ["001", "NA"]
+    with mx.open(out) as reopened:
+        assert reopened.events.to_pandas()["station"].tolist() == ["001", "NA"]
+
+    # Inject an empty numeric cell to ensure keep_default_na=False does not crash float parsing.
+    import csv
+
+    with out.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.reader(handle))
+    col_idx = rows[0].index("int_mean")
+    rows[1][col_idx] = ""
+    with out.open("w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle).writerows(rows)
+
+    with mx.open(out) as reopened_null:
+        df = reopened_null.events.to_pandas()
+        assert df["station"].tolist() == ["001", "NA"]
+        assert np.isnan(df.loc[0, "int_mean"])
+
+
+def test_init_zarr_resume_validates_shard_count_and_companion_integrity(tmp_path: Path) -> None:
+    da = _grid()
+    store = tmp_path / "grid.zarr"
+    options = _options()
+    mx.init_zarr_output(da, store, shard_count=2, **options)
+    with pytest.raises(ValueError, match="shard_count"):
+        mx.init_zarr_output(da, store, shard_count=3, resume=True, **options)
+    with pytest.raises(ValueError, match="event"):
+        mx.init_zarr_output(da, store, shard_count=2, resume=True, **_options(event="low"))
+
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, **options):
+        pass
+    marker = json.loads(shard_marker_path(store, 0, 2).read_text())
+    companion = Path(marker["companion_parquet"])
+    assert companion.is_file()
+    # Corrupt companion size: inspect_zarr_shards must flag shard 0 as mismatched.
+    companion.write_bytes(b"short")
+    with pytest.raises(ValueError, match="mismatched shards=\\[0\\]"):
+        mx.open(store)
+
+
+def test_sharded_minimal_provenance_reason_is_accurate(tmp_path: Path) -> None:
+    da = _grid()
+    out = tmp_path / "events.parquet"
+    with mx.detect(da, out=out, shard=(0, 2), **_options(provenance="minimal")) as res:
+        reason = res.metadata.get("hash_skipped_reason") or ""
+        assert "minimal" in reason
+
+
+def test_publish_staged_outputs_cleans_dangling_symlink(tmp_path: Path) -> None:
+    from marine_extremes.io.common import publish_staged_outputs
+
+    dangling = tmp_path / "dangling.parquet"
+    dangling.symlink_to(tmp_path / "nonexistent_target.parquet")
+    staged = tmp_path / ".staged.parquet"
+    staged.write_bytes(b"payload")
+    publish_staged_outputs([(staged, dangling)])
+    assert dangling.is_file() and not dangling.is_symlink()
+    assert dangling.read_bytes() == b"payload"

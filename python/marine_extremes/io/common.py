@@ -366,11 +366,11 @@ def _staging_path(path: Path, owner: Any) -> Path:
     return path.parent / f".{stem}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}{suffix}"
 
 def _cleanup_path(path: Path | None) -> None:
-    """Best-effort removal of an uncommitted staging file or directory."""
-    if path is None or not path.exists():
+    """Best-effort removal of an uncommitted staging file, symlink, or directory."""
+    if path is None or not (path.exists() or path.is_symlink()):
         return
     try:
-        if path.is_dir():
+        if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, ignore_errors=True)
         else:
             path.unlink(missing_ok=True)
@@ -503,7 +503,7 @@ def publish_staged_outputs(
             except BaseException as exc:
                 recovery_errors.append(f"remove new '{dst}': {exc}")
         for dst, backup in reversed(backups):
-            if backup is None or not backup.exists():
+            if backup is None or not (backup.exists() or backup.is_symlink()):
                 continue
             try:
                 os.replace(backup, dst)
@@ -517,7 +517,7 @@ def publish_staged_outputs(
         raise
     else:
         for _, backup in backups:
-            if backup is not None and backup.exists():
+            if backup is not None and (backup.exists() or backup.is_symlink()):
                 _cleanup_path(backup)
 
 

@@ -61,6 +61,25 @@ def init_zarr_output(
                     f"Cannot resume legacy sharded Zarr store '{out_path}' without run_id; "
                     "initialize a fresh output store."
                 )
+            existing_count = root.attrs.get("zarr_shard_count")
+            if int(existing_count or 0) != int(shard_count):
+                raise ValueError(
+                    f"Cannot resume sharded Zarr store '{out_path}': existing shard_count="
+                    f"{existing_count} != requested shard_count={shard_count}; "
+                    "pass reinitialize=True or use a fresh output store."
+                )
+            req_event = kwargs.get("event")
+            if req_event is not None and root.attrs.get("event") not in (None, req_event):
+                raise ValueError(
+                    f"Cannot resume sharded Zarr store '{out_path}': existing event={root.attrs.get('event')!r} "
+                    f"!= requested event={req_event!r}; pass reinitialize=True or use a fresh output store."
+                )
+            req_freq = kwargs.get("freq")
+            if req_freq is not None and root.attrs.get("freq") not in (None, req_freq):
+                raise ValueError(
+                    f"Cannot resume sharded Zarr store '{out_path}': existing freq={root.attrs.get('freq')!r} "
+                    f"!= requested freq={req_freq!r}; pass reinitialize=True or use a fresh output store."
+                )
             return out_path
         init_path = _staging_path(out_path, object())
         staged = True
@@ -80,7 +99,7 @@ def init_zarr_output(
             var=kwargs.get("var"),
             time=kwargs.get("time"),
             time_dim=kwargs.get("time_dim", "auto"),
-            squeeze_singleton=kwargs.get("squeeze_singleton", False),
+            squeeze_singleton=False if kwargs.get("region") is not None else kwargs.get("squeeze_singleton", False),
         )
         try:
             auto_identity = (

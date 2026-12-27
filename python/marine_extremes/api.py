@@ -639,7 +639,13 @@ def detect(
         if provenance == "minimal":
             science.setdefault("experiment_hash", None)
             science.update(input_hash=None, baseline_hash=None)
-            science["hash_skipped_reason"] = "provenance='minimal': input and baseline hashes were not computed"
+            if science.get("experiment_hash") is not None:
+                science["hash_skipped_reason"] = (
+                    "provenance='minimal': input_hash and baseline_hash omitted "
+                    "(derived transiently for shard experiment_hash)"
+                )
+            else:
+                science["hash_skipped_reason"] = "provenance='minimal': input and baseline hashes were not computed"
         elif provenance == "off":
             science.update(input_hash=None, baseline_hash=None, experiment_hash=None)
             science["hash_skipped_reason"] = "provenance='off': provenance hashing was disabled"
@@ -879,31 +885,33 @@ def detect(
         metadata["timing_breakdown"] = timing_breakdown
 
         tw_sink = time_mod.perf_counter()
-        result = sink.finalize(cal_det)
-        write_sec += time_mod.perf_counter() - tw_sink
-        if staged_pairs:
-            # The primary result was opened from its closed staging artifact.
-            # Verify the companion independently before replacing either original.
-            staged_clim = DetectResult.open(staged_pairs[1][0])
-            staged_clim.close()
-            reopen_result = resolved_fmt not in ("csv", "csv_entries")
-            if reopen_result:
-                # Readers opened for verification must not pin staged paths or
-                # hold HDF5/NetCDF handles across atomic publication.
-                result.close()
-            try:
+        result: DetectResult | None = None
+        try:
+            result = sink.finalize(cal_det)
+            write_sec += time_mod.perf_counter() - tw_sink
+            if staged_pairs:
+                # The primary result was opened from its closed staging artifact.
+                # Verify the companion independently before replacing either original.
+                staged_clim = DetectResult.open(staged_pairs[1][0])
+                staged_clim.close()
+                reopen_result = resolved_fmt not in ("csv", "csv_entries")
+                if reopen_result:
+                    # Readers opened for verification must not pin staged paths or
+                    # hold HDF5/NetCDF handles across atomic publication.
+                    result.close()
                 def verify_published_pair() -> None:
                     for published_path in (out_path, clim_out_path):
                         checked = DetectResult.open(published_path)
                         checked.close()
 
                 publish_staged_outputs(staged_pairs, verify=verify_published_pair)
-            except BaseException:
+                if reopen_result:
+                    result = DetectResult.open(out_path, events_in_memory=False)
+                result.out_path = out_path
+        except BaseException:
+            if result is not None:
                 result.close()
-                raise
-            if reopen_result:
-                result = DetectResult.open(out_path, events_in_memory=False)
-            result.out_path = out_path
+            raise
         total_sec = time_mod.perf_counter() - t_total_start
         timing_breakdown["write_sec"] = round(write_sec, 4)
         timing_breakdown["total_sec"] = round(total_sec, 4)

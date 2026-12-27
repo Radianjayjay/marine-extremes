@@ -202,7 +202,17 @@ def inspect_zarr_shards(root: Any, store_path: Path) -> dict[str, Any]:
                 and candidate.get("shard_count") == count
                 and (expected_bounds is None or candidate.get("shard_bounds") == expected_bounds)
             ):
-                marker = candidate
+                comp = candidate.get("companion_parquet")
+                comp_size = candidate.get("companion_size")
+                comp_ok = True
+                if comp:
+                    comp_path = Path(comp)
+                    if not comp_path.is_file():
+                        comp_ok = False
+                    elif comp_size is not None and comp_path.stat().st_size != int(comp_size):
+                        comp_ok = False
+                if comp_ok:
+                    marker = candidate
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             marker = None
         if marker is None:
@@ -535,5 +545,13 @@ class _ZarrAdapter:
                 )
             catalog = EventCatalog(None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store)
 
-        grids_ds = xr.open_zarr(path, consolidated=False) if has_grids else None
+        grids_ds = None
+        if has_grids:
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r".*\.mx_shards.*",
+                    category=UserWarning,
+                )
+                grids_ds = xr.open_zarr(path, consolidated=False)
         return grids_ds, catalog, metadata, ([grids_ds] if grids_ds is not None else [])
