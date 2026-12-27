@@ -195,16 +195,32 @@ class _ShardStore:
                 parts.append(part.replace_schema_metadata(None))
         return pa.concat_tables(parts) if parts else self.schema.empty_table()
 
-    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
+    def iter_chunks(
+        self, n_rows: int, chunk_rows: int = 200_000, columns: Sequence[str] | None = None,
+    ) -> Iterator[pa.Table]:
         if chunk_rows < 1:
             raise ValueError("chunk_rows must be >= 1")
+        proj = None if columns is None else [c for c in columns if c in self.schema.names]
+        empty = self.schema.empty_table()
+        if proj is not None:
+            empty = empty.select(proj)
         if not n_rows:
-            yield self.schema.empty_table()
+            yield empty
             return
+        remaining = int(n_rows)
         for path in self.paths:
+            if remaining <= 0:
+                break
             with pq.ParquetFile(path) as pf:
-                for batch in pf.iter_batches(batch_size=chunk_rows):
-                    yield pa.Table.from_batches([batch]).replace_schema_metadata(None)
+                cols = None if proj is None else [c for c in proj if c in pf.schema_arrow.names]
+                for batch in pf.iter_batches(batch_size=min(chunk_rows, remaining), columns=cols):
+                    tbl = pa.Table.from_batches([batch]).replace_schema_metadata(None)
+                    if tbl.num_rows > remaining:
+                        tbl = tbl.slice(0, remaining)
+                    remaining -= tbl.num_rows
+                    yield tbl
+                    if remaining <= 0:
+                        break
 
     def to_arrow(self) -> pa.Table:
         return pa.concat_tables(list(self.iter_chunks(self.ends[-1])))

@@ -329,3 +329,99 @@ def test_m42_results_match_full_table_reference(tmp_path):
     point = catalog.sel(lat=1.0, lon=30.0)
     expected_point = ref[(ref.pixel_idx == 8)]
     pd.testing.assert_frame_equal(point.reset_index(drop=True), expected_point.reset_index(drop=True))
+
+
+@pytest.mark.parametrize("dim", ["pixel", "event_type", "duration"])
+def test_g02_csv_reopen_and_entries_preserve_reserved_columns(tmp_path, dim):
+    da = field(dim, [10.0, 20.0])
+    csv_path = tmp_path / f"{dim}.csv"
+    with mx.detect(da, out=csv_path, baseline=TH) as res:
+        entries = res.events.to_entries()
+        assert entries["event_type"].tolist() == ["high", "high"]
+        assert entries["duration"].tolist() == [10, 10]
+        if dim in ("event_type", "duration"):
+            assert f"coord_{dim}" in entries.columns
+            assert entries[f"coord_{dim}"].tolist() == [10.0, 20.0]
+
+    with mx.open(csv_path) as reopened:
+        assert reopened.events.spatial_dims == (dim,)
+        np.testing.assert_array_equal(reopened.events.spatial_coords[dim], [10.0, 20.0])
+        df = reopened.events.to_pandas()
+        assert df["event_type"].astype(str).tolist() == ["high", "high"]
+        assert df["duration"].tolist() == [10, 10]
+
+    # Zero-row CSV still preserves spatial_dims from its header.
+    empty_csv = tmp_path / f"{dim}_empty.csv"
+    with mx.detect(da, out=empty_csv, baseline=mx.FixedThreshold(100.0)):
+        pass
+    with mx.open(empty_csv) as empty_reopened:
+        assert empty_reopened.events.spatial_dims == (dim,)
+        assert len(empty_reopened.events) == 0
+
+
+def test_m42_single_row_group_read_once_across_disjoint_runs_and_empty_projection(tmp_path):
+    # 10 pixels in ONE single Parquet row group; selecting disjoint pixels must decode that row group ONCE.
+    time = pd.date_range("2020-01-01", periods=10, freq="D")
+    da = xr.DataArray(
+        np.full((10, 2, 5), 2.0),
+        dims=("time", "lat", "lon"),
+        coords={"time": time, "lat": [0.0, 1.0], "lon": [0.0, 10.0, 20.0, 30.0, 40.0]},
+        name="sst",
+    )
+    pq_path = tmp_path / "single_rg.parquet"
+    with mx.detect(da, out=pq_path, baseline=TH):
+        pass
+    with mx.open(pq_path) as res:
+        cat = res.events
+        # Two disjoint runs (lat=0 lon=10..20 and lat=1 lon=10..20) inside the same row group.
+        df = cat.filter(region={"lon": [10.0, 20.0]})
+        assert len(df) == 4
+        assert cat.query_stats["row_groups_read"] == 1
+
+        # Empty iter_filtered must honor requested columns without leaking filter columns.
+        empty_chunks = list(cat.iter_filtered(event_type="low", columns=["duration"], min_duration=999))
+        assert len(empty_chunks) == 1
+        assert list(empty_chunks[0].columns) == ["duration"]
+
+        # iter_chunks resets and records query_stats for both projected and unprojected calls.
+        _ = list(cat.iter_chunks(columns=["duration"]))
+        assert cat.query_stats["columns_read"] == 1
+        assert cat.query_stats["rows_read"] == len(cat)
+        _ = list(cat.iter_chunks())
+        assert cat.query_stats["rows_read"] == len(cat)
+        assert cat.query_stats["full_scan"] is True
+
+
+def test_m42_shard_store_iter_chunks_protocol_and_spawn_env_refcount(tmp_path):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from marine_extremes.streaming import _single_thread_spawn_env
+
+    da = field("lat", [0.0, 1.0, 2.0, 3.0])
+    out = tmp_path / "sharded.parquet"
+    for i in range(2):
+        with mx.detect(da, out=out, shard=(i, 2), baseline=TH):
+            pass
+    cat = mx.open_shards(sorted(tmp_path.glob("sharded.shard_*.parquet")))
+    chunks = list(cat._store.iter_chunks(2, chunk_rows=1, columns=["duration"]))
+    assert sum(c.num_rows for c in chunks) == 2
+    assert all(c.column_names == ["duration"] for c in chunks)
+
+    # Concurrent _single_thread_spawn_env must restore original env without clobbering.
+    orig = os.environ.get("OPENBLAS_NUM_THREADS")
+    os.environ["OPENBLAS_NUM_THREADS"] = "7"
+    try:
+        def enter_and_check(_: int) -> str:
+            with _single_thread_spawn_env():
+                return os.environ["OPENBLAS_NUM_THREADS"]
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            seen = list(ex.map(enter_and_check, range(8)))
+        assert seen == ["1"] * 8
+        assert os.environ["OPENBLAS_NUM_THREADS"] == "7"
+    finally:
+        if orig is None:
+            os.environ.pop("OPENBLAS_NUM_THREADS", None)
+        else:
+            os.environ["OPENBLAS_NUM_THREADS"] = orig

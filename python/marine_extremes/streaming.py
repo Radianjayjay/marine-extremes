@@ -14,6 +14,7 @@ import multiprocessing as _mp
 import os
 import re
 import stat as stat_mod
+import threading
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -256,6 +257,9 @@ def metadata_only():
 
 
 _IO_WORKER_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "RAYON_NUM_THREADS")
+_SPAWN_ENV_LOCK = threading.Lock()
+_SPAWN_ENV_REFCOUNT = 0
+_SPAWN_ENV_SAVED: dict[str, str | None] = {}
 
 
 def _init_io_worker() -> None:
@@ -265,18 +269,27 @@ def _init_io_worker() -> None:
 
 @contextmanager
 def _single_thread_spawn_env() -> Iterator[None]:
-    """Pin BLAS/OpenMP/Rayon thread envs before spawning I/O worker processes."""
-    previous = {name: os.environ.get(name) for name in _IO_WORKER_THREAD_ENV}
-    for name in _IO_WORKER_THREAD_ENV:
-        os.environ[name] = "1"
+    """Pin BLAS/OpenMP/Rayon thread envs safely across threads while spawning I/O workers."""
+    global _SPAWN_ENV_REFCOUNT
+    with _SPAWN_ENV_LOCK:
+        if _SPAWN_ENV_REFCOUNT == 0:
+            _SPAWN_ENV_SAVED.clear()
+            for name in _IO_WORKER_THREAD_ENV:
+                _SPAWN_ENV_SAVED[name] = os.environ.get(name)
+                os.environ[name] = "1"
+        _SPAWN_ENV_REFCOUNT += 1
     try:
         yield
     finally:
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+        with _SPAWN_ENV_LOCK:
+            _SPAWN_ENV_REFCOUNT -= 1
+            if _SPAWN_ENV_REFCOUNT == 0:
+                for name, value in _SPAWN_ENV_SAVED.items():
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
+                _SPAWN_ENV_SAVED.clear()
 
 
 def _pool_limit(path: Path, resources: dict) -> tuple[int, bool, str]:

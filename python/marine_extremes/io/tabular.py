@@ -23,6 +23,7 @@ from marine_extremes.catalog import (
     CSV_STANDARD_DTYPES,
     DATE_EVENT_COLS,
     EVENT_FIXED_COLS,
+    RESERVED_EVENT_COLUMNS,
     DiskEventStore,
     EventCatalog,
     MemoryEventStore,
@@ -416,6 +417,31 @@ class _CsvAdapter:
         return True
 
     @staticmethod
+    def _resolve_csv_spatial_cols(
+        column_names: Sequence[str],
+    ) -> tuple[tuple[str, ...], dict[str, tuple[str | None, str]]]:
+        col_set = set(column_names)
+        dims: list[str] = []
+        mapping: dict[str, tuple[str | None, str]] = {}
+        for col in column_names:
+            if not (col.endswith("_idx") and col != "pixel_idx"):
+                continue
+            stem = col.removesuffix("_idx")
+            if stem.startswith("coord_"):
+                base = stem.removeprefix("coord_")
+                dim = base if f"{base}_idx" in RESERVED_EVENT_COLUMNS else stem
+            else:
+                dim = stem
+            coord_col: str | None = None
+            if f"coord_{dim}" in col_set:
+                coord_col = f"coord_{dim}"
+            elif dim not in RESERVED_EVENT_COLUMNS and dim in col_set:
+                coord_col = dim
+            dims.append(dim)
+            mapping[dim] = (coord_col, col)
+        return tuple(dims), mapping
+
+    @staticmethod
     def read_events(
         path: Path,
         *,
@@ -428,16 +454,11 @@ class _CsvAdapter:
         auto_coord_cols: set[str] = set()
         if dtype is None and keep_default_na is None:
             header_cols = list(pd.read_csv(path, nrows=0).columns)
-            header_set = set(header_cols)
+            _, col_map = _CsvAdapter._resolve_csv_spatial_cols(header_cols)
             auto_coord_cols = {
-                c[:-4]
-                for c in header_cols
-                if c.endswith("_idx")
-                and c != "pixel_idx"
-                and c[:-4] in header_set
-                and c[:-4] not in CSV_STANDARD_DTYPES
-                and c[:-4] != "event_type"
-                and c[:-4] not in DATE_EVENT_COLS
+                coord_col
+                for coord_col, _idx_col in col_map.values()
+                if coord_col is not None and coord_col not in RESERVED_EVENT_COLUMNS
             }
         string_cols = {
             col for col, dt in (dtype or {}).items()
@@ -510,29 +531,32 @@ class _CsvAdapter:
             dtype=dtype,
             keep_default_na=keep_default_na,
         )
-        idx_cols = [c for c in tbl.column_names if c.endswith("_idx") and c != "pixel_idx"]
-        spatial_dims = tuple(c.removesuffix("_idx") for c in idx_cols)
+        spatial_dims, col_map = self._resolve_csv_spatial_cols(tbl.column_names)
         if spatial_dims and tbl.num_rows > 0:
             spatial_shape_list: list[int] = []
             spatial_coords: dict[str, np.ndarray] = {}
             for d in spatial_dims:
-                idx_vals = tbl.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.int64)
+                coord_col, idx_col = col_map[d]
+                idx_vals = tbl.column(idx_col).to_numpy(zero_copy_only=False).astype(np.int64)
                 sz = int(idx_vals.max()) + 1
                 spatial_shape_list.append(sz)
-                if d in tbl.column_names:
-                    cvals = tbl.column(d).to_numpy(zero_copy_only=False)
+                if coord_col is not None and coord_col in tbl.column_names:
+                    cvals = tbl.column(coord_col).to_numpy(zero_copy_only=False)
                     coord_arr = np.full(sz, np.nan, dtype=np.float64) if np.issubdtype(cvals.dtype, np.number) else np.empty(sz, dtype=object)
                     coord_arr[idx_vals] = cvals
                     spatial_coords[d] = coord_arr
                 else:
                     spatial_coords[d] = np.arange(sz, dtype=np.int64)
             spatial_shape = tuple(spatial_shape_list)
+        elif spatial_dims:
+            spatial_shape = tuple(0 for _ in spatial_dims)
+            spatial_coords = {d: np.array([], dtype=np.float64) for d in spatial_dims}
         else:
             spatial_dims, spatial_shape, spatial_coords = (), (), {}
 
         n_pixels = int(math.prod(spatial_shape)) if spatial_shape else 1
         if spatial_shape and tbl.num_rows > 0:
-            idx_tuple = tuple(tbl.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.int64) for d in spatial_dims)
+            idx_tuple = tuple(tbl.column(col_map[d][1]).to_numpy(zero_copy_only=False).astype(np.int64) for d in spatial_dims)
             pix = np.ravel_multi_index(idx_tuple, spatial_shape)
         elif "pixel_idx" in tbl.column_names and tbl.num_rows > 0:
             pix = tbl.column("pixel_idx").to_numpy(zero_copy_only=False)

@@ -159,15 +159,32 @@ def _parquet_chunks_for_runs(
             rows = int(pf.metadata.row_group(rg).num_rows)
             spans.append((rg, offset, offset + rows))
             offset += rows
-        for row_start, row_stop in runs:
-            for rg, begin, end in spans:
-                if end <= row_start or begin >= row_stop:
-                    continue
-                table = pf.read_row_group(rg, columns=cols)
-                first = max(0, row_start - begin)
-                last = min(end - begin, row_stop - begin)
+        sorted_runs = sorted((int(a), int(b)) for a, b in runs if int(b) > int(a))
+        if not sorted_runs:
+            return
+        run_idx = 0
+        n_runs = len(sorted_runs)
+        for rg, begin, end in spans:
+            while run_idx < n_runs and sorted_runs[run_idx][1] <= begin:
+                run_idx += 1
+            if run_idx >= n_runs:
+                break
+            if sorted_runs[run_idx][0] >= end:
+                continue
+            # Collect every run slice intersecting this row group, then decode the row group ONCE.
+            table = pf.read_row_group(rg, columns=cols)
+            rg_flag = 1
+            j = run_idx
+            while j < n_runs and sorted_runs[j][0] < end:
+                rs, re_ = sorted_runs[j]
+                first = max(0, rs - begin)
+                last = min(end - begin, re_ - begin)
                 if last > first:
-                    yield begin + first, table.slice(first, last - first), 1
+                    yield begin + first, table.slice(first, last - first), rg_flag
+                    rg_flag = 0
+                if re_ <= end:
+                    run_idx = j + 1
+                j += 1
 
 
 def is_str_dtype(dt: Any) -> bool:
@@ -365,7 +382,7 @@ def format_event_entries(
     for d in spatial_dims:
         col = coord_col[d]
         if col in df.columns:
-            out[d] = df[col].to_numpy()
+            out[col] = df[col].to_numpy()
     for col in ("duration", "int_max", "int_mean", "int_cum", "category_max"):
         if col in df.columns:
             out[col] = df[col].to_numpy()
@@ -1105,9 +1122,14 @@ class EventCatalog:
 
     def iter_chunks(self, chunk_rows: int = 200_000, columns: Sequence[str] | None = None) -> Iterator[pa.Table]:
         """Yield Arrow table chunks without loading disk-backed catalogs fully into memory."""
+        self._reset_query_stats()
         if columns is None:
-            return self._store.iter_chunks(len(self), chunk_rows=chunk_rows)
-        return (table for _start, table in self._iter_full_chunks(columns, chunk_rows))
+            for table in self._store.iter_chunks(len(self), chunk_rows=chunk_rows):
+                self._record_read(table, full_scan=True)
+                yield table
+            return
+        for _start, table in self._iter_full_chunks(columns, chunk_rows):
+            yield table
 
     def _slice_rows(self, start: int, stop: int, columns: Sequence[str] | None = None) -> pd.DataFrame:
         return self._read_rows(start, stop, columns).to_pandas()
@@ -1316,7 +1338,10 @@ class EventCatalog:
                 emitted = True
                 yield matches
         if not emitted:
-            yield self._read_rows(0, 0, projection).to_pandas()
+            fallback = self._read_rows(0, 0, projection).to_pandas()
+            if columns is not None:
+                fallback = fallback[[c for c in columns if c in fallback.columns]]
+            yield fallback
 
     def aggregate(
         self, by: Literal["year", "season", "all"] = "year", **filters: Any,
