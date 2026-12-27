@@ -262,3 +262,33 @@ def test_region_workers_use_common_precision(tmp_path):
         with mx.detect(x, out=out, shard=(i, 2), zarr_region=True, baseline=base) as result:
             assert result.metadata["working_dtype"] == "float64"
             assert len(result.events) == 2
+
+
+def test_zarr_valid_range_matches_netcdf_and_precedence(tmp_path):
+    time = xr.date_range("2001-01-01", periods=10, freq="D")
+    # Physical values that pack with scale_factor=0.1 to [5, -5, 200, 50, 50, 50, 50, 50, 200, 5].
+    physical = np.array([0.5, -0.5, 20.0, 5.0, 5.0, 5.0, 5.0, 5.0, 20.0, 0.5], dtype=np.float64)
+    da = xr.DataArray(
+        physical,
+        dims=("time",),
+        coords={"time": time},
+        name="sst",
+        attrs={"valid_range": [0, 100], "valid_min": -100},
+    )
+    encoding = {"sst": {"dtype": "int16", "scale_factor": 0.1, "add_offset": 0.0, "_FillValue": -32768}}
+    nc_path = tmp_path / "packed.nc"
+    zarr_path = tmp_path / "packed.zarr"
+    da.to_dataset().to_netcdf(nc_path, encoding=encoding)
+    da.to_dataset().to_zarr(zarr_path, encoding=encoding, consolidated=False)
+
+    with mx.detect(nc_path, baseline=mx.FixedThreshold(10.0), min_duration=1, return_diagnostics=True) as nc_res:
+        with mx.detect(zarr_path, baseline=mx.FixedThreshold(10.0), min_duration=1, return_diagnostics=True) as zarr_res:
+            assert len(nc_res.events) == 0
+            assert len(zarr_res.events) == 0
+            np.testing.assert_array_equal(nc_res.valid_ts, zarr_res.valid_ts)
+            assert int(zarr_res.valid_ts.sum()) == 7
+
+    # External Zarr clim_data must also apply valid_range masking rather than letting 20.0 leak in.
+    with mx.detect(nc_path, baseline=mx.FixedBaseline(clim_data=zarr_path),
+                   min_duration=1, return_clim=True) as ext_res:
+        assert float(np.nanmax(ext_res.thresh_high.values)) <= 5.0 + 1e-6

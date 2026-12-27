@@ -11,6 +11,7 @@ import itertools
 import json
 import math
 import multiprocessing as _mp
+import os
 import re
 import stat as stat_mod
 from collections import OrderedDict
@@ -245,11 +246,28 @@ def metadata_only():
         _METADATA_ONLY.reset(token)
 
 
-def _init_io_worker() -> None:
-    import os
+_IO_WORKER_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "RAYON_NUM_THREADS")
 
-    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "RAYON_NUM_THREADS"):
+
+def _init_io_worker() -> None:
+    for name in _IO_WORKER_THREAD_ENV:
         os.environ[name] = "1"
+
+
+@contextmanager
+def _single_thread_spawn_env() -> Iterator[None]:
+    """Pin BLAS/OpenMP/Rayon thread envs before spawning I/O worker processes."""
+    previous = {name: os.environ.get(name) for name in _IO_WORKER_THREAD_ENV}
+    for name in _IO_WORKER_THREAD_ENV:
+        os.environ[name] = "1"
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _pool_limit(path: Path, resources: dict) -> tuple[int, bool, str]:
@@ -1171,11 +1189,14 @@ def _packed_limits(attrs, dtype):
             values = values.astype(dtype)
         return values
 
-    limits = codes("valid_range")
-    if limits.size not in (0, 2):
-        raise ValueError("CF valid_range must contain exactly two values.")
-    lo = codes("valid_min") if "valid_min" in attrs else limits[:1]
-    hi = codes("valid_max") if "valid_max" in attrs else limits[1:]
+    if "valid_range" in attrs:
+        limits = codes("valid_range")
+        if limits.size != 2:
+            raise ValueError("CF valid_range must contain exactly two values.")
+        lo, hi = limits[:1], limits[1:]
+    else:
+        lo = codes("valid_min") if "valid_min" in attrs else np.array([], dtype=dtype)
+        hi = codes("valid_max") if "valid_max" in attrs else np.array([], dtype=dtype)
     return dtype, lo, hi, (*codes("_FillValue"), *codes("missing_value"))
 
 
@@ -1256,6 +1277,23 @@ def _mask_decoded_range(da: xr.DataArray) -> xr.DataArray:
     result = da.copy(data=data)
     result.encoding["_mx_decode_policy"] = DECODE_POLICY
     return result
+
+
+def _mask_dataset_decoded_range(ds: xr.Dataset) -> xr.Dataset:
+    """Apply CF valid_range/valid_min/valid_max masking to decoded dataset variables (e.g. Zarr)."""
+    updates: dict[str, xr.Variable] = {}
+    for name, var in ds.variables.items():
+        if var.dtype.kind not in "iuf":
+            continue
+        if not (_CF_RANGE_ATTR_KEYS.intersection(var.attrs) or "_Unsigned" in var.encoding):
+            continue
+        updates[name] = _mask_decoded_range(ds[name]).variable
+    if not updates:
+        return ds
+    out = ds.copy(deep=False)
+    for name, var in updates.items():
+        out[name] = var
+    return out
 
 
 def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: bool = False) -> xr.Dataset:
@@ -1428,8 +1466,9 @@ def _probe_paths(
             chunksize = max(1, len(args) // (workers * 4))
             try:
                 mp_ctx = _mp.get_context("spawn")
-                with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx, initializer=_init_io_worker) as pool:
-                    fresh = list(pool.map(_probe_file_worker, args, chunksize=chunksize))
+                with _single_thread_spawn_env():
+                    with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx, initializer=_init_io_worker) as pool:
+                        fresh = list(pool.map(_probe_file_worker, args, chunksize=chunksize))
             except Exception:
                 # Worker probes catch all file-level errors themselves; an exception
                 # escaping the pool is a spawn/startup failure, so retry serially.
@@ -1970,17 +2009,22 @@ def open_path_dataset(
             if _METADATA_ONLY.get() and not zarr:
                 raise ValueError("Cannot safely plan a heterogeneous multi-file input without reading fields.")
             ds = _open_mfdataset_fallback(paths, mask_and_scale, zarr=zarr)
+        if zarr and mask_and_scale:
+            ds = _mask_dataset_decoded_range(ds)
         sources = tuple(p.resolve() for p in paths)
         for var in ds.variables.values():
             var.encoding["_mx_source_paths"] = sources
             var.encoding["_mx_decode_policy"] = DECODE_POLICY if mask_and_scale else "raw"
         return ds, paths
     p = paths[0]
+    is_zarr = p.is_dir() or p.suffix == ".zarr"
     ds = (
         xr.open_zarr(p, consolidated=False, mask_and_scale=mask_and_scale)
-        if (p.is_dir() or p.suffix == ".zarr")
+        if is_zarr
         else _open_netcdf(p, mask_and_scale)
     )
+    if is_zarr and mask_and_scale:
+        ds = _mask_dataset_decoded_range(ds)
     for var in ds.variables.values():
         var.encoding["_mx_decode_policy"] = DECODE_POLICY if mask_and_scale else "raw"
     return ds, paths

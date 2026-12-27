@@ -1364,11 +1364,12 @@ class EventCatalog:
     def save(self, path: str | Path, *, fmt: str | None = None, mat_layout: str = "v73", metadata: dict[str, Any] | None = None) -> Path:
         """Save this event catalog as ONE single self-contained file."""
         from marine_extremes.io import OutputSpec, align_out_suffix, open_file_writer, resolve_out_format
+        from marine_extremes.io.common import validate_save_target
         from marine_extremes.runtime import parse_memory_limit
 
         out_path = Path(path)
         out_fmt = resolve_out_format(out_path, out_format=fmt, mat_layout=mat_layout)
-        out_path = align_out_suffix(out_path, out_fmt, fmt)
+        out_path = validate_save_target(align_out_suffix(out_path, out_fmt, fmt), fmt=out_fmt)
         attrs: dict[str, Any] = dict(metadata) if metadata else {}
         attrs.update(geography.pack(self.geographic_coords, self.spatial_dims))
         attrs.update(geography.pack_coord_roles(self.coord_roles))

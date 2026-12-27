@@ -35,6 +35,7 @@ from marine_extremes.streaming import (
     _pool_limit,
     _read_direct_netcdf_slice,
     _scatter_box,
+    _single_thread_spawn_env,
     _static_tile_selection,
     detect_compressed_fullframe_netcdf,
     iter_shard_tiles,
@@ -472,56 +473,57 @@ def read_direct_multifile(
 
     # For dynamic rules keep the decoded source precision until the mask has been applied.
     tasks = _direct_tasks(plan, steps, read_pixels, dtype if static else plan["leaf_dtype"])
-    try:
-        pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"), initializer=_init_io_worker)
-    except (OSError, RuntimeError, ImportError) as exc:
-        opened.io_detail = f"serial reader (spawn unavailable: {exc})"
-        return False
-    pending = deque()
-    opened.io_workers = workers
-    try:
-        while True:
-            while len(pending) < workers * 2:
-                item = next(tasks, None)
-                if item is None:
+    with _single_thread_spawn_env():
+        try:
+            pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"), initializer=_init_io_worker)
+        except (OSError, RuntimeError, ImportError) as exc:
+            opened.io_detail = f"serial reader (spawn unavailable: {exc})"
+            return False
+        pending = deque()
+        opened.io_workers = workers
+        try:
+            while True:
+                while len(pending) < workers * 2:
+                    item = next(tasks, None)
+                    if item is None:
+                        break
+                    start, stop, task = item
+                    try:
+                        future = pool.submit(_spool_direct_worker, task)
+                    except (OSError, RuntimeError) as exc:
+                        if start != 0:
+                            raise
+                        opened.io_workers = 1
+                        opened.io_detail = f"serial reader (spawn unavailable: {exc})"
+                        return False
+                    pending.append((start, stop, future))
+                if not pending:
                     break
-                start, stop, task = item
-                try:
-                    future = pool.submit(_spool_direct_worker, task)
-                except (OSError, RuntimeError) as exc:
-                    if start != 0:
-                        raise
-                    opened.io_workers = 1
-                    opened.io_detail = f"serial reader (spawn unavailable: {exc})"
-                    return False
-                pending.append((start, stop, future))
-            if not pending:
-                break
-            start, stop, future = pending.popleft()
-            # Never retry failed reads, even if the first worker fails before any writes.
-            slab = future.result()
-            if slab.shape != (stop - start, read_pixels):
-                raise ValueError(f"Unexpected NetCDF slab shape {slab.shape} for time [{start}, {stop})")
-            if not static:
-                mask = opened.mask
-                if opened.time_dim in mask.dims:
-                    sliced = mask.isel({opened.time_dim: slice(start, stop)})
-                    if getattr(mask, "reuse_primary_data", False):
-                        sliced._reuse_primary_data = True
-                    mask = sliced
-                data = xr.DataArray(slab.reshape(stop - start, *opened.spatial_shape),
-                                    dims=(opened.time_dim, *opened.spatial_dims))
-                slab = _load_tile_2d(data, tile, opened.time_dim, None, dtype, mask,
-                                     time_first=True, region_mask=opened.region_mask)
-            elif box is not None:
-                if read_pixels < pixels:
-                    slab = _scatter_box(slab, opened.spatial_shape, box, time_first=True)
-                slab[:, ~keep] = np.nan
-            store(start, stop, slab)
-            del slab, future
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
-    return True
+                start, stop, future = pending.popleft()
+                # Never retry failed reads, even if the first worker fails before any writes.
+                slab = future.result()
+                if slab.shape != (stop - start, read_pixels):
+                    raise ValueError(f"Unexpected NetCDF slab shape {slab.shape} for time [{start}, {stop})")
+                if not static:
+                    mask = opened.mask
+                    if opened.time_dim in mask.dims:
+                        sliced = mask.isel({opened.time_dim: slice(start, stop)})
+                        if getattr(mask, "reuse_primary_data", False):
+                            sliced._reuse_primary_data = True
+                        mask = sliced
+                    data = xr.DataArray(slab.reshape(stop - start, *opened.spatial_shape),
+                                        dims=(opened.time_dim, *opened.spatial_dims))
+                    slab = _load_tile_2d(data, tile, opened.time_dim, None, dtype, mask,
+                                         time_first=True, region_mask=opened.region_mask)
+                elif box is not None:
+                    if read_pixels < pixels:
+                        slab = _scatter_box(slab, opened.spatial_shape, box, time_first=True)
+                    slab[:, ~keep] = np.nan
+                store(start, stop, slab)
+                del slab, future
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        return True
 
 
 def _align_dask_time_batch_steps(
