@@ -1,6 +1,6 @@
 //! Parallel tile execution and output buffers.
 use super::events::{pack_events, packed_to_pydict, summary_to_pydict, PackedEvents, TileSummary};
-use crate::baseline::ClimatologyScratch;
+use crate::baseline::{ClimatologyScratch, DetrendScratch};
 use crate::compat::EventMode;
 use crate::detect::{DetectDiagnostics, EventRecord, CATEGORY_MISSING};
 use numpy::ndarray::{Array2, Array3};
@@ -89,12 +89,52 @@ impl TileFlags {
     }
 }
 
+/// Column order for the floating-point replay parameters in each active row.
+const TREND_FIELDS: [&str; 6] = [
+    "trend_t_mean",
+    "trend_scale",
+    "trend_a1",
+    "trend_a2",
+    "trend_u2_mean",
+    "trend_fit_mean",
+];
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReplayRow {
+    params: [f64; TREND_FIELDS.len()],
+    n_fit: i64,
+    raw_quadratic: bool,
+}
+
+impl From<&DetrendScratch> for ReplayRow {
+    fn from(scratch: &DetrendScratch) -> Self {
+        let c = scratch.center;
+        Self {
+            params: [c.t_mean, c.scale, c.a1, c.a2, c.u2_mean, c.fit_mean],
+            n_fit: c.n_fit as i64,
+            raw_quadratic: c.raw_quadratic,
+        }
+    }
+}
+
+pub(super) fn export_replay(out: &Bound<'_, PyDict>, rows: &[ReplayRow]) -> PyResult<()> {
+    let py = out.py();
+    for (i, key) in TREND_FIELDS.iter().enumerate() {
+        let column: Vec<_> = rows.iter().map(|row| row.params[i]).collect();
+        out.set_item(*key, column.into_pyarray(py))?;
+    }
+    let counts: Vec<_> = rows.iter().map(|row| row.n_fit).collect();
+    let raw: Vec<_> = rows.iter().map(|row| row.raw_quadratic).collect();
+    out.set_item("trend_n_fit", counts.into_pyarray(py))?;
+    out.set_item("trend_raw_quadratic", raw.into_pyarray(py))
+}
+
 pub(super) struct PixelOuts<'a> {
     pub(super) clim: Option<&'a mut [f64]>,
     pub(super) hi: Option<&'a mut [f64]>,
     pub(super) lo: Option<&'a mut [f64]>,
     pub(super) n_valid: Option<&'a mut [i32]>,
-    pub(super) trend: Option<&'a mut [f64]>,
+    pub(super) trend: Option<(&'a mut [f64], &'a mut ReplayRow)>,
     pub(super) intensity: Option<&'a mut [f64]>,
     pub(super) intensity_high: Option<&'a mut [f64]>,
     pub(super) intensity_low: Option<&'a mut [f64]>,
@@ -132,6 +172,7 @@ pub(super) struct TileOutBufs {
     lo: Vec<f64>,
     n_valid: Vec<i32>,
     trend: Vec<f64>,
+    replay: Vec<ReplayRow>,
     intensity: Vec<f64>,
     intensity_high: Vec<f64>,
     intensity_low: Vec<f64>,
@@ -175,6 +216,7 @@ where
     let mut lo = optional_buf(flags.lo, clim_len, f64::NAN);
     let mut n_valid = optional_buf(flags.n_valid, clim_len, 0i32);
     let mut trend = optional_buf(flags.trend, n_active * 3, f64::NAN);
+    let mut replay = optional_buf(flags.trend, n_active, ReplayRow::default());
     let mut intensity = optional_buf(flags.intensity, det_len, f64::NAN);
     let mut intensity_high = optional_buf(flags.intensity_high, det_len, f64::NAN);
     let mut intensity_low = optional_buf(flags.intensity_low, det_len, f64::NAN);
@@ -197,7 +239,9 @@ where
         let h_slots = opt_chunks_mut(&mut hi, flags.clim_stride, n_active);
         let l_slots = opt_chunks_mut(&mut lo, flags.clim_stride, n_active);
         let nv_slots = opt_chunks_mut(&mut n_valid, flags.clim_stride, n_active);
-        let t_slots = opt_chunks_mut(&mut trend, 3, n_active);
+        let t_slots = opt_chunks_mut(&mut trend, 3, n_active)
+            .zip(opt_chunks_mut(&mut replay, 1, n_active))
+            .map(|(tr, rows)| tr.zip(rows.map(|r| &mut r[0])));
         let i_slots = opt_chunks_mut(&mut intensity, n_det, n_active);
         let ih_slots = opt_chunks_mut(&mut intensity_high, n_det, n_active);
         let il_slots = opt_chunks_mut(&mut intensity_low, n_det, n_active);
@@ -258,6 +302,7 @@ where
         lo,
         n_valid,
         trend,
+        replay,
         intensity,
         intensity_high,
         intensity_low,
@@ -386,6 +431,7 @@ impl TileOutBufs {
             }
         }
         if flags.trend {
+            export_replay(&out, &self.replay)?;
             out.set_item(
                 "trend",
                 vec_to_opt_array2(py, self.trend, (n_active, 3), true)?,

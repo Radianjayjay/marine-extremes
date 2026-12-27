@@ -48,15 +48,47 @@ Percentiles do **not** generally enclose the mean. Counterexample: `[0]*10 + [10
 
 ### INV-C02 — Moving windows equal independent year masks (PROVEN)
 
-For `Clamp` and `Shrink`, every deduplicated `MovingSchedule` plan is bit-identical to independently constructing the naive inclusive year interval, slicing the same samples, and computing its climatology. Duplicate detection years share one plan. The direct runs together cover the union of clipped sample windows, with each index counted once even when windows overlap.
+Let `R` be the set of reference years, `y` a detection year and `w ≥ 1` the requested integer width. All intervals below include both endpoints. Define
 
-*References:* `src/baseline/moving.rs::build_moving_schedule`; `src/proptests.rs::{moving_schedule_matches_naive_year_masks, merged_window_runs_match_boolean_inclusion, long_window_run_splits_without_losing_samples}`.
+```text
+I(y,w) = [y - floor((w-1)/2), y + floor(w/2)]   centered
+       = [y - w + 1, y]                          trailing.
+```
+
+The extra year of an even centered window falls on the later side. **Shrink** selects exactly `R ∩ I(y,w)`, even for detection years outside the reference period. **Clamp** uses `k = min(w, max(R) - min(R) + 1)` and translates `I(y,k)` by the smallest shift that places both endpoints inside the reference span, then intersects with `R`. Gaps remain gaps. An empty selection gives zero valid samples and NaN curves. Identical clipped intervals share one plan, including disjoint requests with empty intervals.
+
+The scheduler uses saturating `i64` arithmetic. Even half of `i64::MAX` exceeds the distance between any two `i32` years, so saturation preserves membership. A cap based on reference span would fail for 2015 with the centered 31-year interval [2000, 2030], which includes all ten years from 2005 through 2014.
+
+**Verification boundary.** The property test enumerates actual reference years using signed distances in `i128`. It checks direct sample indices at zero day half-width, detection assignments and bitwise curve agreement against the resulting mask. Generated cases include gapped years, both directions and boundaries, odd and even widths through `usize::MAX`, repeated detections and both `i32` extremes. The curve comparison shares the climatology kernel. Separate tests check the union of overlapping day windows and monthly percentile and standard-deviation results. Year selection applies to nominal window centers, so a nonzero day half-width can still include neighboring buffer samples.
+
+*References:* `src/baseline/moving.rs::build_moving_schedule`, `src/proptests.rs::{moving_schedule_matches_naive_year_masks, merged_window_runs_match_boolean_inclusion, long_window_run_splits_without_losing_samples}`, `tests/test_v1_m2_s01_rust.py`.
 
 ### INV-C03 — Centered linear detrending matches naive OLS (PROVEN)
 
 Linear detrending leaves NaNs at exactly the input NaN positions. Its output matches an independent ordinary-least-squares fit using the naive slope `Σ(t-mean_t)(y-mean_y)/Σ(t-mean_t)²` and intercept/mean centering, within floating-point summation tolerance. No interpolation or NaN filling occurs.
 
 *References:* `src/baseline/detrend.rs::detrend_pixel_into`; `src/proptests.rs::linear_detrend_preserves_nans_and_fit_mean`.
+
+### INV-C04 — Per-pixel trend replay preserves fit centering (CONDITIONAL)
+
+Use zero-based steps `t` on the original full input axis, retaining the original origin and cadence for later subsets. For each pixel, `F` contains steps with a nonzero fit mask and a finite value after masking. The fit exports `trend_n_fit = |F|`, `trend_t_mean = mean_F(t)` and `trend_fit_mean = mean_F(value)`. With fewer than two points, the fit and corrected series are undefined and replay must yield NaNs. Quadratic fits can fall back to linear.
+
+The unchanged `trend` columns are the intercept, slope per step and quadratic coefficient per squared step. In real arithmetic the correction subtracted from a finite value is `intercept + slope*dt + quadratic*dt² - trend_fit_mean`, with `dt = t - trend_t_mean`. For the same floating-point evaluation order as Rust, use the normalized coefficients directly. The following expressions omit the `trend_` prefix on replay keys.
+
+```text
+u = (t - t_mean) / scale
+if raw_quadratic:
+    removed = (intercept + a1*u + a2*u*u) - fit_mean
+else:
+    removed = a1*u + a2*(u*u - u2_mean)
+corrected = value - removed
+```
+
+For quadratic fits, `scale = max(1, (max(F) - min(F))/2)` and `u2_mean = mean_F(u²)`. Ordinary quadratic OLS uses the first branch, including after seasonal adjustment falls back to ordinary OLS. Seasonally adjusted quadratic fits use the second branch. Linear fits use the second branch with `scale = 1`, `a1 = slope` and `a2 = u2_mean = 0`. Nonfinite inputs remain missing. Apply the correction once to raw data.
+
+`FixedPlan.run_detrended_tile` returns these arrays in active-row order. `FixedPlan.compute_detrended_climatology(..., replay_out=d)` populates dictionary `d` in input-row order and preserves the five-item return tuple. The Rust and binding tests cover missing samples, partial fit masks, later steps, seasonal adjustment and fallbacks. They check the per-step polynomial within `1e-12` on the test series and exact replay with normalized coefficients. File metadata and calendar alignment are caller responsibilities.
+
+*References:* `src/baseline/detrend.rs::tests`, `tests/test_v1_m2_s01_rust.py::test_replay_masked_subset_on_later_steps`.
 
 ## 2. Event state machine
 

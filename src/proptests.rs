@@ -830,38 +830,48 @@ proptest! {
 
     #[test]
     fn moving_schedule_matches_naive_year_masks(
-        years_n in 2usize..=9,
-        det_years in prop::collection::vec(2000i32..2009, 1..20),
-        window_years in 1usize..=12,
+        ref_years in prop::collection::btree_set(2000i32..2020, 2..=12),
+        mut det_years in prop::collection::vec(1980i32..2040, 1..12),
+        window_years in prop_oneof![
+            3 => 1usize..=50,
+            1 => prop::sample::select(vec![100_000, i32::MAX as usize, usize::MAX]),
+        ],
         center in any::<bool>(),
         boundary in prop::sample::select(vec![MovingBoundary::Clamp, MovingBoundary::Shrink]),
     ) {
-        prop_assume!(det_years.iter().all(|y| (*y as usize) < 2000 + years_n));
+        let first = *ref_years.first().unwrap();
+        let last = *ref_years.last().unwrap();
+        det_years.extend([i32::MIN, first - 1, first, last, last + 1, last + 1, i32::MAX]);
         let year_len = 4usize;
-        let clim_years: Vec<i32> = (0..years_n).flat_map(|y| std::iter::repeat_n(2000 + y as i32, year_len)).collect();
-        let clim_doys: Vec<u16> = (0..years_n).flat_map(|_| 1..=year_len as u16).collect();
+        let clim_years: Vec<i32> = ref_years.iter().flat_map(|&y| std::iter::repeat_n(y, year_len)).collect();
+        let clim_doys: Vec<u16> = ref_years.iter().flat_map(|_| 1..=year_len as u16).collect();
         let schedule = build_moving_schedule(&clim_years, &clim_doys, &det_years, year_len, window_years, center, boundary, 0, Feb29Mode::WindowDirect);
         let values: Vec<f64> = (0..clim_years.len()).map(|i| (i % 17) as f64 - 4.0).collect();
         let mut expected_sc = ClimatologyScratch::new(year_len);
         let mut actual_sc = ClimatologyScratch::new(year_len);
-        let y_min = 2000;
-        let y_max = 2000 + years_n as i32 - 1;
-        for (yi, &year) in schedule.det_unique_years.iter().enumerate() {
-            let eff = match boundary {
-                MovingBoundary::Clamp => window_years.min(years_n),
-                MovingBoundary::Shrink => window_years.min(2 * years_n),
-            } as i32;
-            let left = if center { (eff - 1) / 2 } else { eff - 1 };
-            let right = if center { eff - 1 - left } else { 0 };
-            let mut ws = year - left;
-            let mut we = year + right;
-            match boundary {
-                MovingBoundary::Clamp => {
-                    if ws < y_min { let shift = y_min - ws; ws = y_min; we = (we + shift).min(y_max); }
-                    if we > y_max { let shift = we - y_max; we = y_max; ws = (ws - shift).max(y_min); }
+        let mut unique = det_years.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        prop_assert_eq!(&schedule.det_unique_years, &unique);
+        for (yi, &year) in unique.iter().enumerate() {
+            // Test membership by signed distance in i128, independent of the schedule's
+            // endpoint arithmetic. Even centered windows include the later tie.
+            let width = window_years as i128;
+            let anchor = i128::from(year);
+            let in_window = |y: i32| {
+                let delta = i128::from(y) - anchor;
+                match boundary {
+                    MovingBoundary::Shrink if center => -width < 2 * delta && 2 * delta <= width,
+                    MovingBoundary::Shrink => (0..width).contains(&-delta),
+                    MovingBoundary::Clamp => {
+                        let span = i128::from(last - first + 1);
+                        let len = width.min(span);
+                        let end = (anchor + if center { len / 2 } else { 0 })
+                            .clamp(i128::from(first) + len - 1, i128::from(last));
+                        (0..len).contains(&(end - i128::from(y)))
+                    }
                 }
-                MovingBoundary::Shrink => { ws = ws.max(y_min); we = we.min(y_max); }
-            }
+            };
             let matching: Vec<usize> = schedule.window_output_years.iter().enumerate().filter_map(|(w, ys)| ys.contains(&yi).then_some(w)).collect();
             prop_assert_eq!(matching.len(), 1);
             let w = matching[0];
@@ -870,7 +880,15 @@ proptest! {
                     prop_assert!(schedule.window_det_positions[w].contains(&det_i));
                 }
             }
-            let mask: Vec<u8> = clim_years.iter().map(|y| u8::from(*y >= ws && *y <= we)).collect();
+            let crate::baseline::WindowSamples::DirectRuns { runs, .. } = &schedule.plans[w].samples else { panic!() };
+            let expected_years: Vec<_> = ref_years.iter().copied().filter(|&y| in_window(y)).collect();
+            for run in runs {
+                let actual_years: Vec<_> = run.iter()
+                    .flat_map(|&(start, len)| &clim_years[start as usize..start as usize + len as usize])
+                    .copied().collect();
+                prop_assert_eq!(&actual_years, &expected_years);
+            }
+            let mask: Vec<u8> = clim_years.iter().map(|&y| u8::from(in_window(y))).collect();
             let plan = build_window_plan(&clim_years, &clim_doys, &mask, year_len, 0, Feb29Mode::WindowDirect);
             compute_pixel_climatology_into(&values, &plan, 0.9, 0.1, ThresholdMethod::Percentile, 3, 0.0, 0, &CompatConfig::default(), &mut expected_sc);
             compute_pixel_climatology_into(&values, &schedule.plans[w], 0.9, 0.1, ThresholdMethod::Percentile, 3, 0.0, 0, &CompatConfig::default(), &mut actual_sc);
