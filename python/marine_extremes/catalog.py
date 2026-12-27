@@ -60,7 +60,7 @@ AGGREGATE_EVENT_COLS: tuple[str, ...] = ("event_type", "duration", "date_start",
 
 #: Canonical event columns that spatial coordinates/index columns must never overwrite (G02).
 RESERVED_EVENT_COLUMNS: frozenset[str] = frozenset(
-    {"pixel_idx", "event_type", *DATE_EVENT_COLS, *(name for name, _ in EVENT_FIXED_COLS)}
+    {"grid_offsets", "events", "pixel_idx", "event_type", *DATE_EVENT_COLS, *(name for name, _ in EVENT_FIXED_COLS)}
 )
 
 #: File-attribute name persisting the G02 spatial column mapping across catalog reopen.
@@ -142,7 +142,7 @@ def _attach_coord_roles(
 
 
 def _parquet_chunks_for_runs(
-    path: Path, columns: Sequence[str] | None, runs: Sequence[tuple[int, int]],
+    path: Path, columns: Sequence[str] | None, runs: Sequence[tuple[int, int]], chunk_rows: int = 200_000,
 ) -> Iterator[tuple[int, pa.Table, int]]:
     """Read only the Parquet row groups intersecting ``runs``, projected to ``columns``.
 
@@ -171,20 +171,21 @@ def _parquet_chunks_for_runs(
                 break
             if sorted_runs[run_idx][0] >= end:
                 continue
-            # Collect every run slice intersecting this row group, then decode the row group ONCE.
-            table = pf.read_row_group(rg, columns=cols)
             rg_flag = 1
-            j = run_idx
-            while j < n_runs and sorted_runs[j][0] < end:
-                rs, re_ = sorted_runs[j]
-                first = max(0, rs - begin)
-                last = min(end - begin, re_ - begin)
-                if last > first:
-                    yield begin + first, table.slice(first, last - first), rg_flag
+            for batch in pf.iter_batches(row_groups=[rg], columns=cols, batch_size=chunk_rows):
+                stop = begin + batch.num_rows
+                while run_idx < n_runs and sorted_runs[run_idx][0] < stop:
+                    lo, hi = sorted_runs[run_idx]
+                    first = max(begin, lo)
+                    last = min(stop, hi)
+                    yield first, pa.Table.from_batches([batch.slice(first - begin, last - first)]), rg_flag
                     rg_flag = 0
-                if re_ <= end:
-                    run_idx = j + 1
-                j += 1
+                    if hi > stop:
+                        break
+                    run_idx += 1
+                begin = stop
+                if run_idx == n_runs or sorted_runs[run_idx][0] >= end:
+                    break
 
 
 def is_str_dtype(dt: Any) -> bool:
@@ -300,8 +301,7 @@ def build_arrow_table_from_core(
         if col_dt is np.float64 and f_dt != np.float64:
             arr = arr.astype(f_dt, copy=False)
         cols[name] = arr
-    roles = coord_roles if coord_roles is not None else geography.lookup_coord_roles(spatial_dims, spatial_coords)
-    return _attach_coord_roles(pa.table(cols), mapping, roles)
+    return _attach_coord_roles(pa.table(cols), mapping, coord_roles)
 
 def _fmt_lat(v: float) -> str:
     if not np.isfinite(v):
@@ -466,7 +466,7 @@ class _BaseEventStore:
         if columns is None:
             return table
         wanted = [c for c in columns if c in table.column_names]
-        return table.select(wanted) if len(wanted) != table.num_columns else table
+        return table.select(wanted) if wanted != table.column_names else table
 
 class MemoryEventStore(_BaseEventStore):
     """In-memory Arrow-table adapter for EventStore."""
@@ -849,8 +849,6 @@ class EventCatalog:
             schema = None
         for dim, role in geography.roles_from_schema(schema, dim_columns).items():
             roles.setdefault(dim, role)
-        for dim, role in geography.lookup_coord_roles(self.spatial_dims, self.spatial_coords).items():
-            roles.setdefault(dim, role)
         for dim in self.spatial_dims:
             if dim not in roles:
                 role = geography.coord_role(dim, None)
@@ -881,8 +879,11 @@ class EventCatalog:
 
     def _resolve_dim_key(self, key: str) -> str | None:
         """Resolve a region/selector key to a spatial dim via CF-aware lat/lon/depth aliases."""
-        if key in self.spatial_dims:
-            return key
+        matches = [d for d in self.spatial_dims if key in (d, self.spatial_columns[d][0])]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous coordinate selector '{key}' matching dims {matches}")
+        if matches:
+            return matches[0]
         lowered = str(key).strip().lower()
         groups = (
             (geography.LATITUDE_COORD_NAMES | {"y"}, "latitude", "Y"),
@@ -907,9 +908,8 @@ class EventCatalog:
             return True
         if str(role.get("axis", "")).strip().upper() == axis:
             return True
-        units = str(role.get("units", "")).strip().lower().replace("_", "")
-        return (axis == "Y" and units in {"degreesnorth", "degreenorth", "degreesn", "degreen"}) or (
-            axis == "X" and units in {"degreeseast", "degreeeast", "degreese", "degreee"}
+        return (axis == "Y" and geography.coord_attrs_are_latitude(role)) or (
+            axis == "X" and geography.coord_attrs_are_longitude(role)
         )
 
     def _axis_mask(self, dim: str, bounds: Any) -> np.ndarray:
@@ -1060,32 +1060,13 @@ class EventCatalog:
         self, columns: Sequence[str] | None, chunk_rows: int,
     ) -> Iterator[tuple[int, pa.Table]]:
         """Full-catalog scan with column projection pushed into the store when it supports it."""
-        total = len(self)
-        names = self._available_columns()
-        wanted = list(columns) if columns is not None else list(names)
-        iter_columns = getattr(self._store, "_iter_columns_fn", None)
-        if iter_columns is not None and chunk_rows > 0 and (not wanted or all(c in names for c in wanted)):
-            row_groups = 0
-            parquet_path = self._parquet_path()
-            if parquet_path is not None:
-                import pyarrow.parquet as pq
-
-                with pq.ParquetFile(parquet_path) as pf:
-                    row_groups = int(pf.num_row_groups)
-            offset = 0
-            first_chunk = True
-            for chunk in iter_columns(wanted, chunk_rows):
-                self._record_read(chunk, row_groups=row_groups if first_chunk else 0, full_scan=True)
-                first_chunk = False
-                yield offset, chunk
-                offset += int(chunk.num_rows)
-            return
+        row_groups = getattr(self._store, "num_row_groups", 0)
         offset = 0
-        for chunk in self._store.iter_chunks(total, chunk_rows=chunk_rows):
-            projected = _BaseEventStore._project(chunk, columns)
-            self._record_read(projected, full_scan=True)
-            yield offset, projected
-            offset += int(chunk.num_rows)
+        for chunk in self._store.iter_chunks(len(self), chunk_rows=chunk_rows, columns=columns):
+            self._record_read(chunk, row_groups=row_groups, full_scan=True)
+            row_groups = 0
+            yield offset, chunk
+            offset += chunk.num_rows
 
     def _iter_query_chunks(
         self, columns: Sequence[str] | None, chunk_rows: int, runs: Sequence[tuple[int, int]] | None,
@@ -1095,15 +1076,17 @@ class EventCatalog:
             yield from self._iter_full_chunks(columns, chunk_rows)
             return
         parquet_path = self._parquet_path()
-        if parquet_path is not None:
-            for first, table, groups in _parquet_chunks_for_runs(parquet_path, columns, runs):
+        iter_runs = getattr(self._store, "iter_runs", None)
+        if parquet_path is not None or iter_runs is not None:
+            chunks = (_parquet_chunks_for_runs(parquet_path, columns, runs, chunk_rows)
+                      if parquet_path is not None else iter_runs(columns, runs, chunk_rows))
+            for first, table, groups in chunks:
                 self._record_read(table, row_groups=groups)
                 yield first, table
             return
         for row_start, row_stop in runs:
-            table = self._read_rows(row_start, row_stop, columns)
-            for s0 in range(0, table.num_rows, chunk_rows):
-                yield row_start + s0, table.slice(s0, chunk_rows)
+            for start in range(row_start, row_stop, chunk_rows):
+                yield start, self._read_rows(start, min(start + chunk_rows, row_stop), columns)
 
     @property
     def n_pixels(self) -> int:
@@ -1123,11 +1106,6 @@ class EventCatalog:
     def iter_chunks(self, chunk_rows: int = 200_000, columns: Sequence[str] | None = None) -> Iterator[pa.Table]:
         """Yield Arrow table chunks without loading disk-backed catalogs fully into memory."""
         self._reset_query_stats()
-        if columns is None:
-            for table in self._store.iter_chunks(len(self), chunk_rows=chunk_rows):
-                self._record_read(table, full_scan=True)
-                yield table
-            return
         for _start, table in self._iter_full_chunks(columns, chunk_rows):
             yield table
 
@@ -1436,11 +1414,24 @@ class EventCatalog:
         return self.save(path, fmt="mat", mat_layout=layout)
 
     @classmethod
-    def open(cls, path: str | Path, in_memory: bool = False) -> EventCatalog:
+    def open(
+        cls, path: str | Path, in_memory: bool = False, *,
+        dtype: dict[str, Any] | None = None, keep_default_na: bool | None = None,
+    ) -> EventCatalog:
         """Open a single-file EventCatalog (``.parquet``, ``.feather``, ``.csv``, ``.nc``, ``.mat``, ``.zarr``, ``.npz``)."""
         from marine_extremes.io import open_single_file
 
-        _, catalog, metadata, closers = open_single_file(path, events_in_memory=in_memory)
+        if dtype is not None or keep_default_na is not None:
+            from marine_extremes.io.common import detect_file_format
+            from marine_extremes.io.tabular import _CsvAdapter
+
+            if detect_file_format(Path(path)) != "csv":
+                raise ValueError("dtype and keep_default_na are supported only for CSV")
+            _, catalog, metadata, closers = _CsvAdapter().open(
+                Path(path), events_in_memory=in_memory, dtype=dtype, keep_default_na=keep_default_na,
+            )
+        else:
+            _, catalog, metadata, closers = open_single_file(path, events_in_memory=in_memory)
         try:
             if catalog is None:
                 raise ValueError(f"File '{path}' does not contain an event catalog.")

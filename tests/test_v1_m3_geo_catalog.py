@@ -425,3 +425,69 @@ def test_m42_shard_store_iter_chunks_protocol_and_spawn_env_refcount(tmp_path):
             os.environ.pop("OPENBLAS_NUM_THREADS", None)
         else:
             os.environ["OPENBLAS_NUM_THREADS"] = orig
+
+
+@pytest.mark.parametrize("unit", ["degrees_east", "degree_east", "degrees_E", "degree_E", "degreesE", "degreeE"])
+def test_units_only_crop_and_no_role_leak(unit):
+    da = field("x", [0, 90, 180, 270])
+    da.x.attrs["units"] = unit
+    assert geography.coord_attrs_are_latitude({"units": unit.replace("east", "north").replace("E", "N")})
+    with mx.detect(da, baseline=TH, region={"lon": [270, 0]}) as result:
+        assert result.events.spatial_coords["x"].tolist() == [270, 0]
+        assert result.events.is_longitude_dim("x")
+    for labels in ([270, 0], [0, 90, 180, 270]):
+        with mx.detect(field("x", labels), baseline=TH) as result:
+            assert not result.events.is_longitude_dim("x")
+
+
+@pytest.mark.parametrize("fmt", ["nc", "parquet", "zarr"])
+@pytest.mark.parametrize("dim", ["duration", "grid_offsets"])
+def test_backend_names_and_mapped_selector(tmp_path, fmt, dim):
+    def check(events):
+        assert events.sel(**{f"coord_{dim}": 7}).pixel_idx.tolist() == [0]
+        with pytest.raises(KeyError, match="Duplicate"):
+            events.sel(**{dim: 7, f"coord_{dim}": 8})
+
+    with_catalog(field(dim, [7, 8]), fmt, tmp_path, check)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_arrow_projection_and_bounded_region_batches(tmp_path, monkeypatch, sharded):
+    da = field("x", range(0, 360, 30))
+    da.x.attrs["units"] = "degreeE"
+    path = tmp_path / "bounded.parquet"
+    for shard in ([(0, 2), (1, 2)] if sharded else [None]):
+        with mx.detect(da, out=path, shard=shard, baseline=TH):
+            pass
+    cat = mx.open_shards(tmp_path) if sharded else mx.EventCatalog.open(path)
+    assert cat.sel(x=-90).pixel_idx.tolist() == [9]
+    calls = []
+    original = pq.ParquetFile.iter_batches
+
+    def observed(self, *args, **kwargs):
+        calls.append((kwargs["batch_size"], kwargs["columns"]))
+        yield from original(self, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", observed)
+    assert sum(len(t) for t in cat.iter_chunks(2, columns=["duration"])) == 12
+    assert calls and all(size <= 2 and cols == ["duration"] for size, cols in calls)
+    calls.clear()
+    frames = list(cat.iter_filtered(region={"lon": [0, 360]}, chunk_rows=2, columns=["duration"]))
+    assert max(map(len, frames)) <= 2
+    assert pd.concat(frames).index.tolist() == list(range(12))
+    assert calls and all(size <= 2 and cols == ["pixel_idx", "duration"] for size, cols in calls)
+
+
+@pytest.mark.parametrize("fmt", ["nc", "parquet"])
+def test_events_group_name_collision(tmp_path, fmt):
+    path = tmp_path / f"collision.{fmt}"
+    with mx.detect(field("events", [1, 2]), out=path, baseline=TH):
+        pass
+    with mx.open(path) as result:
+        assert result.events.sel(coord_events=2).pixel_idx.tolist() == [1]
+
+
+def test_mapped_selector_ambiguity():
+    da = field("duration", [1, 2]).expand_dims(coord_duration=[3, 4], axis=2)
+    with mx.detect(da, baseline=TH) as result, pytest.raises(ValueError, match="Ambiguous"):
+        result.events.sel(coord_duration=1)

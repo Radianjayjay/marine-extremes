@@ -111,13 +111,12 @@ _REGION_ALIAS_GROUPS: tuple[tuple[frozenset[str], str, str], ...] = (
 
 def _matches_region_axis(da, dim, names, standard_name, axis):
     attrs = da.coords[dim].attrs if dim in da.coords else {}
-    units = str(attrs.get("units", "")).lower().replace("_", "")
     return (
         str(dim).strip().lower() in names
         or str(attrs.get("standard_name", "")).strip().lower() == standard_name
         or str(attrs.get("axis", "")).strip().upper() == axis
-        or (axis == "Y" and units in {"degreesnorth", "degreenorth", "degreesn", "degreen"})
-        or (axis == "X" and units in {"degreeseast", "degreeeast", "degreese", "degreee"})
+        or (axis == "Y" and geography.coord_attrs_are_latitude(attrs))
+        or (axis == "X" and geography.coord_attrs_are_longitude(attrs))
     )
 
 
@@ -292,15 +291,30 @@ def _single_thread_spawn_env() -> Iterator[None]:
                 _SPAWN_ENV_SAVED.clear()
 
 
-def _pool_limit(path: Path, resources: dict) -> tuple[int, bool, str]:
+_WORKER_BYTES = 256 * 1024**2
+
+
+def _reader_allowance(resources: dict, budget: int | None = None) -> int:
+    # Available memory already excludes resident pages. Total caps include the parent.
+    available = resources["avail_bytes"]
+    caps = [n for n in (resources.get("hard_cap_bytes"), budget) if n is not None]
+    if not caps:
+        return available
+    try:
+        resident = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError, AttributeError):
+        resident = _WORKER_BYTES
+    return max(0, min(available, min(caps) - max(resident, _WORKER_BYTES)))
+
+
+def _pool_limit(path: Path, resources: dict, *, allowance: int | None = None) -> tuple[int, bool, str]:
     cpus = runtime.pool_cpu_count()
     soft = resources.get("nofile_soft")
     # Reserve handles for input, output, and the executor's control pipes.
     fd_cap = max(1, (soft - 16) // 4) if soft and soft > 0 else 8
     network, _ = runtime.is_network_filesystem(path)
-    memory = min(resources["avail_bytes"], resources.get("hard_cap_bytes") or resources["avail_bytes"])
-    # Spawn imports the scientific Python stack in every child.
-    ram_cap = max(1, memory // (256 * 1024**2))
+    memory = _reader_allowance(resources) if allowance is None else allowance
+    ram_cap = max(1, memory // _WORKER_BYTES)
     limit = min(cpus, fd_cap, ram_cap, 4 if network else 8)
     location = "network" if network else "local"
     reason = f"{location} input, CPU/spawn cap {cpus}, FD cap {fd_cap}, RAM cap {ram_cap}"
@@ -1301,23 +1315,6 @@ def _mask_decoded_range(da: xr.DataArray) -> xr.DataArray:
     return result
 
 
-def _mask_dataset_decoded_range(ds: xr.Dataset) -> xr.Dataset:
-    """Apply CF valid_range/valid_min/valid_max masking to decoded dataset variables (e.g. Zarr)."""
-    updates: dict[str, xr.Variable] = {}
-    for name, var in ds.variables.items():
-        if var.dtype.kind not in "iuf":
-            continue
-        if not (_CF_RANGE_ATTR_KEYS.intersection(var.attrs) or "_Unsigned" in var.encoding):
-            continue
-        updates[name] = _mask_decoded_range(ds[name]).variable
-    if not updates:
-        return ds
-    out = ds.copy(deep=False)
-    for name, var in updates.items():
-        out[name] = var
-    return out
-
-
 def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: bool = False) -> xr.Dataset:
     kw: dict[str, Any] = {
         "combine": "by_coords",
@@ -1332,8 +1329,8 @@ def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: b
         kw.update(compat="override")
     if zarr:
         kw.update(engine="zarr", consolidated=False)
-    elif mask_and_scale:
-        kw.update(decode_cf=False, preprocess=_decode_netcdf)
+    if mask_and_scale:
+        kw.update(decode_cf=False, mask_and_scale=False, preprocess=_decode_netcdf)
     if not zarr and importlib.util.find_spec("dask") is not None:
         # Keep large heterogeneous fallback arrays lazy so open_mfdataset does not
         # eagerly materialize multi-hundred-GiB variables into RAM during combine.
@@ -2031,8 +2028,6 @@ def open_path_dataset(
             if _METADATA_ONLY.get() and not zarr:
                 raise ValueError("Cannot safely plan a heterogeneous multi-file input without reading fields.")
             ds = _open_mfdataset_fallback(paths, mask_and_scale, zarr=zarr)
-        if zarr and mask_and_scale:
-            ds = _mask_dataset_decoded_range(ds)
         sources = tuple(p.resolve() for p in paths)
         for var in ds.variables.values():
             var.encoding["_mx_source_paths"] = sources
@@ -2041,12 +2036,16 @@ def open_path_dataset(
     p = paths[0]
     is_zarr = p.is_dir() or p.suffix == ".zarr"
     ds = (
-        xr.open_zarr(p, consolidated=False, mask_and_scale=mask_and_scale)
+        xr.open_zarr(p, consolidated=False, decode_cf=not mask_and_scale, mask_and_scale=False)
         if is_zarr
         else _open_netcdf(p, mask_and_scale)
     )
     if is_zarr and mask_and_scale:
-        ds = _mask_dataset_decoded_range(ds)
+        try:
+            ds = _decode_netcdf(ds)
+        except BaseException:
+            ds.close()
+            raise
     for var in ds.variables.values():
         var.encoding["_mx_decode_policy"] = DECODE_POLICY if mask_and_scale else "raw"
     return ds, paths
@@ -2147,9 +2146,6 @@ def open_data_input(
                 spatial_coords[d] = np.asarray(da.coords[d].values)
             else:
                 spatial_coords[d] = np.arange(da.sizes[d], dtype=np.int64)
-
-        # G01: remember CF coordinate roles so a catalog built on this grid keeps them.
-        geography.register_coord_roles(spatial_dims, spatial_coords, geography.coord_roles_from_da(da, spatial_dims))
 
         return OpenedInput(
             da=da,
@@ -2693,7 +2689,7 @@ def preread_time_batched(
     def store(start, stop, slab):
         arr_mem[:, start:stop] = slab.T
 
-    if not read_direct_multifile(opened, dt, mem_bytes, total_pixels, store):
+    if not read_direct_multifile(opened, dt, remaining, total_pixels, store):
         for t0 in range(0, n_time, batch_steps):
             t1 = min(n_time, t0 + batch_steps)
             arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(opened, full_tile, slice(t0, t1), dtype=dt)
@@ -2917,8 +2913,4 @@ def _apply_region(
         opened.spatial_dims = tuple(d for d in da.dims if d != opened.time_dim)
         opened.spatial_shape = tuple(da.sizes[d] for d in opened.spatial_dims)
         opened.spatial_coords = {d: opened.spatial_coords[d] for d in opened.spatial_dims}
-    # G01: re-register roles for the cropped grid so the catalog keeps cyclic longitude semantics.
-    geography.register_coord_roles(
-        opened.spatial_dims, opened.spatial_coords, geography.coord_roles_from_da(opened.da, opened.spatial_dims)
-    )
     return mask

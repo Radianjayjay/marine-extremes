@@ -11,6 +11,7 @@ import numpy as np
 import pyarrow as pa
 import xarray as xr
 
+from marine_extremes import geography
 from marine_extremes.calendar import time_to_cf_days
 from marine_extremes.catalog import (
     DATE_EVENT_COLS,
@@ -162,7 +163,12 @@ class _NetCDFWriter:
 
     def _init_events_group(self, schema: pa.Schema) -> None:
         assert self._ds is not None
-        grp = self._ds.createGroup("events")
+        group_name = "events"
+        while group_name in self._ds.variables:
+            group_name = "_" + group_name
+        if group_name != "events":
+            self._ds.setncattr("marine_extremes_events_group", group_name)
+        grp = self._ds.createGroup(group_name)
         grp.createDimension("event", None)
         self._ev_grp = grp
         for fld in schema:
@@ -314,7 +320,8 @@ class _NetCDFAdapter:
             meta = json.loads(meta_json) if meta_json else {}
             cal = calendar if calendar is not None else meta.get("calendar")
             dres = date_resolution if date_resolution is not None else meta.get("date_resolution")
-            return _read_nc_events_group(ds.groups["events"], start=start, stop=stop, calendar=cal, date_resolution=dres)
+            group_name = getattr(ds, "marine_extremes_events_group", "events")
+            return _read_nc_events_group(ds.groups[group_name], start=start, stop=stop, calendar=cal, date_resolution=dres)
 
     def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         import netCDF4 as nc4
@@ -333,8 +340,9 @@ class _NetCDFAdapter:
             has_grids = any(v in nc.variables for v in ALL_GRID_VAR_NAMES)
 
             catalog = None
-            if "events" in nc.groups:
-                ev_grp = nc.groups["events"]
+            group_name = getattr(nc, "marine_extremes_events_group", "events")
+            if group_name in nc.groups:
+                ev_grp = nc.groups[group_name]
                 grid_offsets = ev_grp.variables["grid_offsets"][:]
                 if events_in_memory:
                     store = MemoryEventStore(
@@ -350,7 +358,10 @@ class _NetCDFAdapter:
                         calendar=cal,
                         date_resolution=dres,
                     )
-                catalog = EventCatalog(None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store)
+                catalog = EventCatalog(
+                    None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store,
+                    coord_roles=geography.unpack_coord_roles(metadata.get(geography.COORD_ROLES_ATTR)),
+                )
 
         grids_ds = xr.open_dataset(path) if has_grids else None
         return grids_ds, catalog, metadata, ([grids_ds] if grids_ds is not None else [])

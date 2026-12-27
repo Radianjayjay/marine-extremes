@@ -18,6 +18,7 @@ import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 import xarray as xr
 
+from marine_extremes import geography, runtime
 from marine_extremes.calendar import parse_csv_date_series
 from marine_extremes.catalog import (
     CSV_STANDARD_DTYPES,
@@ -257,8 +258,10 @@ def _read_single_parquet(path: Path) -> pa.Table:
 
 
 class _ParquetEventStore(DiskEventStore):
-    def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
-        return _ParquetAdapter._iter_columns(self._path, None, chunk_rows)
+    def iter_chunks(
+        self, n_rows: int, chunk_rows: int = 200_000, columns: Sequence[str] | None = None,
+    ) -> Iterator[pa.Table]:
+        return _ParquetAdapter._iter_columns(self._path, columns, chunk_rows)
 
 
 class _ParquetAdapter:
@@ -334,6 +337,7 @@ class _ParquetAdapter:
                 date_resolution=dres,
                 num_rows=int(pf.metadata.num_rows),
             )
+            store.num_row_groups = pf.num_row_groups
         catalog = EventCatalog(
             None,
             grid_offsets,
@@ -341,6 +345,7 @@ class _ParquetAdapter:
             spatial_shape,
             spatial_coords,
             store=store,
+            coord_roles=geography.unpack_coord_roles(metadata.get(geography.COORD_ROLES_ATTR)),
             cached_summary=cached_summary,
         )
         return None, catalog, metadata, []
@@ -388,6 +393,7 @@ class _FeatherAdapter:
         catalog = EventCatalog(
             tbl, _offsets_from_pixel_idx((pix,), n_pixels), spatial_dims, spatial_shape, spatial_coords,
             calendar=cal, date_resolution=dres,
+            coord_roles=geography.unpack_coord_roles(metadata.get(geography.COORD_ROLES_ATTR)),
         )
         return None, catalog, metadata, []
 
@@ -398,23 +404,7 @@ class _CsvAdapter:
 
     @staticmethod
     def _is_plain_numeric_coord_series(series: pd.Series) -> bool:
-        non_empty = [str(v) for v in series.tolist() if v != ""]
-        if not non_empty:
-            return False
-        for text in non_empty:
-            stripped = text.strip()
-            if not stripped:
-                return False
-            body = stripped[1:] if stripped[0] in "+-" else stripped
-            if len(body) > 1 and body[0] == "0" and body[1].isdigit():
-                return False
-            try:
-                val = float(stripped)
-            except ValueError:
-                return False
-            if not math.isfinite(val):
-                return False
-        return True
+        return bool(len(series) and series.str.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)(?:[.][0-9]+)?", na=False).all())
 
     @staticmethod
     def _resolve_csv_spatial_cols(
@@ -423,8 +413,9 @@ class _CsvAdapter:
         col_set = set(column_names)
         dims: list[str] = []
         mapping: dict[str, tuple[str | None, str]] = {}
+        coords = set()
         for col in column_names:
-            if not (col.endswith("_idx") and col != "pixel_idx"):
+            if col in coords or not (col.endswith("_idx") and col != "pixel_idx"):
                 continue
             stem = col.removesuffix("_idx")
             if stem.startswith("coord_"):
@@ -437,6 +428,8 @@ class _CsvAdapter:
                 coord_col = f"coord_{dim}"
             elif dim not in RESERVED_EVENT_COLUMNS and dim in col_set:
                 coord_col = dim
+            if coord_col is not None:
+                coords.add(coord_col)
             dims.append(dim)
             mapping[dim] = (coord_col, col)
         return tuple(dims), mapping
@@ -449,43 +442,53 @@ class _CsvAdapter:
         date_resolution: str | None = None,
         dtype: dict[str, Any] | None = None,
         keep_default_na: bool | None = None,
+        mem_bytes: int | None = None,
     ) -> pa.Table:
-        read_kwargs: dict[str, Any] = {}
-        auto_coord_cols: set[str] = set()
-        if dtype is None and keep_default_na is None:
-            header_cols = list(pd.read_csv(path, nrows=0).columns)
-            _, col_map = _CsvAdapter._resolve_csv_spatial_cols(header_cols)
-            auto_coord_cols = {
-                coord_col
-                for coord_col, _idx_col in col_map.values()
-                if coord_col is not None and coord_col not in RESERVED_EVENT_COLUMNS
-            }
-        string_cols = {
-            col for col, dt in (dtype or {}).items()
-            if dt is str or dt in ("str", "string", "object")
-        }
-        effective_dtype: dict[str, Any] = {}
-        if auto_coord_cols:
-            effective_dtype.update({c: str for c in auto_coord_cols})
-        if dtype is not None:
-            effective_dtype.update(dtype)
-        if effective_dtype:
-            read_kwargs["dtype"] = effective_dtype
-        if keep_default_na is not None:
-            read_kwargs["keep_default_na"] = keep_default_na
-        elif string_cols or auto_coord_cols:
-            read_kwargs["keep_default_na"] = False
-        df = pd.read_csv(path, **read_kwargs)
+        limit = runtime.parse_memory_limit("auto") if mem_bytes is None else mem_bytes
+        if path.stat().st_size > limit:
+            raise MemoryError("CSV materialization exceeds memory_limit. Use Parquet for lazy queries.")
+        header = pd.read_csv(path, nrows=0).columns
+        _, mapping = _CsvAdapter._resolve_csv_spatial_cols(header)
+        coords = {c for c, _ in mapping.values() if c is not None}
+        overrides = dtype or {}
+        inferred = coords - overrides.keys()
+        # A bare CSV has no type metadata. Numeric station identifiers stay textual unless overridden.
+        numeric = {c for c in inferred if c.lower() not in {"station", "station_id"}}
+        types = {**dict.fromkeys(inferred, str), **overrides}
+        if keep_default_na is None:
+            keep_default_na = not types
+        chunks = []
+        used = 0
+        with pd.read_csv(
+            path, dtype=types, keep_default_na=keep_default_na, chunksize=max(1, min(65536, limit // 4096))
+        ) as reader:
+            for df in reader:
+                if used + df.memory_usage(deep=True).sum() * 2 > limit:
+                    raise MemoryError("CSV materialization exceeds memory_limit. Use Parquet for lazy queries.")
+                numeric = {c for c in numeric if _CsvAdapter._is_plain_numeric_coord_series(df[c])}
+                for c in inferred:
+                    df[c] = df[c].astype("string")
+                chunk = _CsvAdapter._convert_chunk(df, types, not keep_default_na, calendar, date_resolution)
+                used += chunk.nbytes + chunk.num_rows * (32 + 8 * len(coords))
+                if used > limit:
+                    raise MemoryError("CSV materialization exceeds memory_limit. Use Parquet for lazy queries.")
+                chunks.append(chunk)
+        table = pa.concat_tables(chunks, promote_options="permissive")
+        chunks.clear()
+        for name in numeric:
+            col = table.column(name)
+            try:
+                values = col.cast(pa.int64())
+            except pa.ArrowInvalid:
+                values = col.cast(pa.float64())
+            table = table.set_column(table.schema.get_field_index(name), name, values)
+        return table.replace_schema_metadata(None)
+
+    @staticmethod
+    def _convert_chunk(df, types, na_disabled, calendar, date_resolution):
         raw_dates: dict[str, pd.Series] = {}
-        na_disabled = read_kwargs.get("keep_default_na") is False
-        for col_name in list(df.columns):
-            if col_name in string_cols:
-                continue
-            if col_name in auto_coord_cols:
-                if len(df) == 0:
-                    df[col_name] = df[col_name].astype("string")
-                elif _CsvAdapter._is_plain_numeric_coord_series(df[col_name]):
-                    df[col_name] = pd.to_numeric(df[col_name].replace("", np.nan), errors="raise")
+        for col_name in df.columns:
+            if col_name in types:
                 continue
             if col_name in CSV_STANDARD_DTYPES:
                 target_dt = CSV_STANDARD_DTYPES[col_name]
@@ -525,11 +528,15 @@ class _CsvAdapter:
         events_in_memory: bool,
         dtype: dict[str, Any] | None = None,
         keep_default_na: bool | None = None,
+        mem_bytes: int | None = None,
     ) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        if mem_bytes is None:
+            mem_bytes = runtime.parse_memory_limit("auto")
         tbl = self.read_events(
             path,
             dtype=dtype,
             keep_default_na=keep_default_na,
+            mem_bytes=mem_bytes,
         )
         spatial_dims, col_map = self._resolve_csv_spatial_cols(tbl.column_names)
         if spatial_dims and tbl.num_rows > 0:
@@ -539,11 +546,22 @@ class _CsvAdapter:
                 coord_col, idx_col = col_map[d]
                 idx_vals = tbl.column(idx_col).to_numpy(zero_copy_only=False).astype(np.int64)
                 sz = int(idx_vals.max()) + 1
+                if idx_vals.min() < 0:
+                    raise ValueError(f"Negative CSV spatial index in {idx_col}")
                 spatial_shape_list.append(sz)
+                # Sparse indices can describe a grid much larger than the file.
+                grid_bytes = (sum(spatial_shape_list) + math.prod(spatial_shape_list) + 1) * 8
+                if tbl.nbytes + grid_bytes > mem_bytes:
+                    raise MemoryError("CSV spatial grid exceeds memory_limit")
                 if coord_col is not None and coord_col in tbl.column_names:
-                    cvals = tbl.column(coord_col).to_numpy(zero_copy_only=False)
-                    coord_arr = np.full(sz, np.nan, dtype=np.float64) if np.issubdtype(cvals.dtype, np.number) else np.empty(sz, dtype=object)
-                    coord_arr[idx_vals] = cvals
+                    col = tbl.column(coord_col)
+                    numeric = pa.types.is_integer(col.type) or pa.types.is_floating(col.type)
+                    coord_arr = np.full(sz, np.nan) if numeric else np.empty(sz, dtype=object)
+                    start = 0
+                    for chunk in col.iterchunks():
+                        stop = start + len(chunk)
+                        coord_arr[idx_vals[start:stop]] = chunk.to_numpy(zero_copy_only=False)
+                        start = stop
                     spatial_coords[d] = coord_arr
                 else:
                     spatial_coords[d] = np.arange(sz, dtype=np.int64)
@@ -566,6 +584,8 @@ class _CsvAdapter:
             pix = np.array([], dtype=np.int64)
 
         if pix.size > 1 and np.any(pix[1:] < pix[:-1]):
+            if 2 * tbl.nbytes + 24 * tbl.num_rows > mem_bytes:
+                raise MemoryError("Sorting CSV rows exceeds memory_limit")
             order = np.argsort(pix, kind="stable")
             tbl = tbl.take(pa.array(order))
             pix = pix[order]
