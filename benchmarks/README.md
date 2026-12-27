@@ -59,14 +59,16 @@ All numbers below were measured on the same Torque/PBS cluster (`Intel Xeon Gold
 | **ERA5 44y** | Global 0.25° spool cache build (`62.2 GiB`) | ERA5 daily (`721×1440×16071`) | `node03` | `1,837.0 s` | **`1,197.3 s`** (`53.2 MiB/s`) | **1.53× faster** | `3.1 GiB` | **`2.89 GiB`** (`8` FDs) | — |
 | **ERA5 44y** | Global Fixed / Detrended / Moving 30y | ERA5 daily (`721×1440×16071`, Parquet) | `node03` | Moving `294.6 s` | Fixed `362.1 s` / Detrend **`136.9 s`** / Moving **`274.8 s`** | Async write overlap saves ~50–60 s | `11.5 GiB` | `8.2–11.6 GiB` (`8` FDs) | `68.28M` / `58.33M` / `56.36M` (0-diff) |
 
-### Full-scale cluster workloads verified across Waves 1–3 (v0.2.4 baseline + v0.2.5 parity)
+### Full-scale 4-node cluster suite verified across Waves 1–3 (`full_suite_025`, v0.2.5 0-diff vs v0.2.4)
 
-| Wave | Workload | Dataset / Grid | Nodes × Cores | Wall time | Peak RSS | Events | Notes |
+| Wave | Workload | Dataset / Grid | Nodes × Cores | Wall time | Peak RSS | Events (0-diff vs v0.2.4) | Notes |
 |---|---|---|---|---:|---:|---:|---|
-| 1 | 7-dataset SCS cross-check (`OISST`, `ERA5`, `OSTIA`, `C3S`, `GLORYS`, `BRAN`, `ORAS5`) | 1D–4D, daily & monthly, curvilinear & regular | `2 × 28` | full suite | `<12 GiB` | all 7 datasets cross-checked | Physical inter-dataset correlations & vertical attenuation validated |
-| 2 | Global 0.25° OISST 44y (`Fixed`+`Detrended`+`Moving`) | `720×1440×16071`, `clim_out` + Parquet | `1 × 28` | `19.6 min` total | `11.2 GiB` | `123.1M` / `105.4M` / `101.6M` | Reusable local `/tmp` spool across 3 baselines |
-| 2 | Full-depth 50L GLORYS & 51L BRAN 31y SCS | `50×301×241×11322` / `51×250×200×11322` | `2 × 28` | `52–68 min` | `14–18 GiB` | `102.4M` / `94.1M` | Local `/tmp` Zarr staging + Rust `transpose_spool` |
-| 3 | 3-node GCD-aligned concurrent Zarr + 0.05° OSTIA 10y | OISST 0.25° Zarr (`3` shards) & OSTIA 0.05° (`3600×7200×3652`, `3` shards) | `3 × 28` (`84` cores) | OISST `4.8 min` / OSTIA `48 min` | `8–16 GiB` / node | OSTIA `437.9M` events | Zero lock contention; `marine-extremes-merge` lossless parity |
+| 1 | 7-dataset SCS cross-check (`OISST`, `ERA5`, `OSTIA`, `C3S`, `GLORYS`, `BRAN`, `ORAS5`) | 11 surface + 100 m series (1D–4D, daily & monthly, curvilinear & regular) | `4 × 28` (`112` cores) | full suite (xcheck `20.5 s`) | `0.3–12.6 GiB` | all 11 series exact `0-diff` | Surface inter-dataset Pearson `r = 0.885–0.990`; C3S `17,106`-file streaming detect (`transpose_spool`) completed in **`5.3 min`** (`68.1 MiB/s`, `fd=9`, `304 MB` open RSS) |
+| 2 | Global 0.25° ERA5 44y (`cache_build` + `Fixed`/`Detrended`/`Moving 30y`) | `721×1440×16071` (`62.2 GiB` cache) | `1 × 28` | `27.3 m` cache + `7.5 m` / **`2.2 m`** / **`4.5 m`** | `10.4 GiB` | `68.28M` / `58.33M` / `56.36M` (`0-diff`) | `cache_reopen` `0.08 s`; Detrended `1.29×` faster (`134.8 s` vs `174.0 s`), Moving `1.08×` faster (`271.7 s` vs `294.6 s`) |
+| 2 | Global 0.25° OISST 44y (`cache_build` + `Fixed`/`Detrended`/`Moving 30y`) | `720×1440×16071` (`62.1 GiB` cache) | `1 × 28` | `22.8 m` cache + `5.0 m` / `2.5 m` / `4.4 m` | `10.9 GiB` | `71.44M` (`0-diff`) / `59.56M` / `58.31M` | `cache_reopen` `0.12 s`; reusable local `/tmp` spool across all 3 baselines |
+| 2 | Full-depth 50L GLORYS & 51L BRAN 31y SCS | `50×301×241×11322` (`153 GiB`) / `51×250×200×11322` (`108 GiB`) | `2 × 28` | `mx.detect`: `59.6 m` (`compute 235.3 s`) / `34.7 m` | **`5.28 GiB`** / **`6.80 GiB`** | **`96,548,547`** / **`69,941,682`** (`0-diff`) | Local `/tmp` Zarr staging + Rust `transpose_spool`; GLORYS compute `-13.0%` vs v0.2.4 (`270.6 s → 235.3 s`); 4D `mx.open()` verified |
+| 3B | 4-shard GCD-aligned concurrent OISST 0.25° Zarr | `720×1440×16071` (`4` shards + `marine-extremes-merge`) | `3 × 28` (`84` cores) | `4 s` init + `3.3–14.1 m`/shard + `3.7 m` merge | `7.8–10.3 GiB` / node | **`71,435,537`** (`0-diff` vs Wave 2 & v0.2.4) | Zero lock contention; `count_map_equals_shards=True`, `diff=0`; all 6 Zarr seams verified |
+| 3A | 4-node OSTIA 0.05° global 10y + single-command native `marine-extremes-merge` | `3600×7200×3652` (`4` shards → `22.75 GiB` Parquet + `54.61 GiB` `clim.nc`) | `4 × 28` (`112` cores) | `59.7–76.6 m`/shard + **`94.2 m`** native merge | `12.9 GiB` / shard; **`0.97 GiB`** merge child | **`324,024,484`** (`0-diff` vs v0.2.4) | Single-command native `marine-extremes-merge` (`MX_MERGE_LOCAL_STAGE=1`) merged both `22.75 GiB` events & `54.61 GiB` `clim.nc`; `count_map_equals_shards=True` |
 
 ### Local synthetic moving-baseline regression (`benchmarks/bench_moving.py`, 12 cases)
 
@@ -74,9 +76,9 @@ All numbers below were measured on the same Torque/PBS cluster (`Intel Xeon Gold
 - Parity: **12 / 12** cases retain exact v0.2.4 event counts and Arrow SHA256 digests.
 - Each `mx.detect()` call builds its own schedule. Merging overlapping sample intervals and reusing the schedule across tiles reduced wall time for `40y_w11_high` `0.822 s → 0.502 s` (**1.64×**), `40y_w11_both` `1.174 s → 0.879 s` (**1.34×**), `40y_w31_both` `0.719 s → 0.611 s` (**1.18×**).
 
-**Host / environment record (M4 HPC cluster)**
+**Host / environment record (M4 & `full_suite_025` HPC cluster)**
 
-- Cluster / partition: Torque/PBS `batch` (`node02`, `node03`, `node04`; `node01` untouched)
+- Cluster / partition: Torque/PBS `batch` (M4 spot regressions: `node02–node04`; `full_suite_025` Waves 1–3: all 4 nodes `node01–node04`, `112` physical cores)
 - CPU model / cores: Dual-socket Intel Xeon Gold 6132 @ 2.60 GHz (28 physical cores / node)
 - OS / kernel: CentOS 6 (`Linux 2.6.32-696.el6.x86_64`, glibc 2.17; `manylinux2014_x86_64` ABI3 wheel; `numpy<2.3`)
 - Python / Rust: Python 3.11.13 (cluster) / Python 3.14.7 (local), PyO3 `abi3-py311`, Rust release profile (`opt-level=3`, `lto=thin`)
