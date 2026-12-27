@@ -122,14 +122,14 @@ class DetectResult:
         out_file = Path(path)
         fmt = resolve_out_format(out_file, out_format=out_format, mat_layout=mat_layout)
         out_file = align_out_suffix(out_file, fmt, out_format)
-        from marine_extremes.io.common import validate_save_target
+        from marine_extremes.io.common import standalone_metadata, validate_save_target
 
         out_file = validate_save_target(out_file, fmt=fmt)
 
         if fmt in TABULAR_ONLY_FORMATS:
             if self.events is None:
                 raise ValueError(f"Cannot save format '{fmt}' because DetectResult.events is None.")
-            return self.events.save(out_file, fmt=fmt, mat_layout=mat_layout, metadata=self.metadata)
+            return self.events.save(out_file, fmt=fmt, mat_layout=mat_layout, metadata=standalone_metadata(self.metadata))
 
         spec, grid_sources = OutputSpec.from_result(self, fmt)
         same_target = self.out_path is not None and out_file.resolve() == self.out_path.resolve()

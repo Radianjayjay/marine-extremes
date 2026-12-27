@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import glob
 import json
 import math
 import warnings
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import xarray as xr
 
+from marine_extremes import geography
 from marine_extremes.catalog import is_str_dtype, to_str_list
 from marine_extremes.compat import _normalize_event_mode, _resolve_float_dtype
 from marine_extremes.io.common import (
@@ -26,6 +27,7 @@ from marine_extremes.io.common import (
     _staging_path,
     grid_var_attrs,
     resolve_out_format,
+    validate_save_target,
 )
 from marine_extremes.io.zarr import _create_zarr_grid_shell
 from marine_extremes.streaming import (
@@ -91,19 +93,25 @@ def init_zarr_output(
     mask: Any = None,
     align_time: str = "exact",
     working_dtype: Literal["auto", "float64", "float32"] = "auto",
+    resume: bool = False,
+    reinitialize: bool = False,
     **detection_options: Any,
 ) -> Path:
     """Pre-initialize a full-grid ``.zarr`` store with chunk boundaries strictly aligned to ``shard_count`` shards.
 
     Each shard launched with ``detect(..., out=out, shard=..., zarr_region=True)`` writes directly into
     its exclusive spatial region without chunk sharing or post-merge copying.
+    A coordinator may use resume=True to reuse a matching plan or rotate changed science.
+    Use reinitialize=True to change shard count, event or frequency.
     """
     from marine_extremes.baselines import (
         DetrendedBaseline,
         ExternalClimatology,
         FixedThreshold,
         MovingBaseline,
+        _open_external_clim_array,
         normalize_baseline,
+        reference_dtype,
     )
     from marine_extremes.calendar import coerce_time_for_zarr, encode_time_axis
     from marine_extremes.parameters import _detection_params, _experiment_metadata, _output_metadata
@@ -120,9 +128,9 @@ def init_zarr_output(
     ev_mode = _normalize_event_mode(event)
     base = normalize_baseline(baseline)
     validate_output_path(out_path, detection_input_paths(data, mask, base))
-    pattern = glob.escape(out_path.stem) + ".shard_*_of_*.parquet"
-    if out_path.exists() or next(out_path.parent.glob(pattern), None) is not None:
-        raise FileExistsError(f"Zarr store or companion shards already exist for '{out_path}'. Use a fresh output stem.")
+    from marine_extremes.sharding.zarr_init import publish_region
+
+    out_path = validate_save_target(out_path, fmt="zarr", overwrite=resume or reinitialize)
     params = _detection_params(freq, ev_mode, **detection_options)
     if return_valid_count and isinstance(base, (FixedThreshold, ExternalClimatology)):
         raise ValueError(
@@ -160,8 +168,10 @@ def init_zarr_output(
         primary_write_clim = bool(return_clim) and produces_clim
         primary_write_nv = bool(return_valid_count) and produces_clim
         eff_return_int = bool(return_intensity_ts)
+        target_dtype = resolve_working_dtype(opened.da, working_dtype)
         metadata: dict[str, Any] = {
-            **_experiment_metadata(params, base, input_hash, cal_det, resolve_working_dtype(opened.da, working_dtype)),
+            **_experiment_metadata(params, base, input_hash, cal_det, target_dtype),
+            **geography.pack_coord_roles(geography.coord_roles_from_da(opened.da, opened.spatial_dims)),
             **_output_metadata(
                 opened, var, base, cal_det, clim_out_dtype, int_out_dtype, ev_out_dtype, return_diagnostics,
             ),
@@ -169,6 +179,24 @@ def init_zarr_output(
             "zarr_region_init": True,
             "zarr_shard_count": shard_count,
         }
+        if working_dtype == "auto":
+            with ExitStack() as refs:
+                values = []
+                if isinstance(base, ExternalClimatology):
+                    for source, names in ((base.seas, ("seas", "clim")), (base.thresh_high, ("thresh_high",)),
+                                          (base.thresh_low, ("thresh_low",))):
+                        value, closers = _open_external_clim_array(source, names)
+                        for closer in closers:
+                            refs.callback(closer.close)
+                        values.append(value)
+                elif isinstance(base, FixedThreshold):
+                    values = [base.climatology, base.threshold_high, base.threshold_low]
+                elif getattr(base, "clim_data", None) is not None:
+                    ref = open_data_input(base.clim_data, var=base.clim_var or var, time=base.clim_time,
+                                          time_dim=time_dim, squeeze_singleton=False if region else squeeze_singleton)
+                    refs.callback(ref.close)
+                    values = [ref.da]
+                metadata["working_dtype"] = str(reference_dtype(target_dtype, opened.da, *values))
         spec = OutputSpec(
             spatial_dims=opened.spatial_dims,
             spatial_shape=opened.spatial_shape,
@@ -254,12 +282,10 @@ def init_zarr_output(
             chunk_fn=lambda sh, sz: _shard_aligned_zarr_chunks(sh, sz, outer_gcd),
             precreate_chunk_dirs=True,
         )
-        tmp_path.rename(out_path)
+        publish_region(tmp_path, out_path, all_bounds, resume, reinitialize)
         return out_path
-    except BaseException:
-        _cleanup_path(tmp_path)
-        raise
     finally:
+        _cleanup_path(tmp_path)
         opened.close()
 
 
