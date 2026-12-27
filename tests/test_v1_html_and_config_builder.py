@@ -124,7 +124,7 @@ def test_html_structure_version_bilingual_and_privacy(path: Path) -> None:
     assert {"html", "head", "body"} <= parser.tags
     assert not parser.errors
     assert not parser.stack
-    assert "1.0.0rc1" in text
+    assert "1.0.0rc2" in text
     assert not [private for private in PRIVATE_PATHS if private in text]
     assert parser.lang_counts["en"] == parser.lang_counts["zh"]
     if path.name == "marine_extremes_overview.html":

@@ -4,7 +4,7 @@
 
 Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.open_shards()`, `mx.build_mask()`, `mx.merge_shards()`, `mx.init_zarr_output()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
 
-**1.0.0rc1** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup). `1.0.0rc1` is a local wheel/source release candidate; the PyPI command in the README applies once the formal `1.0.0` release is published.
+**1.0.0rc2** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup). `1.0.0rc2` is a local wheel/source release candidate; the PyPI command in the README applies once the formal `1.0.0` release is published.
 
 - [Supported inputs](#supported-inputs)
 - [Detection parameters](#detection-parameters)
@@ -442,7 +442,7 @@ CSV outputs preserve station coordinate strings on direct read and reopen (`G04`
 Re-run detection/computation into fresh output paths if any of these apply:
 
 - You reuse a `cache_dir` from v0.2.x: spool cache identity is bumped to `format > 3` and `decode_policy="cf-packed-validity-v1"`; old strips are never reused and new runs build a fresh cache.
-- You used legacy detrended climatologies: applying a legacy/incomplete detrended climatology to raw data (or invalid `trend_time_origin`/`trend_scale`) now raises an error. Recompute with `1.0.0rc1` (`S09` replay metadata is versioned).
+- You used legacy detrended climatologies: applying a legacy/incomplete detrended climatology to raw data (or invalid `trend_time_origin`/`trend_scale`) now raises an error. Recompute with `1.0.0rc2` (`S09` replay metadata is versioned).
 - Your inputs hit any fixed bug below (cyclic longitude/antimeridian, curvilinear masks, singleton depth, Feb 29, mixed dtype, temperature units, `valid_range`, shrink windows, validation, reserved columns, CSV string coords, Zarr markers, paired outputs, memory caps).
 - You wrote sharded Zarr stores with v0.2.x: they are treated as legacy/unverified and open with a warning. Initialize a fresh stem with `--init-zarr` and re-run workers to obtain `.mx_shards/` completion markers and resume support.
 
@@ -463,7 +463,7 @@ Evidence levels: `count` (row/count totals), `spot` (deterministic sampled rows 
 
 ### Fixed-item migration table
 
-| ID | Trigger symptom in v0.2.x | Behavioral change in 1.0.0rc1 | Recommended check / action |
+| ID | Trigger symptom in v0.2.x | Behavioral change in 1.0.0rc2 | Recommended check / action |
 | --- | --- | --- | --- |
 | `S01` | `MovingBaseline(..., boundary="shrink", clim_data=...)` dropped reference years when a detection year fell outside the reference span. | Shrink window selects exact `R ∩ [y - floor((w-1)/2), y + floor(w/2)]` using saturating `i64` arithmetic. | Re-run external-reference `MovingBaseline(..., boundary="shrink")` jobs where detection years extend outside the reference span; compare with `verify_parity.py`. |
 | `S02` | Packed NetCDF/Zarr valid values differ from `valid_range` or cache order changes validity. | `valid_range` masking and cache ordering are consistent (`cf-packed-validity-v1`). | Clear old spool cache; verify masked counts/events on packed inputs. |
@@ -473,7 +473,7 @@ Evidence levels: `count` (row/count totals), `spot` (deterministic sampled rows 
 | `S06` | Mixing float32/float64 or integer dtypes truncates or errors. | Mixed dtypes promote automatically without precision loss. | Re-run mixed-dtype inputs; confirm `working_dtype` in metadata. |
 | `S07` | Unsupported calendar silently coerced or accepted. | Only explicitly supported calendars are accepted; others fail clearly. | Set `calendar=...` to a supported calendar or normalize input calendar. |
 | `S08` | Variables/auxiliary inputs mix `K`, `°C`, and `°F` silently. | Conflicting temperature units raise a clear error. | Standardize input/threshold/climatology units; inspect metadata units. |
-| `S09` | Detrended climatology from older versions replayed with different centering. | Detrend replay is versioned; legacy/incomplete models are rejected. | Recompute detrended climatology with 1.0.0rc1; do not reuse v0.2.x detrended files. |
+| `S09` | Detrended climatology from older versions replayed with different centering. | Detrend replay is versioned; legacy/incomplete models are rejected. | Recompute detrended climatology with 1.0.0rc2; do not reuse v0.2.x detrended files. |
 | `S10` | Booleans/floats/non-finite values accepted for integer parameters or percentiles. | Strict pre-coercion validation rejects invalid types/ranges/pairs. | Fix YAML/Python parameter types; use real booleans and valid percentile pairs. |
 | `G01` | Longitude subsets crossing 180°, cyclic endpoints, `method="nearest"`, or refilter treat longitude linearly. | Cyclic longitude uses circular distance/monotonicity with periodic endpoints. | Re-run antimeridian/global cyclic selections; compare with `grid` parity. |
 | `G02` | Input coordinate/field named like an event column overwrites or drops event fields. | Reserved event columns are disambiguated as `coord_<dim>`. | Update downstream column references to `coord_<dim>` when collisions occur. |

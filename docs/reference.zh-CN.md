@@ -4,7 +4,7 @@
 
 这里整理了 `mx.detect()`、`mx.compute_climatology()`、`mx.open_spool()`、`mx.open_shards()`、`mx.build_mask()`、`mx.merge_shards()`、`mx.init_zarr_output()` 的全部输入写法、参数选项、基线类、`compat` 兼容预设和输出字段定义。不想手写代码或 YAML 的话，直接打开 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，就能边对照这份说明边点出 `config.yaml`；习惯改文本也可以直接编辑根目录自带双语注释的 [config.yaml](../config.yaml)。
 
-**1.0.0rc1**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。`1.0.0rc1` 为本地 wheel/源码候选版本；README 中的 PyPI 安装命令适用于 `1.0.0` 正式发布之后。
+**1.0.0rc2**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。`1.0.0rc2` 为本地 wheel/源码候选版本；README 中的 PyPI 安装命令适用于 `1.0.0` 正式发布之后。
 
 - [支持的输入类型](#支持的输入类型)
 - [检测参数说明](#检测参数说明)
@@ -442,7 +442,7 @@ CSV 输出在直接读取与重新打开时保留站点坐标字符串（`G04`�
 如有以下情况，请将检测/计算重跑到新的输出路径：
 
 - 复用 v0.2.x 的 `cache_dir`：spool 缓存身份升级为 `format > 3` 与 `decode_policy="cf-packed-validity-v1"`；旧条带不会复用，新运行会重建缓存。
-- 使用旧版去趋势气候态：将旧版/不完整去趋势气候态用于原始数据（或无效的 `trend_time_origin`/`trend_scale`）现在会报错；请用 `1.0.0rc1` 重算（`S09` 回放元数据带版本）。
+- 使用旧版去趋势气候态：将旧版/不完整去趋势气候态用于原始数据（或无效的 `trend_time_origin`/`trend_scale`）现在会报错；请用 `1.0.0rc2` 重算（`S09` 回放元数据带版本）。
 - 输入命中下列任一修复项（循环经度/跨日界线、曲线网格掩膜、单例深度、2 月 29 日、混合 dtype、温度单位、`valid_range`、收缩窗口、参数校验、保留列、CSV 字符串坐标、Zarr 标记、成对输出、内存上限）。
 - 用 v0.2.x 写过 Zarr 分片：这些存储被视为旧版/未验证并以只读方式打开并告警。请用 `--init-zarr` 初始化全新 stem 并重跑 worker，以获得 `.mx_shards/` 完成标记与续跑支持。
 
@@ -463,7 +463,7 @@ python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level
 
 ### 修复项迁移对照表
 
-| 编号 | v0.2.x 触发症状 | 1.0.0rc1 行为变化 | 建议检查 / 操作 |
+| 编号 | v0.2.x 触发症状 | 1.0.0rc2 行为变化 | 建议检查 / 操作 |
 | --- | --- | --- | --- |
 | `S01` | `MovingBaseline(..., boundary="shrink", clim_data=...)` 在检测年份位于外部参考期之外时丢年。 | 收缩窗口使用饱和 `i64` 精确取 `R ∩ [y - floor((w-1)/2), y + floor(w/2)]`。 | 重跑检测年份超出外部参考期的 `MovingBaseline(..., boundary="shrink")` 任务，并用 `verify_parity.py` 对比。 |
 | `S02` | 打包 NetCDF/Zarr 有效值与 `valid_range` 不一致，或缓存顺序影响有效性。 | `valid_range` 掩膜与缓存顺序一致（`cf-packed-validity-v1`）。 | 清理旧 spool 缓存；核对打包输入的被掩膜计数/事件。 |
@@ -473,7 +473,7 @@ python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level
 | `S06` | 混合 float32/float64 或整型 dtype 截断或报错。 | 混合 dtype 自动提升且不丢精度。 | 重跑混合 dtype 输入；核对元数据中的 `working_dtype`。 |
 | `S07` | 不支持的日历被静默转换或接受。 | 仅接受明确支持的日历，其他清晰报错。 | 将 `calendar=...` 设为受支持日历或规范输入日历。 |
 | `S08` | 变量/辅助输入混用 `K`、`°C`、`°F` 而无提示。 | 温度单位冲突会明确报错。 | 统一输入/阈值/气候态单位；检查元数据单位。 |
-| `S09` | 旧版去趋势气候态以不同中心化方式回放。 | 去趋势回放带版本；旧版/不完整模型被拒绝。 | 用 1.0.0rc1 重算去趋势气候态；勿复用 v0.2.x 去趋势文件。 |
+| `S09` | 旧版去趋势气候态以不同中心化方式回放。 | 去趋势回放带版本；旧版/不完整模型被拒绝。 | 用 1.0.0rc2 重算去趋势气候态；勿复用 v0.2.x 去趋势文件。 |
 | `S10` | 整型参数或分位数接受布尔/浮点/非有限值。 | 严格预转换校验拒绝非法类型/范围/配对。 | 修正 YAML/Python 参数类型；使用真实布尔与合法分位数配对。 |
 | `G01` | 跨 180° 经度子集、循环端点、`method="nearest"` 或重过滤按线性经度处理。 | 循环经度使用循环距离/单调性与周期端点。 | 重跑跨日界线/全球循环选择；用 `grid` 一致性对比。 |
 | `G02` | 与事件列同名的输入坐标/字段覆盖或丢失事件字段。 | 保留事件列以 `coord_<dim>` 消歧。 | 发生冲突时把下游列引用改为 `coord_<dim>`。 |
