@@ -203,9 +203,9 @@ def test_runtime_scheduler_memory_budget(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("PBS_RESC_MEM", "3gb")
     assert runtime_mod._scheduler_memory_bytes() == 3 * 1000**3
 
-    # 5. Tiny scheduler cap still respects 512 MiB floor
+    # 5. Tiny scheduler cap is strictly honored (R01: hard cap precedes 512 MiB floor)
     monkeypatch.setenv("PBS_RESC_MEM", "256m")
-    assert runtime_mod.parse_memory_limit("auto") == 512 * 1024**2
+    assert runtime_mod.parse_memory_limit("auto") == int(256 * 1024**2 * 0.8)
 
 
 def test_runtime_resolve_thread_count_and_configure_threads(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -29,6 +29,7 @@ EXPECTED_EXPORTS = {
     "DetrendedBaseline",
     "DetectResult",
     "EventCatalog",
+    "ExecutionPlan",
     "ExternalClimatology",
     "FixedBaseline",
     "FixedThreshold",
@@ -49,6 +50,7 @@ EXPECTED_EXPORTS = {
     "open",
     "open_spool",
     "parse_shard",
+    "plan",
     "resolve_compat",
     "run_from_config",
 }
