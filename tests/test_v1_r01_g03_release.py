@@ -293,8 +293,9 @@ def test_ci_workflow_matrix_extras_and_checks() -> None:
     steps = job["steps"]
     runs = "\n".join(str(step.get("run", "")) for step in steps)
     assert "cargo fmt --check" in runs
-    assert "cargo clippy --lib -- -D warnings" in runs
-    assert "cargo test --lib" in runs
+    assert "cargo clippy --lib --locked -- -D warnings" in runs
+    assert "cargo test --lib --locked" in runs
+    assert "maturin build --release --locked" in runs
     assert "ruff check" in runs
     assert "pytest" in runs
     assert "[io,plot,mcp,dev]" in runs

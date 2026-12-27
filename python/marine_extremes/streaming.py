@@ -194,8 +194,17 @@ def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: 
         if not np.all(np.isfinite(vf)):
             raise ValueError(f"Coordinate '{dim}' contains non-finite values and cannot be sliced via `region`.")
         if _is_longitude_dim(da, dim) and vf.size > 0:
-            # Directional cyclic inclusion: periodic inclusive endpoints, no monotonicity
-            # requirement (a wrapped crop can be re-cropped), east-first order when wrapping.
+            if vf.size >= 2:
+                diffs = np.diff(vf)
+                linear_mono = bool(np.all(diffs >= 0) or np.all(diffs <= 0))
+                if not linear_mono:
+                    pos = np.mod(diffs, 360.0)
+                    neg = np.mod(-diffs, 360.0)
+                    cyclic_asc = int(np.sum(diffs < 0)) == 1 and bool(np.all(pos < 180.0)) and float(pos.sum()) < 360.0
+                    cyclic_desc = int(np.sum(diffs > 0)) == 1 and bool(np.all(neg < 180.0)) and float(neg.sum()) < 360.0
+                    if not (cyclic_asc or cyclic_desc):
+                        raise ValueError(f"Coordinate '{dim}' is not monotonic and cannot be sliced via `region`.")
+            # Directional cyclic inclusion: periodic inclusive endpoints, east-first order when wrapping.
             idx, wrap = geography.cyclic_lon_selection(vf, b0, b1)
             if idx.size == vf.size and not wrap:
                 continue
