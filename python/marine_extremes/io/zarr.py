@@ -201,14 +201,33 @@ def verified_marker(path: Path, attrs: Any, bounds: Any) -> dict[str, Any] | Non
     return None
 
 
-def inspect_zarr_shards(root: Any, store_path: Path) -> dict[str, Any]:
+_MODERN_MANIFEST_KEYS = ("run_id", "zarr_shard_bounds", "zarr_grid_spec", "zarr_schema_spec")
+
+
+def inspect_zarr_shards(root: Any, store_path: Path, *, shard_index: int | None = None) -> dict[str, Any]:
     """Return JSON-safe shard coverage and reject unverified new-format stores."""
     attrs = dict(root.attrs)
+    raw_meta = attrs.get("marine_extremes_metadata_json")
+    embedded_meta: dict[str, Any] = {}
+    if raw_meta is not None:
+        try:
+            parsed = json.loads(raw_meta)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid marine_extremes_metadata_json in Zarr store.") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Invalid marine_extremes_metadata_json in Zarr store.")
+        embedded_meta = parsed
+
     count = int(attrs.get("zarr_shard_count", 0) or 0)
     run_id = attrs.get("run_id")
-    if count <= 0 and (run_id is None or ("shard_index" in attrs and "seas" in root)):
+    is_modern = (
+        any(k in attrs for k in _MODERN_MANIFEST_KEYS)
+        or any(k in embedded_meta for k in _MODERN_MANIFEST_KEYS)
+        or (store_path / ".mx_shards").exists()
+    )
+    if count <= 0 and not is_modern:
         return {"status": "not_sharded", "missing_shards": [], "mismatched_shards": []}
-    if run_id is None:
+    if run_id is None and not is_modern:
         if count > 1:
             warnings.warn(
                 "Legacy sharded Zarr store has no per-shard completion markers; completeness is unverified.",
@@ -223,13 +242,35 @@ def inspect_zarr_shards(root: Any, store_path: Path) -> dict[str, Any]:
             "coverage_mask": [True] * count,
         }
     if count < 1:
-        raise ValueError("Sharded Zarr metadata contains run_id but no valid zarr_shard_count.")
+        raise ValueError("Sharded Zarr metadata contains modern manifest fields but no valid zarr_shard_count.")
     expected_plan = region_plan(root)
     experiment_hash = attrs.get("experiment_hash")
-    missing: list[int] = []
-    mismatched: list[int] = []
-    coverage: list[bool] = []
-    markers: list[dict[str, Any] | None] = []
+    if shard_index is not None:
+        if not isinstance(shard_index, int) or not 0 <= shard_index < count:
+            raise ValueError(f"Invalid shard_index={shard_index} for shard_count={count}.")
+        path = shard_marker_path(store_path, shard_index, count)
+        marker = verified_marker(store_path, attrs, expected_plan[shard_index])
+        markers: list[dict[str, Any] | None] = [None] * count
+        markers[shard_index] = marker
+        coverage = [False] * count
+        coverage[shard_index] = marker is not None
+        missing = [shard_index] if (marker is None and not path.exists()) else []
+        mismatched = [shard_index] if (marker is None and path.exists()) else []
+        status = "complete" if (count == 1 and marker is not None) else "incomplete"
+        return {
+            "status": status,
+            "run_id": run_id,
+            "experiment_hash": experiment_hash,
+            "shard_count": count,
+            "missing_shards": missing,
+            "mismatched_shards": mismatched,
+            "coverage_mask": coverage,
+            "shard_markers": markers,
+        }
+    missing = []
+    mismatched = []
+    coverage = []
+    markers = []
     for index in range(count):
         path = shard_marker_path(store_path, index, count)
         marker = verified_marker(store_path, attrs, expected_plan[index])
@@ -537,11 +578,12 @@ class _ZarrAdapter:
         *,
         events_in_memory: bool,
         allow_incomplete: bool = False,
+        shard_index: int | None = None,
     ) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         import zarr
 
         root = zarr.open_group(str(path), mode="r")
-        completion = inspect_zarr_shards(root, path)
+        completion = inspect_zarr_shards(root, path, shard_index=shard_index)
         if completion["status"] == "incomplete" and not allow_incomplete:
             raise ValueError(
                 "Incomplete or mismatched sharded Zarr store: "

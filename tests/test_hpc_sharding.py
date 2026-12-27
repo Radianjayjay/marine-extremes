@@ -2122,7 +2122,9 @@ def test_merge_pair_stages_before_publication_and_rolls_back(tmp_path, monkeypat
     def checked_replace(src, dst):
         if Path(src).parent == scratch:
             raise OSError(errno.EXDEV, "cross-device")
-        if (dst == out and failure == "replace") or (dst == clim and failure == "companion"):
+        if ".old." not in Path(src).name and (
+            (dst == out and failure == "replace") or (dst == clim and failure == "companion")
+        ):
             raise OSError("publish failed")
         return replace(src, dst)
 

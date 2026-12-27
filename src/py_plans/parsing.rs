@@ -17,6 +17,7 @@ pub(super) fn optional_array_slice<'a, T: Element>(
 /// Bound periodic buffers and compressed sample indices before constructing any windows.
 pub(super) fn validate_window_sizes(
     n_clim: usize,
+    clim_years: &[i32],
     half: usize,
     smooth: usize,
     mode: Feb29Mode,
@@ -32,12 +33,26 @@ pub(super) fn validate_window_sizes(
     if half > u16::MAX as usize {
         return Err(PyValueError::new_err("window_half_width must be <= 65535"));
     }
-    if mode == Feb29Mode::OliverMatrix
-        && n_clim
-            .checked_mul(2 * half + 1)
-            .is_none_or(|n| n > isize::MAX as usize / size_of::<crate::baseline::SampleRef>())
-    {
-        return Err(PyValueError::new_err("Oliver matrix capacity overflow"));
+    if mode == Feb29Mode::OliverMatrix {
+        // OliverMatrix wraps circularly mod 366; bounding half <= 366 and compact grid <= 64 MiB
+        // prevents multi-gigabyte plan or per-thread scratch allocations.
+        const MAX_OLIVER_GRID_BYTES: usize = 64 * 1024 * 1024;
+        if half > 366 {
+            return Err(PyValueError::new_err(
+                "Oliver matrix window_half_width must be <= 366",
+            ));
+        }
+        let max_years =
+            MAX_OLIVER_GRID_BYTES / (366 * size_of::<Option<crate::baseline::SampleRef>>());
+        let mut seen = std::collections::HashSet::new();
+        for &y in clim_years {
+            seen.insert(y);
+            if seen.len() > max_years {
+                return Err(PyValueError::new_err(
+                    "Oliver matrix climatology exceeds memory budget",
+                ));
+            }
+        }
     }
     Ok(())
 }

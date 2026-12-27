@@ -395,20 +395,41 @@ def _paths_overlap(a: Path, b: Path) -> bool:
     return ar == br or ar in br.parents or br in ar.parents
 
 
-def _zarr_store_is_owned(path: Path) -> bool:
-    """Recognize stores written by marine-extremes without opening them for writing."""
-    attrs: dict[str, Any] = {}
+def _zarr_store_attrs(path: Path) -> dict[str, Any]:
+    """Read root attributes from a Zarr v2/v3 directory without opening it for writing."""
     try:
         if (path / "zarr.json").is_file():
             raw = json.loads((path / "zarr.json").read_text(encoding="utf-8"))
             attrs = raw.get("attributes", {}) if isinstance(raw, dict) else {}
         elif (path / ".zattrs").is_file():
             attrs = json.loads((path / ".zattrs").read_text(encoding="utf-8"))
+        else:
+            return {}
     except (OSError, ValueError, TypeError):
-        return False
-    return isinstance(attrs, dict) and any(
+        return {}
+    return attrs if isinstance(attrs, dict) else {}
+
+
+def _zarr_store_is_owned(path: Path) -> bool:
+    """Recognize stores written by marine-extremes without opening them for writing."""
+    attrs = _zarr_store_attrs(path)
+    return any(
         key in attrs
         for key in ("marine_extremes_format", "marine_extremes_metadata_json", "marine_extremes_zarr_region_init")
+    )
+
+
+def _zarr_store_is_region(path: Path) -> bool:
+    """Return True when a Zarr directory is a coordinator-initialized region store."""
+    attrs = _zarr_store_attrs(path)
+    if attrs.get("marine_extremes_zarr_region_init") is True or "zarr_shard_bounds" in attrs:
+        return True
+    try:
+        meta = json.loads(attrs.get("marine_extremes_metadata_json", "{}"))
+    except (TypeError, ValueError):
+        meta = {}
+    return isinstance(meta, dict) and (
+        meta.get("marine_extremes_zarr_region_init") is True or "zarr_shard_bounds" in meta
     )
 
 
@@ -419,6 +440,7 @@ def validate_save_target(
     protected_paths: Iterable[str | Path] = (),
     companion_paths: Iterable[str | Path] = (),
     overwrite: bool = True,
+    allow_region_store: bool = False,
 ) -> Path:
     """Validate an output and its companions before creating staging artifacts.
 
@@ -458,6 +480,11 @@ def validate_save_target(
                     f"Refusing to overwrite foreign or unrecognized Zarr directory '{target}'. "
                     "Choose a fresh path or remove it explicitly after verifying its contents."
                 )
+            if not allow_region_store and _zarr_store_is_region(target):
+                raise FileExistsError(
+                    f"Refusing to replace zarr_region store '{target}' with an ordinary output. "
+                    "Use init_zarr_output(..., reinitialize=True) or choose a fresh path."
+                )
         elif target_fmt == "zarr":
             raise FileExistsError(f"Refusing to replace non-Zarr file '{target}' with a Zarr store.")
     return resolved
@@ -470,9 +497,13 @@ def _remove_published(path: Path) -> None:
         path.unlink()
 
 
+_HELD_EXCLUSIVE_LOCKS: set[Path] = set()
+
+
 @contextmanager
 def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
     lock = path.with_name(f".{path.name}.mx.lock")
+    lock_key = lock.parent.resolve(strict=False) / lock.name
     try:
         handle = lock.open("x+b")
         created = True
@@ -496,9 +527,13 @@ def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
                 raise OSError("lock replaced")
         except OSError as exc:
             raise ValueError(f"Output is locked by another writer: '{path}'.") from exc
+        if not shared:
+            _HELD_EXCLUSIVE_LOCKS.add(lock_key)
         try:
             yield
         finally:
+            if not shared:
+                _HELD_EXCLUSIVE_LOCKS.discard(lock_key)
             if transient and created and lock.exists() and os.path.samestat(identity, lock.lstat()):
                 if os.name == "nt":
                     handle.close()
@@ -531,6 +566,16 @@ def publish_staged_outputs(
             raise ValueError("Duplicate publication destination.")
         for target in targets:
             locks.enter_context(_output_lock(target, transient=True))
+            if target.is_dir() and _zarr_store_is_region(target):
+                region_target = target.with_suffix(".region")
+                region_lock_key = region_target.parent.resolve(strict=False) / f".{region_target.name}.mx.lock"
+                if region_lock_key not in _HELD_EXCLUSIVE_LOCKS:
+                    # Acquire the coordinator's exclusive region lock first so active workers fail fast.
+                    locks.enter_context(_output_lock(region_target, transient=True))
+                    raise FileExistsError(
+                        f"Refusing to replace zarr_region store '{target}' with an ordinary output. "
+                        "Use init_zarr_output(..., reinitialize=True) or choose a fresh path."
+                    )
         _publish_locked(pairs, verify)
 
 
@@ -664,10 +709,22 @@ def _deserialize_spatial_coords(raw: dict[str, dict[str, Any]]) -> dict[str, np.
             out[k] = np.array(spec["values"], dtype=np.dtype(spec["dtype"]))
     return out
 
-def _encode_csr_counts(grid_offsets: np.ndarray) -> str:
-    """Delta-compress CSR grid_offsets as base64(zlib(counts)) for Parquet footer storage."""
-    counts = np.diff(np.asarray(grid_offsets, dtype=np.int64)).astype(np.int64, copy=False)
-    return base64.b64encode(zlib.compress(counts.tobytes(), level=6)).decode("ascii")
+def _encode_csr_counts(grid_offsets: np.ndarray, *, block_pixels: int = 1_048_576) -> str:
+    """Delta-compress CSR grid_offsets in bounded blocks as base64(zlib(counts))."""
+    arr = np.asarray(grid_offsets, dtype=np.int64)
+    cobj = zlib.compressobj(level=6)
+    chunks: list[bytes] = []
+    n_pixels = max(0, arr.size - 1)
+    for start in range(0, n_pixels, block_pixels):
+        stop = min(n_pixels, start + block_pixels)
+        diff = np.subtract(arr[start + 1 : stop + 1], arr[start:stop], dtype=np.int64)
+        out = cobj.compress(memoryview(diff))
+        if out:
+            chunks.append(out)
+    tail = cobj.flush()
+    if tail:
+        chunks.append(tail)
+    return base64.b64encode(b"".join(chunks)).decode("ascii")
 
 def _decode_csr_counts(encoded: str | bytes, max_bytes: int | None = None) -> np.ndarray:
     """Decode delta-compressed CSR counts back to cumulative int64 grid_offsets."""

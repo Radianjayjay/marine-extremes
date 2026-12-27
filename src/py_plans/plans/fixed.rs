@@ -219,7 +219,13 @@ impl FixedPlan {
             }
         }
 
-        validate_window_sizes(n_clim, window_half_width, smooth_width, compat.feb29_mode)?;
+        validate_window_sizes(
+            n_clim,
+            c_years,
+            window_half_width,
+            smooth_width,
+            compat.feb29_mode,
+        )?;
         let plan = py.detach(|| {
             build_window_plan(
                 c_years,

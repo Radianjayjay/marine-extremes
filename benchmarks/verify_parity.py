@@ -400,8 +400,91 @@ def _resolve_side(label: str, raw_path: str) -> _Side:
     return side
 
 
+_PACKING_ATTR_KEYS = (
+    "scale_factor",
+    "add_offset",
+    "_FillValue",
+    "missing_value",
+    "valid_range",
+    "valid_min",
+    "valid_max",
+    "_Unsigned",
+)
+_EXPLICIT_DECODE_KEYS = (
+    "scale_factor",
+    "add_offset",
+    "valid_range",
+    "valid_min",
+    "valid_max",
+    "_Unsigned",
+    "missing_value",
+)
+
+
+def _packing_attrs(da: Any) -> dict[str, Any]:
+    out = {k: v for k, v in getattr(da, "encoding", {}).items() if k in _PACKING_ATTR_KEYS}
+    out.update({k: v for k, v in getattr(da, "attrs", {}).items() if k in _PACKING_ATTR_KEYS})
+    return out
+
+
+def _is_nan_scalar(val: Any) -> bool:
+    try:
+        arr = np.asarray(val)
+        return arr.dtype.kind == "f" and bool(np.all(np.isnan(arr)))
+    except Exception:
+        return False
+
+
+def _needs_packed_decode(da: Any, attrs: dict[str, Any]) -> bool:
+    if any(k in attrs for k in _EXPLICIT_DECODE_KEYS):
+        return True
+    if "_FillValue" in attrs:
+        raw_dtype = np.dtype(da.dtype)
+        if raw_dtype.kind in "iu" or not _is_nan_scalar(attrs["_FillValue"]):
+            return True
+    return False
+
+
+def _packing_signature(da: Any) -> dict[str, Any]:
+    attrs = _packing_attrs(da)
+    sig: dict[str, Any] = {}
+    if "scale_factor" in attrs:
+        sf = float(np.asarray(attrs["scale_factor"]).item())
+        if sf != 1.0:
+            sig["scale_factor"] = sf
+    if "add_offset" in attrs:
+        ao = float(np.asarray(attrs["add_offset"]).item())
+        if ao != 0.0:
+            sig["add_offset"] = ao
+    if "_Unsigned" in attrs:
+        val = str(attrs["_Unsigned"]).strip().lower()
+        if val not in ("false", "0", ""):
+            sig["_Unsigned"] = val
+    for k in ("valid_range", "valid_min", "valid_max"):
+        if k in attrs:
+            sig[k] = _to_jsonable(attrs[k])
+    raw_dtype = np.dtype(da.dtype)
+    for k in ("_FillValue", "missing_value"):
+        if k not in attrs:
+            continue
+        if raw_dtype.kind == "f" and not sig and _is_nan_scalar(attrs[k]):
+            continue
+        sig[k] = _to_jsonable(attrs[k])
+    return sig
+
+
+def _decoded_packed_dtype(raw_dtype: np.dtype, attrs: dict[str, Any]) -> np.dtype:
+    from marine_extremes.streaming import _promote_masked_dtype
+
+    if "scale_factor" in attrs or "add_offset" in attrs:
+        parts = [np.asarray(attrs[k]).dtype for k in ("scale_factor", "add_offset") if k in attrs]
+        common = np.result_type(np.float32 if raw_dtype.itemsize <= 4 else np.float64, *parts)
+        return np.dtype(np.float64 if common.itemsize > 4 else np.float32)
+    return _promote_masked_dtype(raw_dtype)
+
+
 class _CsvCatalog:
-    """Scan the CSV in file order, retaining only axis coordinates and pixel counts."""
+    """Scan the CSV in file order with bounded run buffers, validating sorted pixel_idx."""
 
     def __init__(self, path: Path, chunk_rows: int) -> None:
         import pyarrow.csv as csv
@@ -421,31 +504,117 @@ class _CsvCatalog:
             self.types[idx] = pa.int32()
             if coord:
                 self.types[coord] = pa.string()
-        counts: Counter[int] = Counter()
-        if "pixel_idx" in names:
+        has_pixel = "pixel_idx" in names
+        if has_pixel:
             cols.append("pixel_idx")
-        for table in self.iter_chunks(chunk_rows, cols or names[:1]):
-            if not table.num_rows:
-                continue
-            for dim, (coord, idx) in mapping.items():
-                indices, first = np.unique(table[idx].to_numpy(), return_index=True)
-                values = table[coord].take(first).to_pylist() if coord else indices
-                axes[dim].update(zip(indices, values, strict=True))
-            if "pixel_idx" in names:
-                for pair in pc.value_counts(table["pixel_idx"]).to_pylist():
-                    counts[pair["values"]] += pair["counts"]
-            else:
-                counts[0] += table.num_rows
-        self.spatial_shape = tuple(int(max(axis, default=-1)) + 1 for axis in axes.values())
-        self.spatial_coords = {
-            dim: np.array([axis.get(i) for i in range(size)], dtype=object)
-            for (dim, axis), size in zip(axes.items(), self.spatial_shape, strict=True)
-        }
-        self.n_pixels = max(math.prod(self.spatial_shape), max(counts, default=-1) + 1)
-        self.grid_offsets = np.zeros(self.n_pixels + 1, dtype=np.int64)
-        for pixel, count in counts.items():
-            self.grid_offsets[pixel + 1] = count
-        self.grid_offsets.cumsum(out=self.grid_offsets)
+
+        # Accumulate sorted (pixel_idx, count) runs in a bounded int64 buffer, spilling to disk if huge.
+        run_cap = 65_536
+        buf = np.empty((run_cap, 2), dtype=np.int64)
+        buf_len = 0
+        spool: Any = None
+        prev_pix = -1
+        cur_pix = -1
+        cur_cnt = 0
+        max_pix = -1
+        total_no_pixel = 0
+
+        def flush_buf() -> None:
+            nonlocal buf_len, spool
+            if buf_len == 0:
+                return
+            if spool is None:
+                spool = tempfile.TemporaryFile()
+            spool.write(memoryview(buf[:buf_len]).cast("B"))
+            buf_len = 0
+
+        def emit_run(pix_id: int, count: int) -> None:
+            nonlocal buf_len
+            if buf_len == run_cap:
+                flush_buf()
+            buf[buf_len, 0] = pix_id
+            buf[buf_len, 1] = count
+            buf_len += 1
+
+        try:
+            for table in self.iter_chunks(chunk_rows, cols or names[:1]):
+                if not table.num_rows:
+                    continue
+                for dim, (coord, idx) in mapping.items():
+                    indices, first = np.unique(table[idx].to_numpy(), return_index=True)
+                    values = table[coord].take(first).to_pylist() if coord else indices
+                    axes[dim].update(zip(indices, values, strict=True))
+                if has_pixel:
+                    pix = table["pixel_idx"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+                    if pix[0] < 0 or (prev_pix >= 0 and pix[0] < prev_pix) or bool(np.any(pix[1:] < pix[:-1])):
+                        raise ValueError("CSV pixel_idx must be non-negative and sorted in non-decreasing order.")
+                    changes = np.flatnonzero(pix[1:] != pix[:-1]) + 1
+                    starts = np.concatenate((np.array([0], dtype=np.int64), changes))
+                    ends = np.concatenate((changes, np.array([pix.size], dtype=np.int64)))
+                    run_p = pix[starts]
+                    run_c = ends - starts
+                    start_i = 0
+                    if cur_pix >= 0:
+                        if int(run_p[0]) == cur_pix:
+                            cur_cnt += int(run_c[0])
+                            start_i = 1
+                        if start_i < run_p.size:
+                            emit_run(cur_pix, cur_cnt)
+                            cur_pix = -1
+                            cur_cnt = 0
+                    if start_i < run_p.size:
+                        last_i = run_p.size - 1
+                        if last_i > start_i:
+                            n_mid = last_i - start_i
+                            pos = start_i
+                            while n_mid > 0:
+                                space = run_cap - buf_len
+                                if space == 0:
+                                    flush_buf()
+                                    space = run_cap
+                                take = min(n_mid, space)
+                                buf[buf_len : buf_len + take, 0] = run_p[pos : pos + take]
+                                buf[buf_len : buf_len + take, 1] = run_c[pos : pos + take]
+                                buf_len += take
+                                pos += take
+                                n_mid -= take
+                        cur_pix = int(run_p[last_i])
+                        cur_cnt = int(run_c[last_i])
+                    prev_pix = int(pix[-1])
+                    if prev_pix > max_pix:
+                        max_pix = prev_pix
+                else:
+                    total_no_pixel += table.num_rows
+                    max_pix = 0
+
+            if cur_pix >= 0:
+                emit_run(cur_pix, cur_cnt)
+
+            self.spatial_shape = tuple(int(max(axis, default=-1)) + 1 for axis in axes.values())
+            self.spatial_coords = {
+                dim: np.array([axis.get(i) for i in range(size)], dtype=object)
+                for (dim, axis), size in zip(axes.items(), self.spatial_shape, strict=True)
+            }
+            self.n_pixels = max(math.prod(self.spatial_shape), max_pix + 1)
+            self.grid_offsets = np.zeros(self.n_pixels + 1, dtype=np.int64)
+            if has_pixel:
+                if spool is not None:
+                    spool.seek(0)
+                    block_bytes = run_cap * 16
+                    while True:
+                        raw = spool.read(block_bytes)
+                        if not raw:
+                            break
+                        pairs = np.frombuffer(raw, dtype=np.int64).reshape(-1, 2)
+                        self.grid_offsets[pairs[:, 0] + 1] = pairs[:, 1]
+                if buf_len > 0:
+                    self.grid_offsets[buf[:buf_len, 0] + 1] = buf[:buf_len, 1]
+            elif total_no_pixel:
+                self.grid_offsets[1] = total_no_pixel
+            self.grid_offsets.cumsum(out=self.grid_offsets)
+        finally:
+            if spool is not None:
+                spool.close()
 
     def __len__(self) -> int:
         return int(self.grid_offsets[-1])
@@ -475,12 +644,23 @@ def _open_events(side: _Side, chunk_rows: int) -> Any:
 
         with mx.open(side.event_single) as result:
             side.metadata = result.metadata
-            if result.events is None:
-                raise ValueError("Missing event catalog")
-            result.events.apply_persisted_metadata(
-                roles=geography.unpack_coord_roles(result.metadata.get(geography.COORD_ROLES_ATTR)),
-            )
-            return result.events
+            roles = geography.unpack_coord_roles(result.metadata.get(geography.COORD_ROLES_ATTR))
+            if result.events is not None:
+                result.events.apply_persisted_metadata(roles=roles)
+                return result.events
+            completion = result.metadata.get("shard_completion") or {}
+            markers = completion.get("shard_markers")
+            if (
+                completion.get("status") == "complete"
+                and isinstance(markers, list)
+                and markers
+                and all(isinstance(m, dict) and m.get("companion_parquet") for m in markers)
+            ):
+                side.event_shards = [Path(m["companion_parquet"]) for m in markers]
+                cat = mx.open_shards([str(p) for p in side.event_shards])
+                cat.apply_persisted_metadata(roles=roles)
+                return cat
+            raise ValueError("Missing event catalog")
     if side.event_shards:
         return mx.open_shards([str(p) for p in side.event_shards])
     raise FileNotFoundError(f"No event catalog found for {side.label} input '{side.raw_path}'")
@@ -692,6 +872,11 @@ def _compare_grid_metadata(ref_ds: Any, cand_ds: Any, diag: _Diagnostics, limit:
         if np.dtype(rv.dtype) != np.dtype(cv.dtype):
             diag.add_structural("grid_schema", {
                 "column": name, "ref": f"dtype={rv.dtype}", "cand": f"dtype={cv.dtype}",
+            })
+        r_sig, c_sig = _packing_signature(rv), _packing_signature(cv)
+        if r_sig != c_sig:
+            diag.add_structural("grid_schema", {
+                "column": f"{name}:decoding", "ref": r_sig, "cand": c_sig,
             })
     _compare_coords(ref_ds.coords, cand_ds.coords, diag, "grid_coords", limit)
 
@@ -1116,16 +1301,26 @@ def _compare_grid_array(
         return
     rdtype = np.dtype(ref_da.dtype)
     cdtype = np.dtype(cand_da.dtype)
-    is_float = rdtype.kind in "fc" and cdtype.kind in "fc"
-    if (rdtype.kind in "biufc") != (cdtype.kind in "biufc"):
+    r_pack = _packing_attrs(ref_da)
+    c_pack = _packing_attrs(cand_da)
+    r_decode = _needs_packed_decode(ref_da, r_pack)
+    c_decode = _needs_packed_decode(cand_da, c_pack)
+    eff_rdtype = _decoded_packed_dtype(rdtype, r_pack) if r_decode else rdtype
+    eff_cdtype = _decoded_packed_dtype(cdtype, c_pack) if c_decode else cdtype
+    is_float = eff_rdtype.kind in "fc" and eff_cdtype.kind in "fc"
+    if (eff_rdtype.kind in "biufc") != (eff_cdtype.kind in "biufc"):
         diag.add_structural("grid_values", {
-            "column": name, "ref": f"dtype={rdtype}", "cand": f"dtype={cdtype}",
+            "column": name, "ref": f"dtype={eff_rdtype}", "cand": f"dtype={eff_cdtype}",
         })
         return
-    if not is_float and rdtype != cdtype:
+    if not is_float and eff_rdtype != eff_cdtype:
         diag.add_structural("grid_values", {
-            "column": name, "ref": f"dtype={rdtype}", "cand": f"dtype={cdtype}",
+            "column": name, "ref": f"dtype={eff_rdtype}", "cand": f"dtype={eff_cdtype}",
         })
+
+    decode_packed = None
+    if r_decode or c_decode:
+        from marine_extremes.streaming import _decode_packed as decode_packed
 
     dims = tuple(ref_da.dims)
     spatial_positions = [dims.index(d) for d in spatial_dims if d in dims]
@@ -1139,6 +1334,12 @@ def _compare_grid_array(
         else:
             a = np.asarray(ref_da.values)
             b = np.asarray(cand_da.values)
+        if r_decode:
+            assert decode_packed is not None
+            a = decode_packed(a, attrs=r_pack, dtype=eff_rdtype)
+        if c_decode:
+            assert decode_packed is not None
+            b = decode_packed(b, attrs=c_pack, dtype=eff_cdtype)
         section = diag.section("grid_values")
         section["checked"] += a.size
         if a.size:

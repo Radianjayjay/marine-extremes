@@ -106,18 +106,19 @@ pub fn build_window_plan(
                 }
             }
             let ny = years_order.len();
-            let mut grid: Vec<Vec<Option<SampleRef>>> = vec![vec![None; 366]; ny];
+            let mut grid: Vec<Option<SampleRef>> = vec![None; ny * 366];
             for t in 0..n {
                 if clim_in_period[t] != 0 {
                     let yi = year_map[&clim_years[t]];
                     let d_zero = (clim_doys[t] as usize).saturating_sub(1);
                     if d_zero < 366 {
-                        grid[yi][d_zero] = Some(SampleRef::Direct(t as u32));
+                        grid[yi * 366 + d_zero] = Some(SampleRef::Direct(t as u32));
                     }
                 }
             }
             // Fill non-leap Feb 29 (index 59) as average of Feb 28 (58) and Mar 1 (60)
-            for row in grid.iter_mut() {
+            for yi in 0..ny {
+                let row = &mut grid[yi * 366..(yi + 1) * 366];
                 if row[59].is_none() {
                     if let (Some(SampleRef::Direct(a)), Some(SampleRef::Direct(b))) =
                         (row[58], row[60])
@@ -126,28 +127,13 @@ pub fn build_window_plan(
                     }
                 }
             }
-            let mut doy_samples = vec![Vec::new(); 366];
-            // Plan validation bounds this product using n_clim >= ny.
-            let capacity = ny * (2 * window_half_width + 1);
-            let w = window_half_width as isize;
-            for (d_zero, slot) in doy_samples.iter_mut().enumerate() {
-                if d_zero == 59 {
-                    continue;
-                }
-                let mut list = Vec::with_capacity(capacity);
-                for row in &grid {
-                    for off in -w..=w {
-                        let idx = (d_zero as isize + off).rem_euclid(366) as usize;
-                        if let Some(sref) = row[idx] {
-                            list.push(sref);
-                        }
-                    }
-                }
-                *slot = list;
-            }
             WindowPlan {
                 year_len: 366,
-                samples: WindowSamples::General(doy_samples),
+                samples: WindowSamples::OliverMatrix {
+                    grid,
+                    n_years: ny,
+                    window_half_width,
+                },
                 interp_feb29_after: true,
             }
         }

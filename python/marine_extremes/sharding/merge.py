@@ -34,11 +34,11 @@ from marine_extremes.io.common import (
     _compute_bounded_chunks,
     _deserialize_spatial_coords,
     _encode_csr_counts,
-    _replace_directory,
     _serialize_spatial_coords,
     _staging_path,
     _str_to_s1_2d,
     detect_file_format,
+    publish_staged_outputs,
     resolve_out_format,
     validate_save_target,
 )
@@ -1195,35 +1195,15 @@ def merge_shards(
                         f"(config_hash {c0.config_hash[:12]} vs {p0.config_hash[:12]}, "
                         f"grid {c0.spatial_dims}={c0.full_spatial_shape} vs {p0.spatial_dims}={p0.full_spatial_shape})."
                     )
-        primary_tmp = _destination_stage(primary_tmp, out_path)
-        backup = None
+        pairs: list[tuple[Path, Path]] = []
         if clim_out_path is not None and clim_tmp is not None:
             clim_tmp = _destination_stage(clim_tmp, clim_out_path)
-            if clim_out_path.exists():
-                backup = _staging_path(clim_out_path, object())
-                if clim_out_path.is_dir():
-                    os.replace(clim_out_path, backup)
-                else:
-                    os.link(clim_out_path, backup)
-        try:
-            if clim_out_path is not None and clim_tmp is not None:
-                os.replace(clim_tmp, clim_out_path)
-                clim_tmp = None
-            if fmt == "zarr":
-                _replace_directory(primary_tmp, out_path)
-            else:
-                os.replace(primary_tmp, out_path)
-        except BaseException:
-            if clim_out_path is not None:
-                if clim_tmp is None and (backup is None or clim_out_path.is_dir()):
-                    _cleanup_path(clim_out_path)
-                if backup is not None:
-                    if clim_tmp is not None and clim_out_path.exists():
-                        _cleanup_path(backup)
-                    else:
-                        os.replace(backup, clim_out_path)
-            raise
-        _cleanup_path(backup)
+            pairs.append((clim_tmp, clim_out_path))
+        primary_tmp = _destination_stage(primary_tmp, out_path)
+        pairs.append((primary_tmp, out_path))
+        publish_staged_outputs(pairs)
+        clim_tmp = None
+        primary_tmp = None
     except BaseException:
         _cleanup_path(clim_tmp)
         _cleanup_path(primary_tmp)

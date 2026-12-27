@@ -239,3 +239,24 @@ class DetectResult:
             out_path=p,
             _closers=closers,
         )
+
+    @classmethod
+    def _open_zarr_shard(cls, path: str | Path, shard_index: int, *, events_in_memory: bool = False) -> DetectResult:
+        """Internal worker reopen verifying only one shard's marker/companion (avoids O(N^2) hashing)."""
+        from marine_extremes.io import CLIM_VAR_NAMES, TREND_VAR_KEYS, TS_VAR_NAMES
+        from marine_extremes.io.zarr import _ZarrAdapter
+
+        p = Path(path)
+        ds, events, metadata, closers = _ZarrAdapter().open(
+            p, events_in_memory=events_in_memory, allow_incomplete=True, shard_index=shard_index
+        )
+        grids = {} if ds is None else {k: ds[k] for k in (*CLIM_VAR_NAMES, *TS_VAR_NAMES) if k in ds}
+        trend_vars = {} if ds is None else {short: ds[full] for short, full in TREND_VAR_KEYS if full in ds}
+        return cls(
+            events=events,
+            **grids,
+            trend=xr.Dataset(trend_vars) if trend_vars else None,
+            metadata=metadata,
+            out_path=p,
+            _closers=closers,
+        )

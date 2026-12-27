@@ -445,6 +445,77 @@ def reference_dtype(dtype: np.dtype, target: xr.DataArray, *values: Any) -> np.d
     return np.dtype(np.float64 if common.itemsize > 4 else np.float32)
 
 
+def _apply_replay_working_dtype(dtype: np.dtype, model: xr.Dataset | None, auto_dtype: bool) -> np.dtype:
+    """Restore a detrended climatology's fitting precision when working_dtype='auto'."""
+    if model is not None and auto_dtype:
+        saved = model.attrs.get("trend_input_dtype", model.attrs.get("working_dtype"))
+        if saved is not None:
+            if saved not in ("float32", "float64"):
+                raise ValueError("Invalid trend_input_dtype in detrended climatology.")
+            return np.dtype(saved)
+    return dtype
+
+
+def resolve_baseline_working_dtype(
+    base: Any,
+    target: xr.DataArray,
+    target_dtype: np.dtype,
+    *,
+    auto_dtype: bool,
+    var: str | None = None,
+    time_dim: str = "auto",
+    region: Any = None,
+    squeeze_singleton: bool = False,
+) -> np.dtype:
+    """Shared working precision resolver for init_zarr_output and workers, including detrended replay."""
+    if not auto_dtype:
+        return target_dtype
+    from contextlib import ExitStack
+
+    with ExitStack() as refs:
+        values: list[Any] = []
+        model: xr.Dataset | None = None
+        if isinstance(base, ExternalClimatology):
+            seen: dict[Any, tuple[xr.Dataset, xr.Dataset | None]] = {}
+            for source, names in (
+                (base.seas, ("seas", "clim")),
+                (base.thresh_high, ("thresh_high",)),
+                (base.thresh_low, ("thresh_low",)),
+            ):
+                if source is None:
+                    continue
+                if isinstance(source, (str, Path, xr.Dataset)):
+                    key = Path(source) if isinstance(source, (str, Path)) else source
+                    cache_key = key if isinstance(key, Path) else id(key)
+                    if cache_key not in seen:
+                        if isinstance(key, xr.Dataset):
+                            ds_ext = key
+                        else:
+                            ds_ext, _ = open_path_dataset(key)
+                            refs.callback(ds_ext.close)
+                        seen[cache_key] = ds_ext, _trend_model(ds_ext)
+                    ds_ext, src_model = seen[cache_key]
+                    if model is None and src_model is not None:
+                        model = src_model
+                    values.append(_external_variable(ds_ext, names))
+                else:
+                    values.append(source)
+        elif isinstance(base, FixedThreshold):
+            values = [base.climatology, base.threshold_high, base.threshold_low]
+        elif getattr(base, "clim_data", None) is not None:
+            ref = open_data_input(
+                base.clim_data,
+                var=base.clim_var or var,
+                time=base.clim_time,
+                time_dim=time_dim,
+                squeeze_singleton=False if region else squeeze_singleton,
+            )
+            refs.callback(ref.close)
+            values = [ref.da]
+        resolved = reference_dtype(target_dtype, target, *values)
+        return _apply_replay_working_dtype(resolved, model, auto_dtype)
+
+
 def _check_reference_calendar(target: CalendarInfo, reference: str | None) -> None:
     """Only Gregorian, Julian and all-leap calendars share the Feb 29 DOY slot."""
     ref = validate_calendar(reference, name="reference calendar")
@@ -1384,12 +1455,9 @@ class _PreparedExternalClimatology(PreparedBaseline):
                 _check_grid_coordinates(ctx.opened, *self._trend.values())
             _check_reference_calendar(ctx.cal_full, base._calendar)
             ctx = self._reference_context(self._seas, self._hi, self._lo)
-            if model is not None and ctx.auto_dtype:
-                saved = model.attrs.get("trend_input_dtype", model.attrs.get("working_dtype"))
-                if saved is not None:
-                    if saved not in ("float32", "float64"):
-                        raise ValueError("Invalid trend_input_dtype in detrended climatology.")
-                    self.ctx = ctx = replace(ctx, tile_dtype=np.dtype(saved))
+            eff_dtype = _apply_replay_working_dtype(ctx.tile_dtype, model, ctx.auto_dtype)
+            if eff_dtype != ctx.tile_dtype:
+                self.ctx = ctx = replace(ctx, tile_dtype=eff_dtype)
             self._seas = _prepare_baseline_array(self._seas, ctx)
             self._hi = _prepare_baseline_array(self._hi, ctx)
             self._lo = _prepare_baseline_array(self._lo, ctx)

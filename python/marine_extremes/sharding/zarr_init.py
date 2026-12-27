@@ -30,7 +30,7 @@ def publish_region(stage: Path, path: Path, bounds: list[Any], resume: bool, rei
     }
     root.attrs.update({**plan, "marine_extremes_metadata_json": json.dumps({**metadata, **plan})})
     with _output_lock(path.with_suffix(".region")):
-        validate_save_target(path, fmt="zarr", overwrite=resume or reinitialize)
+        validate_save_target(path, fmt="zarr", overwrite=resume or reinitialize, allow_region_store=True)
         owned = {}
         if path.exists():
             old = zarr.open_group(str(path), mode="r")

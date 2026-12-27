@@ -261,7 +261,9 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
               and (side is None or side.suffix.lower() == ".zarr"))
     queue = largest * (result_pixel + 8) if queued else 0
     offsets = 8 * (spec.total_pixels + 1)
-    peak = work + baseline_mask + resident + queue + offsets
+    # Bounded block buffer (up to 8 MiB) used by EventSummaryAccumulator & streaming CSR zlib compression.
+    csr_scratch = min(8 * 1_048_576, offsets)
+    peak = work + baseline_mask + resident + queue + offsets + csr_scratch
     if spool:
         # Spooling precedes grid allocation. Match _compute_time_batch_steps's
         # serial-fallback per-step memory (raw + working + mask/index overhead).

@@ -6,6 +6,26 @@ use crate::quantile::quantiles_unsorted;
 use super::smooth::circular_smooth_into;
 use super::{ClimatologyScratch, SampleRef, WindowPlan, WindowSamples};
 
+#[inline]
+fn eval_sample_ref(clim_values: &[f64], sref: SampleRef) -> f64 {
+    match sref {
+        SampleRef::Direct(i) => clim_values[i as usize],
+        SampleRef::Avg(a, b) => {
+            let va = clim_values[a as usize];
+            let vb = clim_values[b as usize];
+            if va.is_finite() && vb.is_finite() {
+                0.5 * (va + vb)
+            } else if va.is_finite() {
+                va
+            } else if vb.is_finite() {
+                vb
+            } else {
+                f64::NAN
+            }
+        }
+    }
+}
+
 /// Compute climatology (`seas`, `thresh_high`, `thresh_low`, `n_valid`) for one pixel into reusable `ClimatologyScratch` buffers (zero heap allocations).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_pixel_climatology_into(
@@ -66,26 +86,40 @@ pub fn compute_pixel_climatology_into(
                     continue;
                 }
                 for &sref in refs {
-                    let val = match sref {
-                        SampleRef::Direct(i) => clim_values[i as usize],
-                        SampleRef::Avg(a, b) => {
-                            let va = clim_values[a as usize];
-                            let vb = clim_values[b as usize];
-                            if va.is_finite() && vb.is_finite() {
-                                0.5 * (va + vb)
-                            } else if va.is_finite() {
-                                va
-                            } else if vb.is_finite() {
-                                vb
-                            } else {
-                                f64::NAN
-                            }
-                        }
-                    };
+                    let val = eval_sample_ref(clim_values, sref);
                     if val.is_finite() {
                         sc.samples.push(val);
                         sum += val;
                     }
+                }
+                exp
+            }
+            WindowSamples::OliverMatrix {
+                grid,
+                n_years,
+                window_half_width,
+            } => {
+                if *n_years == 0 {
+                    continue;
+                }
+                let w = *window_half_width as isize;
+                let mut exp = 0usize;
+                for yi in 0..*n_years {
+                    let row = &grid[yi * 366..(yi + 1) * 366];
+                    for off in -w..=w {
+                        let idx = (d as isize + off).rem_euclid(366) as usize;
+                        if let Some(sref) = row[idx] {
+                            exp += 1;
+                            let val = eval_sample_ref(clim_values, sref);
+                            if val.is_finite() {
+                                sc.samples.push(val);
+                                sum += val;
+                            }
+                        }
+                    }
+                }
+                if exp == 0 {
+                    continue;
                 }
                 exp
             }

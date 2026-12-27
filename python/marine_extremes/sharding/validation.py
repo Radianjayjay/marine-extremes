@@ -274,18 +274,43 @@ def _verify_arrays(path: Path, expected: dict[str, tuple[tuple[int, ...], Any]])
         return meta
 
 
-def verify_clim(path: Path, spec: OutputSpec) -> None:
+def verify_clim(
+    path: Path,
+    spec: OutputSpec,
+    *,
+    expect_n_valid: bool | None = None,
+    expect_trend: bool | None = None,
+) -> None:
+    import xarray as xr
+
+    from marine_extremes.baselines import _SIDE_TREND_DTYPES, _trend_model
     from marine_extremes.io.common import TREND_VAR_NAMES
 
     arrays = {"seas": (spec.clim_shape, spec.clim_dtype)}
     for mode in ("high", "low"):
         if spec.attrs["event"] in (mode, "both"):
             arrays[f"thresh_{mode}"] = (spec.clim_shape, spec.clim_dtype)
-    if spec.write_n_valid:
+    need_n_valid = spec.write_n_valid if expect_n_valid is None else bool(expect_n_valid)
+    if need_n_valid:
         arrays["n_valid"] = (spec.clim_shape, np.dtype(np.int32))
-    if spec.write_trend:
+    need_trend = (
+        spec.write_trend
+        or "detrend_schema_version" in spec.attrs
+        or str(spec.attrs.get("baseline", "")).lower().startswith("detrended")
+        if expect_trend is None
+        else bool(expect_trend)
+    )
+    if need_trend:
         arrays.update({name: (spec.spatial_shape, np.dtype(np.float64)) for name in TREND_VAR_NAMES})
+        arrays.update({name: (spec.spatial_shape, np.dtype(dt)) for name, dt in _SIDE_TREND_DTYPES.items()})
     verify_shard_identity(_verify_arrays(path, arrays), spec.attrs)
+    if need_trend:
+        ds = xr.open_zarr(path, consolidated=False) if path.is_dir() else xr.open_dataset(path)
+        try:
+            if _trend_model(ds) is None:
+                raise ValueError("Companion detrended climatology is missing replay model metadata.")
+        finally:
+            ds.close()
 
 
 def open_verified_shard(
@@ -295,6 +320,8 @@ def open_verified_shard(
     *,
     clim_out: Path | None = None,
     zarr_region: bool = False,
+    expect_n_valid: bool | None = None,
+    expect_trend: bool | None = None,
 ) -> Any | None:
     """Return a verified shard, or None to recompute missing or corrupt output."""
     from marine_extremes.io.common import detect_file_format
@@ -310,9 +337,9 @@ def open_verified_shard(
                           UserWarning, stacklevel=2)
             return None
         if clim_out is not None:
-            verify_clim(clim_out, spec)
+            verify_clim(clim_out, spec, expect_n_valid=expect_n_valid, expect_trend=expect_trend)
         if zarr_region:
-            result = DetectResult.open(out_path, allow_incomplete=True)
+            result = DetectResult._open_zarr_shard(out_path, bounds.shard.index)
             marker = result.metadata["shard_completion"]["shard_markers"][bounds.shard.index]
             if not marker or marker.get("shard_config_hash") != spec.attrs["shard_config_hash"]:
                 result.close()

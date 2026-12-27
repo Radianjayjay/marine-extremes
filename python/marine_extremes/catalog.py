@@ -600,17 +600,29 @@ class EventSummaryAccumulator:
             self.max_abs_int = abs_i if self.max_abs_int is None else max(self.max_abs_int, abs_i)
 
     def finalize(self, grid_offsets: np.ndarray, spatial_dims: tuple[str, ...], spatial_shape: tuple[int, ...]) -> dict[str, Any]:
-        counts = np.diff(grid_offsets)
-        n_total = int(grid_offsets[-1])
+        arr = np.asarray(grid_offsets, dtype=np.int64)
+        n_pixels = max(0, int(arr.size - 1))
+        n_total = int(arr[-1]) if arr.size else 0
+        nonzero = 0
+        max_per_px = 0
+        block = 1_048_576
+        for start in range(0, n_pixels, block):
+            stop = min(n_pixels, start + block)
+            diff = arr[start + 1 : stop + 1] - arr[start:stop]
+            nonzero += int(np.count_nonzero(diff))
+            if diff.size:
+                bmax = int(np.max(diff))
+                if bmax > max_per_px:
+                    max_per_px = bmax
         return {
             "n_events": n_total,
             "spatial_dims": list(spatial_dims),
             "spatial_shape": list(spatial_shape),
             "spatial_counts": {
-                "n_pixels": int(counts.size),
-                "pixels_with_events": int(np.count_nonzero(counts)),
-                "max_events_per_pixel": int(np.max(counts)) if counts.size else 0,
-                "mean_events_per_pixel": float(np.mean(counts)) if counts.size else 0.0,
+                "n_pixels": n_pixels,
+                "pixels_with_events": nonzero,
+                "max_events_per_pixel": max_per_px,
+                "mean_events_per_pixel": (n_total / n_pixels) if n_pixels else 0.0,
             },
             "by_event_type": dict(self.by_type),
             "by_category_max": {str(k): int(self.by_cat[k]) for k in sorted(self.by_cat)},

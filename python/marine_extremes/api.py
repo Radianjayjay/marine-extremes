@@ -663,6 +663,7 @@ def detect(
                 fmt=resolved_fmt,
                 protected_paths=input_paths,
                 companion_paths=() if companion is None else (companion,),
+                allow_region_store=zarr_region,
             )
         if clim_out_path is not None:
             validate_save_target(clim_out_path, protected_paths=input_paths)
@@ -717,7 +718,15 @@ def detect(
                 prepared, metadata.copy(), full_spatial_coords, clim_out_dtype, int_out_dtype, ev_out_dtype,
                 zarr_region=zarr_region, out_path=out_path, clim_out_path=clim_out_path, input_paths=input_paths,
             )
-            resumed = open_verified_shard(out_path, shard_bounds, expected, clim_out=clim_out_path, zarr_region=zarr_region)
+            resumed = open_verified_shard(
+                out_path,
+                shard_bounds,
+                expected,
+                clim_out=clim_out_path,
+                zarr_region=zarr_region,
+                expect_n_valid=bool(return_valid_count),
+                expect_trend=prepared.produces_trend,
+            )
             if resumed is not None:
                 return resumed
 

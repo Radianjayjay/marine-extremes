@@ -101,7 +101,13 @@ impl MovingPlan {
             lower_bound,
             bound_policy,
         )?;
-        validate_window_sizes(n_clim, window_half_width, smooth_width, compat.feb29_mode)?;
+        validate_window_sizes(
+            n_clim,
+            c_years,
+            window_half_width,
+            smooth_width,
+            compat.feb29_mode,
+        )?;
         let sched = py.detach(|| {
             build_moving_schedule(
                 c_years,

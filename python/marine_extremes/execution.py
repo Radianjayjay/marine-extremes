@@ -330,7 +330,9 @@ def prepare_output(
             opened.spatial_dims,
             expected_var_specs,
             experiment_hash=metadata["experiment_hash"],
-            output_dtypes={k: metadata[k] for k in ("clim_dtype", "intensity_dtype", "events_dtype")},
+            output_dtypes={
+                k: metadata[k] for k in ("clim_dtype", "intensity_dtype", "events_dtype", "working_dtype")
+            },
             spatial_coords=opened.spatial_coords,
             time_dim=opened.time_dim,
             det_time=ctx.cal_det.raw_time,

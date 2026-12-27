@@ -6,7 +6,6 @@ import json
 import math
 import warnings
 from collections.abc import Sequence
-from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Literal
 
@@ -109,9 +108,8 @@ def init_zarr_output(
         ExternalClimatology,
         FixedThreshold,
         MovingBaseline,
-        _external_variable,
         normalize_baseline,
-        reference_dtype,
+        resolve_baseline_working_dtype,
     )
     from marine_extremes.calendar import coerce_time_for_zarr, encode_time_axis
     from marine_extremes.parameters import _detection_params, _experiment_metadata, _output_metadata
@@ -130,7 +128,7 @@ def init_zarr_output(
     validate_output_path(out_path, detection_input_paths(data, mask, base))
     from marine_extremes.sharding.zarr_init import publish_region
 
-    out_path = validate_save_target(out_path, fmt="zarr", overwrite=resume or reinitialize)
+    out_path = validate_save_target(out_path, fmt="zarr", overwrite=resume or reinitialize, allow_region_store=True)
     params = _detection_params(freq, ev_mode, **detection_options)
     if return_valid_count and isinstance(base, (FixedThreshold, ExternalClimatology)):
         raise ValueError(
@@ -180,31 +178,18 @@ def init_zarr_output(
             "zarr_shard_count": shard_count,
         }
         if working_dtype == "auto":
-            with ExitStack() as refs:
-                values = []
-                if isinstance(base, ExternalClimatology):
-                    from marine_extremes.streaming import open_path_dataset
-
-                    for source, names in ((base.seas, ("seas", "clim")), (base.thresh_high, ("thresh_high",)),
-                                          (base.thresh_low, ("thresh_low",))):
-                        if source is None:
-                            continue
-                        if isinstance(source, (str, Path)):
-                            ds_ext, _ = open_path_dataset(source)
-                            refs.callback(ds_ext.close)
-                            values.append(_external_variable(ds_ext, names))
-                        elif isinstance(source, xr.Dataset):
-                            values.append(_external_variable(source, names))
-                        else:
-                            values.append(source)
-                elif isinstance(base, FixedThreshold):
-                    values = [base.climatology, base.threshold_high, base.threshold_low]
-                elif getattr(base, "clim_data", None) is not None:
-                    ref = open_data_input(base.clim_data, var=base.clim_var or var, time=base.clim_time,
-                                          time_dim=time_dim, squeeze_singleton=False if region else squeeze_singleton)
-                    refs.callback(ref.close)
-                    values = [ref.da]
-                metadata["working_dtype"] = str(reference_dtype(target_dtype, opened.da, *values))
+            metadata["working_dtype"] = str(
+                resolve_baseline_working_dtype(
+                    base,
+                    opened.da,
+                    target_dtype,
+                    auto_dtype=True,
+                    var=var,
+                    time_dim=time_dim,
+                    region=region,
+                    squeeze_singleton=squeeze_singleton,
+                )
+            )
         spec = OutputSpec(
             spatial_dims=opened.spatial_dims,
             spatial_shape=opened.spatial_shape,
@@ -442,8 +427,8 @@ def validate_zarr_region_store(
             store_time = np.asarray(ds_check[time_dim].values)
         if not _time_coords_equal(store_time, np.asarray(det_time)):
             raise ValueError(f"Initialized Zarr store '{time_dim}' coordinate values do not match detect_period.")
+    if root.attrs.get("experiment_hash") != experiment_hash:
+        raise ValueError("Initialized Zarr experiment mismatch. Check input, mask, baseline, detect_period and detection parameters.")
     for name, dtype in output_dtypes.items():
         if root.attrs.get(name) != dtype:
             raise ValueError(f"Shard {name} must match init_zarr_output.")
-    if root.attrs.get("experiment_hash") != experiment_hash:
-        raise ValueError("Initialized Zarr experiment mismatch. Check input, mask, baseline, detect_period and detection parameters.")

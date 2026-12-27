@@ -426,8 +426,10 @@ class FileResultSink(_BaseResultSink):
             self.close()
         read_path = self._staged_path or self.path
         if is_zarr_region:
-            # Internal finalization must not require other workers to be complete.
-            res = DetectResult.open(self.path, events_in_memory=False, allow_incomplete=True)
+            # Internal finalization verifies only this worker's shard (avoids O(N^2) hashing across workers).
+            res = DetectResult._open_zarr_shard(
+                self.path, int(self.spec.attrs["shard_index"]), events_in_memory=False
+            )
             try:
                 if self.spec.zarr_region_events_path is not None and self.spec.zarr_region_events_path.exists():
                     ev_res = DetectResult.open(self.spec.zarr_region_events_path, events_in_memory=False)

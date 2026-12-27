@@ -29,8 +29,15 @@ pub enum WindowSamples {
         runs: Vec<Vec<(u32, u16)>>,
         expected: Vec<usize>,
     },
-    /// General per-sample refs supporting synthetic Feb 29 `Avg(a, b)` (OliverMatrix / HeatwaveRSeries).
+    /// General per-sample refs supporting synthetic Feb 29 `Avg(a, b)` (HeatwaveRSeries).
     General(Vec<Vec<SampleRef>>),
+    /// Compact `(n_years, 366)` circular grid for `Feb29Mode::OliverMatrix`,
+    /// avoiding `O(365 * n_years * (2*W + 1))` plan allocation.
+    OliverMatrix {
+        grid: Vec<Option<SampleRef>>,
+        n_years: usize,
+        window_half_width: usize,
+    },
 }
 
 /// Precomputed DOY sample index plan shared across all spatial/depth pixels.
