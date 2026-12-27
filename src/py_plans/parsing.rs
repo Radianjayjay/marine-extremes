@@ -33,6 +33,40 @@ pub(super) fn validate_window_sizes(
     if half > u16::MAX as usize {
         return Err(PyValueError::new_err("window_half_width must be <= 65535"));
     }
+    if mode == Feb29Mode::HeatwaveRSeries {
+        // Keep every moving-window plan small even for very large half widths.
+        const MAX_HEATWAVER_PLAN_BYTES: usize = 16 * 1024 * 1024;
+        let expanded = n_clim.saturating_add(n_clim / 365).saturating_add(2);
+        let series_bytes = expanded.saturating_mul(
+            size_of::<crate::baseline::SampleRef>()
+                + size_of::<u16>()
+                + size_of::<u8>()
+                + size_of::<usize>(),
+        );
+        if series_bytes > MAX_HEATWAVER_PLAN_BYTES {
+            return Err(PyValueError::new_err(
+                "heatwaveR climatology exceeds memory budget",
+            ));
+        }
+        let max_years = MAX_HEATWAVER_PLAN_BYTES / (366 * size_of::<(u32, u32)>());
+        let mut years = std::collections::HashSet::new();
+        for &year in clim_years {
+            years.insert(year);
+            if years.len() > max_years {
+                return Err(PyValueError::new_err(
+                    "heatwaveR climatology exceeds memory budget",
+                ));
+            }
+        }
+        let bytes = series_bytes
+            .saturating_add(years.len().saturating_mul(366 * size_of::<(u32, u32)>()))
+            .saturating_add(366 * 2 * size_of::<Vec<usize>>());
+        if bytes > MAX_HEATWAVER_PLAN_BYTES {
+            return Err(PyValueError::new_err(
+                "heatwaveR climatology exceeds memory budget",
+            ));
+        }
+    }
     if mode == Feb29Mode::OliverMatrix {
         // OliverMatrix wraps circularly mod 366; bounding half <= 366 and compact grid <= 64 MiB
         // prevents multi-gigabyte plan or per-thread scratch allocations.

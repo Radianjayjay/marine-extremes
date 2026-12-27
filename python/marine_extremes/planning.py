@@ -183,7 +183,7 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
     preread = spool = 0
     if strategy == "preread":
         preread = size
-        tiles = _tiles(prepared, spec, max(budget - size, budget // 4))
+        tiles = _tiles(prepared, spec, budget - size)
     elif strategy == "reuse":
         strategy = "transpose_spool"
     elif strategy == "transpose_spool" and selected:
@@ -216,8 +216,10 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
     if preread or spool:
         workers, _, detail = direct_reader_limits(opened, budget, preread or spool, resources=host)
         if workers > 1:
-            pixels = spec.total_pixels if preread else selected
-            if spool and len(tiles) > runtime._max_open_spool_handles():
+            pixels = read_tile.n_pixels if preread else selected
+            if preread and read_tile.n_pixels != spec.total_pixels:
+                workers, detail = 1, "serial reader (flat shards preread their bounding rows)"
+            elif spool and len(tiles) > runtime._max_open_spool_handles():
                 workers, detail = 1, "serial reader (spool handle limit)"
             elif _plan_direct_multifile(opened, pixels, dtype) is None:
                 workers, detail = 1, "serial reader (selection cannot use direct hyperslabs)"
@@ -272,7 +274,7 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
         # serial-fallback per-step memory (raw + working + mask/index overhead).
         raw_item = opened.da.dtype.itemsize
         tile_item = dtype.itemsize
-        frame = spec.total_pixels * (max(raw_item, tile_item) + tile_item + 4)
+        frame = read_tile.n_pixels * (max(raw_item, tile_item) + tile_item + 4)
         batch_budget = min(2 * 1024**3, max(8 * 1024**2, budget // 4))
         peak = max(peak, mask_bytes + max(frame, min(2 * size, batch_budget)))
     cap = host.get("hard_cap_bytes")

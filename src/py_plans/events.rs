@@ -118,7 +118,7 @@ macro_rules! define_packed_events {
         }
 
         pub(super) fn pack_events(
-            per_pixel_events: Vec<Vec<EventRecord>>,
+            mut per_pixel_events: Vec<Vec<EventRecord>>,
             total_grid_pixels: usize,
             active_pixel_indices: &[i64],
             det_years: Option<&[i32]>,
@@ -143,8 +143,8 @@ macro_rules! define_packed_events {
             for g in 0..total_grid_pixels {
                 pe.grid_offsets[g] = count;
                 if cur < active_pixel_indices.len() && active_pixel_indices[cur] as usize == g {
-                    let evs = &per_pixel_events[cur];
-                    for ev in evs {
+                    for ev in std::mem::take(&mut per_pixel_events[cur]) {
+                        count += 1;
                         $(pe.$field.push(ev.$field);)*
                         if ev.event_type > 0 {
                             n_high += 1;
@@ -173,7 +173,6 @@ macro_rules! define_packed_events {
                             }
                         }
                     }
-                    count += evs.len() as i64;
                     cur += 1;
                 }
             }

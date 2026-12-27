@@ -94,6 +94,28 @@ pub fn compute_pixel_climatology_into(
                 }
                 exp
             }
+            WindowSamples::HeatwaveRSeries {
+                refs,
+                runs,
+                expected,
+            } => {
+                let exp = expected[d];
+                if exp == 0 {
+                    continue;
+                }
+                for &(start, len) in &runs[d] {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    for &sref in &refs[s..e] {
+                        let val = eval_sample_ref(clim_values, sref);
+                        if val.is_finite() {
+                            sc.samples.push(val);
+                            sum += val;
+                        }
+                    }
+                }
+                exp
+            }
             WindowSamples::OliverMatrix {
                 grid,
                 n_years,

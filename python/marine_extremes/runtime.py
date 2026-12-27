@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 _MEM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?i?b?)?\s*$", re.IGNORECASE)
 _MEM_UNITS = {
@@ -377,8 +378,8 @@ def _cgroup_memory_dirs(*, proc_cgroup: Path = Path("/proc/self/cgroup")) -> lis
     return entries
 
 
-def _read_cgroup_anon_bytes(d: Path, *, is_v2: bool) -> int | None:
-    """Read non-reclaimable anonymous/RSS memory from cgroup memory.stat when available."""
+def _read_cgroup_anon_bytes(d: Path, *, is_v2: bool, current: int | None = None) -> int | None:
+    """Read non-reclaimable memory, including tmpfs/shmem, from cgroup memory.stat."""
     stat_path = d / "memory.stat"
     try:
         lines = stat_path.read_text(encoding="ascii").splitlines()
@@ -389,10 +390,18 @@ def _read_cgroup_anon_bytes(d: Path, *, is_v2: bool) -> int | None:
         parts = line.split()
         if len(parts) == 2 and parts[1].isdigit():
             stats[parts[0]] = int(parts[1])
-    keys = ("anon",) if is_v2 else ("total_rss", "rss")
-    for key in keys:
-        if key in stats:
-            return stats[key]
+    if is_v2:
+        if "anon" not in stats:
+            return None
+        non_reclaimable = stats["anon"] + stats.get("shmem", 0)
+        if current is not None and {"inactive_file", "active_file"} <= stats.keys():
+            non_reclaimable = max(non_reclaimable, current - stats["inactive_file"] - stats["active_file"])
+        return max(0, min(non_reclaimable, current)) if current is not None else non_reclaimable
+    # v1 cache includes shmem, so count it with RSS rather than as reclaimable cache.
+    for rss in ("total_rss", "rss"):
+        if rss in stats:
+            shmem = stats.get("total_shmem" if rss == "total_rss" else "shmem", stats.get("shmem", 0))
+            return stats[rss] + shmem
     return None
 
 
@@ -405,10 +414,11 @@ def _cgroup_memory_limits() -> tuple[int | None, int | None]:
         if cap is None:
             continue
         caps.append(cap)
-        # Prefer anon/rss so reclaimable Linux page cache does not collapse memory_limit='auto'.
-        usage = _read_cgroup_anon_bytes(d, is_v2=(usage_name == "memory.current"))
+        # Prefer non-reclaimable memory so page cache does not collapse memory_limit='auto'.
+        current = _read_cgroup_int(d / usage_name)
+        usage = _read_cgroup_anon_bytes(d, is_v2=(usage_name == "memory.current"), current=current)
         if usage is None:
-            usage = _read_cgroup_int(d / usage_name)
+            usage = current
         if usage is not None:
             avails.append(max(1, cap - usage))
     return (min(caps) if caps else None), (min(avails) if avails else None)
@@ -549,6 +559,45 @@ def _safe_spool_space_ok(root: Path, expected_bytes: int) -> bool:
         return False
 
 
+def _lock_spool_handle(fh: Any, *, blocking: bool) -> None:
+    """Exclusively lock an open spool lockfile without changing the process file table."""
+    if os.name == "nt":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+
+
+def _acquire_spool_lock(path: Path) -> Any:
+    fh = path.open("a+b")
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        _lock_spool_handle(fh, blocking=True)
+        return fh
+    except BaseException:
+        fh.close()
+        raise
+
+
+def _spool_lock_held(path: Path) -> bool:
+    try:
+        with path.open("r+b") as fh:
+            _lock_spool_handle(fh, blocking=False)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # A held lock (or an OS that cannot probe it) must never permit deletion.
+        return True
+    return False
+
+
 def sweep_stale_spools(spool_root: Path, *, max_age_seconds: float = 86400.0) -> int:
     """Best-effort cleanup of abandoned temporary .mx_spool_* directories older than max_age_seconds."""
     import shutil
@@ -568,7 +617,21 @@ def sweep_stale_spools(spool_root: Path, *, max_age_seconds: float = 86400.0) ->
             continue
         try:
             st = entry.stat()
-            if (now - st.st_mtime) < max_age_seconds:
+            if (now - st.st_mtime) < max_age_seconds or _spool_lock_held(entry / ".mx.lock"):
+                continue
+            fresh = False
+            for cur_root, dirnames, filenames in os.walk(entry):
+                for name in (*dirnames, *filenames):
+                    try:
+                        if now - os.lstat(os.path.join(cur_root, name)).st_mtime < max_age_seconds:
+                            fresh = True
+                            break
+                    except OSError:
+                        fresh = True
+                        break
+                if fresh:
+                    break
+            if fresh:
                 continue
             shutil.rmtree(entry, ignore_errors=True)
             if not entry.exists():

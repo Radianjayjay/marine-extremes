@@ -44,6 +44,7 @@ First release candidate of `marine-extremes 1.0.0`. This release focuses on scie
 - **`I04`** Detect-time `provenance` metadata is consistent across outputs and shard/reopen paths.
 - **`I05`** Duplicate keys in YAML/JSON configuration files are rejected (including nested mapping duplicates).
 - **`R01`** Hard memory cap precedence now respects cgroup/PBS/Slurm quotas before the 80% / 512 MiB fallback floor.
+- Constant-value climatology windows now return the exact sample value (≤1 ULP vs the v0.2.x `sum / n`) with exact `sd = 0.0`.
 
 ### Added
 - **`mx.plan()` / `ExecutionPlan`** and CLI `--dry-run [--json]` to preview reading, tiling, memory quotas (R01), cache reuse, and parallel-read strategy without touching data or creating outputs.

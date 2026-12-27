@@ -53,11 +53,15 @@ _CF_TIME_UNITS_RE = re.compile(
 )
 _DATE_RE = re.compile(
     r"^\s*(?:(\d{4})(\d{2})(\d{2})|(\d{1,6})(?:[-/](\d{1,2})(?:[-/](\d{1,2}))?)?)"
-    r"(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\s*$"
+    r"(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?\s*$"
 )
 _ISO_FALLBACK_RE = re.compile(
     r"^\s*(\d{1,6})[-/](\d{1,2})[-/](\d{1,2})"
-    r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?\s*$"
+    r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?\s*$"
+)
+_CF_ISO_TIME_RE = re.compile(
+    r"^(?P<hour>\d{2}):(?P<minute>\d{2})(?::(?P<second>\d{2})(?:\.(?P<fraction>\d+))?)?"
+    r"(?P<offset>Z|[+-]\d{2}(?::?\d{2})?)?$"
 )
 
 def validate_calendar(calendar: str | None, *, name: str = "calendar") -> str | None:
@@ -428,14 +432,29 @@ def encode_time_axis(
                         y = int(m.group(4))
                         mo = int(m.group(5)) if m.group(5) is not None else 1
                         d = int(m.group(6)) if m.group(6) is not None else 1
-                    hh = mm = ss = 0
+                    hh = mm = ss = microsecond = 0
+                    offset = None
                     if "T" in s_clean or " " in s_clean:
                         time_part = s_clean.split("T", 1)[1] if "T" in s_clean else s_clean.split(" ", 1)[1]
-                        t_parts = time_part.rstrip("Z").split(":")
-                        if len(t_parts) >= 2:
-                            hh, mm = int(t_parts[0]), int(t_parts[1])
-                            ss = int(float(t_parts[2])) if len(t_parts) >= 3 else 0
-                    cftime_objs.append(cftime.datetime(y, mo, d, hh, mm, ss, calendar=cal_hint))
+                        tm = _CF_ISO_TIME_RE.fullmatch(time_part)
+                        if tm is None:
+                            raise ValueError(f"Could not parse ISO date string '{s}' for calendar '{cal_hint}'")
+                        hh, mm = int(tm["hour"]), int(tm["minute"])
+                        ss = int(tm["second"] or 0)
+                        fraction = tm["fraction"] or ""
+                        microsecond = int((fraction + "000000")[:6])
+                        offset = tm["offset"]
+                    value = cftime.datetime(
+                        y, mo, d, hh, mm, ss, microsecond=microsecond, calendar=cal_hint
+                    )
+                    if offset and offset != "Z":
+                        offset_hours = int(offset[1:3])
+                        offset_minutes = int(offset[3:].lstrip(":") or 0)
+                        if offset_hours > 23 or offset_minutes > 59:
+                            raise ValueError(f"Invalid ISO timezone offset in '{s}'")
+                        delta = dt.timedelta(hours=offset_hours, minutes=offset_minutes)
+                        value = value - delta if offset[0] == "+" else value + delta
+                    cftime_objs.append(value)
                 raw = np.empty(len(cftime_objs), dtype=object)
                 raw[:] = cftime_objs
                 is_cftime = True

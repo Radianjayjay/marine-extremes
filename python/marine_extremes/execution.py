@@ -161,10 +161,13 @@ def choose_io_strategy(
     if not tiles:
         return "tile", "empty shard"
     if requested == "preread":
-        if array_bytes > int(budget * 0.85):
+        # Preread still needs one compute pixel and one input+output time-batch frame.
+        n_time = opened.da.sizes[opened.time_dim]
+        required = array_bytes + 16 * n_time + 8
+        if required > budget:
             raise MemoryError(
-                f"io_strategy='preread' requires ~{array_bytes / (1024**2):.1f} MiB in RAM, "
-                f"exceeding 85% of memory_limit ({budget / (1024**2):.1f} MiB). "
+                f"io_strategy='preread' needs {required / (1024**2):.1f} MiB "
+                f"(array + compute/read headroom), budget is {budget / (1024**2):.1f} MiB. "
                 "Use io_strategy='transpose_spool', io_strategy='tile', or raise memory_limit."
             )
         return requested, "explicit strategy"

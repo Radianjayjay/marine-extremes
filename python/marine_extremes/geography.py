@@ -203,7 +203,12 @@ def geographic_variables(da, dims):
         for name, coord in da.coords.items():
             if name in dims or coord.ndim not in (1, 2) or not set(coord.dims).issubset(dims):
                 continue
-            if str(name).lower() in aliases or coord.attrs.get("standard_name") == standard:
+            if (
+                str(name).lower() in aliases
+                or coord.attrs.get("standard_name") == standard
+                or (key == "lat" and coord_attrs_are_latitude(coord.attrs))
+                or (key == "lon" and coord_attrs_are_longitude(coord.attrs))
+            ):
                 out[key] = coord.variable.transpose(*(d for d in dims if d in coord.dims))
                 break
     return out if len(out) == 2 and out["lat"].dims == out["lon"].dims else {}

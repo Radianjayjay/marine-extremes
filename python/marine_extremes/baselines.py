@@ -396,19 +396,25 @@ def _baseline_region(da, ctx, time_dim):
     return present, squeeze
 
 
-def _prepare_baseline_array(obj: Any, ctx: RunContext) -> Any:
+def _prepare_baseline_array(obj: Any, ctx: RunContext, *, slice_region_first: bool = False) -> Any:
     """Select labeled axes and verify their values before positional sharding."""
     outer_dim, outer_sl = ctx.shard_outer_slice or (None, None)
     expected_outer_len = ctx.full_spatial_shape[0] if ctx.full_spatial_shape else None
     if isinstance(obj, xr.DataArray):
         obj = _mask_decoded_range(obj)
-        # A retained shard axis must already match the full regional grid.
-        if outer_dim in obj.dims and obj.sizes[outer_dim] != expected_outer_len:
-            raise ValueError(
-                f"External array dim '{outer_dim}' has length {obj.sizes[outer_dim]}, expected {expected_outer_len}."
-            )
         axes, squeeze = _baseline_region(obj, ctx, ctx.opened.time_dim)
+
+        def validate_outer() -> None:
+            if outer_dim in obj.dims and obj.sizes[outer_dim] != expected_outer_len:
+                raise ValueError(
+                    f"External array dim '{outer_dim}' has length {obj.sizes[outer_dim]}, expected {expected_outer_len}."
+                )
+
+        if not slice_region_first:
+            validate_outer()
         obj = slice_region(obj, axes, time_dim=ctx.opened.time_dim)
+        if slice_region_first:
+            validate_outer()
         _check_selected_coords(ctx.opened, obj, "Baseline")
         squeeze.update(ctx.opened.squeezed_coords)
         obj = _squeeze_singleton_dims(obj, ctx.opened.time_dim, tuple(squeeze))
@@ -1371,9 +1377,9 @@ class _PreparedFixedThreshold(PreparedBaseline):
                     f"FixedThreshold with event='both' requires threshold_high >= threshold_low "
                     f"(got {base.threshold_high} < {base.threshold_low})."
                 )
-        clim_val = _prepare_baseline_array(base.climatology, ctx)
-        hi_val = _prepare_baseline_array(base.threshold_high, ctx)
-        lo_val = _prepare_baseline_array(base.threshold_low, ctx)
+        clim_val = _prepare_baseline_array(base.climatology, ctx, slice_region_first=True)
+        hi_val = _prepare_baseline_array(base.threshold_high, ctx, slice_region_first=True)
+        lo_val = _prepare_baseline_array(base.threshold_low, ctx, slice_region_first=True)
         ctx = self._reference_context(clim_val, hi_val, lo_val)
         for spec_val in (clim_val, hi_val, lo_val):
             _validate_fixed_threshold_spec(spec_val, ctx.opened.spatial_dims, ctx.opened.spatial_shape)

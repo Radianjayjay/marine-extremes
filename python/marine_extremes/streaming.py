@@ -2362,10 +2362,10 @@ def estimate_max_tile_pixels(
         bytes_per_pixel = input_itemsize * n_pair * 2
     if extra_curves_count > 0:
         bytes_per_pixel += 8 * extra_curves_count * n_det_time
-    # Bound worst-case Rust packed event columns (~144 B/event; alternating high/low bounded by min_duration).
+    # Raw EventRecord (144 B) and packed event columns coexist at peak.
     step_span = max(1, int(min_duration)) + 1
-    max_events_per_pixel = max(1, int(n_event_dirs)) * ((int(n_det_time) + step_span - 1) // step_span)
-    bytes_per_pixel += 144 * max_events_per_pixel
+    max_events_per_pixel = max(0, int(n_event_dirs)) * ((int(n_det_time) + step_span - 1) // step_span)
+    bytes_per_pixel += 288 * max_events_per_pixel
     n_clim_slots = (moving_n_years if moving_n_years > 0 else 1) * year_len
     if return_clim:
         # Rust emits f64 clim/thresholds before optional float32 cast on scatter
@@ -2638,9 +2638,11 @@ def load_tile_as_pixels_x_time(
         shifted = dict(tile.isel_dict)
         shifted[outer_d] = slice(sl.start - outer_off, sl.stop - outer_off)
         tile = SpatialTile(shifted, tile.flat_start, tile.flat_end, tile.tile_shape)
+    preread = opened.preread_bytes > 0
     return _load_tile_2d(
-        opened.da, tile, opened.time_dim, time_slice, dtype, opened.mask,
-        time_first=False, region_mask=opened.region_mask,
+        opened.da, tile, opened.time_dim, time_slice, dtype,
+        None if preread else opened.mask,
+        time_first=False, region_mask=None if preread else opened.region_mask,
     )
 
 

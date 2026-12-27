@@ -3482,6 +3482,12 @@ function buildConfig() {
   }
   if (checked("zarr_region")) {
     cfg.zarr_region = true;
+    const hasGridOutput = checked("return_clim") || checked("return_intensity_ts") ||
+      checked("return_daily_category_ts") || checked("return_event_category_ts") ||
+      checked("return_diagnostics") || val("bkind") === "detrended";
+    if (!hasGridOutput) {
+      stop("zarr_region", "zarr_region 需要至少一个格点输出变量。", "zarr_region requires at least one grid output variable.");
+    }
     if (!cfg.shard) {
       stop("zarr_region", "启用 zarr_region 需要同时设置 shard（如 auto 或 0/16）。", "zarr_region requires shard to be set (e.g. 'auto' or '0/16').");
     }
@@ -3841,6 +3847,7 @@ function importYaml(text) {
       throw Error(key);
   }
   const before = snapshot();
+  const previousPassthrough = importedPassthrough;
   const importedIds = new Set();
   let trackImport = false;
   try {
@@ -3906,6 +3913,9 @@ function importYaml(text) {
         put("rg-on",true); pair(["rg-lat0","rg-lat1"],v.lat); pair(["rg-lon0","rg-lon1"],v.lon);
       } else if (k === "lower_bound") {
         put("lb-on",true); put("lb-val",v);
+      } else if ((k === "pctile_low" && cfg.event === "high" && v === null) ||
+                 (k === "pctile_high" && cfg.event === "low" && v === null)) {
+        continue;
       } else if (k === "working_dtype" && v === "auto") {
         put("working_dtype","");
       } else put(k,v);
@@ -3936,7 +3946,7 @@ function importYaml(text) {
     check(cfg,effective,"config",0);
     if (result.blocked) throw Error(result.warns.map(w => w[document.documentElement.lang==="en"?1:0]).join(" "));
   } catch (error) {
-    importedPassthrough = null;
+    importedPassthrough = previousPassthrough;
     restore(before);
     syncVisibility();
     render();

@@ -165,41 +165,209 @@ pub fn build_window_plan(
             }
 
             let m = expanded_refs.len();
-            let mut doy_samples = vec![Vec::new(); 366];
-            let mut included = vec![false; m];
-
-            for (d_zero, slot) in doy_samples.iter_mut().enumerate() {
-                let d_one = (d_zero + 1) as u16;
-                if d_one == 60 {
+            let mut positions = vec![Vec::new(); 366];
+            for pos in 0..m {
+                let d = expanded_doys[pos] as usize;
+                if expanded_in_period[pos] != 0 && (1..=366).contains(&d) {
+                    positions[d - 1].push(pos);
+                }
+            }
+            let mut runs = vec![Vec::new(); 366];
+            let mut expected = vec![0usize; 366];
+            for d_zero in 0..366 {
+                if d_zero == 59 {
                     continue;
                 }
-                included.fill(false);
-                let mut any_match = false;
-                for pos in 0..m {
-                    if expanded_in_period[pos] != 0 && expanded_doys[pos] == d_one {
-                        any_match = true;
-                        let lo = pos.saturating_sub(window_half_width);
-                        let hi = pos
-                            .saturating_add(window_half_width)
-                            .min(m.saturating_sub(1));
-                        included[lo..=hi].fill(true);
-                    }
-                }
-                if any_match {
-                    let mut list = Vec::new();
-                    for (k, &inc) in included.iter().enumerate() {
-                        if inc {
-                            list.push(expanded_refs[k]);
+                let mut total = 0usize;
+                let mut merged: Option<(usize, usize)> = None;
+                let mut emit = |start: usize, end: usize, list: &mut Vec<(u32, u32)>| {
+                    total += end - start;
+                    list.push((start as u32, (end - start) as u32));
+                };
+                for &pos in &positions[d_zero] {
+                    let lo = pos.saturating_sub(window_half_width);
+                    let hi = pos.saturating_add(window_half_width).min(m - 1) + 1;
+                    match &mut merged {
+                        Some((_, end)) if lo <= *end => *end = (*end).max(hi),
+                        Some(_) => {
+                            let (start, end) = merged.replace((lo, hi)).unwrap();
+                            emit(start, end, &mut runs[d_zero]);
                         }
+                        None => merged = Some((lo, hi)),
                     }
-                    *slot = list;
                 }
+                if let Some((start, end)) = merged {
+                    emit(start, end, &mut runs[d_zero]);
+                }
+                expected[d_zero] = total;
             }
             WindowPlan {
                 year_len: 366,
-                samples: WindowSamples::General(doy_samples),
+                samples: WindowSamples::HeatwaveRSeries {
+                    refs: expanded_refs,
+                    runs,
+                    expected,
+                },
                 interp_feb29_after: true,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::baseline::{compute_pixel_climatology_into, ClimatologyScratch};
+    use crate::compat::{CompatConfig, ThresholdMethod};
+
+    fn gregorian_axis(n_years: usize) -> (Vec<i32>, Vec<u16>, Vec<u8>) {
+        let month_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let mut years = Vec::new();
+        let mut doys = Vec::new();
+        for year in 1999..1999 + n_years as i32 {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let mut doy = 0u16;
+            for (month, &days) in month_days.iter().enumerate() {
+                for _ in 0..days + usize::from(leap && month == 1) {
+                    doy += 1;
+                    years.push(year);
+                    doys.push(doy + u16::from(!leap && doy >= 60));
+                }
+            }
+        }
+        let mask = vec![1; years.len()];
+        (years, doys, mask)
+    }
+
+    fn naive_plan(years: &[i32], doys: &[u16], in_period: &[u8], half: usize) -> WindowPlan {
+        let mut refs = Vec::new();
+        let mut expanded_doys = Vec::new();
+        let mut expanded_mask = Vec::new();
+        for t in 0..doys.len() {
+            refs.push(SampleRef::Direct(t as u32));
+            expanded_doys.push(doys[t]);
+            expanded_mask.push(in_period[t]);
+            if doys[t] == 59 && t + 1 < doys.len() && doys[t + 1] == 61 && years[t] == years[t + 1]
+            {
+                refs.push(SampleRef::Avg(t as u32, (t + 1) as u32));
+                expanded_doys.push(60);
+                expanded_mask.push(in_period[t] & in_period[t + 1]);
+            }
+        }
+        let mut samples = vec![Vec::new(); 366];
+        let mut included = vec![false; refs.len()];
+        for d in 1..=366u16 {
+            if d == 60 {
+                continue;
+            }
+            included.fill(false);
+            for pos in 0..refs.len() {
+                if expanded_mask[pos] != 0 && expanded_doys[pos] == d {
+                    let lo = pos.saturating_sub(half);
+                    let hi = pos.saturating_add(half).min(refs.len() - 1);
+                    included[lo..=hi].fill(true);
+                }
+            }
+            samples[d as usize - 1] = included
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &keep)| keep.then_some(refs[i]))
+                .collect();
+        }
+        WindowPlan {
+            year_len: 366,
+            samples: WindowSamples::General(samples),
+            interp_feb29_after: true,
+        }
+    }
+
+    fn assert_same_bits(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        for (&a, &e) in actual.iter().zip(expected) {
+            assert!(
+                a.is_nan() && e.is_nan() || a.to_bits() == e.to_bits(),
+                "{a:?} != {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heatwaver_compact_plan_is_bit_identical_for_normal_and_huge_windows() {
+        let (years, doys, mask) = gregorian_axis(5);
+        let values: Vec<f64> = (0..doys.len())
+            .map(|i| {
+                if i % 137 == 0 {
+                    f64::NAN
+                } else {
+                    (i as f64 * 0.17).sin() * 10.0
+                }
+            })
+            .collect();
+        for half in [5, 16_500] {
+            let compact =
+                build_window_plan(&years, &doys, &mask, 366, half, Feb29Mode::HeatwaveRSeries);
+            let naive = naive_plan(&years, &doys, &mask, half);
+            let mut actual = ClimatologyScratch::new(366);
+            let mut expected = ClimatologyScratch::new(366);
+            compute_pixel_climatology_into(
+                &values,
+                &compact,
+                0.9,
+                0.1,
+                ThresholdMethod::Percentile,
+                3,
+                0.5,
+                1,
+                &CompatConfig::default(),
+                &mut actual,
+            );
+            compute_pixel_climatology_into(
+                &values,
+                &naive,
+                0.9,
+                0.1,
+                ThresholdMethod::Percentile,
+                3,
+                0.5,
+                1,
+                &CompatConfig::default(),
+                &mut expected,
+            );
+            assert_same_bits(&actual.raw_seas, &expected.raw_seas);
+            assert_same_bits(&actual.raw_high, &expected.raw_high);
+            assert_same_bits(&actual.raw_low, &expected.raw_low);
+            assert_same_bits(&actual.seas, &expected.seas);
+            assert_same_bits(&actual.thresh_high, &expected.thresh_high);
+            assert_same_bits(&actual.thresh_low, &expected.thresh_low);
+            assert_eq!(actual.n_valid, expected.n_valid);
+        }
+    }
+
+    #[test]
+    fn heatwaver_45_year_huge_window_plan_stays_small() {
+        let (years, doys, mask) = gregorian_axis(45);
+        let plan = build_window_plan(
+            &years,
+            &doys,
+            &mask,
+            366,
+            16_500,
+            Feb29Mode::HeatwaveRSeries,
+        );
+        let WindowSamples::HeatwaveRSeries {
+            refs,
+            runs,
+            expected,
+        } = &plan.samples
+        else {
+            panic!("expected compact heatwaveR storage");
+        };
+        let bytes = refs.capacity() * size_of::<SampleRef>()
+            + runs
+                .iter()
+                .map(|v| v.capacity() * size_of::<(u32, u32)>())
+                .sum::<usize>()
+            + expected.capacity() * size_of::<usize>();
+        assert!(bytes < 512 * 1024, "plan used {bytes} bytes");
     }
 }

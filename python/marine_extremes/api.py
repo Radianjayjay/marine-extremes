@@ -333,7 +333,9 @@ def open_spool(
             da_meta=da_meta, time_dim=opened.time_dim, spatial_dims=opened.spatial_dims, spatial_shape=opened.spatial_shape,
             spatial_coords={k: np.asarray(v) for k, v in opened.spatial_coords.items()}, tile_dtype=tile_dtype,
             spool=spool, n_bytes=arr_mem_bytes, preread_sec=preread_sec, input_hash=input_hash,
-            source_dtype=opened.da.dtype, source_paths=source_paths, shard_bounds=shard_bounds,
+            source_dtype=opened.da.dtype, source_paths=source_paths,
+            forced_float32=tile_dtype == np.float32 and resolve_working_dtype(opened.da, "auto") != np.float32,
+            shard_bounds=shard_bounds,
             full_spatial_coords=full_spatial_coords, spatial_selection=opened.spatial_selection(),
             region_axes=opened.region_axes, region_squeeze=opened.region_squeeze,
             squeezed_coords=opened.squeezed_coords,
@@ -630,14 +632,14 @@ def detect(
         )
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
-        if isinstance(data, SpoolHandle) and working_dtype == "auto":
-            input_hash = input_identity(
-                opened, data, mask, align_time, region,
-                working_dtype=working_dtype, effective_dtype=prepared.ctx.tile_dtype,
-            )
         # Region manifests fingerprint the target dtype and the reference separately.
         # Workers must use that same identity, then report and budget the joint precision.
         identity_dtype = tile_dtype if zarr_region else prepared.ctx.tile_dtype
+        if isinstance(data, SpoolHandle) and working_dtype == "auto":
+            input_hash = input_identity(
+                opened, data, mask, align_time, region,
+                working_dtype=working_dtype, effective_dtype=identity_dtype,
+            )
         tile_dtype = prepared.ctx.tile_dtype
         science = _experiment_metadata(params, base, input_hash, cal_det, identity_dtype)
         science.update(
@@ -787,7 +789,7 @@ def detect(
             preread_sec = time_mod.perf_counter() - t_pre
             active_io_strategy = "preread"
             max_tile = estimate_max_tile_pixels(
-                max(mem_bytes - pre_read_bytes, mem_bytes // 4),
+                mem_bytes - pre_read_bytes,
                 prepared.n_clim_eff,
                 int(cal_det.years.size),
                 **budget_kw,

@@ -29,8 +29,15 @@ pub enum WindowSamples {
         runs: Vec<Vec<(u32, u16)>>,
         expected: Vec<usize>,
     },
-    /// General per-sample refs supporting synthetic Feb 29 `Avg(a, b)` (HeatwaveRSeries).
+    /// General per-sample refs supporting synthetic Feb 29 `Avg(a, b)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     General(Vec<Vec<SampleRef>>),
+    /// One expanded heatwaveR series plus merged per-DOY ranges into that series.
+    HeatwaveRSeries {
+        refs: Vec<SampleRef>,
+        runs: Vec<Vec<(u32, u32)>>,
+        expected: Vec<usize>,
+    },
     /// Compact `(n_years, 366)` circular grid for `Feb29Mode::OliverMatrix`,
     /// avoiding `O(365 * n_years * (2*W + 1))` plan allocation.
     OliverMatrix {

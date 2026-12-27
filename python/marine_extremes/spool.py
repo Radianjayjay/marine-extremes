@@ -573,9 +573,11 @@ class TileSpoolStore:
         self._n_time = int(opened.da.sizes[opened.time_dim])
         self._tile_paths: dict[int, tuple[Path, int]] = {}
         self._strips: list[tuple[int, int, Path]] = []
+        self._strip_indices: dict[int, int] = {}
         # Retain at most one partially consumed strip across consecutive sub-tiles to prevent read amplification.
         self._cached_strip: tuple[Path, tuple[int, int, int] | None, np.ndarray] | None = None
         self._dir: Path | None = None
+        self._lock_fh: Any | None = None
         self.cache_path: Path | None = None
         self.cache_hit = False
         if not tiles:
@@ -601,6 +603,7 @@ class TileSpoolStore:
                 raise OSError(f"Insufficient free disk space for cache_dir: need {required} bytes, have {free}")
         spool_root.mkdir(parents=True, exist_ok=True)
         self._dir = Path(tempfile.mkdtemp(prefix=".mx_spool_", dir=str(spool_root)))
+        self._lock_fh = runtime._acquire_spool_lock(self._dir / ".mx.lock")
         writer: Any = None
         try:
             spooled_pixels = sum(t.n_pixels for t in tiles)
@@ -642,6 +645,7 @@ class TileSpoolStore:
             for idx, tile in enumerate(tiles):
                 p = self._dir / f"tile_{idx:05d}.bin"
                 self._tile_paths[tile.flat_start] = (p, tile.n_pixels)
+                self._strip_indices[tile.flat_start] = len(self._strips)
                 self._strips.append((tile.flat_start, tile.flat_end, p))
                 strip_paths.append(str(p))
                 strip_bounds.append((tile.flat_start - base_flat, tile.flat_end - base_flat))
@@ -713,6 +717,10 @@ class TileSpoolStore:
                 (self._dir / "manifest.json").write_text(json.dumps(doc))
                 read_manifest(self._dir, key, start, stop, stride)
                 try:
+                    assert self._lock_fh is not None
+                    self._lock_fh.close()
+                    self._lock_fh = None
+                    (self._dir / ".mx.lock").unlink()
                     self._dir.rename(self.cache_path)
                     self._dir = None
                 except OSError:
@@ -891,7 +899,8 @@ class TileSpoolStore:
         if entry is not None:
             if self._cached_strip is not None and self._cached_strip[0] == entry[0]:
                 self._cached_strip = None
-            self._strips = [s for s in self._strips if s[0] != flat_start]
+            index = self._strip_indices.pop(flat_start)
+            self._strips[index] = (flat_start, flat_start, entry[0])
             try:
                 entry[0].unlink(missing_ok=True)
             except OSError:
@@ -901,6 +910,10 @@ class TileSpoolStore:
         self._cached_strip = None
         self._tile_paths.clear()
         self._strips.clear()
+        self._strip_indices.clear()
+        if self._lock_fh is not None:
+            self._lock_fh.close()
+            self._lock_fh = None
         if self._dir is not None:
             shutil.rmtree(self._dir, ignore_errors=True)
             self._dir = None
@@ -924,6 +937,7 @@ class SpoolHandle:
         input_hash: str,
         source_dtype: np.dtype,
         source_paths: Sequence[Path] = (),
+        forced_float32: bool = False,
         shard_bounds: Any | None = None,
         full_spatial_coords: dict[str, np.ndarray] | None = None,
         spatial_selection: np.ndarray | None = None,
@@ -945,6 +959,7 @@ class SpoolHandle:
         self.preread_sec = float(preread_sec)
         self.input_hash = input_hash
         self.source_dtype = source_dtype
+        self.forced_float32 = bool(forced_float32)
         self.source_paths: tuple[Path, ...] = tuple(Path(p) for p in source_paths)
         self.shard_bounds: Any | None = shard_bounds
         self.spatial_selection = spatial_selection
