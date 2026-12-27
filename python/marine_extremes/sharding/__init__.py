@@ -14,7 +14,8 @@ from .partition import (
     shard_output_path,
     zarr_region_events_path,
 )
-from .region import init_zarr_output, validate_zarr_region_store
+from .region import validate_zarr_region_store
+from .zarr_init import init_zarr_output
 
 __all__ = [
     "ShardSpec",

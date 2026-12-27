@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import os
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -72,6 +75,153 @@ def _create_zarr_grid_shell(
     if precreate_chunk_dirs:
         for name in data_vars:
             (tmp_path / name / "c").mkdir(parents=True, exist_ok=True)
+
+
+def file_sha256(path: Path) -> str:
+    """Hash a companion artifact after its writer has been closed."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def shard_marker_path(zarr_path: Path, index: int, count: int) -> Path:
+    return zarr_path / ".mx_shards" / f"shard_{index:04d}_of_{count:04d}.json"
+
+
+def _shard_bounds_dict(bounds: Any) -> dict[str, Any]:
+    return {
+        "index": int(bounds.shard.index),
+        "count": int(bounds.shard.count),
+        "flat_start": int(bounds.flat_start),
+        "flat_end": int(bounds.flat_end),
+        "outer_start": None if bounds.outer_start is None else int(bounds.outer_start),
+        "outer_end": None if bounds.outer_end is None else int(bounds.outer_end),
+        "full_spatial_shape": [int(v) for v in bounds.full_spatial_shape],
+        "total_pixels": int(bounds.total_pixels),
+    }
+
+
+def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Path | None:
+    """Atomically publish one worker's completion record."""
+    attrs = spec.attrs
+    if "shard_index" not in attrs or "shard_count" not in attrs:
+        return None
+    index, count = int(attrs["shard_index"]), int(attrs["shard_count"])
+    if not attrs.get("run_id"):
+        warnings.warn(
+            "Writing to a legacy sharded Zarr store without run_id; shard completion is unverified.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return None
+    bounds = {
+        "index": index,
+        "count": count,
+        "flat_start": int(attrs["shard_flat_start"]),
+        "flat_end": int(attrs["shard_flat_end"]),
+        "outer_start": attrs.get("shard_outer_start"),
+        "outer_end": attrs.get("shard_outer_end"),
+        "full_spatial_shape": [int(v) for v in attrs["shard_spatial_shape"]],
+        "total_pixels": int(attrs["shard_total_pixels"]),
+    }
+    marker_path = shard_marker_path(store_path, index, count)
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    companion = spec.zarr_region_events_path
+    if companion is not None and not companion.is_file():
+        raise ValueError(f"Shard companion Parquet is missing or incomplete: {companion}")
+    marker = {
+        "status": "complete",
+        "run_id": attrs.get("run_id"),
+        "experiment_hash": attrs.get("experiment_hash"),
+        "n_events": int(n_events),
+        "shard_index": index,
+        "shard_count": count,
+        "shard_bounds": bounds,
+        "companion_parquet": None if companion is None else str(companion.resolve()),
+        "companion_size": None if companion is None else companion.stat().st_size,
+        "companion_sha256": None if companion is None else file_sha256(companion),
+    }
+    if not marker["run_id"] or not marker["experiment_hash"]:
+        raise ValueError("Sharded Zarr output requires run_id and experiment_hash before completion.")
+    temporary = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.{id(spec)}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            json.dump(marker, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, marker_path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return marker_path
+
+
+def inspect_zarr_shards(root: Any, store_path: Path) -> dict[str, Any]:
+    """Return JSON-safe shard coverage and reject unverified new-format stores."""
+    attrs = dict(root.attrs)
+    count = int(attrs.get("zarr_shard_count", 0) or 0)
+    run_id = attrs.get("run_id")
+    if count <= 0 and run_id is None:
+        return {"status": "not_sharded", "missing_shards": [], "mismatched_shards": []}
+    if run_id is None:
+        if count > 1:
+            warnings.warn(
+                "Legacy sharded Zarr store has no per-shard completion markers; completeness is unverified.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return {
+            "status": "legacy_unverified",
+            "shard_count": count,
+            "missing_shards": [],
+            "mismatched_shards": [],
+            "coverage_mask": [True] * count,
+        }
+    if count < 1:
+        raise ValueError("Sharded Zarr metadata contains run_id but no valid zarr_shard_count.")
+    expected_plan = attrs.get("zarr_shard_bounds", [])
+    experiment_hash = attrs.get("experiment_hash")
+    missing: list[int] = []
+    mismatched: list[int] = []
+    coverage: list[bool] = []
+    markers: list[dict[str, Any] | None] = []
+    for index in range(count):
+        path = shard_marker_path(store_path, index, count)
+        marker: dict[str, Any] | None = None
+        try:
+            with path.open(encoding="utf-8") as handle:
+                candidate = json.load(handle)
+            expected_bounds = expected_plan[index] if index < len(expected_plan) else None
+            if (
+                candidate.get("status") == "complete"
+                and candidate.get("run_id") == run_id
+                and candidate.get("experiment_hash") == experiment_hash
+                and candidate.get("shard_index") == index
+                and candidate.get("shard_count") == count
+                and (expected_bounds is None or candidate.get("shard_bounds") == expected_bounds)
+            ):
+                marker = candidate
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            marker = None
+        if marker is None:
+            (missing if not path.exists() else mismatched).append(index)
+            coverage.append(False)
+        else:
+            coverage.append(True)
+        markers.append(marker)
+    status = "complete" if not missing and not mismatched else "incomplete"
+    return {
+        "status": status,
+        "run_id": run_id,
+        "experiment_hash": experiment_hash,
+        "shard_count": count,
+        "missing_shards": missing,
+        "mismatched_shards": mismatched,
+        "coverage_mask": coverage,
+        "shard_markers": markers,
+    }
 
 
 class _ZarrWriter:
@@ -289,6 +439,8 @@ class _ZarrRegionWriter:
             self._ev_writer._base_meta["metadata"] = {**self.spec.attrs, "out_format": "parquet"}
             self._ev_writer.finalize(empty_schema, grid_offsets, summary=summary)
             self._ev_writer = None
+        # Grid writes and the companion writer are complete before the marker.
+        _write_shard_marker(self.spec, self.path, 0 if summary is None else int(summary.get("n_events", 0)))
         self._group = None
 
     def close(self) -> None:
@@ -325,12 +477,29 @@ class _ZarrAdapter:
         dres = date_resolution if date_resolution is not None else meta.get("date_resolution")
         return _read_zarr_events_group(root["events"], start=start, stop=stop, calendar=cal, date_resolution=dres)
 
-    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+    def open(
+        self,
+        path: Path,
+        *,
+        events_in_memory: bool,
+        allow_incomplete: bool = False,
+    ) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
         import zarr
 
         root = zarr.open_group(str(path), mode="r")
+        completion = inspect_zarr_shards(root, path)
+        if completion["status"] == "incomplete" and not allow_incomplete:
+            raise ValueError(
+                "Incomplete or mismatched sharded Zarr store: "
+                f"missing shards={completion['missing_shards']}, "
+                f"mismatched shards={completion['mismatched_shards']}. "
+                "Finish/resume the shards or explicitly pass allow_incomplete=True."
+            )
         meta_json = root.attrs.get("marine_extremes_metadata_json", "{}")
         metadata = json.loads(meta_json) if meta_json else {}
+        metadata["shard_completion"] = completion
+        metadata["missing_shards"] = completion["missing_shards"]
+        metadata["coverage_mask"] = completion.get("coverage_mask")
         cal = metadata.get("calendar")
         dres = metadata.get("date_resolution")
         spatial_dims = tuple(json.loads(root.attrs.get("marine_extremes_spatial_dims", "[]")))

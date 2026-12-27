@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from marine_extremes.io.common import (
     _FileWriter,
     _fmt_bytes,
     _is_identity_local,
+    _staging_path,
     grid_var_attrs,
 )
 from marine_extremes.io.tabular import _CsvAdapter, _CsvEntriesWriter, _TabularWriter
@@ -339,9 +341,12 @@ class FileResultSink(_BaseResultSink):
         super().__init__(spec)
         self.path = path
         self.fmt = fmt
+        self._staged_path = _staging_path(path, self) if spec.defer_publish else None
+        writer_path = self._staged_path or path
+        writer_spec = dataclasses.replace(spec, defer_publish=False)
         from marine_extremes.io import open_file_writer
 
-        self._writer: _FileWriter | None = open_file_writer(path, fmt, spec, mem_bytes=mem_bytes)
+        self._writer: _FileWriter | None = open_file_writer(writer_path, fmt, writer_spec, mem_bytes=mem_bytes)
         self.writes_grids = self._writer.writes_grids
 
     def _on_empty_tile(self, tile: SpatialTile) -> None:
@@ -412,8 +417,10 @@ class FileResultSink(_BaseResultSink):
                 canonical_tbl = self._writer.canonical_table
         finally:
             self.close()
+        read_path = self._staged_path or self.path
         if is_zarr_region:
-            res = DetectResult.open(self.path, events_in_memory=False)
+            # Internal finalization must not require other workers to be complete.
+            res = DetectResult.open(self.path, events_in_memory=False, allow_incomplete=True)
             try:
                 if self.spec.zarr_region_events_path is not None and self.spec.zarr_region_events_path.exists():
                     ev_res = DetectResult.open(self.spec.zarr_region_events_path, events_in_memory=False)
@@ -445,7 +452,18 @@ class FileResultSink(_BaseResultSink):
             # CSV files do not embed full spatial metadata/empty cells; preserve the run's full grid here.
             cal = self.spec.attrs.get("calendar")
             dres = self.spec.attrs.get("date_resolution")
-            tbl_csv = _CsvAdapter.read_events(self.path, calendar=cal, date_resolution=dres)
+            string_dtypes = {
+                name: str
+                for name, values in self.spec.spatial_coords.items()
+                if values.dtype.kind in ("O", "U", "S")
+            }
+            tbl_csv = _CsvAdapter.read_events(
+                read_path,
+                calendar=cal,
+                date_resolution=dres,
+                dtype=string_dtypes,
+                keep_default_na=not string_dtypes,
+            )
             cat = EventCatalog(
                 tbl_csv,
                 self._offsets,
@@ -457,7 +475,8 @@ class FileResultSink(_BaseResultSink):
                 cached_summary=cached_summary,
             )
             return DetectResult(events=cat, metadata=dict(self.spec.attrs), out_path=self.path)
-        res = DetectResult.open(self.path, events_in_memory=False)
+        res = DetectResult.open(read_path, events_in_memory=False)
+        res.out_path = self.path
         if res.events is not None and res.events._cached_summary is None:
             res.events._cached_summary = cached_summary
         return res

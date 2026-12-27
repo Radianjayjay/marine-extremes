@@ -40,6 +40,7 @@ from marine_extremes.io.common import (
     _str_to_s1_2d,
     detect_file_format,
     resolve_out_format,
+    validate_save_target,
 )
 from marine_extremes.io.netcdf import _set_nc_attrs, _write_nc_spatial_coords
 from marine_extremes.io.tabular import _PARQUET_ROW_GROUP_ROWS, _parquet_writer_kwargs
@@ -1115,7 +1116,6 @@ def merge_shards(
             raise ValueError(
                 f"Output path '{out_path}' implies format '{out_fmt}', which does not match shard format '{fmt}'."
             )
-
     if clim_out_path is not None:
         if fmt == "csv":
             raise ValueError(
@@ -1123,6 +1123,13 @@ def merge_shards(
             )
         if _paths_overlap(out_path, clim_out_path):
             raise ValueError(f"clim_out '{clim_out_path}' must not overlap out '{out_path}'.")
+    validate_save_target(
+        out_path,
+        fmt=fmt,
+        protected_paths=paths,
+        companion_paths=() if clim_out_path is None else (clim_out_path,),
+    )
+    if clim_out_path is not None:
         validate_output_path(clim_out_path, paths)
 
     clim_shard_paths: list[Path] = []
