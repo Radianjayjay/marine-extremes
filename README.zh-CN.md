@@ -85,7 +85,7 @@ RAYON_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 python benchmarks/bench_oisst_shards.
 | 让 AI 助手带我操作 | [复制提示词](#ai-助手) |
 | 处理全球网格或提交集群任务 | [滑动基线、复合事件与 Slurm](#进阶示例) |
 
-**最近更新** · 0.2.5 实现多文件打开与 spool 10×–18× 加速、按 chunk 对齐的超大网格分片合并、形式化不变量证明（`docs/invariants.md`）与属性测试套件。[更新日志](CHANGELOG.md) · [集群基准实测](benchmarks/README.md)
+**最近更新** · `1.0.0rc1` 强化科学正确性（循环经度、2 月 29 日跨日历、单位与参数校验、去趋势回放）、数据安全与可验证续跑（`.mx_shards/` 完成标记、成对原子回滚、provenance），新增 `mx.plan()` / `--dry-run [--json]` 与 `--locked` 可复现构建。升级前请阅读[迁移与兼容指南](docs/reference.zh-CN.md#v02x--v100-迁移与兼容指南)与[更新日志](CHANGELOG.md)。[基准测试](benchmarks/README.md)
 
 <a id="install"></a>
 
@@ -95,6 +95,15 @@ Python 3.11 或更高版本。Python 示例和 YAML 命令行共用这条安装�
 
 ```bash
 python -m pip install -U "marine-extremes[io]"
+```
+
+`1.0.0` 正式发布到 PyPI 后，这条命令会安装最新正式版。`1.0.0rc1` 是本地构建的候选版本（尚未发布到 PyPI），请安装本地 wheel 或从源码可编辑安装：
+
+```bash
+# 本地 wheel（由当前检出/候选版本构建）
+python -m pip install "dist/marine_extremes-1.0.0rc1-"*.whl
+# 或从源码可编辑安装（需要 Rust 工具链与 maturin）
+maturin develop --release --extras io
 ```
 
 不用下载数据。下面用固定阈值演示检测流程，阈值仅用于这组模拟海温。
@@ -298,13 +307,13 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 若你在学术论文或业务工作流中使用了 `marine-extremes`，请在引用基础方法学文献（如 Hobday et al., 2016, 2018；Jacox et al., 2020；Schlegel et al., 2021）的同时引用本软件包：
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.5) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 1.0.0rc1) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.5},
+  version   = {1.0.0rc1},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

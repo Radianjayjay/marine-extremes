@@ -42,6 +42,50 @@ PYTHONPATH="$PWD/python" python benchmarks/bench_oisst_shards.py single data.nc 
 
 `benchmarks/results/`, `data/`, and `outputs/` are gitignored.
 
+## Parity verification with `benchmarks/verify_parity.py`
+
+`benchmarks/verify_parity.py` is a streaming validator for comparing reference and candidate outputs (event Parquet/CSV or paired outputs) without loading full tables into memory. It offers four evidence levels:
+
+```bash
+# Row/count totals only (fastest sanity gate)
+python benchmarks/verify_parity.py REF CAND --level count
+# Deterministic sampled-row spot checks (--seed, --max-spots, --max-spot-rows)
+python benchmarks/verify_parity.py REF CAND --level spot --json
+# Event-key matching across tables
+python benchmarks/verify_parity.py REF CAND --level event
+# Full grid / daily-series comparison within numeric tolerances
+python benchmarks/verify_parity.py REF CAND --level grid --atol 1e-9 --rtol 1e-9
+```
+
+Common options: `--level {count,spot,event,grid}`, `--atol` / `--rtol` (default `1e-9`), `--chunk-rows` (default `50000`), `--max-spots` (default `32`), `--max-spot-rows` (default `2048`), `--seed` (default `0`), `--json`, and `--quiet`. Use `count`/`spot` for quick migration smoke tests and `event`/`grid` for scientific sign-off.
+
+## Local 1.0.0rc1 sanity benchmark
+
+Measured locally with `bench_global_scale.py` on a synthetic `100×100` grid (40 yr daily; **7,500 active ocean cells**), `RAYON_NUM_THREADS=4`, Python 3.14.7, using the `1.0.0rc1` `manylinux2014` wheel (local sanity only; not a cluster benchmark):
+
+| Workload | Wall time | Events | Peak RSS |
+|---|---:|---:|---:|
+| Fixed baseline | **4.749 s** | 1,112,103 | 1.733 GiB |
+| Detrended baseline | **4.708 s** | 1,094,408 | 1.728 GiB |
+| Moving 31-yr baseline | **16.348 s** | 1,095,589 | 1.583 GiB |
+
+These numbers are for `1.0.0rc1` only and are not comparable with the historical `0.1.7` / `0.2.3` / `0.2.5` figures below. No cluster M6 benchmarks were run for `1.0.0rc1`; remote/group HPC M6 validation remains deferred pending user-scheduled execution.
+
+## Upstream Competitor Version Audit (2026-12-27)
+
+Exact verified upstream versions/commits at the time of the `1.0.0rc1` documentation audit:
+
+| Tool / repository | Verified version | Verified commit | Notes |
+|---|---|---|---|
+| `heatwave3` (Python) | `1.6.4` | `4c79c2b8e7` | Released 2026-12-10; upgraded from the historical benchmark version `1.5.0`. Re-run comparison is pending. |
+| `heatwaveR` (R) | `0.5.5` | `e0ae30dc48` | Upstream audit only for `1.0.0rc1`; no new local re-run recorded. |
+| `xmhw` | `1.0.0` | `1006312ae6` | Upstream audit only for `1.0.0rc1`. |
+| `mhw-detect` | `0.2.3` | — (PyPI version) | Upstream audit only for `1.0.0rc1`. |
+| `ecjoliver/marineHeatWaves` (MATLAB) | — | `d7292bf08a` | Repository commit verified; no new MATLAB re-run recorded for `1.0.0rc1`. |
+| `ZijieZhaoMMHW/m_mhw1.0` (MATLAB) | — | `370884a2d8` | Repository commit verified; no new MATLAB re-run recorded for `1.0.0rc1`. |
+
+Competitor parity re-runs and Group HPC M6 benchmarks are explicitly **deferred/pending** for `1.0.0rc1`; the historical numbers in the next section were obtained on their labeled earlier versions and dates.
+
 ## Group HPC cluster results (M4: v0.2.5 vs v0.2.4, Wave 0–3)
 
 All numbers below were measured on the same Torque/PBS cluster (`Intel Xeon Gold 6132`, dual-socket 28 cores/node, CentOS 6 `Linux 2.6.32-696.el6.x86_64`, `RAYON_NUM_THREADS=24`, `OPENBLAS_NUM_THREADS=1`, `ulimit -n=1024`, Python 3.11.13). Every benchmark ran in an isolated compute node (`node02`/`node03`/`node04`), and all v0.2.5 event counts matched v0.2.4 with **0-diff parity**.

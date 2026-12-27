@@ -1,6 +1,6 @@
 # Formal invariants and counterexamples
 
-This document is the engineering contract for the v0.2.5 numerical and I/O paths. **PROVEN** means that the property follows from the stated algorithm and is checked against an independent oracle or by algebraic assertions over generated inputs; it does not mean that floating-point arithmetic is exact real arithmetic. **CONDITIONAL** means that an assumption must hold at an API boundary. A **COUNTEREXAMPLE** records behavior that is intentionally not an invariant.
+This document is the engineering contract for the v1.0 numerical and I/O paths (including the v0.2.5 baseline invariants below). **PROVEN** means that the property follows from the stated algorithm and is checked against an independent oracle or by algebraic assertions over generated inputs; it does not mean that floating-point arithmetic is exact real arithmetic. **CONDITIONAL** means that an assumption must hold at an API boundary. A **COUNTEREXAMPLE** records behavior that is intentionally not an invariant.
 
 Property tests use bounded random generators and Hypothesis/proptest shrinking. A minimized failure is a reproducible counterexample, not merely a failed regression example.
 
@@ -216,9 +216,35 @@ Run in a virtual environment with the package and its compiled extension install
 python -m pip install ".[io,dev]"
 cargo fmt --check
 cargo clippy --lib -- -D warnings
-cargo test --lib
+cargo test --lib --locked
 ruff check tests/property
 pytest tests/property -m property -v --strict-markers
 ```
 
 Hypothesis properties use per-example temporary directories and explicitly close datasets/results. Every test under `tests/property/` receives the `property` marker automatically. Tests use small shapes and bounded example counts to keep the complete Python property suite below the 45-second target while preserving shrinking.
+
+## 6. v1.0 guarantees
+
+### INV-V1-ZARR — Zarr `.mx_shards/` completeness (PROVEN)
+
+For a Zarr stem written with `--zarr-region`/`init_zarr_output(shard_count=N)`, every committed shard has a verified completion marker under `.mx_shards/` recording its shard identity, configuration hash, and provenance. A store is complete only when all `N` markers verify and the store is not marked incomplete. `mx.open()` (without `allow_incomplete=True`) rejects an incomplete store; verified `resume=True`/`--resume` recomputes only shards whose markers fail verification. Legacy sharded Zarr stores without markers are read-only and never auto-deleted or mutated.
+
+### INV-V1-ROLLBACK — Paired `out`/`clim_out` atomic publication (PROVEN)
+
+When both `out` and `clim_out` are requested, publication stages both outputs and commits them together. If either commit fails, neither target is replaced and any already-published half is rolled back; foreign directories and pre-existing unrelated files are never modified (`I01`, `I02`). Cache/spool manifests satisfy `format > 3` with `decode_policy="cf-packed-validity-v1"`, so pre-v1.0 strips are never reused.
+
+### INV-V1-CYCLIC — Cyclic longitude circular semantics (PROVEN)
+
+Longitude selection uses circular distance and periodic endpoints (`G01`). For a cyclic longitude coordinate, values equivalent modulo 360° map to the same grid cell; endpoints at ±180°/0°/360° are not duplicated or dropped; `method="nearest"` and refiltering minimize circular angular distance rather than linear absolute difference. Spatial selection is invariant under longitude representation shifts (e.g. `[0, 360)` vs `[-180, 180)`).
+
+### INV-V1-COLUMNS — Reserved event columns disambiguated (PROVEN)
+
+Reserved event-table column names are never overwritten by input coordinates or auxiliary fields. On collision, the input dimension is exposed as `coord_<dim>` (`G02`); selecting by that documented name is total and unambiguous.
+
+### INV-V1-VALID-RANGE — NetCDF/Zarr `valid_range` parity (PROVEN)
+
+Packed inputs decode with `decode_policy="cf-packed-validity-v1"`: values rejected by NetCDF/Zarr `valid_range`/`_FillValue`/scale-offset semantics are masked identically regardless of spool cache reuse, tile order, direct vs cached path, or backend. Cache manifests encode this policy so stale decoded values cannot leak across versions (`S02`).
+
+### INV-V1-MEMORY — Hard memory cap precedence (PROVEN)
+
+For `memory_limit="auto"`, the effective budget is capped by hard cgroup (v1/v2), PBS (`$PBS_RESC_MEM`), and Slurm (`$SLURM_MEM_PER_NODE`, `$SLURM_MEM_PER_CPU * cpus`) limits before applying the 80%-of-available heuristic and 512 MiB floor (`R01`). Planned budgets (`mx.plan()`, `--dry-run`) and executed tile allocation use the same precedence; explicit invalid limits raise rather than silently falling back.

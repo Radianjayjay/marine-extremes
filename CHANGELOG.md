@@ -2,6 +2,53 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## [1.0.0rc1] - 2026-12-27
+
+First release candidate of `marine-extremes 1.0.0`. This release focuses on scientific hardening, data-safety and resumability, execution planning, and reproducible builds. No cluster benchmark numbers for `1.0.0rc1` are claimed here; historical `0.1.7` / `0.2.3` / `0.2.5` figures remain in `benchmarks/README.md` with their original versions and dates.
+
+### Breaking / Behavioral Changes & Migration
+- **Cache identity bumped (`format > 3`) and pinned decode policy (`decode_policy="cf-packed-validity-v1"`)**: Spool manifests from v0.2.x are rejected and never reused. Existing `cache_dir` entries must be rebuilt.
+- **Legacy detrended climatologies rejected**: Applying a legacy or incomplete detrended climatology to raw data, or using invalid `trend_time_origin` / `trend_scale`, now raises a clear error instead of silently producing shifted anomalies. Recompute detrended climatologies with `1.0.0rc1` (versioned detrend replay, `S09`).
+- **Legacy unverified sharded Zarr warning**: Existing Zarr stores without `.mx_shards/` completion markers are treated as legacy/unverified; new multi-shard Zarr region writes require and maintain completion markers (`I03`).
+- **Stricter input validation**: Inputs now enforce `S07` explicit supported calendars, `S08` temperature unit conflict detection, `S10` strict integer/percentile pre-coercion validation, `I05` duplicate YAML/JSON key rejection, `G02` reserved event-column disambiguation, and `S05` cross-calendar Feb 29 handling.
+- See the dedicated `v0.2.x → v1.0.0 Migration & Compatibility Guide` in `docs/reference.md` / `docs/reference.zh-CN.md` for the full trigger/impact/action table.
+
+### Fixed
+- **`S01`** External shrink window is now applied correctly.
+- **`S02`** NetCDF/Zarr `valid_range` is handled consistently and in the correct cache order.
+- **`S03`** Curvilinear 2D masks are validated correctly.
+- **`S04`** Singleton depth identity is preserved across `squeeze_singleton=True`.
+- **`S05`** Cross-calendar February 29 dates no longer misalign or fail.
+- **`S06`** Mixed-dtype inputs are promoted automatically instead of losing precision.
+- **`S07`** Only explicitly supported calendars are accepted; unsupported calendars fail clearly.
+- **`S08`** Conflicting temperature units (`K` vs `°C`/`°F`) are detected and rejected.
+- **`S09`** Detrended replay carries versioned model metadata so old and new results cannot be silently mixed.
+- **`S10`** Strict pre-coercion validation for integer parameters and percentiles (booleans, floats, non-finite values and invalid pairs are rejected).
+- **`G01`** Cyclic longitude fixes: antimeridian wrap, periodic endpoints, nearest-point selection and refiltering use circular distance.
+- **`G02`** Reserved event-column name collisions are disambiguated with `coord_<dim>`.
+- **`G03`** A single Parquet file in a Hive-like directory is read directly and is not mis-parsed as a partitioned dataset.
+- **`G04`** CSV station string coordinates retain fidelity on direct read and reopen.
+- **`I01`** Foreign output directories are protected and failed writes roll back safely.
+- **`I02`** Paired `out` / `clim_out` writes are atomic with rollback on failure.
+- **`I03`** Zarr sharded writes maintain `.mx_shards/` completion markers; incomplete stores raise unless `allow_incomplete=True`.
+- **`I04`** Detect-time `provenance` metadata is consistent across outputs and shard/reopen paths.
+- **`I05`** Duplicate keys in YAML/JSON configuration files are rejected (including nested mapping duplicates).
+- **`R01`** Hard memory cap precedence now respects cgroup/PBS/Slurm quotas before the 80% / 512 MiB fallback floor.
+
+### Added
+- **`mx.plan()` / `ExecutionPlan`** and CLI `--dry-run [--json]` to preview reading, tiling, memory quotas (R01), cache reuse, and parallel-read strategy without touching data or creating outputs.
+- **Multi-file single-tile parallel reader** in the streaming/spool path.
+- **Verified shard resume**: CLI `--resume` and Python `resume=True` skip only shards whose completion markers and provenance verify.
+- **`provenance="full" | "minimal" | "off"`** to control metadata verbosity.
+- **`allow_incomplete=True`** on `mx.open()` to read explicitly marked incomplete sharded Zarr stores when desired.
+- **`EventCatalog` query pushdown**: CSR/column projection/single-read-row-group execution plus `query_stats` diagnostics for `.sel()`, `.isel()`, `iter_filtered()` and aggregate queries.
+- **`benchmarks/verify_parity.py`**: streaming validator with `count`, `spot`, `event`, and `grid` evidence levels.
+- **Reproducible builds**: tracked `Cargo.lock`, `--locked` CI checks, and `manylinux2014` wheel/release workflow guards.
+
+### Verification Note
+- Local verification on `1.0.0rc1` covered 883+ Python tests (including property-based tests, an independent scientific oracle, and read-only v0.2.4/v0.2.5 legacy samples), 50 Rust tests with `--locked`, and a `manylinux2014` (`GLIBC_2.17`) wheel plus `sdist --locked` rebuild.
+- Remote cluster M6 validation and cross-platform CI runs are pending user-scheduled execution and are not claimed as completed for this RC.
+
 ## [0.2.5] - 2026-12-26
 
 Major reliability, multi-file I/O throughput, shard-merge, formal-invariant, and codebase-quality release validated across 7 ocean datasets on a multi-node HPC cluster with 0-diff event parity against `v0.2.4`.

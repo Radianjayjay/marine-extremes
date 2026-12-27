@@ -85,7 +85,7 @@ RAYON_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 python benchmarks/bench_oisst_shards.
 | Get help from an AI assistant | [Copy a prompt](#ai-assistants) |
 | Process a global grid or submit cluster jobs | [Moving baselines, compound events and Slurm](#advanced-examples) |
 
-**Recent changes** · 0.2.5 delivers 10×–18× faster multi-file open/spooling, chunk-aligned shard merging, formal invariant proofs (`docs/invariants.md`), and property-based tests. [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) · [Cluster benchmarks](benchmarks/README.md)
+**Recent changes** · `1.0.0rc1` hardens scientific behavior (cyclic longitude, Feb 29 calendars, unit/validation checks, detrend replay), adds data-safety and verified resume (`.mx_shards/` markers, atomic paired rollback, provenance), `mx.plan()` / `--dry-run [--json]`, and reproducible `--locked` builds. Read the [Migration Guide](docs/reference.md#v02x--v100-migration--compatibility-guide) and [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) before upgrading from v0.2.x. [Benchmarks](benchmarks/README.md)
 
 <a id="install"></a>
 
@@ -95,6 +95,15 @@ Install once for both the Python examples and the YAML command line. Requires Py
 
 ```bash
 python -m pip install -U "marine-extremes[io]"
+```
+
+This installs the latest published release once `1.0.0` is available on PyPI. For the `1.0.0rc1` release candidate (not yet published on PyPI), install the local wheel or editable source instead:
+
+```bash
+# Local wheel (built for this checkout/release candidate)
+python -m pip install "dist/marine_extremes-1.0.0rc1-"*.whl
+# Or editable source (Rust toolchain + maturin required)
+maturin develop --release --extras io
 ```
 
 No data download needed. These fixed thresholds are illustrative values for this simulated record.
@@ -301,13 +310,13 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 If you use `marine-extremes` in research or operational workflows, please cite it alongside the underlying methodology papers (e.g., Hobday et al., 2016, 2018; Jacox et al., 2020; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 0.2.5) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 1.0.0rc1) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {0.2.5},
+  version   = {1.0.0rc1},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},

@@ -4,7 +4,7 @@
 
 这里整理了 `mx.detect()`、`mx.compute_climatology()`、`mx.open_spool()`、`mx.open_shards()`、`mx.build_mask()`、`mx.merge_shards()`、`mx.init_zarr_output()` 的全部输入写法、参数选项、基线类、`compat` 兼容预设和输出字段定义。不想手写代码或 YAML 的话，直接打开 [可视化配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)，就能边对照这份说明边点出 `config.yaml`；习惯改文本也可以直接编辑根目录自带双语注释的 [config.yaml](../config.yaml)。
 
-**0.2.4**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。
+**1.0.0rc1**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。`1.0.0rc1` 为本地 wheel/源码候选版本；README 中的 PyPI 安装命令适用于 `1.0.0` 正式发布之后。
 
 - [支持的输入类型](#支持的输入类型)
 - [检测参数说明](#检测参数说明)
@@ -14,6 +14,8 @@
 - [单机与 HPC 集群分片](#单机与-hpc-集群分片)
 - [MCP 数据检查与运行](#mcp-数据检查与运行)
 - [MCP 分片查询](#mcp-分片查询)
+- [v1.0 API 新增](#v10-api-新增)
+- [v0.2.x → v1.0.0 迁移与兼容指南](#v02x--v100-迁移与兼容指南)
 
 ## 支持的输入类型
 
@@ -22,7 +24,7 @@
 | 输入形式 | 示例 | 打开与解析方式 |
 | --- | --- | --- |
 | 单个 NetCDF 文件（`.nc`、`.nc4`、`.cdf`） | `"data/OISST_1982_2025.nc"` | 用 `xr.open_dataset` 懒加载，自动解析 CF 元数据、打包整型缩放和 `cftime` 日历，不会一次性把整张网格读进内存。 |
-| 多文件通配符或路径列表 | `"data/sst.*.nc"` 或 `["2020.nc", "2021.nc"]` | 用 `xr.open_mfdataset(..., combine="by_coords")` 按坐标懒拼接读取。 |
+| 多文件通配符或路径列表 | `"data/sst.*.nc"` 或 `["2020.nc", "2021.nc"]` | 默认使用单遍流式读取器惰性打开；单瓦片任务可并行读取多个文件。非标准编码回退到 `xr.open_mfdataset(..., combine="by_coords")`。 |
 | Zarr 存储目录（或 Zarr 列表/通配符） | `"data/oisst.zarr"` | 用 `xr.open_zarr(..., consolidated=False)` 懒加载（多个存储传 `engine="zarr"` 给 `open_mfdataset`）。 |
 | `xarray.DataArray` | `ds["sst"]` | 直接使用内存或 Dask 分块数组，沿用已有维度名与属性。 |
 | `xarray.Dataset` | `xr.open_dataset(...)` | 按 `var` 取变量；如果去掉 CF 辅助变量（`bounds`、`climatology`、`ancillary_variables`、`coordinates`、`grid_mapping`、`cell_measures`）后只剩一个科学变量，不传 `var` 也能自动识别。 |
@@ -120,7 +122,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `intensity_dtype` | `"float64"` | `intensity_ts`、`intensity_high_ts` 与 `intensity_low_ts` 的输出与存储精度：`"float64"` 或 `"float32"`（可将强度时间序列内存与文件体积减半）。 |
 | `events_dtype` | `"float64"` | 事件表浮点指标列（`int_max`、`int_mean`、`int_cum`、变化率、等级占比）的存储精度：`"float64"` 或 `"float32"`（Parquet 体积约降 40–50% 且加速下游扫表）。 |
 | `align_time` | `"exact"` | 掩膜/辅助变量时间与坐标对齐方式：`"exact"`（默认严格对齐）或 `"date"`（自动对齐 `valid_time`/`time` 等时间维名、按日历日匹配 12:00 与 00:00、兼容 `float32`/`float64` 坐标尾差；真正跨日错位仍显式报错）。 |
-| `memory_limit` | `"auto"` | 空间分块估算的内存上限：`"auto"`（取可用内存的 80%，保底 512 MiB；同时感知 Linux `MemAvailable`、cgroup、Slurm `$SLURM_MEM_PER_NODE` / `$SLURM_MEM_PER_CPU` 与 PBS `$PBS_RESC_MEM`）、整数字节数或字符串（如 `"512MB"`、`"4GB"`、`"8GiB"`）。未设置 `RAYON_NUM_THREADS` 时，Rayon 线程池也会自动按 `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU 亲和度封顶。 |
+| `memory_limit` | `"auto"` | 空间分块估算的内存上限：`"auto"`（取可用内存的 80%）、整数字节数或字符串（如 `"512MB"`、`"4GB"`、`"8GiB"`）。cgroup/PBS/Slurm 硬限额优先于 80% 启发式与 512 MiB 保底（`R01`）。未设置 `RAYON_NUM_THREADS` 时，Rayon 线程池也会自动按 `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU 亲和度封顶。 |
 | `io_strategy` | `"auto"` | `"auto"` 在瓦片与文件空间块对齐时直接读取。其他情况下，内存占用 `<= 50% memory_limit` 时采用单遍分批内存预读（含时变掩膜）；若内存装不下且检测到压缩全帧 NetCDF（`>= 4` 瓦片）且磁盘剩余空间 `>= 1.15x` 则自动切换 `"transpose_spool"` 临时落盘转置，否则退回 `"tile"`。也可显式指定 `"tile"`、`"preread"` 或 `"transpose_spool"`。 |
 | `spool_dir` | `None` | `io_strategy="transpose_spool"`（或 `"auto"` 自动触发时）临时未压缩条带文件的存放目录；采用 Rust 后台双缓冲写入器配合本地文件预分配、融合流式读转置（`read_spool_strip_into`）与顺序条带缓存。在支持的 Linux 本地文件系统上，仅当暂存量超过自动探测内存预算的三分之二时，写入器才会请求释放页缓存。为 `None` 时优先使用节点本地高速盘（`$SLURM_TMPDIR`、`$PBS_JOBFS`、`$JOBFS`、`$LOCAL_SCRATCH`、`$LSCRATCH`，需本地文件系统且剩余空间 `>= 1.15x`），其次 `$TMPDIR`/`/tmp`，不足时回退到 `out` 所在目录（若落在 NFS/Lustre/GPFS 等网络盘会发出告警），运行结束或出错时自动清理。若同一数据源需跑多个基线方案（如 `FixedBaseline` + `MovingBaseline`），可用 `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` 一次性解压落盘并共享给多次 `mx.detect()` / `mx.compute_climatology()` 调用。 |
 | `cache_dir` | `None` | 跨进程保留未压缩条带。仅用于原始输入，要求 `auto` 或 `transpose_spool`，不能同时传 `spool_dir`。 |
@@ -385,3 +387,100 @@ marine-extremes-run config.yaml --shard auto
 ```
 
 *（在 `mpirun` / `srun` 环境下存在 `OMPI_COMM_WORLD_RANK`/`SIZE` 或 `PMI_RANK`/`SIZE` 时，`--shard auto` 同样会自动按 rank/size 分配互不通信的独立空间分片。）*
+
+## v1.0 API 新增
+
+### 执行计划：`mx.plan()` / `ExecutionPlan`
+
+`mx.plan(...)` 接受与 `mx.detect(...)` 相同的输入与检测参数，返回 `ExecutionPlan` 预览：解析后的输入策略、瓦片数与内存估算、生效的 R01 内存/线程配额、缓存复用决定、并行读取策略以及告警（例如常驻内存网格、网络暂存或配额冲突）。规划只读取元数据，不分配瓦片、不创建输出。
+
+```python
+plan = mx.plan("data/sst.nc", var="sst", event="both", memory_limit="auto")
+print(plan)
+print(plan.summary())
+```
+
+命令行同样支持预览：
+
+```bash
+marine-extremes-run config.yaml --dry-run
+marine-extremes-run config.yaml --dry-run --json
+```
+
+### 续跑、provenance 与 Zarr 完成标记
+
+- **可验证分片续跑**：`marine-extremes-run config.yaml --shard auto --resume` 或 Python `resume=True` 只跳过 `.mx_shards/` 完成标记与 provenance 均通过验证的分片；未验证或不完整分片会重算。
+- **Provenance 级别**：`provenance="full"`（默认为完整元数据）、`"minimal"`（精简身份字段）或 `"off"`（省略可选溯源信息）。检测时的元数据在直接、分片与重开路径上保持一致（`I04`）。
+- **Zarr `.mx_shards/` 标记**：Zarr 区域写入会在存储内 `.mx_shards/` 维护完成标记。`mx.open(...)` 默认拒绝不完整的分片 Zarr 存储；仅在确需检查部分存储时传 `allow_incomplete=True`。没有标记的旧版分片 Zarr 以只读方式打开并给出告警，绝不会被自动修改或删除。
+
+### `EventCatalog` 查询下推与 `query_stats`
+
+`mx.open_shards()` / `mx.open()` 事件目录现使用 CSR 偏移、列裁剪和单行组读取执行窄查询与聚合。可通过 `query_stats` 查看执行计数：
+
+```python
+events = mx.open_shards("events.shard_*_of_0002.parquet")
+print(events.sel(lat=0, lon=0).query_stats)
+```
+
+### 保留事件列与坐标消歧
+
+当输入坐标或辅助字段与事件表保留列重名时，事件表将坐标存放在 `coord_<dim>`（如 `coord_lat` / `coord_lon`），不会覆盖事件字段（`G02`）。选择时请使用文档规定的 `coord_<dim>` 名称。
+
+### CSV 字符串坐标与无损重开
+
+CSV 输出在直接读取与重新打开时保留站点坐标字符串（`G04`）；可选的 dtype 与 `keep_default_na` 处理避免站点 ID 或坐标被误转。CSV 适合人工阅读的事件条目；若需坐标、气候态与元数据的无损往返，请优先使用 Parquet/Zarr/NetCDF（或配套文件）。
+
+### 可复现构建（`Cargo.lock`、`--locked`）
+
+`Cargo.lock` 已纳入版本控制，CI 使用 `--locked` 构建/测试。源码构建应运行 `cargo test --locked` / `cargo build --locked`（或在 maturin 支持时传入 `--locked`）。发布流程强制校验锁文件并构建 `manylinux2014`（`GLIBC_2.17`）wheel。
+
+## v0.2.x → v1.0.0 迁移与兼容指南
+
+### 哪些用户需要重跑？
+
+如有以下情况，请将检测/计算重跑到新的输出路径：
+
+- 复用 v0.2.x 的 `cache_dir`：spool 缓存身份升级为 `format > 3` 与 `decode_policy="cf-packed-validity-v1"`；旧条带不会复用，新运行会重建缓存。
+- 使用旧版去趋势气候态：将旧版/不完整去趋势气候态用于原始数据（或无效的 `trend_time_origin`/`trend_scale`）现在会报错；请用 `1.0.0rc1` 重算（`S09` 回放元数据带版本）。
+- 输入命中下列任一修复项（循环经度/跨日界线、曲线网格掩膜、单例深度、2 月 29 日、混合 dtype、温度单位、`valid_range`、收缩窗口、参数校验、保留列、CSV 字符串坐标、Zarr 标记、成对输出、内存上限）。
+- 用 v0.2.x 写过 Zarr 分片：这些存储被视为旧版/未验证并以只读方式打开并告警。请用 `--init-zarr` 初始化全新 stem 并重跑 worker，以获得 `.mx_shards/` 完成标记与续跑支持。
+
+请先只读检查旧文件。旧版成对 NetCDF/Zarr 输出与旧版 Zarr 分片存储绝不会被自动删除或修改：使用 `xr.open_dataset(...)` / `xr.open_zarr(..., consolidated=False)` 检查，保留原件，并将新结果写入新的输出 stem。`mx.open()` 默认拒绝不完整的分片 Zarr 存储；`allow_incomplete=True` 是显式的只读应急选项。
+
+### 对比旧版与新版结果
+
+使用流式一致性验证器在不整体载入内存的情况下并排对比事件输出：
+
+```bash
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level count
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level spot --json
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level event
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level grid --atol 1e-9 --rtol 1e-9
+```
+
+证据级别：`count`（行/计数总量）、`spot`（按 `--seed`、`--max-spots` 的确定性抽样行）、`event`（按事件键匹配）、`grid`（在容差内比较完整网格/逐日序列）。详见 `benchmarks/README.md`。
+
+### 修复项迁移对照表
+
+| 编号 | v0.2.x 触发症状 | 1.0.0rc1 行为变化 | 建议检查 / 操作 |
+| --- | --- | --- | --- |
+| `S01` | 外部气候态在检测期边界丢失收缩窗口的填充。 | 外部收缩窗口在两端均正确应用。 | 重跑使用 `ExternalClimatology` 且缩小窗口的任务；用 `verify_parity.py` 对比边缘事件。 |
+| `S02` | 打包 NetCDF/Zarr 有效值与 `valid_range` 不一致，或缓存顺序影响有效性。 | `valid_range` 掩膜与缓存顺序一致（`cf-packed-validity-v1`）。 | 清理旧 spool 缓存；核对打包输入的被掩膜计数/事件。 |
+| `S03` | 曲线 `(y, x)` 网格配合 2D 掩膜时静默错掩或跳过校验。 | 曲线 2D 掩膜会校验形状与坐标。 | 重跑曲线网格掩膜任务；修复报告的掩膜维度/顺序错误。 |
+| `S04` | 单例深度维在 `squeeze_singleton=True` 时丢失或错序。 | 单例深度身份得以保留。 | 检查 `squeeze_singleton=True` 时输出维度名与坐标。 |
+| `S05` | `360_day`/`noleap` 与含 2 月 29 日的格里高利数据错位或报错。 | 跨日历 2 月 29 日日期保持一致处理。 | 重跑多日历输入；核对闰日气候态/事件。 |
+| `S06` | 混合 float32/float64 或整型 dtype 截断或报错。 | 混合 dtype 自动提升且不丢精度。 | 重跑混合 dtype 输入；核对元数据中的 `working_dtype`。 |
+| `S07` | 不支持的日历被静默转换或接受。 | 仅接受明确支持的日历，其他清晰报错。 | 将 `calendar=...` 设为受支持日历或规范输入日历。 |
+| `S08` | 变量/辅助输入混用 `K`、`°C`、`°F` 而无提示。 | 温度单位冲突会明确报错。 | 统一输入/阈值/气候态单位；检查元数据单位。 |
+| `S09` | 旧版去趋势气候态以不同中心化方式回放。 | 去趋势回放带版本；旧版/不完整模型被拒绝。 | 用 1.0.0rc1 重算去趋势气候态；勿复用 v0.2.x 去趋势文件。 |
+| `S10` | 整型参数或分位数接受布尔/浮点/非有限值。 | 严格预转换校验拒绝非法类型/范围/配对。 | 修正 YAML/Python 参数类型；使用真实布尔与合法分位数配对。 |
+| `G01` | 跨 180° 经度子集、循环端点、`method="nearest"` 或重过滤按线性经度处理。 | 循环经度使用循环距离/单调性与周期端点。 | 重跑跨日界线/全球循环选择；用 `grid` 一致性对比。 |
+| `G02` | 与事件列同名的输入坐标/字段覆盖或丢失事件字段。 | 保留事件列以 `coord_<dim>` 消歧。 | 发生冲突时把下游列引用改为 `coord_<dim>`。 |
+| `G03` | 位于 Hive 风格目录（如 `model=.../event_type=...`）内的单个 Parquet 文件被误当分区表读取。 | 单文件读取绕过 Hive 目录名解析。 | 直接用 `mx.open()` 打开单文件；无需移动目录规避。 |
+| `G04` | CSV 站点字符串坐标在写出/重开时被转为数值/NaN。 | CSV 直接读取与重开保留站点字符串保真。 | 重跑 CSV 站点输出；需要完整无损往返时使用 Parquet/Zarr。 |
+| `I01` | `detect()` 失败会留下部分文件或触碰外来输出目录。 | 保护外来输出目录，失败写入安全回滚。 | 将失败任务重跑到全新/专用输出路径；查看回滚告警。 |
+| `I02` | 写 `out` 或 `clim_out` 失败留下不匹配的成对文件。 | 成对 `out`/`clim_out` 发布原子化并支持回滚。 | 重跑成对输出；确认两者存在且元数据/实验哈希一致。 |
+| `I03` | worker 崩溃后分片 Zarr 看似完整；续跑会重算已完成分片。 | 写入 `.mx_shards/` 完成标记；不完整存储默认拒绝，除非 `allow_incomplete=True`。 | 用新 stem + `--init-zarr`/`--zarr-region`；仅在标记已验证时用 `--resume`。 |
+| `I04` | 直接、分片与重开流程的 provenance 元数据不一致。 | 检测时 `provenance` 一致；支持 `"full"`/`"minimal"`/`"off"`。 | 重跑并对比各输出的 `metadata["provenance"]`；显式选择级别。 |
+| `I05` | YAML/JSON 重复键静默取后值。 | 重复键（含嵌套）被拒绝。 | 删除配置中的重复键；用 `marine-extremes-run --dry-run` 校验。 |
+| `R01` | `memory_limit="auto"` 忽略或被 cgroup/PBS/Slurm 硬限额覆盖。 | 硬内存上限优先于 80% 启发式/512 MiB 保底。 | 在受限节点重跑；用 `mx.plan()` / `--dry-run --json` 确认计划配额。 |

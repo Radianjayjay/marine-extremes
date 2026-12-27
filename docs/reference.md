@@ -4,7 +4,7 @@
 
 Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.open_shards()`, `mx.build_mask()`, `mx.merge_shards()`, `mx.init_zarr_output()`, baseline classes, cross-tool `compat` presets, and single-target output schemas. If you would rather click through options than write Python or YAML by hand, use the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params) (it includes these tables in a searchable reference modal while you build `config.yaml`) or edit the commented [config.yaml](../config.yaml) template.
 
-**0.2.4** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup).
+**1.0.0rc1** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup). `1.0.0rc1` is a local wheel/source release candidate; the PyPI command in the README applies once the formal `1.0.0` release is published.
 
 - [Supported inputs](#supported-inputs)
 - [Detection parameters](#detection-parameters)
@@ -14,6 +14,8 @@ Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.
 - [Standalone and HPC cluster sharding](#standalone-and-hpc-cluster-sharding)
 - [MCP inspection and execution](#mcp-inspection-and-execution)
 - [MCP shard queries](#mcp-shard-queries)
+- [v1.0 API additions](#v10-api-additions)
+- [v0.2.x → v1.0.0 Migration & Compatibility Guide](#v02x--v100-migration--compatibility-guide)
 
 ## Supported inputs
 
@@ -22,7 +24,7 @@ Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.
 | Input form | Example | How it is opened |
 | --- | --- | --- |
 | Single NetCDF file (`.nc`, `.nc4`, `.cdf`) | `"data/OISST_1982_2025.nc"` | Opened lazily with `xr.open_dataset`; reads CF metadata, packed `int16`/`float32` scaling, and `cftime` calendars without loading all tiles into memory. |
-| Multi-file glob or sequence of paths | `"data/sst.*.nc"` or `["2020.nc", "2021.nc"]` | Opened lazily along coordinates via `xr.open_mfdataset(..., combine="by_coords")`. |
+| Multi-file glob or sequence of paths | `"data/sst.*.nc"` or `["2020.nc", "2021.nc"]` | Opened lazily with the single-pass streaming reader; a single-tile job may read files in parallel. Falls back to `xr.open_mfdataset(..., combine="by_coords")` for non-standard encodings. |
 | Zarr store or Zarr glob/list | `"data/oisst.zarr"` | Opened lazily with `xr.open_zarr(..., consolidated=False)` (or `open_mfdataset` with `engine="zarr"`). |
 | `xarray.DataArray` | `ds["sst"]` | Uses the array directly (in-memory NumPy or Dask-backed chunks) with existing dimension names and attributes. |
 | `xarray.Dataset` | `xr.open_dataset(...)` | Picks `var`, or selects the single remaining science variable after excluding CF auxiliary variables (`bounds`, `climatology`, `ancillary_variables`, `coordinates`, `grid_mapping`, `cell_measures`). |
@@ -120,7 +122,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `intensity_dtype` | `"float64"` | Storage dtype for `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts`: `"float64"` or `"float32"` (halves intensity array RAM and file size). |
 | `events_dtype` | `"float64"` | Storage dtype for floating-point event metric columns (`int_max`, `int_mean`, `int_cum`, rates, `p_*`): `"float64"` or `"float32"` (~40–50% smaller Parquet and faster downstream scans). |
 | `align_time` | `"exact"` | Mask/auxiliary coordinate alignment mode: `"exact"` (default, strict) or `"date"` (auto-aligns `time`-like dim names such as `valid_time` vs `time`, matches 12:00 vs 00:00 by calendar date, and tolerates `float32`/`float64` spatial coordinate rounding while still rejecting calendar date shifts). |
-| `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM, floored at 512 MiB; respects Linux `MemAvailable`, cgroups, Slurm `$SLURM_MEM_PER_NODE` / `$SLURM_MEM_PER_CPU`, and PBS `$PBS_RESC_MEM`), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. Rayon's thread pool also auto-caps to `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU affinity unless `RAYON_NUM_THREADS` is set. |
+| `memory_limit` | `"auto"` | Memory budget for spatial tile sizing: `"auto"` (80% of available RAM), integer bytes, or a string such as `"512MB"`, `"4GB"`, `"8GiB"`. Hard cgroup/PBS/Slurm limits take precedence over the 80% heuristic and 512 MiB floor (`R01`). Rayon's thread pool also auto-caps to `$SLURM_CPUS_PER_TASK` / `$PBS_NP` / `$NCPUS` / CPU affinity unless `RAYON_NUM_THREADS` is set. |
 | `io_strategy` | `"auto"` | `"auto"` reads aligned spatial chunks directly. Otherwise it picks single-pass time-batched RAM pre-read when `<= 50%` of `memory_limit` (including with time-varying masks), falls back to `"transpose_spool"` for compressed full-frame NetCDF files (`>= 4` tiles) when free disk space is `>= 1.15x` uncompressed size, or `"tile"` otherwise. Pass `"tile"`, `"preread"`, or `"transpose_spool"` to force a strategy. |
 | `spool_dir` | `None` | Directory for temporary uncompressed spool strips under `io_strategy="transpose_spool"` (or `"auto"` fallback). Uses a Rust background double-buffered writer with local preallocation and fused streaming read+transpose (`read_spool_strip_into`) and sequential strip caching. On supported local Linux filesystems the writer requests page-cache eviction only when the spool exceeds two thirds of the automatically detected memory budget. When `None`, prefers local node scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`) if local and having `>= 1.15x` free space, then local `$TMPDIR`/`/tmp`, falling back to `out`'s parent directory (with a warning if on a network mount such as NFS/Lustre/GPFS); cleaned up automatically on completion or error. For multi-baseline runs on the same dataset (e.g. `FixedBaseline` + `MovingBaseline`), wrap the input once with `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` and pass `sp` to multiple `mx.detect()` / `mx.compute_climatology()` calls. |
 | `cache_dir` | `None` | Persist uncompressed strips across processes. Use raw input with `auto` or `transpose_spool` and omit `spool_dir`. |
@@ -385,3 +387,100 @@ marine-extremes-run config.yaml --shard auto
 ```
 
 *(Running under `mpirun` / `srun` with `OMPI_COMM_WORLD_RANK`/`SIZE` or `PMI_RANK`/`SIZE` also works with `--shard auto`, mapping each rank to an independent zero-communication spatial shard.)*
+
+## v1.0 API additions
+
+### Execution planning: `mx.plan()` / `ExecutionPlan`
+
+`mx.plan(...)` accepts the same input and detection arguments as `mx.detect(...)` and returns an `ExecutionPlan` preview: resolved input strategy, tile count and memory estimate, effective R01 memory/thread quota, cache reuse decision, parallel-read strategy, and warnings (for example resident grids, network spool, or configured quota conflicts). Planning reads metadata only and does not allocate tiles or create outputs.
+
+```python
+plan = mx.plan("data/sst.nc", var="sst", event="both", memory_limit="auto")
+print(plan)
+print(plan.summary())
+```
+
+The CLI exposes the same preview:
+
+```bash
+marine-extremes-run config.yaml --dry-run
+marine-extremes-run config.yaml --dry-run --json
+```
+
+### Resume, provenance, and Zarr completion markers
+
+- **Verified shard resume**: `marine-extremes-run config.yaml --shard auto --resume` or Python `resume=True` skips only shards whose `.mx_shards/` completion marker and provenance verify. Unverified or partial shards are recomputed.
+- **Provenance verbosity**: `provenance="full"` (default rich metadata), `"minimal"` (compact identity fields), or `"off"` (omit optional provenance). Detect-time metadata is consistent across direct, sharded, and reopen paths (`I04`).
+- **Zarr `.mx_shards/` markers**: Zarr region writes maintain completion markers under `.mx_shards/` inside the store. `mx.open(...)` rejects incomplete sharded stores by default; pass `allow_incomplete=True` only when you deliberately want to inspect a partial store. Legacy sharded Zarr stores without markers open read-only with a warning and are never mutated or auto-deleted.
+
+### `EventCatalog` query pushdown and `query_stats`
+
+`mx.open_shards()` / `mx.open()` event catalogs now use CSR offsets, column projection, and single-row-group reads for narrow selections and aggregations. Inspect execution counters with `query_stats`:
+
+```python
+events = mx.open_shards("events.shard_*_of_0002.parquet")
+print(events.sel(lat=0, lon=0).query_stats)
+```
+
+### Reserved event columns and coordinate disambiguation
+
+If an input coordinate or auxiliary field collides with a reserved event-table column, the event table stores the coordinate under `coord_<dim>` (for example `coord_lat` / `coord_lon`) rather than overwriting event fields (`G02`). Select using the documented `coord_<dim>` name.
+
+### CSV string coordinates and lossless reopen
+
+CSV outputs preserve station coordinate strings on direct read and reopen (`G04`); optional dtype and `keep_default_na` handling prevent accidental conversion of station IDs or coordinates. CSV is for human-readable event entries. For lossless round-trips of coordinates, climatology, and metadata, prefer Parquet/Zarr/NetCDF (or the paired companion files).
+
+### Reproducible builds (`Cargo.lock`, `--locked`)
+
+`Cargo.lock` is tracked and CI builds/tests with `--locked`. Source builds should run `cargo test --locked` / `cargo build --locked` (or pass `--locked` to `maturin` where supported). Release workflows enforce the lockfile and build `manylinux2014` (`GLIBC_2.17`) wheels.
+
+## v0.2.x → v1.0.0 Migration & Compatibility Guide
+
+### Who needs to re-run?
+
+Re-run detection/computation into fresh output paths if any of these apply:
+
+- You reuse a `cache_dir` from v0.2.x: spool cache identity is bumped to `format > 3` and `decode_policy="cf-packed-validity-v1"`; old strips are never reused and new runs build a fresh cache.
+- You used legacy detrended climatologies: applying a legacy/incomplete detrended climatology to raw data (or invalid `trend_time_origin`/`trend_scale`) now raises an error. Recompute with `1.0.0rc1` (`S09` replay metadata is versioned).
+- Your inputs hit any fixed bug below (cyclic longitude/antimeridian, curvilinear masks, singleton depth, Feb 29, mixed dtype, temperature units, `valid_range`, shrink windows, validation, reserved columns, CSV string coords, Zarr markers, paired outputs, memory caps).
+- You wrote sharded Zarr stores with v0.2.x: they are treated as legacy/unverified and open with a warning. Initialize a fresh stem with `--init-zarr` and re-run workers to obtain `.mx_shards/` completion markers and resume support.
+
+Inspect legacy files read-only first. Legacy paired NetCDF/Zarr outputs and legacy sharded Zarr stores are never auto-deleted or mutated: use `xr.open_dataset(...)` / `xr.open_zarr(..., consolidated=False)` for inspection, keep originals intact, and write new results to a new output stem. `mx.open()` with default settings refuses incomplete sharded Zarr stores; `allow_incomplete=True` is an explicit read-only escape hatch.
+
+### Comparing old vs new results
+
+Use the streaming parity validator to compare event outputs side-by-side without loading everything into memory:
+
+```bash
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level count
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level spot --json
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level event
+python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level grid --atol 1e-9 --rtol 1e-9
+```
+
+Evidence levels: `count` (row/count totals), `spot` (deterministic sampled rows with `--seed`, `--max-spots`), `event` (event-key matching), and `grid` (full grid/daily series comparison within tolerances). See `benchmarks/README.md` for details.
+
+### Fixed-item migration table
+
+| ID | Trigger symptom in v0.2.x | Behavioral change in 1.0.0rc1 | Recommended check / action |
+| --- | --- | --- | --- |
+| `S01` | External climatology near the detection-period boundary loses padding from the shrink window. | External shrink window is applied correctly on both ends. | Re-run runs using `ExternalClimatology` with reduced windows; compare edge events with `verify_parity.py`. |
+| `S02` | Packed NetCDF/Zarr valid values differ from `valid_range` or cache order changes validity. | `valid_range` masking and cache ordering are consistent (`cf-packed-validity-v1`). | Clear old spool cache; verify masked counts/events on packed inputs. |
+| `S03` | Curvilinear `(y, x)` grids with 2D masks silently mis-mask or skip validation. | Curvilinear 2D masks are shape/coordinate validated. | Re-run curvilinear masked jobs; fix mask dimension/order errors reported. |
+| `S04` | Singleton depth dimension is lost or reordered across `squeeze_singleton=True`. | Singleton depth identity is preserved. | Check output dimension names/coords when `squeeze_singleton=True`. |
+| `S05` | `360_day`/`noleap` vs Gregorian data containing Feb 29 misaligns or errors. | Cross-calendar Feb 29 dates are aligned/handled consistently. | Re-run multi-calendar inputs; check leap-day climatology/events. |
+| `S06` | Mixing float32/float64 or integer dtypes truncates or errors. | Mixed dtypes promote automatically without precision loss. | Re-run mixed-dtype inputs; confirm `working_dtype` in metadata. |
+| `S07` | Unsupported calendar silently coerced or accepted. | Only explicitly supported calendars are accepted; others fail clearly. | Set `calendar=...` to a supported calendar or normalize input calendar. |
+| `S08` | Variables/auxiliary inputs mix `K`, `°C`, and `°F` silently. | Conflicting temperature units raise a clear error. | Standardize input/threshold/climatology units; inspect metadata units. |
+| `S09` | Detrended climatology from older versions replayed with different centering. | Detrend replay is versioned; legacy/incomplete models are rejected. | Recompute detrended climatology with 1.0.0rc1; do not reuse v0.2.x detrended files. |
+| `S10` | Booleans/floats/non-finite values accepted for integer parameters or percentiles. | Strict pre-coercion validation rejects invalid types/ranges/pairs. | Fix YAML/Python parameter types; use real booleans and valid percentile pairs. |
+| `G01` | Longitude subsets crossing 180°, cyclic endpoints, `method="nearest"`, or refilter treat longitude linearly. | Cyclic longitude uses circular distance/monotonicity with periodic endpoints. | Re-run antimeridian/global cyclic selections; compare with `grid` parity. |
+| `G02` | Input coordinate/field named like an event column overwrites or drops event fields. | Reserved event columns are disambiguated as `coord_<dim>`. | Update downstream column references to `coord_<dim>` when collisions occur. |
+| `G03` | A single Parquet file located in a Hive-like directory (e.g. `model=.../event_type=...`) is mis-read as partitioned. | Single-file reads bypass Hive directory-name parsing. | Re-open the single file directly with `mx.open()`; no workaround directory move needed. |
+| `G04` | Station string coordinates in CSV are converted to numbers/NaN on write/reopen. | CSV direct read and reopen preserve station string fidelity. | Re-run CSV station outputs; use Parquet/Zarr for lossless full-fidelity round-trips. |
+| `I01` | Failed `detect()` can leave partial files or touch a foreign output directory. | Foreign output directories are protected and failed writes roll back safely. | Re-run failed jobs into a fresh/dedicated output path; inspect rollback warnings. |
+| `I02` | Failure writing `out` or `clim_out` leaves mismatched paired files. | Paired `out`/`clim_out` publication is atomic with rollback. | Re-run paired outputs; verify both exist and match metadata/experiment hash. |
+| `I03` | Sharded Zarr looks complete after a crashed worker; resume reruns completed shards. | `.mx_shards/` completion markers are written; incomplete stores rejected unless `allow_incomplete=True`. | Use fresh stem + `--init-zarr`/`--zarr-region`; use `--resume` only on verified markers. |
+| `I04` | Provenance metadata differs between direct, shard, and reopen workflows. | Detect-time `provenance` is consistent; `"full"`/`"minimal"`/`"off"` supported. | Re-run and compare `metadata["provenance"]` across outputs; choose verbosity explicitly. |
+| `I05` | Duplicate YAML/JSON keys silently use the last value. | Duplicate keys (including nested) are rejected. | Remove duplicate keys from config files; validate with `marine-extremes-run --dry-run`. |
+| `R01` | `memory_limit="auto"` ignores or is overridden by hard cgroup/PBS/Slurm caps. | Hard memory cap precedence is enforced before the 80% heuristic/512 MiB floor. | Re-run on constrained nodes; confirm planned quota via `mx.plan()` / `--dry-run --json`. |
