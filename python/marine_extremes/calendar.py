@@ -22,6 +22,30 @@ CF_TIME_UNITS = "days since 1970-01-01 00:00:00"
 
 # Calendars that cannot round-trip faithfully through proleptic-Gregorian np.datetime64
 # (includes "julian" because e.g. 1900-02-29 exists in Julian even though its DOY year_len is 366).
+# Explicit supported calendar table. Values are canonical lower-case spellings
+# accepted from API arguments and CF ``calendar`` metadata; aliases are grouped
+# by leap-year / day-count semantics so conflicting explicit vs CF calendars can
+# be rejected with an actionable diagnostic.
+CALENDAR_FAMILIES: dict[str, str] = {
+    "standard": "gregorian",
+    "gregorian": "gregorian",
+    "proleptic_gregorian": "gregorian",
+    "all_leap": "all_leap",
+    "366_day": "all_leap",
+    "noleap": "noleap",
+    "365_day": "noleap",
+    "360_day": "360_day",
+    "julian": "julian",
+}
+SUPPORTED_CALENDARS: frozenset[str] = frozenset(CALENDAR_FAMILIES)
+_CFTIME_CALENDAR_ALIASES: dict[str, str] = {
+    "365_day": "noleap",
+    "366_day": "all_leap",
+    "gregorian": "standard",
+}
+
+# Calendars that cannot round-trip faithfully through proleptic-Gregorian np.datetime64
+# (includes "julian" because e.g. 1900-02-29 exists in Julian even though its DOY year_len is 366).
 NON_GREGORIAN_CALENDARS: frozenset[str] = frozenset({"360_day", "noleap", "365_day", "all_leap", "366_day", "julian"})
 
 _CF_TIME_UNITS_RE = re.compile(
@@ -36,9 +60,42 @@ _ISO_FALLBACK_RE = re.compile(
     r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?\s*$"
 )
 
+def validate_calendar(calendar: str | None, *, name: str = "calendar") -> str | None:
+    """Validate a supported calendar name and return its normalized spelling.
+
+    ``None`` means "use the axis metadata/default". Any non-string or unknown
+    string raises ``ValueError`` listing the supported calendar names.
+    """
+    if calendar is None:
+        return None
+    if not isinstance(calendar, str):
+        raise ValueError(
+            f"{name} must be a string or None, got {calendar!r} ({type(calendar).__name__}). "
+            f"Supported calendars: {', '.join(sorted(SUPPORTED_CALENDARS))}."
+        )
+    norm = calendar.strip().lower()
+    if norm not in SUPPORTED_CALENDARS:
+        raise ValueError(
+            f"Unsupported {name} {calendar!r}. "
+            f"Supported calendars: {', '.join(sorted(SUPPORTED_CALENDARS))}."
+        )
+    return norm
+
+
+def _check_calendar_compatibility(explicit: str | None, other: str | None, *, source: str) -> None:
+    if explicit is None or other is None:
+        return
+    if CALENDAR_FAMILIES[explicit] != CALENDAR_FAMILIES[other]:
+        raise ValueError(
+            f"Explicit calendar={explicit!r} conflicts with {source} calendar={other!r} "
+            f"(families: {CALENDAR_FAMILIES[explicit]!r} vs {CALENDAR_FAMILIES[other]!r}). "
+            "Pass a compatible calendar or remove the explicit calendar override."
+        )
+
+
 def is_non_gregorian_calendar(calendar: str | None) -> bool:
     """Return True if ``calendar`` cannot safely round-trip via proleptic-Gregorian datetime64."""
-    return bool(calendar and str(calendar).lower() in NON_GREGORIAN_CALENDARS)
+    return bool(calendar and str(calendar).strip().lower() in NON_GREGORIAN_CALENDARS)
 
 def _years_in_ns_range(years: np.ndarray) -> bool:
     """Check whether all years fit inside Pandas/NumPy datetime64[ns] bounds [1678, 2261]."""
@@ -249,7 +306,10 @@ def encode_time_axis(
     if freq not in ("daily", "monthly"):
         raise ValueError(f"freq must be 'daily' or 'monthly', got '{freq}'")
 
+    explicit_cal = validate_calendar(calendar, name="calendar")
     cf_units, cf_cal = _extract_cf_time_attrs(time_values)
+    cf_cal = validate_calendar(cf_cal, name="CF metadata calendar")
+    _check_calendar_compatibility(explicit_cal, cf_cal, source="CF metadata")
     if isinstance(time_values, pd.DatetimeIndex) and time_values.tz is not None:
         time_values = time_values.tz_convert("UTC").tz_localize(None)
 
@@ -258,7 +318,7 @@ def encode_time_axis(
         raise ValueError("time axis must be a non-empty 1D sequence")
 
     is_cftime = False
-    detected_cal = calendar
+    detected_cal = explicit_cal
 
     if np.issubdtype(raw.dtype, np.datetime64):
         if np.isnat(raw).any():
@@ -276,7 +336,8 @@ def encode_time_axis(
             except ImportError as exc:
                 raise ImportError(f"cftime is required to decode numeric CF time coordinates ('{cf_units}').") from exc
             eff_cal = (detected_cal or cf_cal or "standard").lower()
-            decoded = np.asarray(cftime.num2date(raw, units=cf_units, calendar=eff_cal), dtype=object)
+            cftime_cal = _CFTIME_CALENDAR_ALIASES.get(eff_cal, eff_cal)
+            decoded = np.asarray(cftime.num2date(raw, units=cf_units, calendar=cftime_cal), dtype=object)
             _check_strictly_increasing(decoded, vectorized=False)
             years, months, days = _extract_ymd_from_objects(decoded, decoded.size)
             if not is_non_gregorian_calendar(eff_cal) and _years_in_ns_range(years):
@@ -317,8 +378,13 @@ def encode_time_axis(
         if _is_cftime_obj(first):
             is_cftime = True
             _check_strictly_increasing(raw, vectorized=False)
+            obj_cal = validate_calendar(
+                str(getattr(first, "calendar", "standard")).lower(),
+                name="cftime object calendar",
+            )
+            _check_calendar_compatibility(explicit_cal, obj_cal, source="cftime object")
             if detected_cal is None:
-                detected_cal = str(getattr(first, "calendar", "standard")).lower()
+                detected_cal = obj_cal
             years, months, days = _extract_ymd_from_objects(raw, raw.size)
         elif isinstance(first, (dt.date, dt.datetime, pd.Timestamp)):
             if any(pd.isna(t) for t in raw):
@@ -352,6 +418,11 @@ def encode_time_axis(
             days = idx.day.to_numpy(dtype=np.int16)
 
     cal_norm = (detected_cal or "standard").lower()
+    if cal_norm not in SUPPORTED_CALENDARS:
+        raise ValueError(
+            f"Unsupported calendar {cal_norm!r}. "
+            f"Supported calendars: {', '.join(sorted(SUPPORTED_CALENDARS))}."
+        )
 
     if freq == "monthly":
         ym = years.astype(np.int64) * 12 + months.astype(np.int64)
