@@ -227,11 +227,17 @@ Hypothesis properties use per-example temporary directories and explicitly close
 
 ### INV-V1-ZARR — Zarr `.mx_shards/` completeness (PROVEN)
 
-For a Zarr stem written with `--zarr-region`/`init_zarr_output(shard_count=N)`, every committed shard has a verified completion marker under `.mx_shards/` recording its shard identity, configuration hash, and provenance. A store is complete only when all `N` markers verify and the store is not marked incomplete. `mx.open()` (without `allow_incomplete=True`) rejects an incomplete store; verified `resume=True`/`--resume` recomputes only shards whose markers fail verification. Legacy sharded Zarr stores without markers are read-only and never auto-deleted or mutated.
+The coordinator publishes a fully initialized store with an immutable run ID, experiment hash, schema and shard plan. Workers reject mismatches. For changed science, the coordinator runs `init_zarr_output(..., resume=True)` before restarting workers. Ordinary and legacy stores cannot be rotated this way.
 
-### INV-V1-ROLLBACK — Paired `out`/`clim_out` atomic publication (PROVEN)
+Each worker claims its shard and removes its previous completion marker before writing. A complete store has one verified marker per shard in `.mx_shards/`. Both open and resume check the run, experiment, bounds and the expected Parquet path, byte count and SHA-256 digest. Resume also checks the requested output configuration, arrays and any requested `clim_out`. Use `allow_incomplete=True` to inspect partial coverage.
 
-When both `out` and `clim_out` are requested, publication stages both outputs and commits them together. If either commit fails, neither target is replaced and any already-published half is rolled back; foreign directories and pre-existing unrelated files are never modified (`I01`, `I02`). Cache/spool manifests satisfy `format > 3` with `decode_policy="cf-packed-validity-v1"`, so pre-v1.0 strips are never reused.
+### INV-V1-ROLLBACK — Output publication and recovery (PROVEN)
+
+For single-file detection with `out` and `clim_out`, both outputs are staged and verified. Publication locks each destination, keeps backups and rolls back replacements on failure. Readers may see intermediate states between renames. A changed destination is preserved and any unrestored backup is reported.
+
+Region workers write shared grid chunks in place. These chunks have no rollback. The worker stages and verifies its Parquet companion and optional per-shard `clim_out`, publishes them together and checks the root run ID before committing the marker. A failed write leaves the shard incomplete until a worker rewrites it.
+
+Cache/spool manifests satisfy `format > 3` with `decode_policy="cf-packed-validity-v1"`, so pre-v1.0 strips are never reused.
 
 ### INV-V1-CYCLIC — Cyclic longitude circular semantics (PROVEN)
 

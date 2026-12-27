@@ -9,6 +9,7 @@ import math
 import sys
 import time as time_mod
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,6 +52,7 @@ from marine_extremes.io import (
 )
 from marine_extremes.io.common import (
     _cleanup_path,
+    _output_lock,
     _staging_path,
     publish_staged_outputs,
     validate_save_target,
@@ -585,6 +587,7 @@ def detect(
     sink = None
     clim_writer: ClimSideWriter | None = None
     staged_pairs: list[tuple[Path, Path]] = []
+    region_resources = ExitStack()
     try:
         full_spatial_shape = shard_bounds.full_spatial_shape if shard_bounds else opened.spatial_shape
         shard_flat_filter = shard_bounds.flat_filter if shard_bounds else None
@@ -661,49 +664,57 @@ def detect(
         if clim_out_path is not None:
             validate_save_target(clim_out_path, protected_paths=input_paths)
 
-        if resume and zarr_region and out_path.exists():
+        metadata: dict[str, Any] = {
+            **science,
+            **geography.pack_coord_roles(geography.coord_roles_from_da(opened.da, opened.spatial_dims)),
+            **_output_metadata(
+                opened, var, base, cal_det, clim_out_dtype, int_out_dtype, ev_out_dtype, return_diagnostics,
+            ),
+        }
+        if resolved_fmt is not None:
+            metadata["out_format"] = resolved_fmt
+        if clim_out_path is not None:
+            metadata["clim_out"] = str(clim_out_path)
+
+        if shard_bounds is not None:
+            cfg_hash = _shard_config_hash(
+                metadata["experiment_hash"],
+                clim_dtype=str(clim_out_dtype),
+                intensity_dtype=str(int_out_dtype),
+                events_dtype=str(ev_out_dtype),
+                return_clim=bool(return_clim and prepared.produces_clim),
+                return_valid_count=bool(return_valid_count),
+                return_intensity_ts=bool(return_intensity_ts),
+                return_daily_category_ts=bool(return_daily_category_ts),
+                return_event_category_ts=bool(return_event_category_ts),
+                return_diagnostics=bool(return_diagnostics),
+                spatial_dims=opened.spatial_dims,
+                full_spatial_shape=full_spatial_shape,
+                out_format=resolved_fmt, mat_layout=mat_layout,
+                clim_out_format=clim_out_path.suffix.lower() if clim_out_path is not None else None,
+            )
+            metadata.update(shard_metadata_dict(shard_bounds, opened.spatial_dims, cfg_hash))
+
+        if zarr_region:
             import zarr
 
-            root = zarr.open_group(str(out_path), mode="r")
-            if root.attrs.get("experiment_hash") != science["experiment_hash"]:
-                # A changed input/configuration cannot reuse the old shard plan.
-                # Reinitialize first, which rotates run_id and clears stale markers.
-                from marine_extremes.sharding.zarr_init import init_zarr_output
+            from marine_extremes.io.zarr import region_plan
 
-                init_zarr_output(
-                    data, out_path, shard_count=shard_spec.count, var=var, time=time,
-                    time_dim=time_dim, squeeze_singleton=squeeze_singleton, event=ev_mode,
-                    baseline=base, detect_period=detect_period, threshold_method=threshold_method,
-                    pctile_high=pctile_high, pctile_low=pctile_low, std_high=std_high,
-                    std_low=std_low, freq=freq, window_half_width=window_half_width,
-                    smooth_width=smooth_width, min_duration=min_duration, max_gap=max_gap,
-                    max_pad_length=max_pad_length, min_valid_fraction=min_valid_fraction,
-                    min_valid_count=min_valid_count, lower_bound=lower_bound,
-                    bound_policy=bound_policy, mask=mask, align_time=align_time, region=region,
-                    compat=prof, calendar=calendar, return_clim=return_clim,
-                    return_valid_count=return_valid_count, return_intensity_ts=return_intensity_ts,
-                    return_daily_category_ts=return_daily_category_ts,
-                    return_event_category_ts=return_event_category_ts,
-                    return_diagnostics=return_diagnostics, working_dtype=working_dtype,
-                    clim_dtype=clim_dtype, intensity_dtype=intensity_dtype,
-                    events_dtype=events_dtype,
-                    reinitialize=True,
-                )
+            region_resources.enter_context(_output_lock(out_path.resolve().with_suffix(".region"), shared=True))
+            if not out_path.is_dir():
+                raise FileNotFoundError(f"zarr_region=True requires a pre-initialized Zarr store at '{out_path}'.")
+            root = zarr.open_group(str(out_path), mode="r")
+            region_plan(root)
+            metadata["run_id"] = root.attrs["run_id"]
 
         if resume:
-            from marine_extremes.sharding.validation import open_verified_shard, verify_zarr_shard_resume
+            from marine_extremes.sharding.validation import open_verified_shard
 
-            resumed = None
-            if zarr_region:
-                if verify_zarr_shard_resume(out_path, shard_bounds, science["experiment_hash"]):
-                    resumed = open_verified_shard(out_path, shard_bounds, science["experiment_hash"], zarr_region=True)
-            else:
-                resumed = open_verified_shard(
-                    out_path,
-                    shard_bounds,
-                    science["experiment_hash"],
-                    clim_out=clim_out_path,
-                )
+            expected = prepare_output(
+                prepared, metadata.copy(), full_spatial_coords, clim_out_dtype, int_out_dtype, ev_out_dtype,
+                zarr_region=zarr_region, out_path=out_path, clim_out_path=clim_out_path, input_paths=input_paths,
+            )
+            resumed = open_verified_shard(out_path, shard_bounds, expected, clim_out=clim_out_path, zarr_region=zarr_region)
             if resumed is not None:
                 return resumed
 
@@ -792,51 +803,18 @@ def detect(
             f"[marine_extremes] io_strategy={active_io_strategy} n_tiles={n_tiles} preread={preread_sec:.2f}s reason={reason}"
         )
 
-        metadata: dict[str, Any] = {
-            **science,
-            **_output_metadata(
-                opened, var, base, cal_det, clim_out_dtype, int_out_dtype, ev_out_dtype, return_diagnostics,
-            ),
-            "io_reason": reason,
-        }
+        metadata["io_reason"] = reason
         if opened.spool is not None and opened.spool.cache_path is not None:
             metadata["cache_hit"] = opened.spool.cache_hit
-        if resolved_fmt is not None:
-            metadata["out_format"] = resolved_fmt
-        if clim_out_path is not None:
-            metadata["clim_out"] = str(clim_out_path)
-
-        if shard_bounds is not None:
-            cfg_hash = _shard_config_hash(
-                metadata["experiment_hash"],
-                clim_dtype=str(clim_out_dtype),
-                intensity_dtype=str(int_out_dtype),
-                events_dtype=str(ev_out_dtype),
-                return_clim=bool(return_clim and prepared.produces_clim),
-                return_valid_count=bool(return_valid_count),
-                return_intensity_ts=bool(return_intensity_ts),
-                return_daily_category_ts=bool(return_daily_category_ts),
-                return_event_category_ts=bool(return_event_category_ts),
-                return_diagnostics=bool(return_diagnostics),
-                spatial_dims=opened.spatial_dims,
-                full_spatial_shape=full_spatial_shape,
-                out_format=resolved_fmt,
-            )
-            metadata.update(shard_metadata_dict(shard_bounds, opened.spatial_dims, cfg_hash))
-
-        if zarr_region:
-            import zarr
-
-            root = zarr.open_group(str(out_path), mode="r")
-            run_id = root.attrs.get("run_id")
-            if run_id is not None:
-                metadata["run_id"] = run_id
-
         spec = prepare_output(
             prepared, metadata, full_spatial_coords, clim_out_dtype, int_out_dtype, ev_out_dtype,
             zarr_region=zarr_region, out_path=out_path, clim_out_path=clim_out_path, input_paths=input_paths,
         )
         paired_publish = out_path is not None and clim_out_path is not None and not zarr_region
+        if zarr_region and clim_out_path is not None:
+            stage = _staging_path(clim_out_path, spec)
+            region_resources.callback(_cleanup_path, stage)
+            spec = dataclasses.replace(spec, staged_clim=stage)
         if paired_publish:
             spec = dataclasses.replace(spec, defer_publish=True)
         sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
@@ -844,7 +822,7 @@ def detect(
             assert sink._staged_path is not None
             staged_pairs.append((sink._staged_path, out_path))
         if clim_out_path is not None:
-            clim_write_path = _staging_path(clim_out_path, sink) if paired_publish else clim_out_path
+            clim_write_path = _staging_path(clim_out_path, sink) if paired_publish else (spec.staged_clim or clim_out_path)
             if paired_publish:
                 staged_pairs.append((clim_write_path, clim_out_path))
             clim_attrs = {k: v for k, v in metadata.items() if k not in ("clim_out", "out_format", "zarr_region_events_path")}
@@ -930,6 +908,7 @@ def detect(
             clim_writer.close()
         if sink is not None:
             sink.close()
+        region_resources.close()
         for staged_path, _ in staged_pairs:
             _cleanup_path(staged_path)
         if prepared is not None:

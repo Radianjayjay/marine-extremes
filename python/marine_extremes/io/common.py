@@ -10,6 +10,7 @@ import shutil
 import uuid
 import zlib
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -165,6 +166,7 @@ class OutputSpec:
     zarr_region_outer_start: int | None = None
     zarr_region_events_path: Path | None = None
     defer_publish: bool = False
+    staged_clim: Path | None = None
 
     @property
     def total_pixels(self) -> int:
@@ -304,8 +306,9 @@ class OutputSpec:
         clim_dtype = np.dtype(clim_float_ref.dtype) if clim_float_ref is not None else np.dtype(np.float64)
         int_ref = next((da for da in (result.intensity_ts, result.intensity_high_ts, result.intensity_low_ts, result.anomaly_ts, result.standardized_anomaly_ts) if da is not None), None)
         int_dtype = np.dtype(int_ref.dtype) if int_ref is not None else np.dtype(np.float64)
-        meta_out = {**result.metadata, "out_format": fmt}
+        meta_out = {**standalone_metadata(result.metadata), "out_format": fmt}
         if result.events is not None:
+            meta_out.update(geography.pack_coord_roles(result.events.coord_roles))
             geo = result.events.geographic_coords
         elif ref_da is not None:
             geo = geography.geographic_coords(ref_da, spatial_dims)
@@ -359,6 +362,15 @@ def _is_identity_local(active_local: np.ndarray, n_pixels: int) -> bool:
     return int(arr[0]) == 0 and int(arr[-1]) == n_pixels - 1 and bool(np.all(arr[1:] == arr[:-1] + 1))
 
 
+def standalone_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    region_keys = {
+        "run_id", "zarr_shard_count", "zarr_shard_bounds", "marine_extremes_zarr_region_init",
+        "zarr_region_init", "zarr_grid_spec", "zarr_schema_spec", "zarr_region_events_path",
+        "shard_completion", "missing_shards", "coverage_mask", "marine_extremes_shard_count",
+    }
+    return {k: v for k, v in metadata.items() if k not in region_keys}
+
+
 def _staging_path(path: Path, owner: Any) -> Path:
     """Build a unique sibling temp path for atomic replacement on finalize."""
     suffix = path.suffix
@@ -396,7 +408,7 @@ def _zarr_store_is_owned(path: Path) -> bool:
         return False
     return isinstance(attrs, dict) and any(
         key in attrs
-        for key in ("experiment_hash", "marine_extremes_metadata_json", "marine_extremes_zarr_region_init")
+        for key in ("marine_extremes_format", "marine_extremes_metadata_json", "marine_extremes_zarr_region_init")
     )
 
 
@@ -458,6 +470,41 @@ def _remove_published(path: Path) -> None:
         path.unlink()
 
 
+@contextmanager
+def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
+    lock = path.with_name(f".{path.name}.mx.lock")
+    try:
+        handle = lock.open("x+b")
+        created = True
+    except FileExistsError:
+        handle = lock.open("r+b")
+        created = False
+    with handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBRLCK if shared else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            # An earlier holder may have unlinked this inode after we opened it.
+            identity = os.fstat(handle.fileno())
+            if not os.path.samestat(identity, lock.lstat()):
+                raise OSError("lock replaced")
+        except OSError as exc:
+            raise ValueError(f"Output is locked by another writer: '{path}'.") from exc
+        try:
+            yield
+        finally:
+            if transient and created and lock.exists() and os.path.samestat(identity, lock.lstat()):
+                if os.name == "nt":
+                    handle.close()
+                lock.unlink()
+
+
 def publish_staged_outputs(
     items: Iterable[tuple[str | Path, str | Path]],
     *,
@@ -478,8 +525,18 @@ def publish_staged_outputs(
             raise ValueError(f"Staged output '{src}' and destination '{dst}' must be on the same filesystem.")
         if not src.exists():
             raise FileNotFoundError(f"Staged output is missing or was not completely written: '{src}'.")
+    with ExitStack() as locks:
+        targets = sorted({dst.parent.resolve() / dst.name for _, dst in pairs})
+        if len(targets) != len(pairs):
+            raise ValueError("Duplicate publication destination.")
+        for target in targets:
+            locks.enter_context(_output_lock(target, transient=True))
+        _publish_locked(pairs, verify)
+
+
+def _publish_locked(pairs: list[tuple[Path, Path]], verify: Callable[[], None] | None) -> None:
     backups: list[tuple[Path, Path | None]] = []
-    published: list[Path] = []
+    published: list[tuple[Path, os.stat_result]] = []
     try:
         for _, dst in pairs:
             backup: Path | None = None
@@ -488,8 +545,9 @@ def publish_staged_outputs(
                 os.replace(dst, backup)
             backups.append((dst, backup))
         for src, dst in pairs:
+            identity = src.lstat()
             os.replace(src, dst)
-            published.append(dst)
+            published.append((dst, identity))
         for _, dst in pairs:
             if not dst.exists():
                 raise OSError(f"Published output '{dst}' is missing after replacement.")
@@ -497,15 +555,18 @@ def publish_staged_outputs(
             verify()
     except BaseException as publish_error:
         recovery_errors: list[str] = []
-        for dst in reversed(published):
+        for dst, identity in reversed(published):
             try:
-                _remove_published(dst)
+                if (dst.exists() or dst.is_symlink()) and os.path.samestat(identity, dst.lstat()):
+                    _remove_published(dst)
             except BaseException as exc:
                 recovery_errors.append(f"remove new '{dst}': {exc}")
         for dst, backup in reversed(backups):
             if backup is None or not (backup.exists() or backup.is_symlink()):
                 continue
             try:
+                if dst.exists() or dst.is_symlink():
+                    raise OSError("destination changed during publication")
                 os.replace(backup, dst)
             except BaseException as exc:
                 recovery_errors.append(f"restore '{dst}' from backup '{backup}': {exc}")

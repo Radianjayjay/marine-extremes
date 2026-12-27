@@ -8,6 +8,7 @@ import json
 import os
 import warnings
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ import numpy as np
 import pyarrow as pa
 import xarray as xr
 
+from marine_extremes import geography
 from marine_extremes.calendar import coerce_time_for_zarr
 from marine_extremes.catalog import (
     DATE_EVENT_COLS,
@@ -35,9 +37,11 @@ from marine_extremes.io.common import (
     _compute_bounded_chunks,
     _deserialize_spatial_coords,
     _encode_event_col_numpy,
+    _output_lock,
     _replace_directory,
     _staging_path,
     grid_var_attrs,
+    publish_staged_outputs,
 )
 from marine_extremes.streaming import SpatialTile
 
@@ -103,48 +107,33 @@ def _shard_bounds_dict(bounds: Any) -> dict[str, Any]:
     }
 
 
-def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Path | None:
+def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Path:
     """Atomically publish one worker's completion record."""
     attrs = spec.attrs
-    if "shard_index" not in attrs or "shard_count" not in attrs:
-        return None
     index, count = int(attrs["shard_index"]), int(attrs["shard_count"])
-    if not attrs.get("run_id"):
-        warnings.warn(
-            "Writing to a legacy sharded Zarr store without run_id; shard completion is unverified.",
-            UserWarning,
-            stacklevel=2,
-        )
-        return None
-    bounds = {
-        "index": index,
-        "count": count,
-        "flat_start": int(attrs["shard_flat_start"]),
-        "flat_end": int(attrs["shard_flat_end"]),
-        "outer_start": attrs.get("shard_outer_start"),
-        "outer_end": attrs.get("shard_outer_end"),
-        "full_spatial_shape": [int(v) for v in attrs["shard_spatial_shape"]],
-        "total_pixels": int(attrs["shard_total_pixels"]),
-    }
     marker_path = shard_marker_path(store_path, index, count)
     marker_path.parent.mkdir(parents=True, exist_ok=True)
     companion = spec.zarr_region_events_path
-    if companion is not None and not companion.is_file():
+    if companion is None or not companion.is_file():
         raise ValueError(f"Shard companion Parquet is missing or incomplete: {companion}")
     marker = {
         "status": "complete",
         "run_id": attrs.get("run_id"),
         "experiment_hash": attrs.get("experiment_hash"),
         "n_events": int(n_events),
+        "shard_config_hash": attrs["shard_config_hash"],
         "shard_index": index,
         "shard_count": count,
-        "shard_bounds": bounds,
-        "companion_parquet": None if companion is None else str(companion.resolve()),
-        "companion_size": None if companion is None else companion.stat().st_size,
-        "companion_sha256": None if companion is None else file_sha256(companion),
+        "companion_parquet": str(companion.resolve()),
+        "companion_size": companion.stat().st_size,
+        "companion_sha256": file_sha256(companion),
     }
-    if not marker["run_id"] or not marker["experiment_hash"]:
-        raise ValueError("Sharded Zarr output requires run_id and experiment_hash before completion.")
+    import zarr
+
+    root = zarr.open_group(str(store_path), mode="r")
+    if not attrs.get("run_id") or root.attrs.get("run_id") != attrs["run_id"]:
+        raise ValueError("Zarr run_id changed during shard write.")
+    marker["shard_bounds"] = _shard_bounds_dict(region_plan(root)[index])
     temporary = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.{id(spec)}.tmp")
     try:
         with temporary.open("x", encoding="utf-8") as handle:
@@ -158,12 +147,66 @@ def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Pa
     return marker_path
 
 
+def region_schema(root: Any) -> dict[str, Any]:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*\.mx_shards.*", category=UserWarning)
+        return {k: {"shape": list(a.shape), "dtype": str(a.dtype)} for k, a in root.arrays()}
+
+
+def region_plan(root: Any) -> list[Any]:
+    from marine_extremes.sharding.partition import ShardSpec, compute_shard_spatial_bounds
+
+    attrs = root.attrs
+    try:
+        if attrs.get("marine_extremes_zarr_region_init") is not True or not attrs.get("run_id"):
+            raise ValueError
+        meta = json.loads(attrs["marine_extremes_metadata_json"])
+        shape = tuple(json.loads(attrs["marine_extremes_spatial_shape"]))
+        count = attrs["zarr_shard_count"]
+        if (type(count) is not int or not 1 <= count <= shape[0] or count != attrs["marine_extremes_shard_count"]
+                or not isinstance(attrs["run_id"], str) or not attrs["experiment_hash"]
+                or any(meta[k] != attrs[k] for k in ("run_id", "experiment_hash", "zarr_shard_count",
+                                                       "zarr_shard_bounds", "zarr_grid_spec", "zarr_schema_spec"))):
+            raise ValueError
+        plan = [compute_shard_spatial_bounds(shape, ShardSpec(i, count)) for i in range(count)]
+        if attrs["zarr_shard_bounds"] != [_shard_bounds_dict(b) for b in plan]:
+            raise ValueError
+        if attrs["zarr_grid_spec"] != {
+            "spatial_shape": list(shape), "spatial_dims": json.loads(attrs["marine_extremes_spatial_dims"])
+        } or attrs["zarr_schema_spec"] != region_schema(root):
+            raise ValueError
+        return plan
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Zarr store not initialized for zarr_region or invalid run_id, schema or shard plan.") from exc
+
+
+def verified_marker(path: Path, attrs: Any, bounds: Any) -> dict[str, Any] | None:
+    from marine_extremes.sharding.partition import zarr_region_events_path
+
+    shard = bounds.shard
+    companion = zarr_region_events_path(path, shard)
+    try:
+        marker = json.loads(shard_marker_path(path, shard.index, shard.count).read_text(encoding="utf-8"))
+        if (isinstance(marker, dict) and marker["status"] == "complete"
+                and marker["run_id"] == attrs["run_id"] and marker["experiment_hash"] == attrs["experiment_hash"]
+                and marker["shard_index"] == shard.index and marker["shard_count"] == shard.count
+                and marker["shard_bounds"] == _shard_bounds_dict(bounds)
+                and not companion.is_symlink() and companion.is_file()
+                and marker["companion_parquet"] == str(companion.resolve())
+                and marker["companion_size"] == companion.stat().st_size
+                and marker["companion_sha256"] == file_sha256(companion)):
+            return marker
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def inspect_zarr_shards(root: Any, store_path: Path) -> dict[str, Any]:
     """Return JSON-safe shard coverage and reject unverified new-format stores."""
     attrs = dict(root.attrs)
     count = int(attrs.get("zarr_shard_count", 0) or 0)
     run_id = attrs.get("run_id")
-    if count <= 0 and run_id is None:
+    if count <= 0 and (run_id is None or ("shard_index" in attrs and "seas" in root)):
         return {"status": "not_sharded", "missing_shards": [], "mismatched_shards": []}
     if run_id is None:
         if count > 1:
@@ -181,7 +224,7 @@ def inspect_zarr_shards(root: Any, store_path: Path) -> dict[str, Any]:
         }
     if count < 1:
         raise ValueError("Sharded Zarr metadata contains run_id but no valid zarr_shard_count.")
-    expected_plan = attrs.get("zarr_shard_bounds", [])
+    expected_plan = region_plan(root)
     experiment_hash = attrs.get("experiment_hash")
     missing: list[int] = []
     mismatched: list[int] = []
@@ -189,32 +232,7 @@ def inspect_zarr_shards(root: Any, store_path: Path) -> dict[str, Any]:
     markers: list[dict[str, Any] | None] = []
     for index in range(count):
         path = shard_marker_path(store_path, index, count)
-        marker: dict[str, Any] | None = None
-        try:
-            with path.open(encoding="utf-8") as handle:
-                candidate = json.load(handle)
-            expected_bounds = expected_plan[index] if index < len(expected_plan) else None
-            if (
-                candidate.get("status") == "complete"
-                and candidate.get("run_id") == run_id
-                and candidate.get("experiment_hash") == experiment_hash
-                and candidate.get("shard_index") == index
-                and candidate.get("shard_count") == count
-                and (expected_bounds is None or candidate.get("shard_bounds") == expected_bounds)
-            ):
-                comp = candidate.get("companion_parquet")
-                comp_size = candidate.get("companion_size")
-                comp_ok = True
-                if comp:
-                    comp_path = Path(comp)
-                    if not comp_path.is_file():
-                        comp_ok = False
-                    elif comp_size is not None and comp_path.stat().st_size != int(comp_size):
-                        comp_ok = False
-                if comp_ok:
-                    marker = candidate
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            marker = None
+        marker = verified_marker(store_path, attrs, expected_plan[index])
         if marker is None:
             (missing if not path.exists() else mismatched).append(index)
             coverage.append(False)
@@ -392,7 +410,7 @@ def _write_zarr_empty_tile(writer: _ZarrWriter | _ZarrRegionWriter, tile: Spatia
 
 
 class _ZarrRegionWriter:
-    """Lock-free concurrent region writer targeting a pre-initialized shard-aligned Zarr store."""
+    """Write one exclusively claimed shard of a shared grid."""
 
     writes_grids: bool = True
 
@@ -408,12 +426,22 @@ class _ZarrRegionWriter:
         self._outer_start = int(spec.zarr_region_outer_start)
         self._outer_dim = spec.spatial_dims[0]
         self._group: Any = zarr.open_group(str(path), mode="r+")
-        ev_spec = dataclasses.replace(spec, attrs={**spec.attrs, "out_format": "parquet"})
-        self._ev_writer: _TabularWriter | None = (
-            _TabularWriter(spec.zarr_region_events_path, "parquet", ev_spec)
-            if (spec.write_events and spec.zarr_region_events_path is not None)
-            else None
-        )
+        marker = shard_marker_path(path, spec.attrs["shard_index"], spec.attrs["shard_count"])
+        marker.parent.mkdir(exist_ok=True)
+        self._claim = ExitStack()
+        self._claim.enter_context(_output_lock(marker))
+        self._ev_writer = None
+        try:
+            if not spec.attrs.get("run_id") or self._group.attrs.get("run_id") != spec.attrs["run_id"]:
+                raise ValueError("Zarr run_id changed before shard write.")
+            marker.unlink(missing_ok=True)
+            assert spec.zarr_region_events_path is not None
+            self._stage = _staging_path(spec.zarr_region_events_path, self)
+            ev_spec = dataclasses.replace(spec, attrs={**spec.attrs, "out_format": "parquet"})
+            self._ev_writer = _TabularWriter(self._stage, "parquet", ev_spec)
+        except BaseException:
+            self._claim.close()
+            raise
 
     def _shifted_index(self, tile: SpatialTile, extra_ndims: int) -> tuple[slice, ...]:
         parts: list[slice] = []
@@ -449,9 +477,23 @@ class _ZarrRegionWriter:
             self._ev_writer._base_meta["metadata"] = {**self.spec.attrs, "out_format": "parquet"}
             self._ev_writer.finalize(empty_schema, grid_offsets, summary=summary)
             self._ev_writer = None
-        # Grid writes and the companion writer are complete before the marker.
-        _write_shard_marker(self.spec, self.path, 0 if summary is None else int(summary.get("n_events", 0)))
+        from marine_extremes.result import DetectResult
+        from marine_extremes.sharding.validation import verify_clim, verify_shard_identity
+
         self._group = None
+        with DetectResult.open(self._stage) as events:
+            verify_shard_identity(events.metadata, self.spec.attrs)
+            if events.events is None:
+                raise ValueError("Invalid staged shard companion.")
+        pairs = [(self._stage, self.spec.zarr_region_events_path)]
+        if self.spec.staged_clim is not None:
+            verify_clim(self.spec.staged_clim, self.spec)
+            pairs.append((self.spec.staged_clim, Path(self.spec.attrs["clim_out"])))
+
+        def complete() -> None:
+            _write_shard_marker(self.spec, self.path, 0 if summary is None else int(summary.get("n_events", 0)))
+
+        publish_staged_outputs(pairs, verify=complete)
 
     def close(self) -> None:
         if self._ev_writer is not None:
@@ -461,6 +503,8 @@ class _ZarrRegionWriter:
                 pass
             self._ev_writer = None
         self._group = None
+        _cleanup_path(self._stage)
+        self._claim.close()
 
 
 class _ZarrAdapter:
@@ -543,7 +587,10 @@ class _ZarrAdapter:
                     calendar=cal,
                     date_resolution=dres,
                 )
-            catalog = EventCatalog(None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store)
+            catalog = EventCatalog(
+                None, grid_offsets, spatial_dims, spatial_shape, spatial_coords, store=store,
+                coord_roles=geography.unpack_coord_roles(metadata.get(geography.COORD_ROLES_ATTR)),
+            )
 
         grids_ds = None
         if has_grids:
