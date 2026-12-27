@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time as time_mod
 import warnings
 from collections.abc import Callable, Iterable, Sized
 from concurrent.futures import Future, ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 import xarray as xr
 
+from marine_extremes import streaming
 from marine_extremes.baselines import PreparedBaseline
 from marine_extremes.io import (
     ClimSideWriter,
@@ -47,8 +50,94 @@ def warn_if_network_spool(spool_root: Path, is_net: bool, fs_type: str | None) -
         )
 
 
+class _TileLayout:
+    """Count regular and flat-shard tiles in O(ndim) without materializing slice dictionaries."""
+
+    def __init__(self, spec, cap, flat):
+        self.args = (spec.spatial_dims, spec.spatial_shape, cap)
+        total = math.prod(spec.spatial_shape)
+        self.start, self.stop = flat or (0, total)
+        self.regular = self.start == 0 and self.stop == total
+        if self.regular:
+            first = next(iter(self))
+            self.widths = first.tile_shape
+            self.largest = first.n_pixels
+            # All but the last step on each axis have the first tile's extent.
+            self.counts = tuple((n + w - 1) // w for n, w in zip(spec.spatial_shape, self.widths, strict=True))
+            self.count = math.prod(self.counts)
+        else:
+            self.count, self.largest = _count_shard_tiles(spec.spatial_shape, cap, self.start, self.stop)
+
+    def __iter__(self):
+        if self.regular:
+            return streaming.iter_spatial_tiles(*self.args)
+        # unravel_index can promote flat offsets to NumPy scalars. Cache manifests require JSON integers.
+        return (SpatialTile(t.isel_dict, int(t.flat_start), int(t.flat_end), t.tile_shape)
+                for t in streaming.iter_shard_tiles(*self.args, self.start, self.stop))
+
+    def __getitem__(self, index):
+        # Persistent spool reads the first and last tile to obtain flat bounds.
+        if index < 0:
+            index += self.count
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        if self.regular:
+            dims, shape, _ = self.args
+            starts = tuple(int(i) * w for i, w in zip(np.unravel_index(index, self.counts), self.widths, strict=True))
+            slices = {d: slice(i, min(i + w, n)) for d, i, w, n in zip(dims, starts, self.widths, shape, strict=True)}
+            size = tuple(sl.stop - sl.start for sl in slices.values())
+            start = int(np.ravel_multi_index(starts, shape))
+            return SpatialTile(slices, start, start + math.prod(size), size)
+        return next(islice(self, index, None))
+
+    def __len__(self):
+        return self.count
+
+
+def _count_shard_tiles(spatial_shape: tuple[int, ...], max_tile_pixels: int, flat_start: int, flat_end: int) -> tuple[int, int]:
+    """Compute exact (tile_count, largest_tile_pixels) matching streaming.iter_shard_tiles in O(ndim)."""
+    if flat_start >= flat_end:
+        return 0, 0
+    if not spatial_shape:
+        return (1, 1) if (flat_start == 0 and flat_end == 1) else (0, 0)
+    cap = max(1, int(max_tile_pixels))
+    ndim = len(spatial_shape)
+    strides = [1] * ndim
+    for a in range(ndim - 2, -1, -1):
+        strides[a] = strides[a + 1] * spatial_shape[a + 1]
+
+    cur = int(flat_start)
+    end = int(flat_end)
+    count = 0
+    largest = 0
+    while cur < end:
+        rem = end - cur
+        coords = [0] * ndim
+        tmp = cur
+        for a in range(ndim):
+            coords[a], tmp = divmod(tmp, strides[a])
+        split_axis = ndim - 1
+        for a in range(ndim):
+            if all(coords[j] == 0 for j in range(a + 1, ndim)) and strides[a] <= rem and strides[a] <= cap:
+                split_axis = a
+                break
+        stride = strides[split_axis]
+        tile_steps = max(1, cap // stride)
+        avail_steps = min(spatial_shape[split_axis] - coords[split_axis], rem // stride)
+        full = avail_steps // tile_steps
+        if full >= 1:
+            count += full
+            largest = max(largest, tile_steps * stride)
+            cur += full * tile_steps * stride
+        else:
+            count += 1
+            largest = max(largest, avail_steps * stride)
+            cur += avail_steps * stride
+    return count, largest
+
+
 class _Tiles(Iterable[SpatialTile], Sized, Protocol):
-    """Both execution's concrete list and the planner's lazy layout."""
+    """Sized, re-iterable tile source."""
 
 
 def choose_io_strategy(
@@ -76,6 +165,8 @@ def choose_io_strategy(
         return requested, "explicit strategy"
     if opened.da._in_memory:
         return "tile", "in memory"
+    if isinstance(tiles, _TileLayout):
+        selected_pixels = tiles.stop - tiles.start
     workers, _, detail = direct_reader_limits(opened, budget, array_bytes, resources=resources)
     if workers > 1:
         pixels = selected_pixels if selected_pixels is not None else sum(t.n_pixels for t in tiles)
@@ -96,11 +187,15 @@ def choose_io_strategy(
     enc = opened.da.encoding
     chunks = enc.get("preferred_chunks")
     if isinstance(chunks, dict) and tuple(enc.get("original_shape", ())) == opened.da.shape:
-        if all(
-            d in chunks and chunks[d] and sl.start % chunks[d] == 0
-            for tile in tiles
-            for d, sl in tile.isel_dict.items()
-        ):
+        if isinstance(tiles, _TileLayout):
+            aligned = tiles.regular and all(
+                width == n or (chunks.get(d) and width % chunks[d] == 0)
+                for d, n, width in zip(opened.spatial_dims, opened.spatial_shape, tiles.widths, strict=True)
+            )
+        else:
+            aligned = all(chunks.get(d) and sl.start % chunks[d] == 0
+                          for tile in tiles for d, sl in tile.isel_dict.items())
+        if aligned:
             return "tile", "tiles aligned with spatial chunks"
     if fmt not in ("npz", "mat_detectc") and array_bytes <= int(budget * 0.50):
         return "preread", "fits half the memory budget"
@@ -293,7 +388,7 @@ def _run_tile_write(
 
 def run_tiles(
     prepared: PreparedBaseline,
-    tiles: list[SpatialTile],
+    tiles: _Tiles,
     sink: _BaseResultSink,
     clim_writer: ClimSideWriter | None,
     metadata: dict[str, Any],

@@ -2431,11 +2431,11 @@
             <div class="field">
               <label class="f-label" for="provenance"><span class="zh">来源追踪</span><span class="en">Provenance</span> <span class="f-key">provenance</span></label>
               <select id="provenance">
-                <option value="full" data-en="full · source content hashes" data-zh="full · 源文件内容哈希">full · source content hashes</option>
-                <option value="minimal" data-en="minimal · path and stat identity" data-zh="minimal · 路径与文件状态标识">minimal · path and stat identity</option>
+                <option value="full" data-en="full · file paths and stat metadata or in-memory fingerprints" data-zh="full · 文件路径与状态信息或内存数据指纹">full · file paths and stat metadata or in-memory fingerprints</option>
+                <option value="minimal" data-en="minimal · omit source hashes" data-zh="minimal · 省略来源指纹">minimal · omit source hashes</option>
                 <option value="off" data-en="off · no source identity" data-zh="off · 不记录源标识">off · no source identity</option>
               </select>
-              <p class="f-help"><span class="zh">默认 full。分片或续跑任务不能用 off。</span><span class="en">Default: full. Sharded or resumed runs cannot use off.</span></p>
+              <p class="f-help"><span class="zh">默认 full。minimal 在非分片任务中跳过输入与基线指纹，分片时临时计算以核验身份。分片或续跑任务不能用 “off”。</span><span class="en">The default is full. Minimal skips input and baseline hashes for unsharded runs and computes them temporarily for shards. Sharded or resumed runs cannot use “off”.</span></p>
             </div>
             <div class="field">
               <label class="f-label" for="resume"><span class="zh">校验并续跑分片</span><span class="en">Resume verified shards</span> <span class="f-key">resume</span></label>
@@ -3319,7 +3319,7 @@ function buildConfig() {
         ["pctile_high", wantHigh, "pctile_high 高值分位", "pctile_high"],
         ["pctile_low", wantLow, "pctile_low 低值分位", "pctile_low"],
       ]) {
-        if (!active) continue;
+        if (!active) { cfg[k] = null; continue; }
         const v = num(k);
         if (v !== null && Number.isFinite(v)) cfg[k] = v;
         else stop(k, labelZh + " 需要填写有效数字。", "Enter a valid number for " + labelEn + ".");
@@ -3488,7 +3488,7 @@ function buildConfig() {
   cfg.provenance = val("provenance");
   cfg.resume = checked("resume");
   if (cfg.resume && !cfg.shard) stop("resume", "resume 需要显式设置 shard。", "resume requires an explicit shard.");
-  if (cfg.provenance === "off" && (cfg.shard || cfg.resume)) stop("provenance", "分片或续跑任务不能使用 provenance: off。", "Sharded or resumed runs require full or minimal provenance.");
+  if (cfg.provenance === "off" && (cfg.shard || cfg.resume)) stop("provenance", "分片或续跑任务不能使用 provenance: “off”。", "Sharded or resumed runs require full or minimal provenance.");
 
   const sq = val("squeeze_singleton");
   if (sq && sq !== "false") cfg.squeeze_singleton = sq === "true" ? true : sq;

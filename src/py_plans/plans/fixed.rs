@@ -588,7 +588,7 @@ impl FixedPlan {
         bufs.into_pydict(py, n_active, n_det, flags, None, yl)
     }
 
-    #[pyo3(signature = (full_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, return_diagnostics=false, indexed_rows=false))]
+    #[pyo3(signature = (full_data, active_pixel_indices, total_grid_pixels, *, return_clim=false, return_valid_count=false, return_intensity_ts=false, return_daily_category_ts=false, return_event_category_ts=false, return_diagnostics=false, indexed_rows=false, return_replay=true))]
     #[allow(clippy::too_many_arguments)]
     fn run_detrended_tile<'py>(
         &self,
@@ -603,6 +603,7 @@ impl FixedPlan {
         return_event_category_ts: bool,
         return_diagnostics: bool,
         indexed_rows: bool,
+        return_replay: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let f_mat = full_data.as_matrix("full_data")?;
         let active_idx = active_pixel_indices
@@ -627,7 +628,7 @@ impl FixedPlan {
         let (d0, d1) = self.det_slice;
         let det_doys_opt = self.detrend_doys();
         let yl = self.year_len;
-        let flags = TileFlags::with_clim(
+        let mut flags = TileFlags::with_clim(
             self.detect_params.event_mode,
             yl,
             return_clim,
@@ -638,6 +639,7 @@ impl FixedPlan {
             return_event_category_ts,
             return_diagnostics,
         );
+        flags.replay = return_replay;
         let bufs = py.detach(|| {
             run_tile_parallel(
                 n_active,
@@ -674,7 +676,9 @@ impl FixedPlan {
                         det_sc,
                     );
                     if let Some((tr, row)) = outs.trend.take() {
-                        *row = ReplayRow::from(&*det_sc);
+                        if let Some(row) = row {
+                            *row = ReplayRow::from(&*det_sc);
+                        }
                         tr.copy_from_slice(&coeffs);
                     }
                     self.run_clim_and_detect_pixel(

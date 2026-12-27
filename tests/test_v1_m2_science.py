@@ -292,3 +292,129 @@ def test_zarr_valid_range_matches_netcdf_and_precedence(tmp_path):
     with mx.detect(nc_path, baseline=mx.FixedBaseline(clim_data=zarr_path),
                    min_duration=1, return_clim=True) as ext_res:
         assert float(np.nanmax(ext_res.thresh_high.values)) <= 5.0 + 1e-6
+
+
+def test_reference_epoch_and_coordinate_identity():
+    data = _series(np.ones(25))
+    reference = _series(np.zeros(25), np.arange(25))
+
+    def hashes(epoch, axis="T"):
+        reference.time.attrs.update(units=f"days since {epoch}", axis=axis)
+        with mx.detect(data, baseline=mx.FixedBaseline(clim_data=reference)) as result:
+            return result.metadata["baseline_hash"], result.metadata["experiment_hash"]
+
+    january = hashes("2000-01-01")
+    for other in (hashes("2000-07-01"), hashes("2000-01-01", "t")):
+        assert all(a != b for a, b in zip(january, other, strict=True))
+
+
+def test_packed_auto_detrend_replay(tmp_path):
+    data = _series(np.full(25, 1.00000001))
+    data.encoding["dtype"] = "int16"
+    base = mx.DetrendedBaseline()
+    path = tmp_path / "side.nc"
+    with mx.detect(data, baseline=base, clim_out=path) as direct, xr.open_dataset(path) as side:
+        assert not len(direct.events)
+        for ds in (mx.compute_climatology(data, baseline=base), side):
+            assert ds.attrs["trend_input_dtype"] == "float32"
+            with mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(ds)) as replay:
+                assert replay.metadata["working_dtype"] == "float32"
+                assert not len(replay.events)
+                np.testing.assert_array_equal(direct.intensity_ts, replay.intensity_ts)
+
+
+def test_detrend_sources_share_one_snapshot_and_model(tmp_path, monkeypatch):
+    from marine_extremes import baselines
+
+    data = _series(np.arange(25.))
+    base = mx.DetrendedBaseline(deseasonalize=False)
+    ds = mx.compute_climatology(data, baseline=base)
+    other = mx.compute_climatology(20 * data, baseline=base)
+    a, b = tmp_path / "a.nc", tmp_path / "b.nc"
+    ds.to_netcdf(a)
+    other.to_netcdf(b)
+    opened = []
+
+    def record(path):
+        opened.append(path)
+        return streaming.open_path_dataset(path)
+
+    monkeypatch.setattr(baselines, "open_path_dataset", record)
+    with mx.detect(data, baseline=mx.ExternalClimatology(a, str(a), a), event="both"):
+        assert opened == [a]
+    with pytest.raises(ValueError, match="matching seasonal model"):
+        mx.detect(data, baseline=mx.ExternalClimatology(a, b))
+    with mx.detect(data, baseline=mx.ExternalClimatology(ds, ds.drop_vars("seas"))):
+        pass
+    other.attrs = ds.attrs.copy()
+    with pytest.raises(ValueError, match="matching seasonal model parameters"):
+        mx.detect(data, baseline=mx.ExternalClimatology(ds, other))
+
+
+@pytest.mark.parametrize("key,value", [
+    ("trend_n_fit", -1), ("trend_n_fit", 2.5), ("trend_raw_quadratic", 2),
+    *((k, np.nan) for k in ("trend_t_mean", "trend_scale", "trend_a1", "trend_a2", "trend_u2_mean", "trend_fit_mean")),
+])
+def test_corrupt_replay(key, value):
+    x = _series(np.arange(25.))
+    ds = mx.compute_climatology(x, baseline=mx.DetrendedBaseline())
+    ds[key] = value
+    with pytest.raises(ValueError, match=key):
+        mx.detect(x, baseline=mx.ExternalClimatology.from_dataset(ds))
+    if np.isnan(value):
+        ds["trend_n_fit"] = 1
+        with mx.detect(x, baseline=mx.ExternalClimatology.from_dataset(ds)) as result:
+            assert np.isnan(result.intensity_ts).all()
+
+
+@pytest.mark.parametrize("attr", ["axis", "units"])
+def test_shifted_cf_model_grid(attr):
+    data = _grid().rename(nav_lat="TLAT", nav_lon="TLONG")
+    data.TLAT.attrs[attr] = "Y" if attr == "axis" else "degrees_north"
+    data.TLONG.attrs[attr] = "X" if attr == "axis" else "degrees_east"
+    for key in ("TLAT", "TLONG"):
+        mask = data.isel(time=0, drop=True) > 0
+        mask[key] = data[key].copy(data=data[key].values + 10)
+        with pytest.raises(ValueError, match=key):
+            mx.detect(data, mask=mask, baseline=mx.FixedThreshold(1))
+
+
+def test_external_moving_target_years():
+    from marine_extremes.baselines import run_climatology_only
+    from marine_extremes.calendar import encode_time_axis
+
+    reference = _series(np.arange(25.), xr.date_range("1999", periods=25))
+    data = _series(np.arange(25.), xr.date_range("2000", periods=25))
+    base = mx.MovingBaseline(3, boundary="shrink", clim_data=reference)
+    ds = run_climatology_only(
+        base, streaming.open_data_input(reference), tile_dtype=reference.dtype, cal=encode_time_axis(reference.time),
+        cal_target=encode_time_axis(data.time), prof=mx.resolve_compat("standard"), freq="daily",
+        p_hi=0.9, p_lo=0.1, w_half=5, sm_w=31, min_valid_fraction=0, mem_bytes=2**20,
+    )
+    np.testing.assert_array_equal(ds.year, [2000])
+    with mx.detect(data, baseline=base) as direct, mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(ds)) as replay:
+        np.testing.assert_array_equal(ds.seas, direct.clim)
+        np.testing.assert_array_equal(direct.intensity_ts, replay.intensity_ts)
+
+
+def test_optional_rust_replay(monkeypatch, tmp_path):
+    from marine_extremes import baselines
+
+    original = baselines._core.FixedPlan
+    switches = []
+
+    class RecordingPlan:
+        def __init__(self, *args, **kwargs):
+            self.plan = original(*args, **kwargs)
+
+        def run_detrended_tile(self, *args, **kwargs):
+            switches.append(kwargs.pop("return_replay"))
+            default = self.plan.run_detrended_tile(*args, **kwargs)
+            compact = self.plan.run_detrended_tile(*args, return_replay=False, **kwargs)
+            assert default.keys() - compact.keys() == set(baselines._REPLAY_DTYPES)
+            np.testing.assert_array_equal(default["trend"], compact["trend"])
+            return compact
+
+    monkeypatch.setattr(baselines._core, "FixedPlan", RecordingPlan)
+    with mx.detect(_series(np.arange(25.)), baseline=mx.DetrendedBaseline(), out=tmp_path / "events.parquet"):
+        assert switches == [False]

@@ -87,6 +87,7 @@ _BOOLEAN_CONFIG_KEYS = frozenset({
     "return_event_category_ts",
     "return_diagnostics",
     "progress",
+    "resume",
     "zarr_region",
     "invert_mask",
     "aux_nan_as_valid",
@@ -578,9 +579,9 @@ def run_from_config(
 
 
 @metadata_only()
-def plan_from_config(config_path: str | Path, *, shard=None, zarr_region=False):
+def plan_from_config(config_path: str | Path, *, shard=None, zarr_region=False, resume=False):
     """Validate and estimate the same config as run_from_config without writing anything."""
-    return _run_config(config_path, shard=shard, zarr_region=True if zarr_region else None, dry_run=True)
+    return _run_config(config_path, shard=shard, zarr_region=True if zarr_region else None, dry_run=True, resume=resume)
 
 
 def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=False, resume=False):
@@ -664,6 +665,7 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
             if mask_cfg is not None
             else None
         )
+        detect_kwargs["resume"] = bool(detect_kwargs.get("resume") or resume)
         if dry_run:
             from marine_extremes.planning import plan
 
@@ -681,13 +683,9 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
                 out = align_out_suffix(Path(out), fmt, out_fmt)
             for key in ("shard", "zarr_region", "progress", "memory_limit", "mat_layout", "clim_out", "io_strategy", "spool_dir", "cache_dir", "provenance"):
                 detect_kwargs.pop(key, None)
-            cfg_resume = detect_kwargs.pop("resume", False)
-            if not isinstance(cfg_resume, bool):
-                raise TypeError("Config field 'resume' must be a boolean.")
             return init_zarr_output(
-                data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, resume=bool(resume or cfg_resume), **detect_kwargs
+                data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, **detect_kwargs
             )
-        detect_kwargs["resume"] = bool(resume)
         return detect(data, var=var, out=out, baseline=baseline, mask=mask, **detect_kwargs)
     finally:
         for obj in closers:
@@ -754,7 +752,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.shards is not None:
         parser.error("--shards is only valid with --init-zarr (use --shard INDEX/COUNT to run a shard).")
     if args.dry_run:
-        estimate = plan_from_config(args.config, shard=args.shard, zarr_region=args.zarr_region)
+        estimate = plan_from_config(args.config, shard=args.shard, zarr_region=args.zarr_region, resume=args.resume)
         print(json.dumps(estimate.to_dict(), indent=2) if args.json else estimate.summary())
         return
     with run_from_config(

@@ -260,8 +260,10 @@ def _extract_cf_time_attrs(time_values: Any) -> tuple[str | None, str | None]:
         if isinstance(src, dict):
             if cf_units is None and src.get("units") is not None:
                 cf_units = str(src["units"]).strip()
-            if cf_cal is None and src.get("calendar") is not None:
-                cf_cal = str(src["calendar"]).strip().lower()
+            if src.get("calendar") is not None:
+                declared = validate_calendar(src["calendar"], name="CF metadata calendar")
+                _check_calendar_compatibility(cf_cal, declared, source="CF encoding")
+                cf_cal = cf_cal or declared
     return cf_units, cf_cal
 
 def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
@@ -299,6 +301,14 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
         idx = idx.tz_convert("UTC").tz_localize(None)
     return idx.to_numpy()
 
+def encode_reference_axis(coord, freq, fallback: str | None) -> CalendarInfo:
+    """A labeled reference supplies its own calendar independently of the target."""
+    raw = np.asarray(coord)
+    labeled = (raw.dtype.kind == "M" or "calendar" in getattr(coord, "attrs", {})
+               or "calendar" in getattr(coord, "encoding", {}) or (raw.size and hasattr(raw.flat[0], "calendar")))
+    return encode_time_axis(coord, freq=freq, calendar=None if labeled else fallback)
+
+
 def encode_time_axis(
     time_values: Any, freq: Literal["daily", "monthly"] = "daily", calendar: str | None = None, check_freq_unique: bool = True,
 ) -> CalendarInfo:
@@ -308,7 +318,6 @@ def encode_time_axis(
 
     explicit_cal = validate_calendar(calendar, name="calendar")
     cf_units, cf_cal = _extract_cf_time_attrs(time_values)
-    cf_cal = validate_calendar(cf_cal, name="CF metadata calendar")
     _check_calendar_compatibility(explicit_cal, cf_cal, source="CF metadata")
     if isinstance(time_values, pd.DatetimeIndex) and time_values.tz is not None:
         time_values = time_values.tz_convert("UTC").tz_localize(None)
@@ -318,7 +327,7 @@ def encode_time_axis(
         raise ValueError("time axis must be a non-empty 1D sequence")
 
     is_cftime = False
-    detected_cal = explicit_cal
+    detected_cal = explicit_cal or cf_cal
 
     if np.issubdtype(raw.dtype, np.datetime64):
         if np.isnat(raw).any():
@@ -335,7 +344,7 @@ def encode_time_axis(
                 import cftime
             except ImportError as exc:
                 raise ImportError(f"cftime is required to decode numeric CF time coordinates ('{cf_units}').") from exc
-            eff_cal = (detected_cal or cf_cal or "standard").lower()
+            eff_cal = detected_cal or "standard"
             cftime_cal = _CFTIME_CALENDAR_ALIASES.get(eff_cal, eff_cal)
             decoded = np.asarray(cftime.num2date(raw, units=cf_units, calendar=cftime_cal), dtype=object)
             _check_strictly_increasing(decoded, vectorized=False)
@@ -351,7 +360,6 @@ def encode_time_axis(
             vals_i = raw.astype(np.int64, copy=False)
             yr_i, mo_i, dy_i = _validate_ymd_sequence(vals_i)
             _check_strictly_increasing(vals_i, vectorized=True)
-            detected_cal = detected_cal or cf_cal
             if is_non_gregorian_calendar(detected_cal):
                 import cftime
 
@@ -377,12 +385,14 @@ def encode_time_axis(
         first = raw[0]
         if _is_cftime_obj(first):
             is_cftime = True
-            _check_strictly_increasing(raw, vectorized=False)
             obj_cal = validate_calendar(
                 str(getattr(first, "calendar", "standard")).lower(),
                 name="cftime object calendar",
             )
-            _check_calendar_compatibility(explicit_cal, obj_cal, source="cftime object")
+            _check_calendar_compatibility(detected_cal, obj_cal, source="cftime object")
+            for other in {getattr(t, "calendar", None) for t in raw}:
+                _check_calendar_compatibility(obj_cal, validate_calendar(other, name="cftime calendar"), source="cftime object")
+            _check_strictly_increasing(raw, vectorized=False)
             if detected_cal is None:
                 detected_cal = obj_cal
             years, months, days = _extract_ymd_from_objects(raw, raw.size)
@@ -424,6 +434,11 @@ def encode_time_axis(
             f"Supported calendars: {', '.join(sorted(SUPPORTED_CALENDARS))}."
         )
 
+    if cal_norm == "360_day" and np.any(days > 30):
+        raise ValueError("360_day calendar cannot contain day > 30")
+    if cal_norm in ("noleap", "365_day") and np.any((months == 2) & (days == 29)):
+        raise ValueError(f"Calendar '{cal_norm}' cannot contain February 29")
+
     if freq == "monthly":
         ym = years.astype(np.int64) * 12 + months.astype(np.int64)
         if check_freq_unique and ym.size > 1 and np.any(ym[1:] <= ym[:-1]):
@@ -435,13 +450,9 @@ def encode_time_axis(
         if check_freq_unique and ymd.size > 1 and np.any(ymd[1:] <= ymd[:-1]):
             raise ValueError("freq='daily' requires strictly increasing unique calendar dates (got multiple timestamps on the same calendar day; resample sub-daily data to daily first).")
         if cal_norm == "360_day":
-            if np.any(days > 30):
-                raise ValueError("360_day calendar cannot contain day > 30")
             year_len = 360
             doys = ((months.astype(np.int32) - 1) * 30 + days.astype(np.int32)).astype(np.uint16)
         elif cal_norm in ("noleap", "365_day"):
-            if np.any((months == 2) & (days == 29)):
-                raise ValueError(f"Calendar '{cal_norm}' cannot contain February 29")
             year_len = 365
             doys = (_CUM_DAYS_NOLEAP[months - 1] + days.astype(np.int32)).astype(np.uint16)
         else:  # all_leap/366_day and standard/gregorian/proleptic_gregorian/julian (DOY 60 reserved for Feb 29)

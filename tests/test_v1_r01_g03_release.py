@@ -187,7 +187,7 @@ def test_r01_nested_cgroup_usage_and_multitask_quotas(
     probe = runtime.probe_host_resources()
     assert probe["cgroup_cap_bytes"] == 10 * gib
     assert probe["avail_bytes"] == 1 * gib
-    assert probe["auto_budget_bytes"] == int(1 * gib * 0.8)
+    assert probe["auto_budget_bytes"] == runtime._auto_memory_bytes() == int(1 * gib * 0.8)
 
     # SLURM_MEM_PER_NODE=0MB acts as unlimited sentinel (does not fall back to SLURM_MEM_PER_CPU).
     monkeypatch.setenv("SLURM_MEM_PER_NODE", "0MB")
@@ -600,7 +600,7 @@ def test_release_workflow_builds_smoke_tests_and_checksums_all_wheels() -> None:
         ("ubuntu-latest", "x86_64"),
         ("ubuntu-24.04-arm", "aarch64"),
         ("macos-15", "aarch64"),
-        ("macos-15", "x86_64"),
+        ("macos-15-intel", "x86_64"),
         ("windows-latest", "x64"),
     }
     assert len(entries) == 5
@@ -620,7 +620,13 @@ def test_release_workflow_builds_smoke_tests_and_checksums_all_wheels() -> None:
     assert "SHA256SUMS.txt" in str(steps[checksum_index]["run"])
     assert "actions/upload-artifact" in str(steps[upload_index]["uses"])
     assert "SHA256SUMS.txt" in str(steps[upload_index]["with"]["path"])
+    assert smoke_run.index("parse_wheel_filename(") < smoke_run.index("tags.isdisjoint(sys_tags())") < smoke_run.index("[io,plot,mcp,dev]")
     assert workflows_sdist_has_checksum(workflow)
+    steps = workflow["jobs"]["sdist"]["steps"]
+    rebuild = next(step["run"] for step in steps if "Rebuild" in step.get("name", ""))
+    assert rebuild.index("mktemp -d") < rebuild.index("tar -xzf dist/*.tar.gz") < rebuild.index('cd "$work"')
+    assert rebuild.index("maturin build --release --locked") < rebuild.index("pip install wheels/*.whl")
+    assert "import marine_extremes as mx" in rebuild and "EXPECTED_PY_VERSION" in rebuild
 
 
 def workflows_sdist_has_checksum(workflow: dict[str, Any]) -> bool:
@@ -665,3 +671,14 @@ def test_release_workflow_gates_uploads_with_strict_checks_and_prerelease_markin
     assert "wheel_count != 5" in publish_steps_runs
     assert "sdist_count != 1" in publish_steps_runs
     assert "Publish blocked" in publish_steps_runs
+
+
+@pytest.mark.parametrize("variable", ["SLURM_CPUS_ON_NODE", "PBS_NP", "NCPUS"])
+def test_node_quota_before_rank_affinity(monkeypatch, variable):
+    _clear_scheduler_env(monkeypatch)
+    monkeypatch.setenv("PBS_NUM_NODES", "1")
+    monkeypatch.setenv("OMPI_COMM_WORLD_LOCAL_SIZE", "4")
+    monkeypatch.setenv(variable, "32")
+    for pinned in (8, 32, 4):
+        monkeypatch.setattr(runtime.os, "sched_getaffinity", lambda pid, n=pinned: set(range(n)), raising=False)
+        assert runtime._cpu_quota() == min(8, pinned)

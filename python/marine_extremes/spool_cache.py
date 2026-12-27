@@ -58,7 +58,14 @@ def _describe(value: Any) -> Any:
     if isinstance(value, LazyMask):
         return vars(value)
     if isinstance(value, xr.DataArray):
-        coords = {d: np.asarray(value[d].values) for d in value.dims}
+        coords = {
+            str(name): (coord.dims, np.asarray(coord.values), {
+                key: coord.attrs.get(key, coord.encoding.get(key))
+                for key in ("units", "calendar", "standard_name", "axis")
+                if key in coord.attrs or key in coord.encoding
+            })
+            for name, coord in value.coords.items()
+        }
         if value.chunks is not None:
             from dask.base import tokenize
 
@@ -131,18 +138,39 @@ def input_identity(
     return precision_identity(digest)
 
 
-def baseline_identity(base: Any) -> str:
+def baseline_identity(base: Any, target) -> str:
+    from marine_extremes.calendar import encode_reference_axis
+    from marine_extremes.cf import resolve_time_dim
     from marine_extremes.spool import SpoolHandle
 
     params = vars(base).copy()
+    data = params.get("clim_data")
+    time = params.get("clim_time")
+    if isinstance(data, pd.Series) and time is None:
+        time = data.index
+    if isinstance(data, (xr.DataArray, xr.Dataset)):
+        # Labeled inputs use their own coordinates even when clim_time was supplied.
+        time = None
+        try:
+            dim = resolve_time_dim(data)
+        except ValueError:
+            # An explicitly named, non-CF axis is still fingerprinted with its coordinates.
+            pass
+        else:
+            time = data.coords.get(dim)
+    if time is not None:
+        cal = encode_reference_axis(time, target.freq, target.calendar)
+        params["reference_time"] = (cal.calendar, cal.raw_time)
     for key in ("clim_data", "seas", "thresh_high", "thresh_low", "threshold_high", "threshold_low", "climatology", "_trend"):
         value = params.get(key)
         if isinstance(value, SpoolHandle):
             params[key] = (value.input_hash, str(value.tile_dtype))
         elif isinstance(value, xr.Dataset):
             params[key] = (dict(value.data_vars), _files(_collect_source_paths(value, lazy_only=True)))
-            if key == "_trend":
-                params["trend_attrs"] = {k: v for k, v in value.attrs.items() if k.startswith(("trend_", "detrend_"))}
+            params[key + "_attrs"] = {
+                k: v for k, v in value.attrs.items()
+                if k.startswith(("trend_", "detrend_")) or k in ("experiment_hash", "reference_calendar", "calendar")
+            }
         elif isinstance(value, (str, Path, list, tuple)):
             paths = _collect_source_paths(value, lazy_only=True)
             if paths:

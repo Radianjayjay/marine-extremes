@@ -283,3 +283,40 @@ def test_i05_duplicate_yaml_merge_keys_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="duplicate merge key"):
         _load_config(cfg)
+
+
+def test_calendar_declarations_agree():
+    dates = xr.DataArray(np.array(["2000-02-28", "2000-03-01"], dtype="datetime64[D]"), attrs={"calendar": "noleap"})
+    cal = encode_time_axis(dates)
+    assert cal.calendar == "noleap" and cal.doys.tolist() == [59, 60]
+    dates.encoding["calendar"] = "360_day"
+    with pytest.raises(ValueError, match="conflicts"):
+        encode_time_axis(dates)
+    with pytest.raises(ValueError, match="February 29"):
+        encode_time_axis(xr.DataArray([np.datetime64("2000-02-29")], attrs={"calendar": "noleap"}))
+    dates = xr.DataArray(xr.date_range("2001", periods=2, calendar="noleap", use_cftime=True), attrs={"calendar": "360_day"})
+    with pytest.raises(ValueError, match="conflicts"):
+        encode_time_axis(dates)
+
+
+def test_config_resume_all_entry_points(tmp_path, monkeypatch):
+    from marine_extremes import config, planning, sharding
+
+    def receive(*args, **kwargs):
+        return kwargs["resume"]
+
+    monkeypatch.setattr(config, "detect", receive)
+    monkeypatch.setattr(planning, "plan", receive)
+    monkeypatch.setattr(sharding, "init_zarr_output", receive)
+    path = tmp_path / "resume.yaml"
+    for value in ('"true"', 'true', 'false'):
+        path.write_text(f"data: input.nc\nout: result.zarr\nresume: {value}\n")
+        if value == '"true"':
+            with pytest.raises((TypeError, ValueError), match="resume"):
+                config.run_from_config(path)
+            continue
+        for cli in (False, True):
+            expected = cli or value == "true"
+            assert config.run_from_config(path, resume=cli) is expected
+            assert config.plan_from_config(path, resume=cli) is expected
+            assert config.init_zarr_from_config(path, shard_count=2, resume=cli) is expected
