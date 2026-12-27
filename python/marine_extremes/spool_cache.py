@@ -161,13 +161,14 @@ def input_identity(
 
     if isinstance(data, SpoolHandle):
         # Widening a rounded float32 strip (explicit float64 or auto promotion) cannot recover float64 values.
+        lossy_f32 = data.tile_dtype == np.float32 and not np.can_cast(data.source_dtype, np.float32)
         eff_is_f64 = (
             str(np.dtype(effective_dtype)) == "float64"
             if effective_dtype is not None
             else working_dtype == "float64"
         )
-        if eff_is_f64 and data.tile_dtype == np.float32 and not np.can_cast(data.source_dtype, np.float32):
-            return _digest((data.input_hash, "via_float32"))
+        if lossy_f32:
+            return _digest((data.input_hash, "via_float32" if eff_is_f64 else "force_float32"))
         return precision_identity(data.input_hash)
     da = opened.da
     mask = unwrap_lazy_mask_spec(mask)

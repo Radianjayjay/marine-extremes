@@ -255,7 +255,7 @@ def open_spool(
     )
     spool: TileSpoolStore | None = None
     try:
-        input_hash = input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
+        input_hash = input_identity(opened, data, mask, align_time, region)
         if region is not None:
             squeeze_singleton = _region_squeeze(opened, region, squeeze_singleton)
             mask = _apply_region(opened, region, mask, squeeze_singleton)
