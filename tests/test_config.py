@@ -1147,8 +1147,9 @@ def test_csv_entries_and_to_entries_chronological_format(tmp_path):
 
 
 def test_run_from_config_region_preslices_aux_mask_including_wrap(tmp_path, monkeypatch):
-    """run_from_config pre-slices lazy mask.aux by region (including wrapped lon) before build_mask."""
+    """run_from_config keeps mask.aux lazy through build_mask and region-slices it (including wrapped lon) before evaluation."""
     import marine_extremes.config as cfg_mod
+    from marine_extremes.masking import LazyMask
 
     times = pd.date_range("2000-01-01", "2002-12-31", freq="D")
     nt = len(times)
@@ -1170,15 +1171,24 @@ def test_run_from_config_region_preslices_aux_mask_including_wrap(tmp_path, monk
         coords={"time": times, "lat": lats, "lon": lons},
     ).to_netcdf(nc_path)
 
-    seen_aux_shapes: list[tuple[int, ...]] = []
+    built_masks: list[object] = []
     orig_build_mask = cfg_mod.build_mask
 
     def spy_build_mask(*args, **kwargs):
-        if kwargs.get("aux") is not None:
-            seen_aux_shapes.append(tuple(kwargs["aux"].shape))
-        return orig_build_mask(*args, **kwargs)
+        out = orig_build_mask(*args, **kwargs)
+        built_masks.append(out)
+        return out
+
+    seen_eval_aux_shapes: list[tuple[int, ...]] = []
+    orig_eval = LazyMask.eval_tile_for_rust_inplace
+
+    def spy_eval(self, *args, **kwargs):
+        if self._aux_arr is not None:
+            seen_eval_aux_shapes.append(tuple(self._aux_arr.shape))
+        return orig_eval(self, *args, **kwargs)
 
     monkeypatch.setattr(cfg_mod, "build_mask", spy_build_mask)
+    monkeypatch.setattr(LazyMask, "eval_tile_for_rust_inplace", spy_eval)
 
     cfg_path = tmp_path / "wrap_ice.yaml"
     out_path = tmp_path / "wrap_ice.parquet"
@@ -1194,8 +1204,9 @@ def test_run_from_config_region_preslices_aux_mask_including_wrap(tmp_path, monk
     )
 
     with mx.run_from_config(cfg_path) as res:
-        # Must pre-slice to (nt, 2 lats, 3 lons: 350, 0, 10) BEFORE build_mask evaluates ice
-        assert seen_aux_shapes == [(nt, 2, 3)]
+        # Must stay lazy in config.py (hash parity with Python API) and slice to (nt, 2 lats, 3 lons: 350, 0, 10) before evaluation
+        assert len(built_masks) == 1 and isinstance(built_masks[0], LazyMask)
+        assert seen_eval_aux_shapes and set(seen_eval_aux_shapes) == {(nt, 2, 3)}
         df = res.events.to_pandas()
         # lat=60,70 at lon=350 (2 events) + lat=60 at lon=0 (1 event); lat=70 at lon=0 is ice-masked
         assert len(df) == 3
