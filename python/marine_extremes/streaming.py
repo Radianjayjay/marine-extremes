@@ -101,8 +101,8 @@ def detection_input_paths(data: Any, mask: Any, baseline: Any) -> list[Path]:
 
 
 _REGION_ALIAS_GROUPS: tuple[tuple[frozenset[str], str, str], ...] = (
-    (LAT_DIM_NAMES | {"y"}, "latitude", "Y"),
-    (LON_DIM_NAMES | {"x"}, "longitude", "X"),
+    (geography.LATITUDE_COORD_NAMES | {"y"}, "latitude", "Y"),
+    (geography.LONGITUDE_COORD_NAMES | {"x"}, "longitude", "X"),
     (frozenset({"depth", "lev", "zlev", "z", "deptht", "olevel"}), "depth", "Z"),
 )
 
@@ -139,23 +139,11 @@ def resolve_region_dim(da: xr.DataArray, dim: str, *, time_dim: Any) -> Any:
 
 
 def _is_longitude_dim(da: xr.DataArray, dim: Any) -> bool:
-    if str(dim).strip().lower() in LON_DIM_NAMES:
+    if geography.is_longitude_name(dim):
         return True
     if dim not in da.coords:
         return False
-    attrs = da.coords[dim].attrs
-    if str(attrs.get("standard_name", "")).strip().lower() == "longitude":
-        return True
-    return (
-        str(attrs.get("axis", "")).strip().upper() == "X"
-        and "degree" in str(attrs.get("units", "")).lower()
-    )
-
-
-def _norm_lon(val: float, *, is_0_360: bool) -> float:
-    if is_0_360:
-        return val % 360.0 if (val < 0.0 or val > 360.0) else val
-    return ((val + 180.0) % 360.0) - 180.0 if (val > 180.0 or val < -180.0) else val
+    return geography.coord_attrs_are_longitude(da.coords[dim].attrs)
 
 
 def _region_bounds(raw_dim, bounds):
@@ -204,29 +192,24 @@ def slice_region(da: xr.DataArray, region: dict[str, list[float]], *, time_dim: 
         vf = vals.astype(np.float64, copy=False)
         if not np.all(np.isfinite(vf)):
             raise ValueError(f"Coordinate '{dim}' contains non-finite values and cannot be sliced via `region`.")
-        if vf.size >= 2:
-            diffs = np.diff(vf)
-            if not (np.all(diffs >= 0) or np.all(diffs <= 0)):
-                raise ValueError(f"Coordinate '{dim}' is not monotonic and cannot be sliced via `region`.")
-        desc = vf.size >= 2 and vf[0] > vf[-1]
         if _is_longitude_dim(da, dim) and vf.size > 0:
-            vmin, vmax = float(vf.min()), float(vf.max())
-            is_0_360 = vmin >= -1e-6 and vmax > 180.0 + 1e-6
-            if b0 <= b1 and (b1 - b0) >= 360.0 - 1e-9:
+            # Directional cyclic inclusion: periodic inclusive endpoints, no monotonicity
+            # requirement (a wrapped crop can be re-cropped), east-first order when wrapping.
+            idx, wrap = geography.cyclic_lon_selection(vf, b0, b1)
+            if idx.size == vf.size and not wrap:
                 continue
-            if b0 <= b1 and b0 >= vmin - 1e-9 and b1 <= vmax + 1e-9:
-                sl = slice(b1, b0) if desc else slice(b0, b1)
-                da = da.sel({dim: sl})
+            if idx.size == 0:
+                raise ValueError(f"Region {bounds} selected 0 grid points along '{dim}'.")
+            if not wrap and (idx.size == 1 or bool(np.all(np.diff(idx) == 1))):
+                da = da.isel({dim: slice(int(idx[0]), int(idx[-1]) + 1)})
             else:
-                m0 = _norm_lon(b0, is_0_360=is_0_360)
-                m1 = _norm_lon(b1, is_0_360=is_0_360)
-                if m0 <= m1:
-                    sl = slice(m1, m0) if desc else slice(m0, m1)
-                    da = da.sel({dim: sl})
-                else:
-                    indices = np.concatenate((np.flatnonzero(vf >= m0), np.flatnonzero(vf <= m1)))
-                    da = da.isel({dim: indices})
+                da = da.isel({dim: idx})
         else:
+            if vf.size >= 2:
+                diffs = np.diff(vf)
+                if not (np.all(diffs >= 0) or np.all(diffs <= 0)):
+                    raise ValueError(f"Coordinate '{dim}' is not monotonic and cannot be sliced via `region`.")
+            desc = vf.size >= 2 and vf[0] > vf[-1]
             lo, hi = sorted((b0, b1))
             sl = slice(hi, lo) if desc else slice(lo, hi)
             da = da.sel({dim: sl})
@@ -2099,6 +2082,9 @@ def open_data_input(
             else:
                 spatial_coords[d] = np.arange(da.sizes[d], dtype=np.int64)
 
+        # G01: remember CF coordinate roles so a catalog built on this grid keeps them.
+        geography.register_coord_roles(spatial_dims, spatial_coords, geography.coord_roles_from_da(da, spatial_dims))
+
         return OpenedInput(
             da=da,
             time_dim=resolved_time_dim,
@@ -2865,4 +2851,8 @@ def _apply_region(
         opened.spatial_dims = tuple(d for d in da.dims if d != opened.time_dim)
         opened.spatial_shape = tuple(da.sizes[d] for d in opened.spatial_dims)
         opened.spatial_coords = {d: opened.spatial_coords[d] for d in opened.spatial_dims}
+    # G01: re-register roles for the cropped grid so the catalog keeps cyclic longitude semantics.
+    geography.register_coord_roles(
+        opened.spatial_dims, opened.spatial_coords, geography.coord_roles_from_da(opened.da, opened.spatial_dims)
+    )
     return mask
