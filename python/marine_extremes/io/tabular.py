@@ -249,6 +249,12 @@ def _parquet_summary(
     return cached_summary
 
 
+def _read_single_parquet(path: Path) -> pa.Table:
+    """Read one Parquet file without Hive partition discovery from its parent directories."""
+    with pq.ParquetFile(path) as parquet_file:
+        return parquet_file.read()
+
+
 class _ParquetEventStore(DiskEventStore):
     def iter_chunks(self, n_rows: int, chunk_rows: int = 200_000) -> Iterator[pa.Table]:
         return _ParquetAdapter._iter_columns(self._path, None, chunk_rows)
@@ -321,7 +327,7 @@ class _ParquetAdapter:
             store = _ParquetEventStore(
                 path,
                 slice_fn=lambda s, e: self._slice_events(path, s, e),
-                read_all_fn=lambda: pq.read_table(path),
+                read_all_fn=lambda: _read_single_parquet(path),
                 iter_columns_fn=lambda cols, bs: self._iter_columns(path, cols, bs),
                 calendar=cal,
                 date_resolution=dres,
@@ -395,8 +401,15 @@ class _CsvAdapter:
         *,
         calendar: str | None = None,
         date_resolution: str | None = None,
+        dtype: dict[str, Any] | None = None,
+        keep_default_na: bool | None = None,
     ) -> pa.Table:
-        df = pd.read_csv(path)
+        read_kwargs: dict[str, Any] = {}
+        if dtype is not None:
+            read_kwargs["dtype"] = dtype
+        if keep_default_na is not None:
+            read_kwargs["keep_default_na"] = keep_default_na
+        df = pd.read_csv(path, **read_kwargs)
         raw_dates: dict[str, pd.Series] = {}
         for col_name in list(df.columns):
             if col_name in CSV_STANDARD_DTYPES:
@@ -416,8 +429,19 @@ class _CsvAdapter:
                     df[c] = orig.astype("string")
         return pa.Table.from_pandas(df, preserve_index=False)
 
-    def open(self, path: Path, *, events_in_memory: bool) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
-        tbl = self.read_events(path)
+    def open(
+        self,
+        path: Path,
+        *,
+        events_in_memory: bool,
+        dtype: dict[str, Any] | None = None,
+        keep_default_na: bool | None = None,
+    ) -> tuple[xr.Dataset | None, EventCatalog | None, dict[str, Any], list[Any]]:
+        tbl = self.read_events(
+            path,
+            dtype=dtype,
+            keep_default_na=keep_default_na,
+        )
         idx_cols = [c for c in tbl.column_names if c.endswith("_idx") and c != "pixel_idx"]
         spatial_dims = tuple(c.removesuffix("_idx") for c in idx_cols)
         if spatial_dims and tbl.num_rows > 0:

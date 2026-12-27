@@ -6,13 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       publish_to_pypi:
-        description: "Publish built wheels and sdist to PyPI via Trusted Publisher"
+        description: "Publish built wheels and sdist to PyPI via Trusted Publisher (requires release_tag)"
         type: boolean
         default: false
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v0.1.0) to attach built assets"
+        description: "Existing exact git tag (e.g. v1.0.0 or v1.0.0rc1); leave empty for build-only verification"
         type: string
         default: ""
+
+env:
+  MPLBACKEND: Agg
 
 permissions:
   contents: read
@@ -20,29 +23,125 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.version_guard.outputs.release_tag }}
+      is_prerelease: ${{ steps.version_guard.outputs.is_prerelease }}
+      py_version: ${{ steps.version_guard.outputs.py_version }}
+      cargo_version: ${{ steps.version_guard.outputs.cargo_version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Check version matches release tag
+      - name: Check exact tag, commit, and version mapping
+        id: version_guard
         if: github.event_name == 'release' || inputs.release_tag != ''
         env:
-          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_EVENT_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           python - <<'PY'
-          import os, re, tomllib
-          tag = os.environ["RELEASE_TAG"].lstrip("v")
-          py_ver = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
-          rs_ver = tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]
-          init_ver = re.search(
+          import os, re, subprocess, tomllib
+          from pathlib import Path
+
+          event = os.environ["EVENT_NAME"].strip()
+          ref_type = os.environ["REF_TYPE"].strip()
+          ref_name = os.environ["REF_NAME"].strip()
+          if event == "release":
+              tag = os.environ.get("RELEASE_EVENT_TAG", "").strip()
+              if ref_type != "tag":
+                  raise SystemExit(f"Release event requires github.ref_type == 'tag', got {ref_type!r}")
+              if ref_name != tag:
+                  raise SystemExit(f"Release event ref {ref_name!r} does not match release tag {tag!r}")
+          elif event == "workflow_dispatch":
+              tag = os.environ.get("RELEASE_TAG_INPUT", "").strip()
+              if not tag:
+                  raise SystemExit("workflow_dispatch without release_tag is build-only and cannot verify a release tag")
+              if ref_type == "tag" and ref_name != tag:
+                  raise SystemExit(f"Checked out tag {ref_name!r} does not match requested tag {tag!r}")
+          else:
+              raise SystemExit(f"Unsupported event for tag verification: {event!r}")
+
+          match = re.fullmatch(
+              r"v(?P<base>\d+\.\d+\.\d+)(?:[.-]?(?P<pre>rc|a|b|dev)\.?(?P<num>\d+))?",
+              tag,
+          )
+          if not match:
+              raise SystemExit(f"Unsupported release tag format (expected vMAJOR.MINOR.PATCH[rcN|aN|bN|devN]): {tag!r}")
+          base = match.group("base")
+          pre = match.group("pre")
+          num = match.group("num")
+          is_prerelease = pre is not None
+          if pre is None:
+              expected_py = base
+              expected_cargo = base
+          else:
+              expected_py = f"{base}{pre}{num}" if pre != "dev" else f"{base}.dev{num}"
+              expected_cargo = f"{base}-{pre}.{num}"
+
+          # Checkout must be the exact tag commit: git rev-list -n 1 "$TAG" == git rev-parse HEAD.
+          try:
+              tag_commit = subprocess.check_output(
+                  ["git", "rev-list", "-n", "1", f"refs/tags/{tag}"], text=True
+              ).strip()
+              head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          except subprocess.CalledProcessError as exc:
+              raise SystemExit(f"Unable to resolve tag {tag!r} and HEAD: {exc}") from exc
+          if not tag_commit:
+              raise SystemExit(f"Tag {tag!r} could not be resolved to a commit")
+          if tag_commit != head:
+              raise SystemExit(
+                  f"Checkout mismatch: HEAD {head} != tag {tag!r} commit {tag_commit}"
+              )
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          py_ver = pyproject["project"]["version"]
+          rs_ver = cargo["package"]["version"]
+          init_match = re.search(
               r'^__version__\s*=\s*"([^"]+)"',
-              open("python/marine_extremes/__init__.py", encoding="utf-8").read(),
+              Path("python/marine_extremes/__init__.py").read_text(encoding="utf-8"),
               re.M,
-          ).group(1)
-          print(f"tag={tag}, pyproject={py_ver}, cargo={rs_ver}, init={init_ver}")
-          assert tag == py_ver == rs_ver == init_ver, f"Version mismatch: {tag}, {py_ver}, {rs_ver}, {init_ver}"
+          )
+          if init_match is None:
+              raise SystemExit("Could not find __version__ in python/marine_extremes/__init__.py")
+          init_ver = init_match.group(1)
+          if py_ver != expected_py or rs_ver != expected_cargo or init_ver != expected_py:
+              raise SystemExit(
+                  "Exact version mapping failed for "
+                  f"tag {tag!r}: expected python={expected_py!r} cargo={expected_cargo!r}; "
+                  f"got pyproject={py_ver!r} Cargo.toml={rs_ver!r} __version__={init_ver!r}"
+              )
+
+          output_path = Path(os.environ["GITHUB_OUTPUT"])
+          with output_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              fh.write(f"release_tag={tag}\n")
+              fh.write(f"py_version={expected_py}\n")
+              fh.write(f"cargo_version={expected_cargo}\n")
+          print(
+              f"Verified tag={tag} python={expected_py} cargo={expected_cargo} "
+              f"prerelease={is_prerelease} commit={head}"
+          )
+          PY
+      - name: Validate publication request
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PUBLISH_REQUESTED: ${{ inputs.publish_to_pypi }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          python - <<'PY'
+          import os
+          requested = os.environ.get("PUBLISH_REQUESTED", "false").strip().lower() == "true"
+          tag = os.environ.get("RELEASE_TAG_INPUT", "").strip()
+          if requested and not tag:
+              raise SystemExit("Publish blocked: workflow_dispatch requires a non-empty release_tag to publish")
           PY
       - name: Run Rust unit tests
         run: cargo test --lib
@@ -50,8 +149,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip maturin
           maturin build --release --out dist
-          WHEEL=$(ls dist/marine_extremes-*.whl)
-          python -m pip install "${WHEEL}[io,mcp,dev]"
+          WHEEL=$(python -c 'import glob; fs = glob.glob("dist/marine_extremes-*.whl"); assert len(fs) == 1, fs; print(fs[0])')
+          python -m pip install "${WHEEL}[io,plot,mcp,dev]"
           pytest -q
           python examples/quickstart.py
 
@@ -95,29 +194,123 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist
           manylinux: ${{ matrix.manylinux }}
+      - name: Install and smoke-test built wheel
+        shell: bash
+        env:
+          EXPECTED_PY_VERSION: ${{ needs.verify.outputs.py_version }}
+        run: |
+          python - <<'PY'
+          import glob, subprocess, sys
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected exactly one built wheel, got {wheels}")
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "pip"])
+          subprocess.check_call([sys.executable, "-m", "pip", "install", f"{wheels[0]}[io,plot,mcp,dev]"])
+          PY
+          cd "${TMPDIR:-/tmp}"
+          python - <<'PY'
+          import importlib.metadata, os, pathlib, tempfile
+          import numpy as np
+          import pandas as pd
+          import xarray as xr
+          import marine_extremes as mx
+
+          pkg_file = pathlib.Path(mx.__file__).resolve()
+          if "site-packages" not in pkg_file.parts:
+              raise SystemExit(f"Imported marine_extremes from source tree instead of wheel: {pkg_file}")
+          expected = os.environ.get("EXPECTED_PY_VERSION", "").strip()
+          if expected:
+              installed = importlib.metadata.version("marine-extremes")
+              if mx.__version__ != expected or installed != expected:
+                  raise SystemExit(
+                      f"Installed version mismatch: expected={expected!r} "
+                      f"__version__={mx.__version__!r} metadata={installed!r}"
+                  )
+          print(f"marine_extremes {mx.__version__} from {pkg_file}")
+
+          time = pd.date_range("2001-01-01", periods=10, freq="D")
+          data = np.full((len(time), 2, 2), 2.0, dtype=np.float64)
+          data[:, 0, 0] = 0.0
+          da = xr.DataArray(
+              data,
+              dims=("time", "lat", "lon"),
+              coords={"time": time, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
+              name="sst",
+          )
+          with tempfile.TemporaryDirectory() as td:
+              out = pathlib.Path(td) / "event_type=both" / "events.parquet"
+              with mx.detect(da, baseline=mx.FixedThreshold(1.0), out=out) as result:
+                  expected_rows = len(result.events)
+              if expected_rows <= 0:
+                  raise SystemExit("Smoke detect produced no events")
+              with mx.open(out) as reopened:
+                  if len(reopened.events) != expected_rows:
+                      raise SystemExit("Parquet round-trip event count mismatch")
+          print("wheel smoke test passed")
+          PY
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, pathlib
+          dist = pathlib.Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected exactly one wheel for checksum, got {wheels}")
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in wheels]
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}
-          path: dist/*.whl
+          path: |
+            dist/*.whl
+            dist/SHA256SUMS.txt
 
   sdist:
     needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Build source distribution
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
+      - name: Generate SHA-256 checksum for sdist
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, pathlib
+          dist = pathlib.Path("dist")
+          sdists = sorted(dist.glob("*.tar.gz"))
+          if len(sdists) != 1:
+              raise SystemExit(f"Expected exactly one sdist, got {sdists}")
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in sdists]
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: sdist
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
 
   publish:
-    needs: [wheels, sdist]
-    if: github.event_name == 'release' || inputs.publish_to_pypi
+    needs: [verify, wheels, sdist]
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      needs.wheels.result == 'success' &&
+      needs.sdist.result == 'success' &&
+      needs.verify.outputs.release_tag != '' &&
+      (github.event_name == 'release' ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.publish_to_pypi == true))
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -126,25 +319,159 @@ jobs:
       id-token: write
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Re-verify publish authorization and exact tag commit
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ needs.verify.outputs.release_tag }}
+          PY_VERSION: ${{ needs.verify.outputs.py_version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          python - <<'PY'
+          import os, subprocess
+          event = os.environ["EVENT_NAME"].strip()
+          tag = os.environ["TAG"].strip()
+          ref_type = os.environ["REF_TYPE"].strip()
+          ref_name = os.environ["REF_NAME"].strip()
+          if not tag:
+              raise SystemExit("Publish blocked: no verified release tag")
+          if event == "release" and ref_type != "tag":
+              raise SystemExit("Publish blocked: release event is not on a tag ref")
+          if ref_type == "tag" and ref_name != tag:
+              raise SystemExit(f"Publish blocked: checked out tag {ref_name!r} != verified tag {tag!r}")
+          # Re-check exact tag commit: git rev-list -n 1 "$TAG" == git rev-parse HEAD.
+          tag_commit = subprocess.check_output(
+              ["git", "rev-list", "-n", "1", f"refs/tags/{tag}"], text=True
+          ).strip()
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if not tag_commit or tag_commit != head:
+              raise SystemExit(f"Publish blocked: HEAD {head} does not match tag {tag!r} commit {tag_commit}")
+          if os.environ["IS_PRERELEASE"] not in {"true", "false"}:
+              raise SystemExit("Publish blocked: missing prerelease classification")
+          if not os.environ["PY_VERSION"].strip():
+              raise SystemExit("Publish blocked: missing verified Python version")
+          print(
+              f"Publish authorized: tag={tag} version={os.environ['PY_VERSION']} "
+              f"prerelease={os.environ['IS_PRERELEASE']} commit={head}"
+          )
+          PY
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          pattern: wheels-*
+          path: incoming
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: incoming/sdist
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Verify artifact completeness and SHA-256 checksums
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, pathlib, shutil
+          root = pathlib.Path("incoming")
+          dist = pathlib.Path("dist")
+          release_assets = pathlib.Path("release-assets")
+          dist.mkdir(exist_ok=True)
+          release_assets.mkdir(exist_ok=True)
+          artifact_dirs = sorted(p for p in root.iterdir() if p.is_dir())
+          if len(artifact_dirs) != 6:
+              raise SystemExit(f"Expected 5 wheel artifacts and 1 sdist artifact, got {len(artifact_dirs)}")
+          combined = {}
+          wheel_count = 0
+          sdist_count = 0
+          for artifact_dir in artifact_dirs:
+              sums_files = sorted(artifact_dir.rglob("SHA256SUMS.txt"))
+              if len(sums_files) != 1:
+                  raise SystemExit(f"Expected one SHA256SUMS.txt in {artifact_dir}, got {sums_files}")
+              sums_file = sums_files[0]
+              parsed = {}
+              for line in sums_file.read_text(encoding="utf-8").splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  parts = line.split(None, 1)
+                  if len(parts) != 2:
+                      raise SystemExit(f"Malformed checksum line in {sums_file}: {line!r}")
+                  digest, name = parts[0].lower(), parts[1].strip().lstrip("*")
+                  if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                      raise SystemExit(f"Invalid SHA-256 digest in {sums_file}: {digest!r}")
+                  parsed[name] = digest
+              if not parsed:
+                  raise SystemExit(f"Empty SHA256SUMS.txt in {artifact_dir}")
+              present = {p.name: p for p in artifact_dir.rglob("*") if p.is_file() and p.name in parsed}
+              if set(present) != set(parsed):
+                  raise SystemExit(
+                      f"Artifact {artifact_dir} mismatch: checksums={sorted(parsed)} files={sorted(present)}"
+                  )
+              for name, expected_digest in parsed.items():
+                  actual = hashlib.sha256(present[name].read_bytes()).hexdigest()
+                  if actual != expected_digest:
+                      raise SystemExit(f"SHA-256 mismatch for {name}: expected {expected_digest}, got {actual}")
+                  if name in combined:
+                      raise SystemExit(f"Duplicate artifact filename: {name}")
+                  if name.endswith(".whl"):
+                      wheel_count += 1
+                  elif name.endswith(".tar.gz"):
+                      sdist_count += 1
+                  else:
+                      raise SystemExit(f"Unexpected artifact file type: {name}")
+                  shutil.copy2(present[name], dist / name)
+                  combined[name] = actual
+          if wheel_count != 5 or sdist_count != 1:
+              raise SystemExit(
+                  f"Incomplete build artifacts: expected 5 wheels + 1 sdist, got {wheel_count} wheels + {sdist_count} sdists"
+              )
+          lines = [f"{combined[name]}  {name}" for name in sorted(combined)]
+          (release_assets / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
       - name: Verify distributions with twine
         run: |
           python -m pip install --upgrade twine
-          ls -lh dist/
-          twine check --strict dist/*
+          ls -lh dist/ release-assets/
+          twine check --strict dist/*.whl dist/*.tar.gz
+      - name: Reject duplicate PyPI publication
+        env:
+          PY_VERSION: ${{ needs.verify.outputs.py_version }}
+        run: |
+          python - <<'PY'
+          import os, urllib.error, urllib.request
+          version = os.environ["PY_VERSION"].strip()
+          if not version:
+              raise SystemExit("Publish blocked: missing verified version for duplicate check")
+          url = f"https://pypi.org/pypi/marine-extremes/{version}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=20) as response:
+                  if response.status == 200:
+                      raise SystemExit(
+                          f"Publish blocked: marine-extremes {version} is already published on PyPI"
+                      )
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404:
+                  raise
+          print(f"marine-extremes {version} is not yet published on PyPI")
+          PY
       - name: Publish to PyPI via Trusted Publisher
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
-      - name: Attach wheels and sdist to GitHub Release
-        if: github.event_name == 'release' || inputs.release_tag != ''
+          skip-existing: false
+      - name: Attach wheels, sdist, and SHA-256 checksums to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
-          files: dist/*
+          tag_name: ${{ needs.verify.outputs.release_tag }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.verify.outputs.is_prerelease != 'true' }}
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            release-assets/SHA256SUMS.txt

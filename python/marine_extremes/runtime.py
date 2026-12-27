@@ -235,19 +235,23 @@ def configure_runtime_threads() -> int | None:
 def parse_memory_limit(memory_limit: str | int | float) -> int:
     """Parse a memory budget (``'auto'``, ``'4GB'``, ``'512MB'``, or integer bytes).
 
-    ``'auto'`` uses 80% of currently available RAM (cgroup- and Slurm/PBS-aware on Linux),
-    floored at 512 MiB so tiny containers still make progress. On non-Linux
-    hosts without ``/proc/meminfo`` it falls back to 80% of total physical
-    RAM (4 GiB when total RAM cannot be queried).
+    ``'auto'`` scales from available host RAM, but an authoritative cgroup or
+    Slurm/PBS hard cap is always respected first and is never exceeded.
     """
     if isinstance(memory_limit, str) and memory_limit.strip().lower() == "auto":
         return _auto_memory_bytes()
+    if isinstance(memory_limit, bool):
+        raise ValueError("memory_limit must be a positive number of bytes or a size string")
     if isinstance(memory_limit, (int, float)):
+        if not math.isfinite(float(memory_limit)):
+            raise ValueError("memory_limit must be finite")
         val = int(memory_limit)
         if val <= 0:
             raise ValueError("memory_limit must be positive")
         return val
-    m = _MEM_RE.match(str(memory_limit))
+    if not isinstance(memory_limit, str):
+        raise ValueError(f"Invalid memory_limit specification: {memory_limit!r}")
+    m = _MEM_RE.match(memory_limit)
     if not m:
         raise ValueError(f"Invalid memory_limit specification: {memory_limit!r}")
     num = float(m.group(1))
@@ -260,7 +264,7 @@ def parse_memory_limit(memory_limit: str | int | float) -> int:
     return out
 
 
-def _auto_memory_bytes() -> int:
+def _available_memory_bytes() -> int:
     available: int | None = None
     try:
         with open("/proc/meminfo", encoding="ascii") as fh:
@@ -268,7 +272,7 @@ def _auto_memory_bytes() -> int:
                 if line.startswith("MemAvailable:"):
                     available = int(line.split()[1]) * 1024
                     break
-    except OSError:
+    except (OSError, ValueError):
         pass
     if available is None:
         if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names and "SC_PAGE_SIZE" in os.sysconf_names:
@@ -276,21 +280,77 @@ def _auto_memory_bytes() -> int:
                 available = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
             except (OSError, ValueError):
                 available = None
-    if available is None:
+    if available is None or available <= 0:
         available = 4 * 1024**3
+    return int(available)
+
+
+def _cgroup_memory_cap_bytes() -> int | None:
+    caps: list[int] = []
     for limit_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
         try:
             raw = Path(limit_path).read_text(encoding="ascii").strip()
-            if raw != "max":
-                cap = int(raw)
-                if 0 < cap < available:
-                    available = cap
-        except (OSError, ValueError):
+        except OSError:
             continue
-    sched_cap = _scheduler_memory_bytes()
-    if sched_cap is not None and 0 < sched_cap < available:
-        available = sched_cap
+        if not raw or raw == "max":
+            continue
+        try:
+            cap = int(raw)
+        except ValueError:
+            continue
+        # Ignore kernel "unlimited" sentinels such as 9223372036854771712.
+        if 0 < cap < (1 << 60):
+            caps.append(cap)
+    return min(caps) if caps else None
+
+
+def _nofile_limits() -> tuple[int | None, int | None]:
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except Exception:
+        return None, None
+    soft_val = int(soft) if soft is not None and soft >= 0 else None
+    hard_val = int(hard) if hard is not None and hard >= 0 else None
+    return soft_val, hard_val
+
+
+def _compute_auto_memory_budget(available: int, hard_cap: int | None) -> int:
+    if hard_cap is not None:
+        effective = min(available, hard_cap)
+        return max(1, min(hard_cap, int(effective * 0.8)))
+    # Preserve the historical unconstrained floor; no external hard cap applies.
     return max(int(available * 0.8), 512 * 1024**2)
+
+
+def probe_host_resources() -> dict[str, int | None]:
+    """Probe host memory, authoritative hard caps, auto memory budget, CPU and NOFILE limits."""
+    available = _available_memory_bytes()
+    cgroup_cap = _cgroup_memory_cap_bytes()
+    scheduler_cap = _scheduler_memory_bytes()
+    caps = [cap for cap in (cgroup_cap, scheduler_cap) if cap is not None]
+    hard_cap = min(caps) if caps else None
+    soft, hard = _nofile_limits()
+    return {
+        "avail_bytes": available,
+        "hard_cap_bytes": hard_cap,
+        "scheduler_cap_bytes": scheduler_cap,
+        "cgroup_cap_bytes": cgroup_cap,
+        "auto_budget_bytes": _compute_auto_memory_budget(available, hard_cap),
+        "cpu_quota": _cpu_quota(),
+        "nofile_soft": soft,
+        "nofile_hard": hard,
+    }
+
+
+def _auto_memory_bytes() -> int:
+    available = _available_memory_bytes()
+    cgroup_cap = _cgroup_memory_cap_bytes()
+    scheduler_cap = _scheduler_memory_bytes()
+    caps = [cap for cap in (cgroup_cap, scheduler_cap) if cap is not None]
+    hard_cap = min(caps) if caps else None
+    return _compute_auto_memory_budget(available, hard_cap)
 
 
 def _max_open_spool_handles() -> int:
