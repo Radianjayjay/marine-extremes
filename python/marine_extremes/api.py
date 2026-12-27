@@ -36,6 +36,7 @@ from marine_extremes.calendar import effective_feb29_mode, encode_time_axis
 from marine_extremes.cf import check_temperature_units, warn_if_units_mismatch
 from marine_extremes.compat import CompatProfile, _normalize_event_mode, _resolve_float_dtype, resolve_compat
 from marine_extremes.execution import (
+    _TileLayout,
     available_spool_root,
     choose_io_strategy,
     prepare_output,
@@ -430,6 +431,7 @@ def compute_climatology(
         compute_hash=True, region=region,
     )
     try:
+        target_cal = None
         if use_clim and data is not None and data is not base.clim_data:
             cal = reference_calendar(opened, freq, calendar)
             target, *_ = _open_and_prepare_input(
@@ -453,6 +455,7 @@ def compute_climatology(
             w_half=w_half, sm_w=sm_w, min_valid_fraction=min_valid_fraction, min_valid_count=int(min_valid_count),
             return_valid_count=bool(return_valid_count), freq=freq, mem_bytes=mem_bytes,
             flat_range=shard_bounds.flat_filter if shard_bounds else None,
+            cal_target=target_cal,
         )
         science = _experiment_metadata(
             {"freq": freq, "compat_profile": repr(prof), "threshold_method": tm, **thresholds,
@@ -734,10 +737,8 @@ def detect(
             "n_input_time": prepared.n_input_eff,
         }
 
-        def _build_tiles(cap: int) -> list[Any]:
-            if shard_flat_filter is not None:
-                return list(iter_shard_tiles(opened.spatial_dims, opened.spatial_shape, cap, shard_flat_filter[0], shard_flat_filter[1]))
-            return list(iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, cap))
+        def _build_tiles(cap: int) -> _TileLayout:
+            return _TileLayout(opened, cap, shard_flat_filter)
 
         max_tile = estimate_max_tile_pixels(mem_bytes, prepared.n_clim_eff, int(cal_det.years.size), **budget_kw)
         tiles = _build_tiles(max_tile)
@@ -745,7 +746,7 @@ def detect(
         total_pixels = int(math.prod(opened.spatial_shape)) if opened.spatial_shape else 1
         n_time_full = int(opened.da.sizes[opened.time_dim])
         arr_mem_bytes = total_pixels * n_time_full * tile_dtype.itemsize
-        spool_bytes = sum(t.n_pixels for t in tiles) * n_time_full * tile_dtype.itemsize
+        spool_bytes = (tiles.stop - tiles.start) * n_time_full * tile_dtype.itemsize
         pre_read_bytes = 0
         preread_sec = 0.0
         active_io_strategy: Literal["tile", "preread", "transpose_spool"] = (

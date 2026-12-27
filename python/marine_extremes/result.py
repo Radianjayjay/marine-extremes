@@ -200,13 +200,18 @@ class DetectResult:
         events_in_memory: bool = False,
         *,
         allow_incomplete: bool = False,
+        dtype: dict[str, Any] | None = None,
+        keep_default_na: bool | None = None,
     ) -> DetectResult:
-        """Reopen an output, optionally exposing a partial sharded Zarr store."""
+        """Reopen an output, optionally exposing a partial sharded Zarr store or CSV dtype overrides."""
         from marine_extremes.io import CLIM_VAR_NAMES, TREND_VAR_KEYS, TS_VAR_NAMES, open_single_file
         from marine_extremes.io.common import detect_file_format
 
         p = Path(path)
-        if detect_file_format(p) == "zarr":
+        fmt = detect_file_format(p)
+        if (dtype is not None or keep_default_na is not None) and fmt != "csv":
+            raise ValueError("dtype and keep_default_na are supported only when opening CSV event tables.")
+        if fmt == "zarr":
             from marine_extremes.io.zarr import _ZarrAdapter
 
             ds, events, metadata, closers = _ZarrAdapter().open(
@@ -215,7 +220,14 @@ class DetectResult:
         else:
             if allow_incomplete:
                 raise ValueError("allow_incomplete=True is supported only for sharded Zarr stores.")
-            ds, events, metadata, closers = open_single_file(p, events_in_memory=events_in_memory)
+            if fmt == "csv" and (dtype is not None or keep_default_na is not None):
+                from marine_extremes.io.tabular import _CsvAdapter
+
+                ds, events, metadata, closers = _CsvAdapter().open(
+                    p, events_in_memory=events_in_memory, dtype=dtype, keep_default_na=keep_default_na
+                )
+            else:
+                ds, events, metadata, closers = open_single_file(p, events_in_memory=events_in_memory)
 
         grids = {} if ds is None else {k: ds[k] for k in (*CLIM_VAR_NAMES, *TS_VAR_NAMES) if k in ds}
         trend_vars = {} if ds is None else {short: ds[full] for short, full in TREND_VAR_KEYS if full in ds}

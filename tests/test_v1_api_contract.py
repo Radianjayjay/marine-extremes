@@ -123,7 +123,11 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
         },
         {},
     ),
-    "open": (("path", "events_in_memory", "allow_incomplete"), {"events_in_memory": False, "allow_incomplete": False}, {}),
+    "open": (
+        ("path", "events_in_memory", "allow_incomplete", "dtype", "keep_default_na"),
+        {"events_in_memory": False, "allow_incomplete": False, "dtype": None, "keep_default_na": None},
+        {},
+    ),
     "open_shards": (("inputs",), {}, {}),
     "merge_shards": (
         ("inputs", "out", "clim_out", "delete_shards"),

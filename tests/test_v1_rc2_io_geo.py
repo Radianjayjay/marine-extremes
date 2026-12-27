@@ -92,3 +92,35 @@ def test_csv_sparse_grid_budget(tmp_path):
     path.write_text("x_idx,x\n100000000,1\n")
     with pytest.raises(MemoryError, match="spatial grid"):
         _CsvAdapter().open(path, events_in_memory=True, mem_bytes=65536)
+
+
+def test_a16_compute_climatology_external_moving_uses_target_years():
+    ref_time = xr.date_range("1999-01-01", "1999-12-01", freq="MS")
+    tgt_time = xr.date_range("2000-01-01", "2000-12-01", freq="MS")
+    ref = xr.DataArray(np.full(len(ref_time), 20.0), dims=("time",), coords={"time": ref_time}, name="sst")
+    tgt = xr.DataArray(np.full(len(tgt_time), 25.0), dims=("time",), coords={"time": tgt_time}, name="sst")
+    base = mx.MovingBaseline(window_years=5, boundary="shrink", clim_data=ref)
+    clim_ds = mx.compute_climatology(tgt, baseline=base, freq="monthly")
+    assert clim_ds.coords["year"].values.tolist() == [2000]
+    with mx.detect(tgt, baseline=mx.ExternalClimatology.from_dataset(clim_ds), freq="monthly") as replay:
+        assert len(replay.events) == 1
+
+
+def test_b15_public_mx_open_csv_dtype_override(tmp_path):
+    t = xr.date_range("2001-01-01", periods=10, freq="D")
+    da = xr.DataArray(
+        np.full((10, 2), 2.0),
+        dims=("time", "station"),
+        coords={"time": t, "station": ["100", "200"]},
+        name="sst",
+    )
+    csv_path = tmp_path / "stations.csv"
+    pq_path = tmp_path / "stations.parquet"
+    with mx.detect(da, out=csv_path, baseline=mx.FixedThreshold(1.0)):
+        pass
+    with mx.detect(da, out=pq_path, baseline=mx.FixedThreshold(1.0)):
+        pass
+    with mx.open(csv_path, dtype={"station": str}, keep_default_na=False) as reopened:
+        assert reopened.events.to_pandas()["station"].tolist() == ["100", "200"]
+    with pytest.raises(ValueError, match="CSV"):
+        mx.open(pq_path, dtype={"station": str})
