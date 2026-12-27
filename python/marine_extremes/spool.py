@@ -414,6 +414,7 @@ class TileSpoolStore:
         cache_key: Callable[[], dict] | None = None,
     ) -> None:
         # shortcut: spools full 0..n_time so slice indices (det_slice/clim_slice/fit_mask) stay unchanged
+        self.decode_policy = opened.decode_policy
         self._dtype = np.dtype(tile_dtype)
         self._n_time = int(opened.da.sizes[opened.time_dim])
         self._tile_paths: dict[int, tuple[Path, int]] = {}
@@ -893,6 +894,7 @@ class SpoolHandle:
         region_squeeze: bool | str | Sequence[str] = False,
     ) -> None:
         self.da = da_meta
+        self.da.encoding["_mx_decode_policy"] = spool.decode_policy
         self.time_dim = time_dim
         self.spatial_dims = spatial_dims
         self.spatial_shape = spatial_shape
