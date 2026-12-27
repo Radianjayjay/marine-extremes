@@ -17,17 +17,21 @@ import xarray as xr
 from marine_extremes import _core, geography
 from marine_extremes.baselines import (
     BaselineSpec,
+    ClimSideWriter,
     ExternalClimatology,
     FixedBaseline,
     FixedThreshold,
     MovingBaseline,
     RunContext,
+    _check_reference_calendar,
     normalize_baseline,
     prepare_baseline,
+    reference_calendar,
+    reference_dtype,
     run_climatology_only,
 )
 from marine_extremes.calendar import effective_feb29_mode, encode_time_axis
-from marine_extremes.cf import warn_if_units_mismatch
+from marine_extremes.cf import check_temperature_units, warn_if_units_mismatch
 from marine_extremes.compat import CompatProfile, _normalize_event_mode, _resolve_float_dtype, resolve_compat
 from marine_extremes.execution import (
     available_spool_root,
@@ -38,7 +42,6 @@ from marine_extremes.execution import (
 )
 from marine_extremes.io import (
     GRID_CAPABLE_FORMATS,
-    ClimSideWriter,
     MatLayout,
     OutFormat,
     align_out_suffix,
@@ -47,6 +50,7 @@ from marine_extremes.io import (
 )
 from marine_extremes.masking import (
     LazyMask,
+    _check_selected_coords,
     attach_lazy_mask_spec,
     get_lazy_mask_spec,
     normalize_mask,
@@ -416,7 +420,24 @@ def compute_climatology(
         compute_hash=True, region=region,
     )
     try:
-        cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
+        if use_clim and data is not None and data is not base.clim_data:
+            cal = reference_calendar(opened, freq, calendar)
+            target, *_ = _open_and_prepare_input(
+                data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton,
+                mask=None, align_time=align_time, working_dtype=working_dtype, mem_bytes=mem_bytes,
+                shard_spec=shard_spec, region=region,
+            )
+            try:
+                check_temperature_units(target.da, opened.da)
+                _check_selected_coords(target, opened.da, "Baseline", opened.squeezed_coords)
+                target_cal = encode_time_axis(target.da[target.time_dim], freq=freq, calendar=calendar)
+                _check_reference_calendar(target_cal, cal.calendar)
+                if working_dtype == "auto":
+                    tile_dtype = reference_dtype(tile_dtype, target.da, opened.da)
+            finally:
+                target.close()
+        else:
+            cal = encode_time_axis(opened.da.coords[opened.time_dim], freq=freq, calendar=calendar)
         ds_out = run_climatology_only(
             base, opened, tile_dtype=tile_dtype, cal=cal, prof=prof, p_hi=p_hi, p_lo=p_lo, threshold_method=tm,
             w_half=w_half, sm_w=sm_w, min_valid_fraction=min_valid_fraction, min_valid_count=int(min_valid_count),
@@ -425,6 +446,7 @@ def compute_climatology(
         )
         science = _experiment_metadata(
             {"freq": freq, "compat_profile": repr(prof), "threshold_method": tm, **thresholds,
+             "decode_policy": opened.decode_policy,
              "window_half_width": w_half, "smooth_width": sm_w, "min_valid_fraction": float(min_valid_fraction),
              "min_valid_count": int(min_valid_count)}, base, input_hash, cal, tile_dtype,
         )
@@ -581,11 +603,17 @@ def detect(
             eff_return_clim=eff_return_clim, eff_return_int=eff_return_int, eff_return_dcat=eff_return_dcat,
             eff_return_ecat=eff_return_ecat, return_diagnostics=return_diagnostics, writes_grids=writes_grids,
             eff_return_n_valid=eff_return_n_valid, has_clim_out=clim_out_path is not None,
-            full_spatial_coords=full_spatial_coords,
+            full_spatial_coords=full_spatial_coords, auto_dtype=working_dtype == "auto",
             shard_outer_slice=shard_outer_slice, full_spatial_shape=full_spatial_shape, shard_bounds=shard_bounds,
         )
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
+        # Region manifests fingerprint the target dtype and the reference separately.
+        # Workers must use that same identity, then report and budget the joint precision.
+        identity_dtype = tile_dtype if zarr_region else prepared.ctx.tile_dtype
+        tile_dtype = prepared.ctx.tile_dtype
+        science = _experiment_metadata(params, base, input_hash, cal_det, identity_dtype)
+        science.update(working_dtype=str(tile_dtype), decode_policy=opened.decode_policy, **prepared.science_attrs)
 
         # 2. Size tiles to stay within memory_limit and choose I/O strategy (tile / preread / transpose_spool).
         moving_n_yrs = (
@@ -673,7 +701,7 @@ def detect(
         )
 
         metadata: dict[str, Any] = {
-            **_experiment_metadata(params, base, input_hash, cal_det, tile_dtype),
+            **science,
             **_output_metadata(
                 opened, var, base, cal_det, clim_out_dtype, int_out_dtype, ev_out_dtype, return_diagnostics,
             ),

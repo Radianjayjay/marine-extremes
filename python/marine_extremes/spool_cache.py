@@ -103,11 +103,16 @@ def input_identity(
     from marine_extremes.masking import unwrap_lazy_mask_spec
     from marine_extremes.spool import SpoolHandle
 
+    def precision_identity(digest: str) -> str:
+        # For f32 targets, auto may promote when an external f64 reference
+        # is prepared. Keep forced f32 distinct even in target-only manifests.
+        return _digest((digest, "force_float32")) if working_dtype == "float32" else digest
+
     if isinstance(data, SpoolHandle):
         # Widening a rounded strip cannot recover the original values.
         if working_dtype == "float64" and data.tile_dtype == np.float32 and not np.can_cast(data.source_dtype, np.float32):
             return _digest((data.input_hash, "via_float32"))
-        return data.input_hash
+        return precision_identity(data.input_hash)
     da = opened.da
     mask = unwrap_lazy_mask_spec(mask)
     if opened.closers:
@@ -118,21 +123,26 @@ def input_identity(
     geo = geography.geographic_coords(da, opened.spatial_dims)
     for key, coord in geography.named_coords(geo, opened.spatial_dims).items():
         coords[key] = coord.values if coord.dims == opened.spatial_dims else (coord.dims, coord.values)
-    return _digest((content, da.name, da.dims, da.dtype.str, coords,
-                    np.asarray(da[opened.time_dim].values), mask, _files(_collect_source_paths(mask, lazy_only=True)),
-                    align_time if mask is not None else None, region))
+    digest = _digest((
+        opened.decode_policy, opened.selected_coordinates(), content, da.name, da.dims, da.dtype.str, coords,
+        np.asarray(da[opened.time_dim].values), mask, _files(_collect_source_paths(mask, lazy_only=True)),
+        align_time if mask is not None else None, region,
+    ))
+    return precision_identity(digest)
 
 
 def baseline_identity(base: Any) -> str:
     from marine_extremes.spool import SpoolHandle
 
     params = vars(base).copy()
-    for key in ("clim_data", "seas", "thresh_high", "thresh_low", "threshold_high", "threshold_low", "climatology"):
+    for key in ("clim_data", "seas", "thresh_high", "thresh_low", "threshold_high", "threshold_low", "climatology", "_trend"):
         value = params.get(key)
         if isinstance(value, SpoolHandle):
             params[key] = (value.input_hash, str(value.tile_dtype))
         elif isinstance(value, xr.Dataset):
             params[key] = (dict(value.data_vars), _files(_collect_source_paths(value, lazy_only=True)))
+            if key == "_trend":
+                params["trend_attrs"] = {k: v for k, v in value.attrs.items() if k.startswith(("trend_", "detrend_"))}
         elif isinstance(value, (str, Path, list, tuple)):
             paths = _collect_source_paths(value, lazy_only=True)
             if paths:
@@ -163,7 +173,9 @@ def cache_identity(opened: OpenedInput, data: Any, dtype: np.dtype, region: Any,
     if isinstance(opened.mask, xr.DataArray) and opened.mask.chunks is not None:
         raise ValueError("Cannot identify lazy mask for cache_dir. Supply a file-backed or in-memory mask.")
     key = {
-        "format": 3,
+        "format": 4,
+        "decode_policy": opened.decode_policy,
+        "squeezed_coords": opened.selected_coordinates(),
         "source": source,
         "variable": da.name,
         "dimensions": da.dims,

@@ -17,6 +17,7 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from xarray.backends import BackendArray
+from xarray.coding.variables import lazy_elemwise_func
 from xarray.core import indexing as xr_indexing
 
 from marine_extremes import _core, geography, runtime
@@ -91,7 +93,7 @@ def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
 
 def detection_input_paths(data: Any, mask: Any, baseline: Any) -> list[Path]:
     paths = _collect_source_paths(data) + _collect_source_paths(mask)
-    for field in ("clim_data", "seas", "thresh_high", "thresh_low", "threshold_high", "threshold_low", "climatology"):
+    for field in ("clim_data", "seas", "thresh_high", "thresh_low", "threshold_high", "threshold_low", "climatology", "_trend"):
         paths.extend(_collect_source_paths(getattr(baseline, field, None)))
     return paths
 
@@ -263,6 +265,17 @@ class OpenedInput:
     region_squeeze: bool | str | Sequence[str] = False
     squeezed_coords: dict[str, np.ndarray] = dataclass_field(default_factory=dict)
 
+    @property
+    def decode_policy(self) -> str:
+        return self.da.encoding.get("_mx_decode_policy", DECODE_POLICY)
+
+    def selected_coordinates(self) -> dict[str, Any]:
+        """Scalar axis labels and units for cache identity and climatology side files."""
+        return {
+            key: (label.item(), str(self.da[key].attrs.get("units", "")))
+            for key, label in self.squeezed_coords.items() if key in self.da.coords
+        }
+
     def spatial_selection(self) -> np.ndarray | None:
         """Keep spatial exclusions for an external baseline, never time-varying masks."""
         if self.mask is None or self.time_dim in self.mask.dims:
@@ -336,11 +349,26 @@ def _squeeze_singleton_dims(
 
     to_drop = []
     for d in candidates:
-        if d in da.dims and d != resolved_time_dim:
+        if d not in da.dims and str(d).lower() in _REGION_ALIAS_GROUPS[2][0]:
+            hits = [dim for dim in da.dims if dim != resolved_time_dim
+                    and _matches_region_axis(da, dim, *_REGION_ALIAS_GROUPS[2])]
+            if len(hits) == 1:
+                d = hits[0]
+        if d in da.dims and d != resolved_time_dim and d not in to_drop:
             if da.sizes[d] != 1:
                 raise ValueError(f"Cannot squeeze dim '{d}' of size {da.sizes[d]} != 1")
             to_drop.append(d)
-    return da.squeeze(to_drop, drop=True) if to_drop else da
+    # Retain scalar labels and their CF attributes (especially depth units).
+    return da.squeeze(to_drop, drop=False) if to_drop else da
+
+
+def _selected_labels(original, squeezed):
+    # Only enforce axes dropped here. A caller can explicitly select two
+    # different levels before constructing a cross-depth mask.
+    return {
+        d: np.atleast_1d(squeezed.coords[d].values).copy()
+        for d in original.dims if d not in squeezed.dims and d in squeezed.coords
+    }
 
 
 def resolve_input_paths(path: str | Path) -> tuple[list[Path], bool]:
@@ -911,7 +939,7 @@ def _probe_file_xarray(
     hash_specs: dict[str, tuple[int, ...]],
 ) -> _FileProbe:
     try:
-        with xr.open_dataset(path_str, mask_and_scale=mask_and_scale, decode_cf=True) as ds:
+        with _open_netcdf(path_str, mask_and_scale) as ds:
             var_dims = {str(k): tuple(str(d) for d in v.dims) for k, v in ds.variables.items()}
             schema_ok, missing_opt = _check_schema_with_optional_aux(var_dims, expected_schema, time_dim, ds)
             allowed_grid_dims = _required_grid_dims(expected_schema, time_dim)
@@ -1091,6 +1119,107 @@ def _probe_file_worker(
     return _probe_file_xarray(path_str, time_dim, mask_and_scale, expected_schema, hash_specs)
 
 
+DECODE_POLICY = "cf-packed-validity-v1"
+
+
+def _packed_limits(attrs, dtype):
+    """CF validity and missing-value attributes are in the packed numeric domain."""
+    unsigned = str(attrs.get("_Unsigned", "")).lower()
+    if dtype.kind == "i" and unsigned == "true":
+        dtype = np.dtype(f"u{dtype.itemsize}")
+    elif dtype.kind == "u" and unsigned == "false":
+        dtype = np.dtype(f"i{dtype.itemsize}")
+
+    def codes(name):
+        values = np.asarray(attrs.get(name, [])).ravel()
+        if unsigned in ("true", "false") and dtype.kind in "iu" and values.dtype.kind in "iu":
+            values = values.astype(dtype)
+        return values
+
+    limits = codes("valid_range")
+    if limits.size not in (0, 2):
+        raise ValueError("CF valid_range must contain exactly two values.")
+    lo = codes("valid_min") if "valid_min" in attrs else limits[:1]
+    hi = codes("valid_max") if "valid_max" in attrs else limits[1:]
+    return dtype, lo, hi, (*codes("_FillValue"), *codes("missing_value"))
+
+
+def _decode_packed(values, *, attrs, dtype):
+    packed, lo, hi, missing = _packed_limits(attrs, values.dtype)
+    raw = np.asarray(values, dtype=packed)
+    invalid = np.zeros(raw.shape, dtype=bool)
+    for code in missing:
+        invalid |= raw == code
+    if lo.size:
+        invalid |= raw < lo[0]
+    if hi.size:
+        invalid |= raw > hi[0]
+    result = raw.astype(dtype)
+    if invalid.any():
+        result[invalid] = np.nan
+    if "scale_factor" in attrs:
+        result *= attrs["scale_factor"]
+    if "add_offset" in attrs:
+        result += attrs["add_offset"]
+    return result
+
+
+def _decode_netcdf(ds: xr.Dataset) -> xr.Dataset:
+    """Use xarray's CF metadata and dtype choices, masking packed slabs before unpacking."""
+    decoded = xr.decode_cf(ds)
+    for name, var in ds.variables.items():
+        attrs = var.attrs
+        if not (_CF_RANGE_ATTR_KEYS.intersection(attrs) or "_Unsigned" in attrs):
+            continue
+        out = decoded.variables[name]
+        if out.dtype.kind not in "iuf":
+            continue
+        dtype = _promote_masked_dtype(out.dtype) if _CF_RANGE_ATTR_KEYS.intersection(attrs) else out.dtype
+        func = partial(_decode_packed, attrs=dict(attrs), dtype=dtype)
+        data = lazy_elemwise_func(var._data, func=func, dtype=dtype)
+        decoded[name] = xr.Variable(out.dims, data, attrs=out.attrs, encoding=out.encoding, fastpath=True)
+    return decoded
+
+
+def _open_netcdf(path, mask_and_scale=True):
+    if not mask_and_scale:
+        return xr.open_dataset(path, mask_and_scale=False)
+    raw = xr.open_dataset(path, decode_cf=False)
+    try:
+        return _decode_netcdf(raw)
+    except BaseException:
+        raw.close()
+        raise
+
+
+def _mask_decoded_range(da: xr.DataArray) -> xr.DataArray:
+    """Handle already CF-decoded xarray/Dask inputs without reapplying scale or offset."""
+    enc = da.encoding
+    if "_mx_decode_policy" in enc or not (_CF_RANGE_ATTR_KEYS.intersection(da.attrs) or "_Unsigned" in enc):
+        return da
+    if _CF_MASK_ENCODING_KEYS.intersection(k.lower() for k in da.attrs):
+        return da  # A caller supplied a raw, explicitly undecoded variable.
+    _, lo, hi, missing = _packed_limits({**enc, **da.attrs}, np.dtype(enc.get("dtype", da.dtype)))
+    scale, offset = enc.get("scale_factor", 1), enc.get("add_offset", 0)
+    dtype = _promote_masked_dtype(da.dtype)
+
+    def mask(values):
+        result = values.astype(dtype)
+        for limit, lower in ((lo, True), (hi, False)):
+            if limit.size:
+                bound = limit.astype(dtype) * scale + offset
+                invalid = result < bound[0] if lower == (scale >= 0) else result > bound[0]
+                result[invalid] = np.nan
+        for code in missing:
+            result[result == (np.asarray(code, dtype=dtype) * scale + offset)] = np.nan
+        return result
+
+    data = mask(da.values) if da.variable._in_memory else lazy_elemwise_func(da.variable._data, func=mask, dtype=dtype)
+    result = da.copy(data=data)
+    result.encoding["_mx_decode_policy"] = DECODE_POLICY
+    return result
+
+
 def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: bool = False) -> xr.Dataset:
     kw: dict[str, Any] = {
         "combine": "by_coords",
@@ -1102,7 +1231,9 @@ def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: b
     }
     if zarr:
         kw.update(engine="zarr", consolidated=False)
-    elif importlib.util.find_spec("dask") is not None:
+    elif mask_and_scale:
+        kw.update(decode_cf=False, preprocess=_decode_netcdf)
+    if not zarr and importlib.util.find_spec("dask") is not None:
         # Keep large heterogeneous fallback arrays lazy so open_mfdataset does not
         # eagerly materialize multi-hundred-GiB variables into RAM during combine.
         kw["chunks"] = {}
@@ -1275,40 +1406,21 @@ def _probe_paths(
 
 
 def _read_netcdf_slice(path: str | Path, name: str, key: tuple[Any, ...], decode: bool, mode: str) -> np.ndarray:
-    if mode != "xarray" and _netCDF4 is not None:
+    if mode == "netcdf" and _netCDF4 is not None:
         try:
             with _NETCDF_LOCK, _netCDF4.Dataset(str(path), "r") as nc:
                 var = nc.variables[name]
                 # Plain variables have no declared missing values. Ignore implicit NetCDF fills.
-                var.set_auto_maskandscale(decode and mode == "netcdf_range")
-                raw = var[key]
-                if np.ma.is_masked(raw):
-                    return np.where(np.ma.getmaskarray(raw), np.nan, np.ma.getdata(raw))
-                return np.asarray(raw)
+                var.set_auto_maskandscale(False)
+                return np.asarray(var[key])
         except OSError:
             raise
         except Exception:
             pass  # Release the non-reentrant lock before xarray acquires it.
 
-    check_range = decode and mode == "netcdf_range"
-    with xr.open_dataset(path, mask_and_scale=decode and not check_range) as ds:
+    with _open_netcdf(path, decode) as ds:
         var = ds[name]
-        selected = var.isel(dict(zip(var.dims, key, strict=True)))
-        if not check_range:
-            return np.asarray(selected.values)
-        # CF range limits refer to packed values. Decode only the requested slab.
-        raw = selected.load().values
-        attrs = {k.lower(): v for k, v in var.attrs.items()}
-        limits = np.asarray(attrs.get("valid_range", [])).ravel()
-        lower = attrs.get("valid_min", limits[0] if limits.size >= 2 else None)
-        upper = attrs.get("valid_max", limits[1] if limits.size >= 2 else None)
-        invalid = np.zeros(raw.shape, dtype=bool)
-        if lower is not None:
-            invalid |= raw < lower
-        if upper is not None:
-            invalid |= raw > upper
-        decoded = xr.decode_cf(selected.to_dataset())[name].values
-        return np.where(invalid, np.nan, decoded)
+        return np.asarray(var.isel(dict(zip(var.dims, key, strict=True))).values)
 
 
 class _LazyMultiFileArray(BackendArray):
@@ -1494,7 +1606,7 @@ class _LazyMultiFileArray(BackendArray):
 
 def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Dataset | None:
     template_path = paths[0]
-    template_ds = xr.open_dataset(template_path, mask_and_scale=mask_and_scale, decode_cf=True)
+    template_ds = _open_netcdf(template_path, mask_and_scale)
     try:
         try:
             time_dim = str(resolve_time_dim(template_ds))
@@ -1798,13 +1910,16 @@ def open_path_dataset(
         sources = tuple(p.resolve() for p in paths)
         for var in ds.variables.values():
             var.encoding["_mx_source_paths"] = sources
+            var.encoding["_mx_decode_policy"] = DECODE_POLICY if mask_and_scale else "raw"
         return ds, paths
     p = paths[0]
     ds = (
         xr.open_zarr(p, consolidated=False, mask_and_scale=mask_and_scale)
         if (p.is_dir() or p.suffix == ".zarr")
-        else xr.open_dataset(p, mask_and_scale=mask_and_scale)
+        else _open_netcdf(p, mask_and_scale)
     )
+    for var in ds.variables.values():
+        var.encoding["_mx_decode_policy"] = DECODE_POLICY if mask_and_scale else "raw"
     return ds, paths
 
 
@@ -1887,7 +2002,9 @@ def open_data_input(
             if isinstance(time, xr.DataArray) and time.encoding:
                 da.coords[synth_time_dim].encoding.update(time.encoding)
 
+        da = _mask_decoded_range(da)
         resolved_time_dim = resolve_time_dim(da, time_dim)
+        original = da
         da = _squeeze_singleton_dims(da, resolved_time_dim, squeeze_singleton)
 
         spatial_dims = tuple(d for d in da.dims if d != resolved_time_dim)
@@ -1902,6 +2019,7 @@ def open_data_input(
         return OpenedInput(
             da=da,
             time_dim=resolved_time_dim,
+            squeezed_coords=_selected_labels(original, da),
             spatial_dims=spatial_dims,
             spatial_shape=spatial_shape,
             spatial_coords=spatial_coords,
@@ -2637,9 +2755,10 @@ def _apply_region(
                 and (original_sizes[d] == 1 or d not in horizontal)
             )
         da = _squeeze_singleton_dims(opened.da, opened.time_dim, squeeze_singleton)
+        opened.squeezed_coords.update(_selected_labels(opened.da, da))
         for key in axes:
             dim = resolve_region_dim(opened.da, key, time_dim=opened.time_dim)
-            if dim not in da.dims:
+            if dim in opened.squeezed_coords:
                 # The same region key can resolve to different source axes
                 # (e.g. depth and lev) on the detection and baseline grids.
                 selected = opened.spatial_coords[dim].copy()

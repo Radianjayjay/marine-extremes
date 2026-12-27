@@ -72,8 +72,6 @@ CF_VAR_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 _COMMON_TIME_DIM_NAMES: frozenset[str] = frozenset({"time", "valid_time", "time_counter", "ocean_time", "t", "date", "dates"})
 LAT_DIM_NAMES: frozenset[str] = frozenset({"lat", "latitude", "nav_lat"})
 LON_DIM_NAMES: frozenset[str] = frozenset({"lon", "longitude", "nav_lon"})
-_KELVIN_UNITS: frozenset[str] = frozenset({"degk", "deg_k", "degree_k", "degrees_k", "kelvin", "kelvins", "degree_kelvin", "degrees_kelvin", "°k", "°_k"})
-_CELSIUS_UNITS: frozenset[str] = frozenset({"degc", "deg_c", "degree_c", "degrees_c", "degree_celsius", "degrees_celsius", "celsius", "°c", "°_c"})
 _CF_ACCESSOR_ERRORS = (KeyError, ValueError, TypeError, AttributeError)
 
 
@@ -389,17 +387,46 @@ def select_dataset_var(ds: xr.Dataset, var: str | None = None, *, time_dim: str 
 
 def is_kelvin_units(raw_units: Any) -> bool:
     """Return True if a CF ``units`` attribute represents Kelvin."""
-    u = _as_str(raw_units).strip() if raw_units is not None else ""
-    return bool(u) and (u == "K" or "_".join(u.lower().split()) in _KELVIN_UNITS)
+    return temperature_family(raw_units) == "K"
+
+
+def temperature_family(raw_units: Any) -> str | None:
+    """Recognize only absolute temperature units. Delta units have no absolute offset."""
+    if raw_units is None:
+        return None
+    token = re.sub(r"[ _-]+", "", _as_str(raw_units).strip().lower())
+    token = re.sub(r"^(?:degrees?|deg|°)", "", token)
+    if token in {"k", "kelvin", "kelvins"}:
+        return "K"
+    if token in {"c", "celsius", "centigrade"}:
+        return "C"
+    if token in {"f", "fahrenheit"}:
+        return "F"
+    return None
+
+
+def absolute_temperature(da: xr.DataArray) -> str | None:
+    attrs = da.attrs
+    standard = str(attrs.get("standard_name", "")).lower()
+    if any(word in standard for word in ("anomaly", "difference", "change")):
+        return None
+    if "temperature: difference" in str(attrs.get("units_metadata", "")).lower():
+        return None
+    return temperature_family(attrs.get("units"))
+
+
+def check_temperature_units(target: xr.DataArray, *references: Any) -> None:
+    known = {absolute_temperature(da) for da in (target, *references) if isinstance(da, xr.DataArray)} - {None}
+    if len(known) > 1:
+        raise ValueError(
+            f"Conflicting absolute temperature units {sorted(known)}. "
+            "Explicitly convert the data and baseline to the same units before detection."
+        )
 
 
 def normalized_units(raw_units: Any) -> str:
     units = _as_str(raw_units).strip() if raw_units is not None else ""
-    if is_kelvin_units(units):
-        return "K"
-    if "_".join(units.lower().split()) in _CELSIUS_UNITS:
-        return "C"
-    return units
+    return temperature_family(units) or units
 
 
 def warn_if_units_mismatch(da: xr.DataArray, lower_bound: float | None, *, stacklevel: int = 3) -> None:
@@ -409,7 +436,8 @@ def warn_if_units_mismatch(da: xr.DataArray, lower_bound: float | None, *, stack
     if (raw_units := da.attrs.get("units")) is None or not (units := _as_str(raw_units).strip()):
         return
 
-    if is_kelvin_units(units) and lb < 100.0:
+    family = absolute_temperature(da)
+    if family == "K" and lb < 100.0:
         warnings.warn(
             f"Input variable '{da.name or 'value'}' has units='{units}' (Kelvin), "
             f"but lower_bound={lower_bound!r} looks like Celsius (< 100). "
@@ -417,7 +445,7 @@ def warn_if_units_mismatch(da: xr.DataArray, lower_bound: float | None, *, stack
             UserWarning,
             stacklevel=stacklevel,
         )
-    elif normalized_units(units) == "C" and lb > 150.0:
+    elif family == "C" and lb > 150.0:
         warnings.warn(
             f"Input variable '{da.name or 'value'}' has units='{units}' (Celsius), "
             f"but lower_bound={lower_bound!r} looks like Kelvin (> 150). "

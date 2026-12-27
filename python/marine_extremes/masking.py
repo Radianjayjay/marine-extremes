@@ -13,7 +13,7 @@ import numpy as np
 import xarray as xr
 
 from marine_extremes import _core
-from marine_extremes.cf import resolve_time_dim
+from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES, resolve_time_dim
 from marine_extremes.runtime import configure_runtime_threads, parse_memory_limit
 from marine_extremes.streaming import (
     _REGION_ALIAS_GROUPS,
@@ -334,6 +334,40 @@ def _extract_ymd_codes(vals: np.ndarray, *, force_yyyymmdd: bool = False) -> np.
         out[i] = y * 10000 + m * 100 + d
     return out
 
+def _check_physical_coords(ref: xr.DataArray, other: xr.DataArray, name: str) -> None:
+    """Compare shared auxiliary coordinates after dimension indexes have been aligned."""
+    def coords(da, aliases, standard):
+        return [
+            c for key, c in da.coords.items() if key not in da.dims and c.ndim <= 2
+            and (str(key).lower() in aliases or c.attrs.get("standard_name") == standard)
+        ]
+
+    for aliases, standard in ((LAT_DIM_NAMES, "latitude"), (LON_DIM_NAMES, "longitude")):
+        for a in coords(ref, aliases, standard):
+            for b in coords(other, aliases, standard):
+                if a.variable is b.variable:
+                    continue
+                error = f"{name} auxiliary {standard} coordinate '{b.name}' does not match the input grid."
+                if set(a.dims) != set(b.dims):
+                    raise ValueError(error)
+                x = np.asarray(a.values, dtype=np.float64)
+                y = np.asarray(b.transpose(*a.dims).values, dtype=np.float64)
+                if x.shape != y.shape or not np.array_equal(np.isnan(x), np.isnan(y)):
+                    raise ValueError(error)
+                good = ~np.isnan(x)
+                x, y = x[good], y[good]
+                if not np.isfinite(x).all() or not np.isfinite(y).all():
+                    raise ValueError(error)
+                if standard == "longitude":
+                    diff = (x - y + 180) % 360 - 180
+                else:
+                    if np.any(np.abs(x) > 90) or np.any(np.abs(y) > 90):
+                        raise ValueError(error)
+                    diff = x - y
+                if np.any(np.abs(diff) > 1e-7):
+                    raise ValueError(error)
+
+
 def _align_da(
     ref: xr.DataArray,
     da: xr.DataArray,
@@ -393,6 +427,7 @@ def _align_da(
                 f"{name} coordinate mismatch along dim '{d}' "
                 f"(aligned length {aligned.sizes[d]} != {ref.sizes[d]}){hint}."
             )
+    _check_physical_coords(ref, aligned, name)
     return aligned
 
 def _eval_aux_keep(
@@ -528,8 +563,12 @@ def _shares_data_source(mask_da: xr.DataArray | None, target_da: xr.DataArray, i
 
 def _check_selected_coords(opened, da, name, saved=None):
     """Check singleton labels before squeezing, including scalar and spooled CF aliases."""
+    def units(coord):
+        unit = str(coord.attrs.get("units", "")).strip().lower() if coord is not None else ""
+        return "m" if unit in ("meters", "meter", "metre", "metres") else unit
+
     for key, selected in opened.squeezed_coords.items():
-        group = next((g for g in _REGION_ALIAS_GROUPS if key.lower() in g[0]), None)
+        group = next((g for g in _REGION_ALIAS_GROUPS if _matches_region_axis(opened.da, key, *g)), None)
         for dim in set(da.coords).union(saved or ()):
             if dim != key and not (group and _matches_region_axis(da, dim, *group)):
                 continue
@@ -539,6 +578,10 @@ def _check_selected_coords(opened, da, name, saved=None):
                 other = np.atleast_1d(da[dim].values)
             else:
                 continue
+            source_unit = units(opened.da.coords.get(key))
+            other_unit = units(da.coords.get(dim))
+            if source_unit and other_unit and source_unit != other_unit:
+                raise ValueError(f"{name} coordinate '{key}' units {other_unit!r} do not match {source_unit!r}.")
             if not np.array_equal(selected, other):
                 raise ValueError(f"{name} coordinate '{key}' does not match the input grid.")
 
@@ -1428,13 +1471,19 @@ def unwrap_lazy_mask_spec(mask: Any) -> Any:
             return spec
     return mask
 
+def _horizontal_mask(mask, opened):
+    """A positional 2-D horizontal mask broadcasts over a leading depth axis."""
+    return (len(opened.spatial_dims) == 3 and mask.shape == opened.spatial_shape[1:]
+            and _matches_region_axis(opened.da, opened.spatial_dims[0], *_REGION_ALIAS_GROUPS[2]))
+
+
 def label_numpy_mask(mask: Any, opened: OpenedInput) -> Any:
     """Label full-grid masks for slicing. Already reduced masks align later."""
     if not isinstance(mask, np.ndarray) or not mask.ndim:
         return mask
     shape = opened.spatial_shape
     n = opened.da.sizes[opened.time_dim]
-    if mask.shape not in (shape, (n, *shape), (*shape, n)):
+    if mask.shape not in (shape, (n, *shape), (*shape, n)) and not _horizontal_mask(mask, opened):
         return mask
     labeled = normalize_mask(mask, opened)
     return labeled.assign_coords({d: opened.da[d] for d in labeled.dims if d in opened.da.coords})
@@ -1570,6 +1619,8 @@ def normalize_mask(
         raise ValueError(f"1D mask shape {arr.shape} does not match length ({n_time},).")
     if arr.shape == sp_shape:
         return xr.DataArray(arr, dims=sp_dims)
+    if _horizontal_mask(arr, opened):
+        return xr.DataArray(arr, dims=sp_dims[1:])
     time_first = arr.shape == (n_time, *sp_shape)
     time_last = arr.shape == (*sp_shape, n_time)
     if time_first and time_last:
