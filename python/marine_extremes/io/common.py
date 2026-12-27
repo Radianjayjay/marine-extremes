@@ -11,8 +11,9 @@ import shutil
 import time
 import uuid
 import zlib
-from collections.abc import Callable, Container, Iterable
+from collections.abc import Callable, Container, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -169,6 +170,18 @@ class OutputSpec:
     zarr_region_events_path: Path | None = None
     defer_publish: bool = False
     staged_clim: Path | None = None
+
+    def __post_init__(self) -> None:
+        # A spatial dim sharing a name with an output variable or a generated dim silently drops that variable.
+        specs = self.grid_var_specs()
+        generated = ({"doy", "year"} & set(self.clim_dims)) if self.has_clim else set()
+        generated |= {self.time_dim} if self.has_ts else set()
+        taken = {name for name, *_ in specs} | generated | {d for _, dims, *_ in specs for d in dims if d not in self.spatial_dims}
+        if clashes := sorted(set(self.spatial_dims) & taken):
+            raise ValueError(
+                f"Spatial dimension name(s) {clashes} collide with output variable or dimension names; "
+                "rename the conflicting spatial dimension."
+            )
 
     @property
     def total_pixels(self) -> int:
@@ -556,6 +569,36 @@ def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
                 lock.unlink()
 
 
+class _StageLock:
+    """Exclusive lock held for a staging path's whole lifetime so stale-stage sweeps skip live writers."""
+
+    def __init__(self, stage: Path) -> None:
+        self._lock: Any = _output_lock(stage, transient=True)
+        self._lock.__enter__()
+
+    def release(self) -> None:
+        if self._lock is not None:
+            self._lock.__exit__(None, None, None)
+            self._lock = None
+
+
+def _stage_owner_alive_elsewhere(stage: Path) -> bool:
+    """True when another live process on this host created ``stage`` (never checked on Windows)."""
+    if os.name == "nt":  # os.kill(pid, 0) terminates the target on Windows.
+        return False
+    pid = int(stage.name.rsplit(".tmp.", 1)[1].split(".", 1)[0])
+    if pid == os.getpid():
+        # This process protects its own stages through _StageLock and the ``active`` set instead.
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _sweep_stale_stages(target: Path, active: set[Path]) -> None:
     """Remove only abandoned siblings matching _staging_path's exact naming convention."""
     pattern = re.compile(rf"\.{re.escape(target.stem)}\.tmp\.\d+\.\d+\.[0-9a-f]{{8}}{re.escape(target.suffix)}")
@@ -564,7 +607,7 @@ def _sweep_stale_stages(target: Path, active: set[Path]) -> None:
         if stage in active or not pattern.fullmatch(stage.name):
             continue
         try:
-            if stage.is_symlink() or stage.lstat().st_mtime >= cutoff:
+            if stage.is_symlink() or stage.lstat().st_mtime >= cutoff or _stage_owner_alive_elsewhere(stage):
                 continue
             with _output_lock(stage, transient=True), ExitStack() as locks:
                 if os.name != "nt" and stage.is_file():
@@ -579,6 +622,24 @@ def _sweep_stale_stages(target: Path, active: set[Path]) -> None:
             continue
 
 
+#: Thread-scoped check run inside every ``publish_staged_outputs`` until its ``publish_verification`` block exits.
+_PENDING_PUBLISH_VERIFY: ContextVar[Callable[[], None] | None] = ContextVar("pending_publish_verify", default=None)
+
+
+@contextmanager
+def publish_verification(check: Callable[[], None]) -> Iterator[None]:
+    """Run ``check`` inside each ``publish_staged_outputs`` call made on this thread until the block exits.
+
+    The check runs after the destinations are replaced and rolls them back when it fails, exactly like the
+    ``verify`` argument, for callers that cannot thread that argument through to the actual publisher.
+    """
+    token = _PENDING_PUBLISH_VERIFY.set(check)
+    try:
+        yield
+    finally:
+        _PENDING_PUBLISH_VERIFY.reset(token)
+
+
 def publish_staged_outputs(
     items: Iterable[tuple[str | Path, str | Path]],
     *,
@@ -591,6 +652,7 @@ def publish_staged_outputs(
     backup is deleted only after the whole transaction succeeds; failed restoration
     leaves it in place and reports its exact recovery path.
     """
+    verify = verify or _PENDING_PUBLISH_VERIFY.get()
     pairs = [(Path(src), Path(dst)) for src, dst in items]
     if not pairs:
         return
@@ -714,7 +776,9 @@ def _str_to_s1_2d(values: Any, max_bytes: int) -> np.ndarray:
     strs = to_str_list(values)
     arr = np.zeros((len(strs), max_bytes), dtype="S1")
     for i, s in enumerate(strs):
-        b = s.encode("utf-8")[:max_bytes]
+        b = s.encode("utf-8")
+        if len(b) > max_bytes:
+            raise ValueError(f"String {s!r} exceeds the {max_bytes}-byte limit of its fixed-width column.")
         if b:
             arr[i, : len(b)] = np.frombuffer(b, dtype="S1")
     return arr

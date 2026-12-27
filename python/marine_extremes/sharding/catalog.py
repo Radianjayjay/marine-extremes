@@ -26,6 +26,8 @@ from .validation import (
     _validate_and_order_shards,
 )
 
+_COUNT_BLOCK_PIXELS = 1_048_576
+
 
 def _local_offsets(pf: pq.ParquetFile, info: _ShardInfo, raw: bytes | None) -> np.ndarray:
     n = info.flat_end - info.flat_start
@@ -50,8 +52,8 @@ def _local_offsets(pf: pq.ParquetFile, info: _ShardInfo, raw: bytes | None) -> n
 
 def parquet_index(paths: list[Path]) -> tuple[list[_ShardInfo], dict[str, np.ndarray], pa.Schema, np.ndarray]:
     infos = []
-    offsets = {}
     schema = None
+    # Pass 1 validates every header before any (shard-sized) offset array is materialized.
     for path in paths:
         with pq.ParquetFile(path) as pf:
             meta = pf.metadata.metadata or {}
@@ -91,14 +93,17 @@ def parquet_index(paths: list[Path]) -> tuple[list[_ShardInfo], dict[str, np.nda
             elif not schema.equals(pf.schema_arrow):
                 raise ValueError(f"Parquet Arrow schema mismatch in {path}")
             info.summary = _parquet_summary(meta, info.spatial_dims, info.shard_spatial_shape, pf.metadata.num_rows)
-            offsets[path] = _local_offsets(pf, info, meta.get(b"marine_extremes_csr"))
             infos.append(info)
 
     ordered, coords = _validate_and_order_shards(infos)
     assert schema is not None
+    # Pass 2 fills the merged CSR one shard at a time so only one local offset array is alive at once.
     merged = np.zeros(ordered[0].total_pixels + 1, dtype=np.int64)
     for info in ordered:
-        merged[info.flat_start : info.flat_end + 1] = offsets.pop(info.path) + merged[info.flat_start]
+        with pq.ParquetFile(info.path) as pf:
+            local = _local_offsets(pf, info, (pf.metadata.metadata or {}).get(b"marine_extremes_csr"))
+        merged[info.flat_start : info.flat_end + 1] = local + merged[info.flat_start]
+        del local
     return ordered, coords, schema, merged
 
 
@@ -147,17 +152,22 @@ def _merge_parquet_summaries(
             f = float(mai)
             max_abs_int = f if max_abs_int is None else max(max_abs_int, f)
 
-    counts = np.diff(merged_offsets)
+    n_pixels = merged_offsets.size - 1
+    pixels_with_events = max_per_pixel = 0
+    for start in range(0, n_pixels, _COUNT_BLOCK_PIXELS):
+        counts = np.diff(merged_offsets[start : min(start + _COUNT_BLOCK_PIXELS, n_pixels) + 1])
+        pixels_with_events += int(np.count_nonzero(counts))
+        max_per_pixel = max(max_per_pixel, int(counts.max()))
     n_total = int(merged_offsets[-1])
     return {
         "n_events": n_total,
         "spatial_dims": list(spatial_dims),
         "spatial_shape": list(full_spatial_shape),
         "spatial_counts": {
-            "n_pixels": int(counts.size),
-            "pixels_with_events": int(np.count_nonzero(counts)),
-            "max_events_per_pixel": int(np.max(counts)) if counts.size else 0,
-            "mean_events_per_pixel": float(np.mean(counts)) if counts.size else 0.0,
+            "n_pixels": n_pixels,
+            "pixels_with_events": pixels_with_events,
+            "max_events_per_pixel": max_per_pixel,
+            "mean_events_per_pixel": (n_total / n_pixels) if n_pixels else 0.0,
         },
         "by_event_type": dict(by_type),
         "by_category_max": {str(k): int(by_cat[k]) for k in sorted(by_cat)},

@@ -66,6 +66,9 @@ RESERVED_EVENT_COLUMNS: frozenset[str] = frozenset(
 #: File-attribute name persisting the G02 spatial column mapping across catalog reopen.
 SPATIAL_COLUMNS_ATTR = "_spatial_columns"
 
+#: Pixels per block for CSR offset scans; keeps full-grid scratch arrays bounded.
+_CSR_BLOCK_PIXELS = 1_048_576
+
 
 def pack_spatial_columns(mapping: dict[str, tuple[str, str]] | None) -> str:
     """Serialize the G02 spatial column mapping into one JSON attribute value."""
@@ -692,31 +695,33 @@ def _validate_csr_offsets_structure(grid_offsets: np.ndarray, n_pixels: int) -> 
         raise ValueError(f"grid_offsets must be a 1D array; got a {offsets.ndim}D array")
     if offsets.dtype.kind not in ("i", "u"):
         raise ValueError(f"grid_offsets must contain integers; got dtype {offsets.dtype}")
-    if offsets.dtype.kind == "u":
-        int64_max = np.iinfo(np.int64).max
-        overflow = np.flatnonzero(offsets > int64_max)
-        if overflow.size:
-            index = int(overflow[0])
-            raise ValueError(
-                f"grid_offsets contains unsigned value {int(offsets[index])} at index {index} exceeding int64 max"
-            )
     expected_len = n_pixels + 1
     if len(offsets) != expected_len:
         raise ValueError(f"grid_offsets must have length {expected_len} (n_pixels + 1); got {len(offsets)}")
     if int(offsets[0]) != 0:
         raise ValueError(f"grid_offsets must start at 0; got {int(offsets[0])}")
-    negative = np.flatnonzero(offsets < 0)
-    if negative.size:
-        index = int(negative[0])
-        raise ValueError(f"grid_offsets must be non-negative; got {int(offsets[index])} at index {index}")
-    decreasing = np.flatnonzero(offsets[1:] < offsets[:-1])
-    if decreasing.size:
-        index = int(decreasing[0])
-        raise ValueError(
-            "grid_offsets must be monotonically non-decreasing; "
-            f"offset at index {index + 1} ({int(offsets[index + 1])}) is smaller than "
-            f"the previous offset ({int(offsets[index])})"
-        )
+    int64_max = np.iinfo(np.int64).max
+    for start in range(0, expected_len - 1, _CSR_BLOCK_PIXELS):
+        block = offsets[start : start + _CSR_BLOCK_PIXELS + 1]
+        if offsets.dtype.kind == "u":
+            overflow = np.flatnonzero(block > int64_max)
+            if overflow.size:
+                index = start + int(overflow[0])
+                raise ValueError(
+                    f"grid_offsets contains unsigned value {int(block[overflow[0]])} at index {index} exceeding int64 max"
+                )
+        negative = np.flatnonzero(block < 0)
+        if negative.size:
+            index = start + int(negative[0])
+            raise ValueError(f"grid_offsets must be non-negative; got {int(block[negative[0]])} at index {index}")
+        decreasing = np.flatnonzero(block[1:] < block[:-1])
+        if decreasing.size:
+            index = start + int(decreasing[0])
+            raise ValueError(
+                "grid_offsets must be monotonically non-decreasing; "
+                f"offset at index {index + 1} ({int(offsets[index + 1])}) is smaller than "
+                f"the previous offset ({int(offsets[index])})"
+            )
     return offsets.astype(np.int64, copy=False)
 
 def validate_csr_offsets(grid_offsets: np.ndarray, n_pixels: int, n_events: int) -> np.ndarray:
@@ -972,19 +977,29 @@ class EventCatalog:
         return keep
 
     def _row_runs(self, keep_flat: np.ndarray) -> list[tuple[int, int]]:
-        """Contiguous CSR row ranges covering exactly the pixels selected by ``keep_flat``."""
-        selected = np.flatnonzero(keep_flat)
-        if selected.size == 0:
-            return []
-        breaks = np.flatnonzero(np.diff(selected) != 1)
-        starts = np.concatenate(([0], breaks + 1))
-        ends = np.concatenate((breaks, [selected.size - 1]))
+        """Contiguous CSR row ranges covering exactly the pixels selected by ``keep_flat`` (blockwise scan)."""
+        keep = np.asarray(keep_flat, dtype=bool).reshape(-1)
+        n_pixels = keep.size
+        if n_pixels and bool(keep.all()):
+            row_stop = int(self.grid_offsets[-1])
+            return [(0, row_stop)] if row_stop > 0 else []
         runs: list[tuple[int, int]] = []
-        for a, b in zip(starts.tolist(), ends.tolist(), strict=True):
-            row_start = int(self.grid_offsets[selected[a]])
-            row_stop = int(self.grid_offsets[selected[b] + 1])
-            if row_stop > row_start:
-                runs.append((row_start, row_stop))
+        run_start: int | None = None
+        for start in range(0, n_pixels, _CSR_BLOCK_PIXELS):
+            block = keep[start : start + _CSR_BLOCK_PIXELS]
+            changes = np.diff(np.concatenate(([False], block, [False])).astype(np.int8))
+            for edge, delta in zip(np.flatnonzero(changes).tolist(), changes[changes != 0].tolist(), strict=True):
+                # changes[i] is the transition between concat[i] and concat[i+1], so edge i is a block index.
+                pos = start + edge
+                if delta > 0:
+                    run_start = pos
+                    continue
+                if run_start is not None:
+                    row_start = int(self.grid_offsets[run_start])
+                    row_stop = int(self.grid_offsets[pos])
+                    if row_stop > row_start:
+                        runs.append((row_start, row_stop))
+                run_start = None
         return runs
 
     def _available_columns(self) -> list[str]:
@@ -1230,7 +1245,11 @@ class EventCatalog:
         row_filters = {k: v for k, v in filters.items() if k != "region"}
         if not row_filters:
             # CSR offsets already hold the per-cell counts: zero event rows and zero columns read.
-            counts = np.diff(self.grid_offsets).astype(np.int64, copy=True)
+            offsets = self.grid_offsets
+            counts = np.empty(len(offsets) - 1, dtype=np.int64)
+            for start in range(0, counts.size, _CSR_BLOCK_PIXELS):
+                stop = min(counts.size, start + _CSR_BLOCK_PIXELS)
+                counts[start:stop] = offsets[start + 1 : stop + 1] - offsets[start:stop]
             keep = self.region_pixel_mask(filters.get("region"))
             if keep is not None:
                 counts = np.where(keep, counts, 0)

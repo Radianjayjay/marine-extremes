@@ -20,6 +20,7 @@ from marine_extremes.catalog import (
     MemoryEventStore,
     decode_event_column,
     is_str_dtype,
+    spatial_event_columns,
     to_str_list,
 )
 from marine_extremes.io.common import (
@@ -34,6 +35,7 @@ from marine_extremes.io.common import (
     _compute_bounded_chunks,
     _encode_event_col_numpy,
     _is_identity_local,
+    _StageLock,
     _staging_path,
     _str_to_s1_2d,
     grid_var_attrs,
@@ -109,6 +111,7 @@ class _NetCDFWriter:
         self.path = path
         self.spec = spec
         self._tmp_path = _staging_path(path, self)
+        self._stage_lock = _StageLock(self._tmp_path)
         self._finalized = False
         self._schema: pa.Schema | None = None
         self._ev_grp: Any = None
@@ -170,6 +173,12 @@ class _NetCDFWriter:
         grp = self._ds.createGroup(group_name)
         grp.createDimension("event", None)
         self._ev_grp = grp
+        # String coordinate widths are recorded per spatial dim; the event table names that column via spatial_event_columns().
+        coord_widths = {
+            col: self._str_coord_max_bytes[d]
+            for d, (col, _) in spatial_event_columns(self.spec.spatial_dims).items()
+            if d in self._str_coord_max_bytes
+        }
         for fld in schema:
             name = fld.name
             if name == "event_type":
@@ -181,7 +190,7 @@ class _NetCDFWriter:
             elif pa.types.is_boolean(fld.type):
                 grp.createVariable(name, "i1", ("event",), **_netcdf_compress_kwargs())
             elif pa.types.is_string(fld.type) or pa.types.is_large_string(fld.type):
-                max_b = self._str_coord_max_bytes.get(name, 256)
+                max_b = coord_widths.get(name, 256)
                 self._ev_str_max_bytes[name] = max_b
                 sdim = f"{name}_ev_strlen"
                 grp.createDimension(sdim, max_b)
@@ -262,6 +271,7 @@ class _NetCDFWriter:
         self._ev_grp = None
         publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
+        self._stage_lock.release()
 
     def close(self) -> None:
         if self._ds is not None:
@@ -273,6 +283,7 @@ class _NetCDFWriter:
             self._ev_grp = None
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+        self._stage_lock.release()
 
 
 def _nc_events_group(nc: Any) -> Any:
@@ -407,6 +418,7 @@ class ClimSideWriter:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._tmp_path = _staging_path(path, self)
+        self._stage_lock = _StageLock(self._tmp_path)
         self._finalized = False
         self._spatial_dims = spatial_dims
         self._spatial_shape = spatial_shape
@@ -572,9 +584,14 @@ class ClimSideWriter:
                 self._ds.close()
                 self._ds = None
         else:
+            from marine_extremes.io.zarr import _store_grid_chunks
+
+            assert self._group is not None
+            self._group.attrs["marine_extremes_grid_chunks"] = json.dumps(_store_grid_chunks(self._group, self._tmp_path))
             self._group = None
         publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
+        self._stage_lock.release()
         return self.path
 
     def close(self) -> None:
@@ -587,3 +604,4 @@ class ClimSideWriter:
         self._group = None
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+        self._stage_lock.release()

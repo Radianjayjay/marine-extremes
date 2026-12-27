@@ -94,6 +94,11 @@ class DetectResult:
         if self.trend is not None:
             for k, v in self.trend.data_vars.items():
                 data_vars[f"trend_{k}"] = v
+        if clashes := sorted(set(data_vars) & {d for arr in data_vars.values() for d in arr.dims}):
+            raise ValueError(
+                f"Spatial dimension name(s) {clashes} collide with output variable names; "
+                "rename the conflicting spatial dimension."
+            )
         clean_attrs = {
             k: (int(v) if isinstance(v, bool) else (json.dumps(v, default=str) if isinstance(v, dict) else v))
             for k, v in self.metadata.items()
@@ -140,11 +145,12 @@ class DetectResult:
         same_target = self.out_path is not None and out_file.resolve() == self.out_path.resolve()
         grid_offsets = self.events.grid_offsets.copy() if self.events is not None else None
 
-        writer = open_file_writer(out_file, fmt, spec, mem_bytes=parse_memory_limit("auto"))
+        mem_bytes = parse_memory_limit("auto")
+        writer = open_file_writer(out_file, fmt, spec, mem_bytes=mem_bytes)
         n_int_arrays = sum(1 for v in (self.intensity_ts, self.intensity_high_ts, self.intensity_low_ts) if v is not None)
         max_tile = (
             estimate_max_tile_pixels(
-                parse_memory_limit("512MB"),
+                min(mem_bytes, parse_memory_limit("512MB")),
                 0,
                 int(spec.det_time.size),
                 return_clim=spec.has_clim,
@@ -157,6 +163,7 @@ class DetectResult:
                 clim_itemsize=spec.clim_dtype.itemsize,
                 intensity_itemsize=spec.intensity_dtype.itemsize,
                 n_intensity_arrays=n_int_arrays,
+                n_event_dirs=0,  # save() streams events; it never runs event detection.
             )
             if spec.spatial_dims
             else 1

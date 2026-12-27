@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import xarray as xr
 
 from marine_extremes import geography
@@ -42,6 +43,7 @@ from marine_extremes.io.common import (
     _encode_event_col_numpy,
     _output_lock,
     _replace_directory,
+    _StageLock,
     _staging_path,
     grid_var_attrs,
     publish_staged_outputs,
@@ -134,6 +136,34 @@ def _shard_grid_chunks(root: Any, path: Path, bounds: Any) -> dict[str, list[tup
     return chunks
 
 
+def _store_grid_chunks(root: Any, path: Path) -> dict[str, list[tuple[str, int]]]:
+    """Materialized chunk inventory of a standalone store (grid, coordinate and event chunks)."""
+    groups = [("", root)]
+    if events_group := root.attrs.get("marine_extremes_events_group"):
+        groups.append((f"{events_group}/", root[events_group]))
+    chunks = {}
+    for prefix, group in groups:
+        for name, arr in group.arrays():
+            entries = chunks[f"{prefix}{name}"] = []
+            for idx in np.ndindex(arr.cdata_shape):
+                key = f"{prefix}{name}/{arr.metadata.encode_chunk_key(idx)}"
+                try:
+                    entries.append((key, _grid_chunk_size(path / key)))
+                except FileNotFoundError:
+                    continue  # Zarr omits all-fill chunks.
+    return chunks
+
+
+def _verify_grid_chunks(path: Path, chunks: Any) -> None:
+    """Raise ``ValueError`` unless every recorded chunk is still a regular file of its recorded size."""
+    if not isinstance(chunks, dict) or not all(isinstance(entries, list) for entries in chunks.values()):
+        raise ValueError("Invalid Zarr chunk inventory.")
+    for name, entries in chunks.items():
+        for key, size in entries:
+            if not re.fullmatch(rf"{name}/c(?:/[0-9]+)+", key) or type(size) is not int or _grid_chunk_size(path / key) != size:
+                raise ValueError(f"Missing or corrupt Zarr chunk '{key}'.")
+
+
 def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Path:
     """Atomically publish one worker's completion record."""
     attrs = spec.attrs
@@ -224,17 +254,14 @@ def verified_marker(path: Path, attrs: Any, bounds: Any) -> dict[str, Any] | Non
                 and marker["companion_parquet"] == str(companion.resolve())
                 and marker["companion_size"] == companion.stat().st_size
                 and marker["companion_sha256"] == file_sha256(companion)):
+            with pq.ParquetFile(companion) as pf:
+                if marker["n_events"] != pf.metadata.num_rows:
+                    return None
             if "grid_chunks" in marker:
                 chunks = marker["grid_chunks"]
                 if not isinstance(chunks, dict) or chunks.keys() != ALL_GRID_VAR_NAMES.intersection(attrs["zarr_schema_spec"]):
                     return None
-                for name, entries in chunks.items():
-                    if not isinstance(entries, list):
-                        return None
-                    for key, size in entries:
-                        if (not re.fullmatch(rf"{name}/c(?:/[0-9]+)+", key)
-                                or type(size) is not int or _grid_chunk_size(path / key) != size):
-                            return None
+                _verify_grid_chunks(path, chunks)
             return marker
     except (OSError, KeyError, TypeError, ValueError):
         pass
@@ -320,6 +347,9 @@ def inspect_zarr_shards(root: Any, store_path: Path, *, shard_index: int | None 
         else:
             coverage.append(True)
         markers.append(marker)
+    if len({m["shard_config_hash"] for m in markers if m is not None}) > 1:
+        # The store attrs carry no expected hash, so every verified shard of an inconsistent plan is suspect.
+        mismatched = sorted({*mismatched, *(i for i, m in enumerate(markers) if m is not None)})
     status = "complete" if not missing and not mismatched else "incomplete"
     return {
         "status": status,
@@ -343,6 +373,7 @@ class _ZarrWriter:
         self.path = path
         self.spec = spec
         self._tmp_path = _staging_path(path, self)
+        self._stage_lock = _StageLock(self._tmp_path)
         self._finalized = False
         self._schema: pa.Schema | None = None
         self._ev_grp: Any = None
@@ -442,16 +473,19 @@ class _ZarrWriter:
                 if v is not None:
                     self._group.attrs[k] = v if isinstance(v, (str, int, float, bool)) else json.dumps(v, default=str)
             self._group.attrs["marine_extremes_metadata_json"] = json.dumps(self.spec.attrs, default=str)
+            self._group.attrs["marine_extremes_grid_chunks"] = json.dumps(_store_grid_chunks(self._group, self._tmp_path))
         self._ev_grp = None
         self._group = None
         _replace_directory(self._tmp_path, self.path)
         self._finalized = True
+        self._stage_lock.release()
 
     def close(self) -> None:
         self._ev_grp = None
         self._group = None
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+        self._stage_lock.release()
 
 
 def _zarr_events_group(root: Any) -> Any:
@@ -581,7 +615,9 @@ class _ZarrRegionWriter:
             pairs.append((self.spec.staged_clim, Path(self.spec.attrs["clim_out"])))
 
         def complete() -> None:
-            _write_shard_marker(self.spec, self.path, 0 if summary is None else int(summary.get("n_events", 0)))
+            # The published companion's footer is the authoritative count (a missing summary must not record 0).
+            with pq.ParquetFile(self.spec.zarr_region_events_path) as pf:
+                _write_shard_marker(self.spec, self.path, pf.metadata.num_rows)
 
         publish_staged_outputs(pairs, verify=complete)
 

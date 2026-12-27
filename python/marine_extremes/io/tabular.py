@@ -28,6 +28,7 @@ from marine_extremes.catalog import (
     EventCatalog,
     MemoryEventStore,
     format_event_entries,
+    spatial_event_columns,
     validate_csr_offsets,
 )
 from marine_extremes.io.common import (
@@ -40,6 +41,7 @@ from marine_extremes.io.common import (
     _fmt_bytes,
     _offsets_from_pixel_idx,
     _serialize_spatial_coords,
+    _StageLock,
     _staging_path,
     publish_staged_outputs,
 )
@@ -79,6 +81,7 @@ class _TabularWriter:
         self.fmt = fmt
         self.spec = spec
         self._tmp_path = _staging_path(path, self)
+        self._stage_lock = _StageLock(self._tmp_path)
         self._finalized = False
         self._schema: pa.Schema | None = None
         self._writer: Any = None
@@ -182,6 +185,7 @@ class _TabularWriter:
                             w.write_table(empty_flat)
         publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
+        self._stage_lock.release()
 
     def close(self) -> None:
         self._pq_buf.clear()
@@ -196,6 +200,7 @@ class _TabularWriter:
                 setattr(self, attr, None)
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+        self._stage_lock.release()
 
 
 def _parquet_summary(
@@ -381,12 +386,13 @@ class _FeatherAdapter:
         spatial_shape = tuple(blob.get("spatial_shape", []))
         spatial_coords = _deserialize_spatial_coords(blob.get("spatial_coords", {}))
         n_pixels = int(math.prod(spatial_shape)) if spatial_shape else 1
+        idx_cols = [spatial_event_columns(spatial_dims)[d][1] for d in spatial_dims]
         if "pixel_idx" in tbl.column_names:
             pix = tbl.column("pixel_idx").to_numpy(zero_copy_only=False)
             if metadata.get("shard_outer_start") is not None and metadata.get("shard_flat_start"):
                 pix = pix - int(metadata["shard_flat_start"])
-        elif spatial_dims and tbl.num_rows > 0 and all(f"{d}_idx" in tbl.column_names for d in spatial_dims):
-            idx_tuple = tuple(tbl.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.int64) for d in spatial_dims)
+        elif idx_cols and tbl.num_rows > 0 and all(c in tbl.column_names for c in idx_cols):
+            idx_tuple = tuple(tbl.column(c).to_numpy(zero_copy_only=False).astype(np.int64) for c in idx_cols)
             pix = np.ravel_multi_index(idx_tuple, spatial_shape).astype(np.int64)
         else:
             pix = np.zeros(tbl.num_rows, dtype=np.int64) if (not spatial_dims and tbl.num_rows > 0) else np.array([], dtype=np.int64)
@@ -413,9 +419,9 @@ class _CsvAdapter:
         col_set = set(column_names)
         dims: list[str] = []
         mapping: dict[str, tuple[str | None, str]] = {}
-        coords = set()
+        used: set[str] = set()
         for col in column_names:
-            if col in coords or not (col.endswith("_idx") and col != "pixel_idx"):
+            if col in used or not (col.endswith("_idx") and col != "pixel_idx"):
                 continue
             stem = col.removesuffix("_idx")
             if stem.startswith("coord_"):
@@ -423,15 +429,20 @@ class _CsvAdapter:
                 dim = base if f"{base}_idx" in RESERVED_EVENT_COLUMNS else stem
             else:
                 dim = stem
-            coord_col: str | None = None
-            if f"coord_{dim}" in col_set:
-                coord_col = f"coord_{dim}"
-            elif dim not in RESERVED_EVENT_COLUMNS and dim in col_set:
-                coord_col = dim
-            if coord_col is not None:
-                coords.add(coord_col)
+            # Prefer the plain column of a non-reserved dim (as the writer does); one column backs at most one dim.
+            coord_col: str | None = next(
+                (c for c in (dim, f"coord_{dim}") if c not in RESERVED_EVENT_COLUMNS and c in col_set and c not in used),
+                None,
+            )
+            used.update((coord_col, col))
             dims.append(dim)
             mapping[dim] = (coord_col, col)
+        expected = spatial_event_columns(dims)
+        if any(mapping[d][1] != expected[d][1] or (mapping[d][0] is not None and mapping[d][0] != expected[d][0]) for d in dims):
+            raise ValueError(
+                f"CSV spatial index columns {[m[1] for m in mapping.values()]} do not match the marine-extremes naming "
+                f"for dimensions {dims}; rename the conflicting columns."
+            )
         return tuple(dims), mapping
 
     @staticmethod
@@ -499,11 +510,16 @@ class _CsvAdapter:
             if col_name in CSV_STANDARD_DTYPES:
                 target_dt = CSV_STANDARD_DTYPES[col_name]
                 series = df[col_name]
-                if na_disabled and (series.dtype == object or pd.api.types.is_string_dtype(series.dtype)):
+                if np.dtype(target_dt) == np.bool_ and not pd.api.types.is_bool_dtype(series.dtype):
+                    # An empty or unknown token must never reach bool(): bool(float("nan")) is True.
+                    tokens = series.astype(str)
+                    series = tokens.map({"True": True, "true": True, "1": True, "False": False, "false": False, "0": False})
+                    if series.isna().any():
+                        bad = sorted(set(tokens[series.isna()]))
+                        raise ValueError(f"Column '{col_name}' has invalid boolean token(s) {bad}; expected True/False/true/false/1/0.")
+                elif na_disabled and (series.dtype == object or pd.api.types.is_string_dtype(series.dtype)):
                     if np.issubdtype(np.dtype(target_dt), np.floating):
                         series = pd.to_numeric(series.replace("", np.nan), errors="coerce")
-                    elif np.dtype(target_dt) == np.bool_:
-                        series = series.map({"True": True, "true": True, "1": True, "False": False, "false": False, "0": False})
                     elif np.issubdtype(np.dtype(target_dt), np.integer):
                         series = pd.to_numeric(series.replace("", np.nan), errors="raise")
                 df[col_name] = series.astype(target_dt)
@@ -612,6 +628,7 @@ class _CsvEntriesWriter:
         self._mem_bytes = mem_bytes
         self._event_bytes: int = 0
         self._tmp_path = _staging_path(path, self)
+        self._stage_lock = _StageLock(self._tmp_path)
         self._finalized = False
         # shortcut: chronological sorting buffers events up to memory_limit, use streaming CSV or Parquet above it.
         self._chunks: list[pa.Table] = []
@@ -648,12 +665,14 @@ class _CsvEntriesWriter:
         df_entries.to_csv(self._tmp_path, index=False, encoding="utf-8")
         publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
+        self._stage_lock.release()
 
     def close(self) -> None:
         self._chunks.clear()
         self._event_bytes = 0
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+        self._stage_lock.release()
 
 
 class _CsvEntriesAdapter:

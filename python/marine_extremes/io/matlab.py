@@ -29,6 +29,7 @@ from marine_extremes.catalog import (
     encode_event_type_codes,
     event_type_to_arrow_dict,
     is_str_dtype,
+    spatial_event_columns,
 )
 from marine_extremes.io.common import (
     _MATLAB_CLASS_TO_NP,
@@ -46,6 +47,7 @@ from marine_extremes.io.common import (
     _deserialize_spatial_coords,
     _encode_event_col_numpy,
     _serialize_spatial_coords,
+    _StageLock,
     _staging_path,
     grid_var_attrs,
     publish_staged_outputs,
@@ -209,6 +211,7 @@ class _MatV73Writer:
         self.path = path
         self.spec = spec
         self._tmp_path = _staging_path(path, self)
+        self._stage_lock = _StageLock(self._tmp_path)
         self._finalized = False
         self._schema: pa.Schema | None = None
         self._ev_grp: Any = None
@@ -361,6 +364,7 @@ class _MatV73Writer:
         _write_mat_v73_header(self._tmp_path)
         publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
+        self._stage_lock.release()
 
     def close(self) -> None:
         if self._f is not None:
@@ -372,6 +376,7 @@ class _MatV73Writer:
             self._ev_grp = None
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+        self._stage_lock.release()
 
 def _mat_meta_blob(fh: Any) -> dict[str, Any]:
     """Decode unified MATLAB metadata for v7.3 struct attrs or detectc char-JSON layouts."""
@@ -558,8 +563,8 @@ def _build_detectc_matrix(
             for c in ("duration", "int_max", "int_mean", "int_std", "int_cum")
         ]
         locs = [
-            table.column(f"{d}_idx").to_numpy(zero_copy_only=False).astype(np.float64) + 1.0
-            for d in spatial_dims
+            table.column(idx_col).to_numpy(zero_copy_only=False).astype(np.float64) + 1.0
+            for idx_col in (spatial_event_columns(spatial_dims)[d][1] for d in spatial_dims)
         ]
         cat = table.column("category_max").to_numpy(zero_copy_only=False).astype(np.float64)
         ev_t = encode_event_type_codes(table.column("event_type")).astype(np.float64)

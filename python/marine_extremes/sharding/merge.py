@@ -41,6 +41,7 @@ from marine_extremes.io.common import (
     _str_to_s1_2d,
     detect_file_format,
     publish_staged_outputs,
+    publish_verification,
     resolve_out_format,
     validate_save_target,
 )
@@ -371,6 +372,7 @@ def _merge_parquet_shards(
     *,
     clim_out_path: Path | None = None,
     on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
+    identities: dict[Path, tuple[tuple[int, ...], ...]] | None = None,
 ) -> tuple[list[_ShardInfo], Path]:
     ordered, full_coords, ref_schema, merged_offsets = parquet_index(paths)
     ref = ordered[0]
@@ -401,6 +403,7 @@ def _merge_parquet_shards(
             )
 
         for inf in ordered:
+            _verify_shard_identities(identities, [inf.path])
             pf = pq.ParquetFile(inf.path)
             for rg_i in range(pf.num_row_groups):
                 rg_tbl = pf.read_row_group(rg_i)
@@ -410,6 +413,7 @@ def _merge_parquet_shards(
                 buf_rows += rg_tbl.num_rows
                 if buf_rows >= _PARQUET_ROW_GROUP_ROWS:
                     _flush()
+            _verify_shard_identities(identities, [inf.path])
 
         _flush()
         merged_summary = _merge_parquet_summaries(ordered, merged_offsets, ref.spatial_dims, ref.full_spatial_shape)
@@ -1046,9 +1050,12 @@ def _stage_merge(
     *,
     clim_out_path: Path | None = None,
     on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
+    identities: dict[Path, tuple[tuple[int, ...], ...]] | None = None,
 ) -> tuple[list[_ShardInfo], list[Path], Path]:
     if fmt == "parquet":
-        ordered_infos, tmp = _merge_parquet_shards(paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered)
+        ordered_infos, tmp = _merge_parquet_shards(
+            paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered, identities=identities
+        )
         return ordered_infos, [inf.path for inf in ordered_infos], tmp
     if fmt == "netcdf":
         ordered_infos, tmp = _merge_netcdf_shards(paths, out_path, clim_out_path=clim_out_path, on_ordered=on_ordered)
@@ -1090,6 +1097,15 @@ def _shard_identity(path: Path) -> tuple[tuple[int, ...], ...]:
     return tuple((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in stats)
 
 
+def _verify_shard_identities(identities: dict[Path, tuple[tuple[int, ...], ...]] | None, paths: Sequence[Path]) -> None:
+    """Abort a merge whose input was replaced while being read (stale offsets next to new rows)."""
+    if identities is None:
+        return
+    for p in paths:
+        if identities[p] != _shard_identity(p):
+            raise ValueError(f"Shard '{p}' changed during merge; refusing to publish merged output.")
+
+
 def merge_shards(
     inputs: str | Path | Sequence[str | Path],
     out: str | Path,
@@ -1107,7 +1123,7 @@ def merge_shards(
     clim_out_path = Path(clim_out) if clim_out is not None else None
     validate_output_path(out_path, paths)
 
-    identities = {p: _shard_identity(p) for p in paths} if delete_shards else {}
+    identities = {p: _shard_identity(p) for p in paths}
     formats = {detect_file_format(p) for p in paths}
     if len(formats) != 1:
         raise ValueError(f"All shard inputs must have the same format, got {sorted(formats)}.")
@@ -1160,8 +1176,7 @@ def merge_shards(
             raise FileNotFoundError(f"Companion clim_out shard path(s) do not exist: {missing_clim}")
         validate_output_path(out_path, clim_paths)
         validate_output_path(clim_out_path, clim_paths)
-        if delete_shards:
-            identities.update((p, _shard_identity(p)) for p in clim_paths)
+        identities.update((p, _shard_identity(p)) for p in clim_paths)
         clim_fmts = {detect_file_format(cp) for cp in clim_paths}
         if len(clim_fmts) != 1:
             raise ValueError(f"All companion clim_out shards must have the same format, got {sorted(clim_fmts)}.")
@@ -1190,10 +1205,11 @@ def merge_shards(
             fmt,
             clim_out_path=clim_out_path,
             on_ordered=_validate_and_collect_clim if clim_out_path is not None else None,
+            identities=identities,
         )
         if clim_out_path is not None:
             assert clim_fmt is not None
-            clim_ordered, _, clim_tmp = _stage_merge(clim_shard_paths, clim_out_path, clim_fmt)
+            clim_ordered, _, clim_tmp = _stage_merge(clim_shard_paths, clim_out_path, clim_fmt, identities=identities)
             if primary_ordered and clim_ordered:
                 p0, c0 = primary_ordered[0], clim_ordered[0]
                 if (
@@ -1213,7 +1229,8 @@ def merge_shards(
             pairs.append((clim_tmp, clim_out_path))
         primary_tmp = _destination_stage(primary_tmp, out_path)
         pairs.append((primary_tmp, out_path))
-        publish_staged_outputs(pairs)
+        with publish_verification(lambda: _verify_shard_identities(identities, [*ordered_paths, *clim_shard_paths])):
+            publish_staged_outputs(pairs)
         clim_tmp = None
         primary_tmp = None
     except BaseException:

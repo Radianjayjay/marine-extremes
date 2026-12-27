@@ -257,9 +257,16 @@ def _verify_arrays(path: Path, expected: dict[str, tuple[tuple[int, ...], Any]])
         if path.is_dir():
             import zarr
 
+            from marine_extremes.io.zarr import _verify_grid_chunks
+
             root = zarr.open_group(str(path), mode="r")
             arrays = root
             meta = dict(root.attrs)
+            # Without the writer's chunk inventory a store with deleted chunks cannot be told apart from a complete one.
+            recorded = meta.get("marine_extremes_grid_chunks")
+            if recorded is None:
+                raise ValueError(f"Zarr store '{path}' has no grid chunk inventory; it cannot be verified.")
+            _verify_grid_chunks(path, json.loads(recorded))
         else:
             import netCDF4
 

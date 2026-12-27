@@ -785,7 +785,21 @@ def _compare_spatial_coords(ref_vals: dict[str, np.ndarray], cand_vals: dict[str
         if a.shape != b.shape:
             diag.add_structural(section, {"column": key, "ref": f"shape={a.shape}", "cand": f"shape={b.shape}"})
             continue
-        if a.dtype.kind in "biufc" and b.dtype.kind in "biufc":
+        if a.dtype.kind in "iub" and b.dtype.kind in "iub":
+            # Integer coordinates compare exactly: float64 would merge values above 2**53.
+            bad = a.ravel() != b.ravel()
+            if np.any(bad):
+                bad_flat = np.flatnonzero(bad)
+                for idx in bad_flat[:1000]:
+                    diag.add_diff(section, {
+                        "column": key, "index": int(idx),
+                        "ref": _to_jsonable(a.ravel()[idx]), "cand": _to_jsonable(b.ravel()[idx]),
+                    })
+                if bad_flat.size > 1000:
+                    extra = int(bad_flat.size - 1000)
+                    diag.diff_count += extra
+                    diag.section(section)["diffs"] += extra
+        elif a.dtype.kind in "biufc" and b.dtype.kind in "biufc":
             af = a.astype(np.float64)
             bf = b.astype(np.float64)
             both_nan = np.isnan(af) & np.isnan(bf)
@@ -836,8 +850,22 @@ def _compare_coords(ref: Any, cand: Any, diag: _Diagnostics, section: str, limit
         if signature(a) != signature(b):
             diag.add_structural(section, {"column": name, "ref": signature(a), "cand": signature(b)})
             continue
+        # Packed coordinates (scale_factor/add_offset) must decode identically on both sides.
+        packs = (_packing_attrs(a), _packing_attrs(b))
+        if _packing_signature(a) != _packing_signature(b):
+            diag.add_structural(section, {"column": f"{name}:decoding", "ref": _packing_signature(a), "cand": _packing_signature(b)})
+            continue
+        decodes = tuple(_needs_packed_decode(var, pack) for var, pack in zip((a, b), packs, strict=True))
         for _, slices in _iter_chunk_slices(a.shape, limit):
-            _compare_spatial_coords({name: a[slices].values}, {name: b[slices].values}, diag, section)
+            vals = []
+            for var, pack, packed in zip((a, b), packs, decodes, strict=True):
+                v = np.asarray(var[slices].values)
+                if packed:
+                    from marine_extremes.streaming import _decode_packed as decode_packed
+
+                    v = decode_packed(v, attrs=pack, dtype=_decoded_packed_dtype(np.dtype(var.dtype), pack))
+                vals.append(v)
+            _compare_spatial_coords({name: vals[0]}, {name: vals[1]}, diag, section)
 
 
 def _compare_grid_metadata(ref_ds: Any, cand_ds: Any, diag: _Diagnostics, limit: int) -> None:
@@ -1545,8 +1573,9 @@ def verify_parity(
         raise ValueError("chunk_rows must be >= 1")
     if int(grid_chunk_elements) < 1:
         raise ValueError("grid_chunk_elements must be >= 1")
-    if float(atol) < 0 or float(rtol) < 0:
-        raise ValueError("atol and rtol must be non-negative")
+    for name, tol in (("atol", atol), ("rtol", rtol)):
+        if not math.isfinite(float(tol)) or float(tol) < 0:
+            raise ValueError(f"{name} must be finite and non-negative")
 
     level_idx = _LEVEL_INDEX[level]
     diag = _Diagnostics()
