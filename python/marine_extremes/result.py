@@ -11,7 +11,7 @@ import numpy as np
 import xarray as xr
 
 from marine_extremes import geography
-from marine_extremes.catalog import EventCatalog
+from marine_extremes.catalog import SPATIAL_COLUMNS_ATTR, EventCatalog, unpack_spatial_columns
 
 
 @dataclass
@@ -41,6 +41,11 @@ class DetectResult:
     event_low_ts: xr.DataArray | None = None
 
     def __post_init__(self) -> None:
+        if self.events is not None:
+            self.events.apply_persisted_metadata(
+                roles=geography.unpack_coord_roles(self.metadata.get(geography.COORD_ROLES_ATTR)),
+                spatial_columns=unpack_spatial_columns(self.metadata.get(SPATIAL_COLUMNS_ATTR)),
+            )
         payload = self.metadata.pop("_geography", None)
         if payload is None:
             return
@@ -250,6 +255,12 @@ class DetectResult:
         ds, events, metadata, closers = _ZarrAdapter().open(
             p, events_in_memory=events_in_memory, allow_incomplete=True, shard_index=shard_index
         )
+        bounds = metadata["zarr_shard_bounds"][shard_index]
+        outer = metadata["zarr_grid_spec"]["spatial_dims"][0]
+        if ds is not None:
+            # Restore full-grid geographic coordinates before taking this worker's slice.
+            ds = geography.restore_coords(ds).isel({outer: slice(bounds["outer_start"], bounds["outer_end"])})
+            metadata.pop("_geography", None)
         grids = {} if ds is None else {k: ds[k] for k in (*CLIM_VAR_NAMES, *TS_VAR_NAMES) if k in ds}
         trend_vars = {} if ds is None else {short: ds[full] for short, full in TREND_VAR_KEYS if full in ds}
         return cls(

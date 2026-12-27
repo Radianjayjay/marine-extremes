@@ -910,16 +910,22 @@ def _compare_csr(ref_cat: Any, cand_cat: Any, diag: _Diagnostics) -> None:
         return
     if a.size == 0:
         return
-    bad = a != b
-    if np.any(bad):
-        idxs = np.flatnonzero(bad)
-        first = int(idxs[0])
+    first = None
+    mismatches = 0
+    block = 1_000_000
+    for start in range(0, a.size, block):
+        bad = a[start : start + block] != b[start : start + block]
+        count = np.count_nonzero(bad)
+        if count and first is None:
+            first = start + int(np.argmax(bad))
+        mismatches += count
+    if first is not None:
         pixel = max(0, first - 1)
         diag.add_diff("csr_grid_offsets", {
             "column": "grid_offsets", "index": first, "pixel": pixel,
             "ref": int(a[first]), "cand": int(b[first]),
         })
-        extra = int(idxs.size - 1)
+        extra = mismatches - 1
         if extra:
             diag.diff_count += extra
             diag.section("csr_grid_offsets")["diffs"] += extra

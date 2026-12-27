@@ -418,6 +418,7 @@ class FileResultSink(_BaseResultSink):
         try:
             if (isinstance(self._writer, _TabularWriter) and self.fmt == "parquet") or is_zarr_region:
                 self._writer.finalize(schema, self._offsets, summary=cached_summary)
+                self._offsets = np.empty(0, dtype=np.int64)
             else:
                 self._writer.finalize(schema, self._offsets)
             if isinstance(self._writer, _CsvEntriesWriter):

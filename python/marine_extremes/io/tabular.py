@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -42,6 +41,7 @@ from marine_extremes.io.common import (
     _offsets_from_pixel_idx,
     _serialize_spatial_coords,
     _staging_path,
+    publish_staged_outputs,
 )
 from marine_extremes.streaming import SpatialTile
 
@@ -180,7 +180,7 @@ class _TabularWriter:
                     with pa.OSFile(str(self._tmp_path), "wb") as sink:
                         with pa_csv.CSVWriter(sink, empty_flat.schema) as w:
                             w.write_table(empty_flat)
-        os.replace(self._tmp_path, self.path)
+        publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
 
     def close(self) -> None:
@@ -473,6 +473,12 @@ class _CsvAdapter:
                 if used > limit:
                     raise MemoryError("CSV materialization exceeds memory_limit. Use Parquet for lazy queries.")
                 chunks.append(chunk)
+        for name in DATE_EVENT_COLS.intersection(header) - overrides.keys():
+            if any(pa.types.is_string(c[name].type) or pa.types.is_large_string(c[name].type) for c in chunks):
+                for i, chunk in enumerate(chunks):
+                    if pa.types.is_timestamp(chunk[name].type):
+                        dates = chunk[name].cast(pa.date32()).cast(pa.string())
+                        chunks[i] = chunk.set_column(chunk.schema.get_field_index(name), name, dates)
         table = pa.concat_tables(chunks, promote_options="permissive")
         chunks.clear()
         for name in numeric:
@@ -607,7 +613,7 @@ class _CsvEntriesWriter:
         self._event_bytes: int = 0
         self._tmp_path = _staging_path(path, self)
         self._finalized = False
-        # shortcut: buffers events in RAM for chronological sort, switch to external merge sort if entries exceed RAM
+        # shortcut: chronological sorting buffers events up to memory_limit, use streaming CSV or Parquet above it.
         self._chunks: list[pa.Table] = []
         self._schema: pa.Schema | None = None
         self.canonical_table: pa.Table | None = None
@@ -640,7 +646,7 @@ class _CsvEntriesWriter:
         self.canonical_table = full
         df_entries = format_event_entries(full, self.spec.spatial_dims, sort_by="time")
         df_entries.to_csv(self._tmp_path, index=False, encoding="utf-8")
-        os.replace(self._tmp_path, self.path)
+        publish_staged_outputs(((self._tmp_path, self.path),))
         self._finalized = True
 
     def close(self) -> None:

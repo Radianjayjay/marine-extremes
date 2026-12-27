@@ -6,11 +6,13 @@ import base64
 import json
 import math
 import os
+import re
 import shutil
+import time
 import uuid
 import zlib
-from collections.abc import Callable, Iterable
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Container, Iterable
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -351,7 +353,21 @@ class OutputSpec:
             for short, full in TREND_VAR_KEYS:
                 if short in result.trend:
                     grid_sources.append((full, result.trend[short], spec.spatial_dims))
+        if result.events is not None:
+            from marine_extremes.sharding.validation import _coords_equal
+
+            for name, grid, _ in grid_sources:
+                for dim, size in zip(spatial_dims, spatial_shape, strict=True):
+                    if grid.sizes.get(dim) != size or not _coords_equal(grid.coords[dim].values, spatial_coords[dim]):
+                        raise ValueError(f"Grid '{name}' spatial shape or coordinates differ from the catalog on '{dim}'.")
         return spec, grid_sources
+
+
+def _available_name(name: str, occupied: Container[str]) -> str:
+    while name in occupied:
+        name = "_" + name
+    return name
+
 
 def _is_identity_local(active_local: np.ndarray, n_pixels: int) -> bool:
     if active_local.size != n_pixels:
@@ -540,6 +556,29 @@ def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
                 lock.unlink()
 
 
+def _sweep_stale_stages(target: Path, active: set[Path]) -> None:
+    """Remove only abandoned siblings matching _staging_path's exact naming convention."""
+    pattern = re.compile(rf"\.{re.escape(target.stem)}\.tmp\.\d+\.\d+\.[0-9a-f]{{8}}{re.escape(target.suffix)}")
+    cutoff = time.time() - 86400
+    for stage in target.parent.iterdir():
+        if stage in active or not pattern.fullmatch(stage.name):
+            continue
+        try:
+            if stage.is_symlink() or stage.lstat().st_mtime >= cutoff:
+                continue
+            with _output_lock(stage, transient=True), ExitStack() as locks:
+                if os.name != "nt" and stage.is_file():
+                    # HDF5 writers can lock the staging file itself.
+                    import fcntl
+
+                    handle = locks.enter_context(stage.open("rb"))
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if stage.lstat().st_mtime < cutoff:
+                    _cleanup_path(stage)
+        except (OSError, ValueError):
+            continue
+
+
 def publish_staged_outputs(
     items: Iterable[tuple[str | Path, str | Path]],
     *,
@@ -564,18 +603,10 @@ def publish_staged_outputs(
         targets = sorted({dst.parent.resolve() / dst.name for _, dst in pairs})
         if len(targets) != len(pairs):
             raise ValueError("Duplicate publication destination.")
+        active = {src.parent.resolve() / src.name for src, _ in pairs}
         for target in targets:
             locks.enter_context(_output_lock(target, transient=True))
-            if target.is_dir() and _zarr_store_is_region(target):
-                region_target = target.with_suffix(".region")
-                region_lock_key = region_target.parent.resolve(strict=False) / f".{region_target.name}.mx.lock"
-                if region_lock_key not in _HELD_EXCLUSIVE_LOCKS:
-                    # Acquire the coordinator's exclusive region lock first so active workers fail fast.
-                    locks.enter_context(_output_lock(region_target, transient=True))
-                    raise FileExistsError(
-                        f"Refusing to replace zarr_region store '{target}' with an ordinary output. "
-                        "Use init_zarr_output(..., reinitialize=True) or choose a fresh path."
-                    )
+            _sweep_stale_stages(target, active)
         _publish_locked(pairs, verify)
 
 
@@ -583,12 +614,22 @@ def _publish_locked(pairs: list[tuple[Path, Path]], verify: Callable[[], None] |
     backups: list[tuple[Path, Path | None]] = []
     published: list[tuple[Path, os.stat_result]] = []
     try:
-        for _, dst in pairs:
+        for src, dst in pairs:
             backup: Path | None = None
             if dst.exists() or dst.is_symlink():
+                original = dst.lstat()
+                region = dst.with_suffix(".region")
+                region_lock_key = region.parent.resolve() / f".{region.name}.mx.lock"
+                is_region_locked = region_lock_key in _HELD_EXCLUSIVE_LOCKS
+                # Surface an active worker lock before refusing ordinary region replacement.
+                check_workers = dst.is_dir() and not is_region_locked and _zarr_store_is_region(dst)
+                with _output_lock(region, transient=True) if check_workers else nullcontext():
+                    validate_save_target(dst, fmt="zarr" if src.is_dir() else "file", allow_region_store=is_region_locked)
                 backup = dst.parent / f".{dst.name}.old.{os.getpid()}.{uuid.uuid4().hex}"
                 os.replace(dst, backup)
             backups.append((dst, backup))
+            if backup is not None and not os.path.samestat(original, backup.lstat()):
+                raise OSError(f"Output destination changed before backup: '{dst}'.")
         for src, dst in pairs:
             identity = src.lstat()
             os.replace(src, dst)
@@ -598,6 +639,9 @@ def _publish_locked(pairs: list[tuple[Path, Path]], verify: Callable[[], None] |
                 raise OSError(f"Published output '{dst}' is missing after replacement.")
         if verify is not None:
             verify()
+        for dst, identity in published:
+            if not os.path.samestat(identity, dst.lstat()):
+                raise OSError(f"Published destination changed during publication: '{dst}'.")
     except BaseException as publish_error:
         recovery_errors: list[str] = []
         for dst, identity in reversed(published):
@@ -728,19 +772,42 @@ def _encode_csr_counts(grid_offsets: np.ndarray, *, block_pixels: int = 1_048_57
 
 def _decode_csr_counts(encoded: str | bytes, max_bytes: int | None = None) -> np.ndarray:
     """Decode delta-compressed CSR counts back to cumulative int64 grid_offsets."""
+    def blocks():
+        dobj = zlib.decompressobj()
+        for start in range(0, len(raw), 1 << 20):
+            chunk = raw[start : start + (1 << 20)]
+            while chunk:
+                yield dobj.decompress(chunk, 8 << 20)
+                if dobj.unused_data:
+                    raise ValueError("Trailing compressed data")
+                chunk = dobj.unconsumed_tail
+        if not dobj.eof:
+            raise ValueError("Incomplete or oversized compressed stream")
+
     try:
         raw = base64.b64decode(encoded, validate=True)
-        dobj = zlib.decompressobj()
-        data = dobj.decompress(raw, max_bytes or 0)
-        if not dobj.eof or dobj.unused_data:
-            raise ValueError("Incomplete or oversized compressed stream")
-        counts = np.frombuffer(data, dtype=np.int64)
+        capacity = max_bytes if max_bytes is not None else sum(map(len, blocks()))
+        offsets = np.empty(capacity // 8 + 1, dtype=np.int64)
+        offsets[0] = 0
+        dest = memoryview(offsets[1:]).cast("B")
+        written = 0
+        for block in blocks():
+            end = written + len(block)
+            if end > len(dest):
+                raise ValueError("Oversized compressed stream")
+            dest[written:end] = block
+            # Compressed input boundaries can split an int64. Sum only complete counts.
+            start = written // 8 + 1
+            counts = offsets[start : end // 8 + 1]
+            if counts.size:
+                counts[0] += offsets[start - 1]
+                counts.cumsum(out=counts)
+            written = end
+        if written % 8:
+            raise ValueError("Incomplete int64 count")
+        return offsets[:written // 8 + 1]
     except (ValueError, zlib.error) as exc:
         raise ValueError(f"Invalid compressed CSR metadata: {exc}") from exc
-    offsets = np.empty(counts.size + 1, dtype=np.int64)
-    offsets[0] = 0
-    np.cumsum(counts, out=offsets[1:])
-    return offsets
 
 def _offsets_from_pixel_idx(batches: Iterable[np.ndarray], n_pixels: int, start: int = 0) -> np.ndarray:
     """Rebuild CSR from sorted batches, including ordering across batch boundaries."""

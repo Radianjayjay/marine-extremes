@@ -6,6 +6,8 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
+import stat
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
@@ -32,6 +34,7 @@ from marine_extremes.io.common import (
     CATEGORY_MISSING,
     DIAGNOSTIC_NAMES,
     OutputSpec,
+    _available_name,
     _cleanup_path,
     _common_meta_attrs,
     _compute_bounded_chunks,
@@ -107,6 +110,30 @@ def _shard_bounds_dict(bounds: Any) -> dict[str, Any]:
     }
 
 
+def _grid_chunk_size(path: Path) -> int:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Invalid Zarr grid chunk: '{path}'.")
+    return info.st_size
+
+
+def _shard_grid_chunks(root: Any, path: Path, bounds: Any) -> dict[str, list[tuple[str, int]]]:
+    chunks = {}
+    for name in ALL_GRID_VAR_NAMES.intersection(root.attrs["zarr_schema_spec"]):
+        arr = root[name]
+        width = arr.chunks[0]
+        entries = chunks[name] = []
+        # Coordinator chunks are disjoint across outer slices, including uneven shards.
+        for outer in range(bounds.outer_start // width, (bounds.outer_end - 1) // width + 1):
+            for rest in np.ndindex(arr.cdata_shape[1:]):
+                key = f"{name}/{arr.metadata.encode_chunk_key((outer, *rest))}"
+                try:
+                    entries.append((key, _grid_chunk_size(path / key)))
+                except FileNotFoundError:
+                    continue  # Zarr omits all-fill chunks.
+    return chunks
+
+
 def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Path:
     """Atomically publish one worker's completion record."""
     attrs = spec.attrs
@@ -133,7 +160,9 @@ def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Pa
     root = zarr.open_group(str(store_path), mode="r")
     if not attrs.get("run_id") or root.attrs.get("run_id") != attrs["run_id"]:
         raise ValueError("Zarr run_id changed during shard write.")
-    marker["shard_bounds"] = _shard_bounds_dict(region_plan(root)[index])
+    bounds = region_plan(root)[index]
+    marker["shard_bounds"] = _shard_bounds_dict(bounds)
+    marker["grid_chunks"] = _shard_grid_chunks(root, store_path, bounds)
     temporary = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.{id(spec)}.tmp")
     try:
         with temporary.open("x", encoding="utf-8") as handle:
@@ -195,6 +224,17 @@ def verified_marker(path: Path, attrs: Any, bounds: Any) -> dict[str, Any] | Non
                 and marker["companion_parquet"] == str(companion.resolve())
                 and marker["companion_size"] == companion.stat().st_size
                 and marker["companion_sha256"] == file_sha256(companion)):
+            if "grid_chunks" in marker:
+                chunks = marker["grid_chunks"]
+                if not isinstance(chunks, dict) or chunks.keys() != ALL_GRID_VAR_NAMES.intersection(attrs["zarr_schema_spec"]):
+                    return None
+                for name, entries in chunks.items():
+                    if not isinstance(entries, list):
+                        return None
+                    for key, size in entries:
+                        if (not re.fullmatch(rf"{name}/c(?:/[0-9]+)+", key)
+                                or type(size) is not int or _grid_chunk_size(path / key) != size):
+                            return None
             return marker
     except (OSError, KeyError, TypeError, ValueError):
         pass
@@ -344,7 +384,9 @@ class _ZarrWriter:
             raise
 
     def _init_events_group(self, schema: pa.Schema) -> None:
-        grp = self._group.create_group("events")
+        group_name = _available_name("events", (*self.spec.spatial_dims, self.spec.time_dim))
+        self._group.attrs["marine_extremes_events_group"] = group_name
+        grp = self._group.create_group(group_name)
         self._ev_grp = grp
         self._ev_cols_order = []
         for fld in schema:
@@ -410,6 +452,13 @@ class _ZarrWriter:
         self._group = None
         if not self._finalized:
             _cleanup_path(self._tmp_path)
+
+
+def _zarr_events_group(root: Any) -> Any:
+    import zarr
+
+    group = root.get(root.attrs.get("marine_extremes_events_group", "events"))
+    return group if isinstance(group, zarr.Group) else None
 
 
 def _read_zarr_events_group(
@@ -570,7 +619,7 @@ class _ZarrAdapter:
         meta = json.loads(meta_json) if meta_json else {}
         cal = calendar if calendar is not None else meta.get("calendar")
         dres = date_resolution if date_resolution is not None else meta.get("date_resolution")
-        return _read_zarr_events_group(root["events"], start=start, stop=stop, calendar=cal, date_resolution=dres)
+        return _read_zarr_events_group(_zarr_events_group(root), start=start, stop=stop, calendar=cal, date_resolution=dres)
 
     def open(
         self,
@@ -612,8 +661,8 @@ class _ZarrAdapter:
         has_grids = any(v in root for v in ALL_GRID_VAR_NAMES)
 
         catalog = None
-        if "events" in root and "grid_offsets" in root["events"]:
-            ev_grp = root["events"]
+        ev_grp = _zarr_events_group(root)
+        if ev_grp is not None and "grid_offsets" in ev_grp:
             grid_offsets = ev_grp["grid_offsets"][...]
             if events_in_memory:
                 store = MemoryEventStore(
