@@ -58,7 +58,12 @@ class _TileLayout:
         total = math.prod(spec.spatial_shape)
         self.start, self.stop = flat or (0, total)
         self.regular = self.start == 0 and self.stop == total
-        if self.regular:
+        if total == 0 or self.start >= self.stop:
+            self.widths = spec.spatial_shape
+            self.largest = 0
+            self.counts = (0,)
+            self.count = 0
+        elif self.regular:
             first = next(iter(self))
             self.widths = first.tile_shape
             self.largest = first.n_pixels
@@ -69,6 +74,8 @@ class _TileLayout:
             self.count, self.largest = _count_shard_tiles(spec.spatial_shape, cap, self.start, self.stop)
 
     def __iter__(self):
+        if getattr(self, "count", None) == 0:
+            return iter(())
         if self.regular:
             return streaming.iter_spatial_tiles(*self.args)
         # unravel_index can promote flat offsets to NumPy scalars. Cache manifests require JSON integers.

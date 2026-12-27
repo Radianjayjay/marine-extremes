@@ -83,7 +83,7 @@ def test_multiprocess_direct_spool_matches_fallback_raw_bits(lengths, n_lat, n_l
         ):
             with patch("marine_extremes.spool._load_tile_2d", wraps=mx.streaming._load_tile_2d) as fallback:
                 with mx.open_spool(
-                    paths, var="sst", working_dtype=working_dtype, spool_dir=root / "fast", memory_limit="8MB"
+                    paths, var="sst", working_dtype=working_dtype, spool_dir=root / "fast", memory_limit="1GB"
                 ) as fast:
                     fast_raw = _raw_spool_arrays(fast)
                 assert fallback.call_count == 0
@@ -91,7 +91,7 @@ def test_multiprocess_direct_spool_matches_fallback_raw_bits(lengths, n_lat, n_l
         with patch.dict(os.environ, {"MX_SPOOL_WORKERS": "0"}):
             with patch("marine_extremes.spool._load_tile_2d", wraps=mx.streaming._load_tile_2d) as fallback:
                 with mx.open_spool(
-                    paths, var="sst", working_dtype=working_dtype, spool_dir=root / "fallback", memory_limit="8MB"
+                    paths, var="sst", working_dtype=working_dtype, spool_dir=root / "fallback", memory_limit="1GB"
                 ) as slow:
                     slow_raw = _raw_spool_arrays(slow)
                 assert fallback.call_count > 0

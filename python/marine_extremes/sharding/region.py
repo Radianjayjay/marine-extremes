@@ -109,7 +109,7 @@ def init_zarr_output(
         ExternalClimatology,
         FixedThreshold,
         MovingBaseline,
-        _open_external_clim_array,
+        _external_variable,
         normalize_baseline,
         reference_dtype,
     )
@@ -183,12 +183,20 @@ def init_zarr_output(
             with ExitStack() as refs:
                 values = []
                 if isinstance(base, ExternalClimatology):
+                    from marine_extremes.streaming import open_path_dataset
+
                     for source, names in ((base.seas, ("seas", "clim")), (base.thresh_high, ("thresh_high",)),
                                           (base.thresh_low, ("thresh_low",))):
-                        value, closers = _open_external_clim_array(source, names)
-                        for closer in closers:
-                            refs.callback(closer.close)
-                        values.append(value)
+                        if source is None:
+                            continue
+                        if isinstance(source, (str, Path)):
+                            ds_ext, _ = open_path_dataset(source)
+                            refs.callback(ds_ext.close)
+                            values.append(_external_variable(ds_ext, names))
+                        elif isinstance(source, xr.Dataset):
+                            values.append(_external_variable(source, names))
+                        else:
+                            values.append(source)
                 elif isinstance(base, FixedThreshold):
                     values = [base.climatology, base.threshold_high, base.threshold_low]
                 elif getattr(base, "clim_data", None) is not None:

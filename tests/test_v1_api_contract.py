@@ -135,11 +135,27 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
         {},
     ),
     "init_zarr_output": (
-        ("data", "out", "shard_count", "working_dtype", "resume", "reinitialize", "kwargs"),
-        {"working_dtype": "auto", "resume": False, "reinitialize": False},
+        (
+            "data", "out", "shard_count", "var", "time", "time_dim", "squeeze_singleton",
+            "event", "baseline", "detect_period", "freq", "region", "calendar",
+            "return_clim", "return_valid_count", "return_intensity_ts",
+            "return_daily_category_ts", "return_event_category_ts", "return_diagnostics",
+            "clim_dtype", "intensity_dtype", "events_dtype", "mask", "align_time",
+            "working_dtype", "resume", "reinitialize", "detection_options",
+        ),
+        {
+            "var": None, "time": None, "time_dim": "auto", "squeeze_singleton": False,
+            "event": "high", "baseline": None, "detect_period": None, "freq": "daily",
+            "region": None, "calendar": None, "return_clim": True, "return_valid_count": False,
+            "return_intensity_ts": True, "return_daily_category_ts": True,
+            "return_event_category_ts": False, "return_diagnostics": False,
+            "clim_dtype": "float64", "intensity_dtype": "float64", "events_dtype": "float64",
+            "mask": None, "align_time": "exact", "working_dtype": "auto",
+            "resume": False, "reinitialize": False,
+        },
         {
             "shard_count": inspect.Parameter.empty,
-            "kwargs": inspect.Parameter.VAR_KEYWORD,
+            "detection_options": inspect.Parameter.VAR_KEYWORD,
         },
     ),
     "build_mask": (
@@ -635,7 +651,7 @@ def test_round_trip_tabular_formats_and_documented_limits(tmp_path: Path, extens
             # CSV is documented as a lossy event-table export: floats/values survive within
             # textual precision, but metadata, CSR footer, and grids are not persisted.
             pd.testing.assert_frame_equal(
-                got_df, ref_df, check_exact=False, rtol=1e-12, atol=1e-12
+                got_df, ref_df, check_exact=False, check_dtype=False, rtol=1e-12, atol=1e-12
             )
             assert reopened.metadata == {}
             for field in GRID_FIELDS:

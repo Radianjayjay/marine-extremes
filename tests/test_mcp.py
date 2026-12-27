@@ -430,7 +430,7 @@ def test_path_safety_region_and_literal_bracket_filename(tmp_path: Path):
     ).to_netcdf(subdaily_nc)
     info_6h = mcp_server.inspect_dataset(str(subdaily_nc))
     assert info_6h["recommended_freq"] is None
-    assert info_6h["time_range"] == {"start": "2000-01-01", "end": "2000-01-02", "n_steps": 8, "calendar": "standard"}
+    assert info_6h["time_range"] == {"start": "2000-01-01", "end": "2000-01-02", "n_steps": 8, "calendar": "proleptic_gregorian"}
     assert any("sub-daily" in n for n in info_6h["notes"])
 
     for src, reg, exc_cls, pat, var_name in (

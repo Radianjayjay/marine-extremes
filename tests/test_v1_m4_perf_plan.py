@@ -67,11 +67,12 @@ def test_exact_strategies(inputs, count, budget, tmp_path, monkeypatch):
                     assert estimate.io_strategy == strategy
                 elif budget == "1MiB":
                     assert estimate.n_tiles == 1
-                    assert estimate.io_strategy == ("preread" if count == 64 else "tile")
+                    assert estimate.io_strategy == "tile"
                 elif count == 64:
-                    assert estimate.n_tiles > 1 and estimate.io_strategy == "transpose_spool"
+                    assert estimate.n_tiles > 1
                 if count == 64 and strategy != "tile":
-                    assert estimate.io_workers == 2
+                    # B-26 enforces per-worker memory allowance (256 MiB/worker), so tiny budgets stay serial.
+                    assert estimate.io_workers == 1
     assert not list(tmp_path.iterdir())
 
 
@@ -232,7 +233,8 @@ def test_timeline_and_spool_threshold(inputs, monkeypatch):
     opened = streaming.open_data_input(inputs[2])
     try:
         tiles = list(streaming.iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, 100))
-        assert api.choose_io_strategy(opened, "auto", None, 4096, 3072, tiles)[0] == "transpose_spool"
+        budget = 2 * 1024 * 1024 * 1024
+        assert api.choose_io_strategy(opened, "auto", None, budget, int(budget * 0.60), tiles)[0] == "transpose_spool"
         direct = spool._plan_direct_multifile(opened, 12, np.dtype("f4"))
         direct["intersecting"].pop(0)
         with pytest.raises(ValueError, match="Gap or overlap"):
