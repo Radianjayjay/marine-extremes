@@ -11,12 +11,15 @@ import numpy as np
 import pyarrow as pa
 import xarray as xr
 
+from marine_extremes import geography
 from marine_extremes.calendar import CalendarInfo
 from marine_extremes.catalog import (
     EventCatalog,
     EventSummaryAccumulator,
     build_arrow_table_from_core,
     empty_event_table,
+    is_str_dtype,
+    spatial_event_columns,
 )
 from marine_extremes.io.common import (
     CATEGORY_MISSING,
@@ -118,6 +121,7 @@ class _BaseResultSink:
 
     def __init__(self, spec: OutputSpec) -> None:
         self.spec = spec
+        self._coord_roles = geography.unpack_coord_roles(spec.attrs.get(geography.COORD_ROLES_ATTR))
         self._offsets = np.zeros(spec.total_pixels + 1, dtype=np.int64)
         self._running_events = 0
         self._last_flat_end = 0
@@ -179,6 +183,7 @@ class _BaseResultSink:
             self.spec.spatial_dims,
             ev_shape,
             ev_coords,
+            coord_roles=self._coord_roles,
             pixel_offset_base=self.spec.event_pixel_base + tile.flat_start,
             float_dtype=self.spec.events_dtype,
         )
@@ -289,6 +294,7 @@ class InMemoryResultSink(_BaseResultSink):
             spec.spatial_coords,
             calendar=spec.attrs.get("calendar"),
             date_resolution=spec.attrs.get("date_resolution"),
+            coord_roles=self._coord_roles,
             cached_summary=self._build_summary(),
         )
         sp_coords: dict[str, Any] = {d: spec.spatial_coords[d] for d in spec.spatial_dims}
@@ -341,6 +347,7 @@ class FileResultSink(_BaseResultSink):
         super().__init__(spec)
         self.path = path
         self.fmt = fmt
+        self._mem_bytes = mem_bytes
         self._staged_path = _staging_path(path, self) if spec.defer_publish else None
         writer_path = self._staged_path or path
         writer_spec = dataclasses.replace(spec, defer_publish=False)
@@ -445,6 +452,7 @@ class FileResultSink(_BaseResultSink):
                 self.spec.spatial_coords,
                 calendar=cal,
                 date_resolution=dres,
+                coord_roles=self._coord_roles,
                 cached_summary=cached_summary,
             )
             return DetectResult(events=cat, metadata=dict(self.spec.attrs), out_path=self.path)
@@ -452,17 +460,18 @@ class FileResultSink(_BaseResultSink):
             # CSV files do not embed full spatial metadata/empty cells; preserve the run's full grid here.
             cal = self.spec.attrs.get("calendar")
             dres = self.spec.attrs.get("date_resolution")
-            string_dtypes = {
-                name: str
+            mapping = spatial_event_columns(self.spec.spatial_dims)
+            coord_dtypes = {
+                mapping[name][0]: str if is_str_dtype(values.dtype) else values.dtype
                 for name, values in self.spec.spatial_coords.items()
-                if values.dtype.kind in ("O", "U", "S")
             }
             tbl_csv = _CsvAdapter.read_events(
                 read_path,
                 calendar=cal,
                 date_resolution=dres,
-                dtype=string_dtypes,
-                keep_default_na=not string_dtypes,
+                mem_bytes=self._mem_bytes,
+                dtype=coord_dtypes,
+                keep_default_na=str not in coord_dtypes.values(),
             )
             cat = EventCatalog(
                 tbl_csv,
@@ -472,11 +481,14 @@ class FileResultSink(_BaseResultSink):
                 self.spec.spatial_coords,
                 calendar=cal,
                 date_resolution=dres,
+                coord_roles=self._coord_roles,
                 cached_summary=cached_summary,
             )
             return DetectResult(events=cat, metadata=dict(self.spec.attrs), out_path=self.path)
         res = DetectResult.open(read_path, events_in_memory=False)
         res.out_path = self.path
+        if res.events is not None:
+            res.events.apply_persisted_metadata(roles=self._coord_roles)
         if res.events is not None and res.events._cached_summary is None:
             res.events._cached_summary = cached_summary
         return res

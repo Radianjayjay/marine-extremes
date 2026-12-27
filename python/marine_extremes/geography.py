@@ -48,7 +48,10 @@ def coord_attrs_are_longitude(attrs: Any) -> bool:
     get = attrs.get if hasattr(attrs, "get") else (lambda k, d=None: d)
     if str(get("standard_name", "") or "").strip().lower() == "longitude":
         return True
-    return str(get("axis", "") or "").strip().upper() == "X" and "degree" in str(get("units", "") or "").lower()
+    units = str(get("units", "")).strip().lower().replace("_", "")
+    return units in {"degreeeast", "degreeseast", "degreee", "degreese"} or (
+        str(get("axis", "")).strip().upper() == "X" and units in {"degree", "degrees"}
+    )
 
 
 def coord_attrs_are_latitude(attrs: Any) -> bool:
@@ -57,7 +60,10 @@ def coord_attrs_are_latitude(attrs: Any) -> bool:
     get = attrs.get if hasattr(attrs, "get") else (lambda k, d=None: d)
     if str(get("standard_name", "") or "").strip().lower() == "latitude":
         return True
-    return str(get("axis", "") or "").strip().upper() == "Y" and "degree" in str(get("units", "") or "").lower()
+    units = str(get("units", "")).strip().lower().replace("_", "")
+    return units in {"degreenorth", "degreesnorth", "degreen", "degreesn"} or (
+        str(get("axis", "")).strip().upper() == "Y" and units in {"degree", "degrees"}
+    )
 
 
 def coord_role(dim: Any, attrs: Any = None) -> dict[str, str]:
@@ -89,57 +95,6 @@ def coord_roles_from_da(da: Any, dims: Any) -> dict[str, dict[str, str]]:
 
 def role_is_longitude(role: Any) -> bool:
     return bool(role) and str(role.get("role", "")).lower() == "longitude"
-
-
-# --- in-process registry: detect() -> EventCatalog without a file round trip ---
-
-_ROLE_REGISTRY: dict[str, list[tuple[np.ndarray, dict[str, str]]]] = {}
-_REGISTRY_MAX_ENTRIES = 32
-
-
-def register_coord_roles(dims: Any, coords: Any, roles: Any) -> None:
-    """Remember the CF roles of ``coords`` so a later catalog on the same grid can recover them."""
-    if not roles:
-        return
-    for dim, role in roles.items():
-        if not role or dim not in coords:
-            continue
-        values = np.asarray(coords[dim])
-        entries = _ROLE_REGISTRY.setdefault(dim, [])
-        for i, (known, _) in enumerate(entries):
-            if known.shape == values.shape and known.dtype == values.dtype and np.array_equal(known, values):
-                entries[i] = (values.copy(), dict(role))
-                break
-        else:
-            entries.append((values.copy(), dict(role)))
-            del entries[:-_REGISTRY_MAX_ENTRIES]
-
-
-def lookup_coord_roles(dims: Any, coords: Any) -> dict[str, dict[str, str]]:
-    """Recover registered roles for ``coords`` (exact grid match, then whole-subset match)."""
-    out: dict[str, dict[str, str]] = {}
-    if not coords:
-        return out
-    for dim in dims:
-        if dim not in coords:
-            continue
-        values = np.asarray(coords[dim])
-        entries = _ROLE_REGISTRY.get(dim, ())
-        for known, role in entries:
-            if known.shape == values.shape and known.dtype == values.dtype and np.array_equal(known, values):
-                out[dim] = dict(role)
-                break
-        else:
-            for known, role in entries:
-                if 0 < known.size <= values.size and np.all(np.isin(known, values)):
-                    out[dim] = dict(role)
-                    break
-    return out
-
-
-def clear_coord_roles() -> None:
-    """Drop every registered coordinate role (test helper)."""
-    _ROLE_REGISTRY.clear()
 
 
 # --- persistence helpers ---
@@ -271,12 +226,20 @@ def _pair(axes, lat, lon):
     }
 
 
+class _GeographicCoords(dict):
+    """Carry dimension roles alongside optional auxiliary variables into output metadata."""
+
+    def __init__(self, da, dims):
+        super().__init__()
+        self.roles = coord_roles_from_da(da, dims)
+        variables = geographic_variables(da, dims)
+        if variables:
+            lat, lon = variables["lat"], variables["lon"]
+            self.update(_pair(lat.dims, np.asarray(lat.values, dtype=np.float64), np.asarray(lon.values, dtype=np.float64)))
+
+
 def geographic_coords(da, dims):
-    variables = geographic_variables(da, dims)
-    if not variables:
-        return {}
-    lat, lon = variables["lat"], variables["lon"]
-    return _pair(lat.dims, np.asarray(lat.values, dtype=np.float64), np.asarray(lon.values, dtype=np.float64))
+    return _GeographicCoords(da, dims)
 
 
 def region_mask(geo, bounds, dims, shape):
@@ -300,13 +263,14 @@ def region_mask(geo, bounds, dims, shape):
 
 def pack(geo, dims):
     """Keep one copy per grid, including in event-only file metadata."""
+    attrs = pack_coord_roles(getattr(geo, "roles", None))
     if not geo:
-        return {}
+        return attrs
     raw = np.stack([geo["lat"].values, geo["lon"].values]).astype("<f8", copy=False).tobytes()
     payload = {"dims": list(dims), "data": base64.b64encode(zlib.compress(raw)).decode("ascii")}
     if geo["lat"].dims != tuple(dims):
         payload["axes"] = list(geo["lat"].dims)
-    return {"_geography": payload}
+    return {**attrs, "_geography": payload}
 
 
 def unpack(payload, dims, shape):

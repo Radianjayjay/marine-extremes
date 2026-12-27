@@ -24,6 +24,7 @@ from marine_extremes import _core, runtime
 from marine_extremes.runtime import _FALLOCATE_SAFE_FS, check_spool_disk_space
 from marine_extremes.spool_cache import cache_path, read_manifest
 from marine_extremes.streaming import (
+    _WORKER_BYTES,
     OpenedInput,
     SpatialTile,
     _active_box,
@@ -34,6 +35,7 @@ from marine_extremes.streaming import (
     _load_tile_2d,
     _pool_limit,
     _read_direct_netcdf_slice,
+    _reader_allowance,
     _scatter_box,
     _single_thread_spawn_env,
     _static_tile_selection,
@@ -400,7 +402,9 @@ def direct_reader_limits(
         return 1, 0, "parallel reading disabled by MX_SPOOL_WORKERS"
     if count < _SPOOL_FAST_MIN_FILES and override is None:
         return 1, 0, f"small collection ({count} files)"
-    cap, network, reason = _pool_limit(paths[0], resources or runtime.probe_host_resources())
+    resources = resources or runtime.probe_host_resources()
+    allowance = _reader_allowance(resources, budget)
+    cap, network, reason = _pool_limit(paths[0], resources, allowance=allowance)
     # Tiny local slices can cost less than spawn even across hundreds of files.
     # Charge compressed frames and remote opens a higher cost than local slices.
     compressed = detect_compressed_fullframe_netcdf(opened.da, opened.time_dim)
@@ -413,11 +417,12 @@ def direct_reader_limits(
     frame = max(array_bytes // n_time, opened.da.nbytes // n_time, 1)
     # Allow for decoded slabs, IPC copies and queued results. One file per task,
     # split long files so each worker has a bounded amount of outstanding work.
-    workers = min(cap, count, override or max(2, count // 128), budget // (8 * frame))
+    workers = min(cap, count, override or max(2, count // 128), allowance // (_WORKER_BYTES + 8 * frame))
     detail = f"{count} files, {array_bytes} bytes, {reason}"
     if workers < 2:
         return 1, 0, f"serial reader (worker or frame budget limit, {detail})"
-    steps = max(1, min(64 * 1024**2, budget // (8 * workers)) // frame)
+    slab_bytes = (allowance - workers * _WORKER_BYTES) // (8 * workers)
+    steps = max(1, min(64 * 1024**2, slab_bytes) // frame)
     return workers, steps, detail
 
 

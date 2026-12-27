@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from marine_extremes import geography
-from marine_extremes.catalog import EventCatalog
+from marine_extremes.catalog import EventCatalog, _parquet_chunks_for_runs
 from marine_extremes.io.common import _decode_csr_counts
 from marine_extremes.io.tabular import _parquet_summary, _ParquetAdapter
 
@@ -195,6 +195,19 @@ class _ShardStore:
                 parts.append(part.replace_schema_metadata(None))
         return pa.concat_tables(parts) if parts else self.schema.empty_table()
 
+    def iter_runs(self, columns, runs, chunk_rows):
+        by_shard: dict[int, list[tuple[int, int]]] = {}
+        for start, stop in runs:
+            for i in range(bisect_right(self.ends, start), len(self.paths)):
+                base = self.ends[i - 1] if i else 0
+                if base >= stop:
+                    break
+                by_shard.setdefault(i, []).append((max(start - base, 0), min(stop, self.ends[i]) - base))
+        for i, local in by_shard.items():
+            base = self.ends[i - 1] if i else 0
+            for offset, table, groups in _parquet_chunks_for_runs(self.paths[i], columns, local, chunk_rows):
+                yield base + offset, table.replace_schema_metadata(None), groups
+
     def iter_chunks(
         self, n_rows: int, chunk_rows: int = 200_000, columns: Sequence[str] | None = None,
     ) -> Iterator[pa.Table]:
@@ -243,6 +256,7 @@ def open_shards(inputs: str | Path | Sequence[str | Path]) -> EventCatalog:
         ref.full_spatial_shape,
         coords,
         store=_ShardStore(ordered, schema, offsets),
+        coord_roles=geography.unpack_coord_roles(ref.metadata.get(geography.COORD_ROLES_ATTR)),
         cached_summary=_merge_parquet_summaries(ordered, offsets, ref.spatial_dims, ref.full_spatial_shape),
     )
     catalog.geographic_coords = geography.merged_coords(ordered)
