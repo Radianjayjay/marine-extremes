@@ -270,3 +270,16 @@ def test_s10_moving_baseline_window_years_strict_in_config():
         _parse_baseline({"kind": "moving", "window_years": True})
     with pytest.raises(ValueError, match="window_years"):
         _parse_baseline({"kind": "moving", "window_years": 0})
+
+
+def test_i05_duplicate_yaml_merge_keys_rejected(tmp_path):
+    cfg = tmp_path / "dup_merge.yaml"
+    cfg.write_text(
+        "a: &a {x: 1}\n"
+        "b:\n"
+        "  <<: *a\n"
+        "  <<: {x: 2}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate merge key"):
+        _load_config(cfg)

@@ -153,8 +153,17 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
         explicit: dict[Any, Any] = {}
         explicit_lines: dict[Any, int] = {}
         merged: dict[Any, Any] = {}
+        merge_line: int | None = None
         for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
+                line = key_node.start_mark.line + 1
+                column = key_node.start_mark.column + 1
+                if merge_line is not None:
+                    raise ValueError(
+                        f"duplicate merge key '<<' in YAML mapping at line {line}, column {column} "
+                        f"(first defined at line {merge_line})."
+                    )
+                merge_line = line
                 merged_value = self.construct_object(value_node, deep=True)
                 sources = merged_value if isinstance(merged_value, list) else [merged_value]
                 for src in sources:

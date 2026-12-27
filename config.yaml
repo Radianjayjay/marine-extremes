@@ -523,3 +523,15 @@ memory_limit: auto
 #   #   1 sample std | 样本标准差
 #   #   0 population std | 总体标准差
 #   var_ddof: 1
+
+# Provenance hashing mode (attached at detect() time for both out=... and in-memory runs)
+# 来源指纹记录模式（在 detect() 阶段统一生成，兼容直接落盘与内存后保存）
+# Options 可选值:
+#   full     compute input_hash, baseline_hash, experiment_hash | 完整计算输入/基线/实验指纹
+#   minimal  skip expensive content hashes and record hash_skipped_reason | 跳过高开销内容指纹并记录原因
+#   off      disable content hashing and record hash_skipped_reason | 关闭内容指纹并记录原因
+# provenance: full
+
+# Skip already-verified completed shards on restart (sharded runs only)
+# 重启时跳过已核验完成的完整分片（仅分片模式生效）
+# resume: false
