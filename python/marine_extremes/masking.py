@@ -7,6 +7,7 @@ import math
 import threading
 import weakref
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -30,6 +31,9 @@ from marine_extremes.streaming import (
     slice_region,
 )
 
+# ============================================================================
+# Mask rules: parsing, validation and value predicates
+# ============================================================================
 
 def _as_numpy_or_da(obj: Any, name: str) -> xr.DataArray | np.ndarray:
     if isinstance(obj, (xr.DataArray, np.ndarray)):
@@ -221,6 +225,217 @@ def _match_normalized_values(arr: Any, vals: Sequence[int | float], tol: float) 
         hit = np.abs(arr - float(v)) <= tol
         matched = hit if matched is None else (matched | hit)
     return matched
+
+def _eval_aux_keep(
+    aux: Any,
+    *,
+    lo_a: float | None,
+    hi_a: float | None,
+    inc_lo: bool,
+    inc_hi: bool,
+    na_vals: Sequence[int | float] | None,
+    ex_vals: Sequence[int | float] | None,
+    aux_nan_as_valid: bool,
+    tol: float,
+) -> Any:
+    is_aux_na = np.isnan(aux)
+    if na_vals is not None:
+        is_aux_na = is_aux_na | _match_normalized_values(aux, na_vals, tol)
+    valid_aux = np.isfinite(aux) & (~is_aux_na)
+    if lo_a is not None or hi_a is not None:
+        valid_aux = valid_aux & _in_bounds(aux, lo_a, hi_a, inc_lo=inc_lo, inc_hi=inc_hi)
+    keep_aux = (is_aux_na | valid_aux) if aux_nan_as_valid else valid_aux
+    if ex_vals is not None:
+        keep_aux = keep_aux & (~_match_normalized_values(aux, ex_vals, tol))
+    return keep_aux
+
+def _eval_data_keep(
+    data: Any,
+    *,
+    ex_vals: Sequence[int | float] | None,
+    ex_range: tuple[float | None, float | None] | None,
+    val_range: tuple[float | None, float | None] | None,
+    tol: float,
+) -> Any:
+    is_nan_d = np.isnan(data)
+    acc: Any = None
+    if ex_vals is not None:
+        c = ~((~is_nan_d) & _match_normalized_values(data, ex_vals, tol))
+        acc = c if acc is None else (acc & c)
+    if ex_range is not None:
+        lo_e, hi_e = ex_range
+        c = ~((~is_nan_d) & _in_bounds(data, lo_e, hi_e))
+        acc = c if acc is None else (acc & c)
+    if val_range is not None:
+        lo_v, hi_v = val_range
+        c = is_nan_d | (np.isfinite(data) & _in_bounds(data, lo_v, hi_v))
+        acc = c if acc is None else (acc & c)
+    assert acc is not None
+    return acc
+
+@dataclass(frozen=True)
+class _MaskRules:
+    """Validated, normalized exclusion rules: what to exclude, independent of how they are evaluated."""
+
+    scope: Literal["step", "pixel"]
+    align_time: Literal["exact", "date"]
+    max_excluded_fraction: float
+    tol: float
+    time_dim: str | int | None
+    invert_mask: bool
+    mask: xr.DataArray | np.ndarray | None
+    aux: xr.DataArray | np.ndarray | None
+    aux_min: float | None
+    aux_max: float | None
+    inc_lo: bool
+    inc_hi: bool
+    aux_na_vals: list[int | float] | None
+    aux_ex_vals: list[int | float] | None
+    aux_nan_as_valid: bool | None
+    data: xr.DataArray | np.ndarray | None
+    exclude_values: list[int | float] | None
+    exclude_range: tuple[float | None, float | None] | None
+    valid_range: tuple[float | None, float | None] | None
+
+    @property
+    def needs_data(self) -> bool:
+        """Whether primary data values take part in the rules."""
+        return self.exclude_values is not None or self.exclude_range is not None or self.valid_range is not None
+
+
+def _normalize_mask_rules(
+    data: xr.DataArray | np.ndarray | None = None,
+    *,
+    mask: xr.DataArray | np.ndarray | None = None,
+    invert_mask: bool = False,
+    aux: xr.DataArray | np.ndarray | None = None,
+    aux_max: float | None = None,
+    aux_min: float | None = None,
+    aux_inclusive: bool | Literal["both", "neither", "left", "right"] = True,
+    aux_exclude_value: float | Sequence[float] | np.ndarray | None = None,
+    aux_na_value: float | Sequence[float] | np.ndarray | None = None,
+    aux_nan_as_valid: bool | None = None,
+    exclude_value: float | Sequence[float] | np.ndarray | None = None,
+    atol: float = 1e-6,
+    exclude_range: tuple[float | None, float | None] | None = None,
+    valid_range: tuple[float | None, float | None] | None = None,
+    scope: Literal["step", "pixel"] = "step",
+    max_excluded_fraction: float = 0.0,
+    time_dim: str | int | None = "auto",
+    align_time: Literal["exact", "date"] = "exact",
+) -> _MaskRules:
+    """Validate and normalize ``build_mask`` arguments; touches array types only, never array data."""
+    if scope not in ("step", "pixel"):
+        raise ValueError(f"scope must be 'step' or 'pixel', got {scope!r}.")
+    eff_align = _validate_align_time(align_time)
+    max_frac = _check_finite_float(max_excluded_fraction, "max_excluded_fraction")
+    if not (0.0 <= max_frac <= 1.0):
+        raise ValueError(f"max_excluded_fraction must be in [0.0, 1.0], got {max_excluded_fraction!r}.")
+    tol = _check_finite_float(atol, "atol")
+    if tol < 0.0:
+        raise ValueError(f"atol must be >= 0, got {atol!r}.")
+    inc_lo, inc_hi = _parse_inclusive(aux_inclusive, "aux_inclusive")
+    if isinstance(time_dim, (bool, np.bool_)):
+        raise TypeError("time_dim must be a dimension name, axis integer, 'auto', or None, not bool.")
+
+    need_data = exclude_value is not None or exclude_range is not None or valid_range is not None
+    if aux is None and (
+        aux_max is not None
+        or aux_min is not None
+        or aux_exclude_value is not None
+        or aux_na_value is not None
+        or aux_nan_as_valid is not None
+        or not (inc_lo and inc_hi)
+    ):
+        raise ValueError(
+            "aux_max, aux_min, aux_inclusive, aux_exclude_value, aux_na_value, and aux_nan_as_valid require aux to be provided."
+        )
+    if not need_data and mask is None and aux is None:
+        raise ValueError("build_mask requires at least one criterion (mask, aux, exclude_value, exclude_range, or valid_range).")
+    if need_data and data is None:
+        raise ValueError("data must be provided when using exclude_value, exclude_range, or valid_range.")
+    if invert_mask and mask is None:
+        raise ValueError("invert_mask=True requires mask to be provided.")
+
+    if data is not None:
+        data = _as_numpy_or_da(data, "data")
+
+    m_arr: xr.DataArray | np.ndarray | None = None
+    if mask is not None:
+        m_arr = _check_bool_array(mask, "mask")
+
+    lo_a: float | None = None
+    hi_a: float | None = None
+    na_vals: list[int | float] | None = None
+    ex_vals: list[int | float] | None = None
+    aux_nan_valid_bool: bool | None = None
+    if aux is not None:
+        aux = _as_numpy_or_da(aux, "aux")
+        if aux_max is None and aux_min is None and aux_exclude_value is None and aux_na_value is None:
+            raise ValueError("aux requires at least one of aux_max, aux_min, aux_exclude_value, or aux_na_value.")
+        if aux_nan_as_valid is None or not isinstance(aux_nan_as_valid, (bool, np.bool_)):
+            raise ValueError(
+                "aux requires explicit boolean aux_nan_as_valid (True if aux=NaN means valid/ice-free, False if invalid)."
+            )
+        aux_nan_valid_bool = bool(aux_nan_as_valid)
+        lo_a = None if aux_min is None else _check_finite_float(aux_min, "aux_min")
+        hi_a = None if aux_max is None else _check_finite_float(aux_max, "aux_max")
+        if lo_a is not None and hi_a is not None:
+            if lo_a > hi_a:
+                raise ValueError(f"aux_min ({lo_a}) exceeds aux_max ({hi_a}).")
+            if lo_a == hi_a and not (inc_lo and inc_hi):
+                raise ValueError(f"aux_min == aux_max ({lo_a}) produces an empty interval with aux_inclusive={aux_inclusive!r}.")
+        na_vals = None if aux_na_value is None else _normalize_values(aux_na_value, "aux_na_value")
+        ex_vals = None if aux_exclude_value is None else _normalize_values(aux_exclude_value, "aux_exclude_value")
+        if aux_max is None and aux_min is None and aux_exclude_value is None and aux_nan_valid_bool:
+            raise ValueError(
+                "aux_na_value with aux_nan_as_valid=True has no effect without aux_max, aux_min, or aux_exclude_value "
+                "(use aux_nan_as_valid=False or aux_exclude_value to exclude those codes)."
+            )
+        if na_vals is not None and ex_vals is not None:
+            for a in na_vals:
+                for b in ex_vals:
+                    if _values_overlap(a, b, tol):
+                        raise ValueError(
+                            f"aux_na_value ({a}) and aux_exclude_value ({b}) must not overlap within 2*atol={2.0 * tol}."
+                        )
+
+    data_ex_vals: list[int | float] | None = None
+    data_ex_range: tuple[float | None, float | None] | None = None
+    data_valid_range: tuple[float | None, float | None] | None = None
+    if need_data:
+        if exclude_value is not None:
+            data_ex_vals = _normalize_values(exclude_value, "exclude_value")
+        if exclude_range is not None:
+            data_ex_range = _normalize_range(exclude_range, "exclude_range")
+        if valid_range is not None:
+            data_valid_range = _normalize_range(valid_range, "valid_range")
+
+    return _MaskRules(
+        scope=scope,
+        align_time=eff_align,
+        max_excluded_fraction=max_frac,
+        tol=tol,
+        time_dim=time_dim,
+        invert_mask=invert_mask,
+        mask=m_arr,
+        aux=aux,
+        aux_min=lo_a,
+        aux_max=hi_a,
+        inc_lo=inc_lo,
+        inc_hi=inc_hi,
+        aux_na_vals=na_vals,
+        aux_ex_vals=ex_vals,
+        aux_nan_as_valid=aux_nan_valid_bool,
+        data=data,
+        exclude_values=data_ex_vals,
+        exclude_range=data_ex_range,
+        valid_range=data_valid_range,
+    )
+
+# ============================================================================
+# Operand alignment helpers
+# ============================================================================
 
 _TIME_LIKE_DIMS = frozenset({"time", "valid_time", "time_counter", "ocean_time", "t"})
 
@@ -431,53 +646,6 @@ def _align_da(
     _check_physical_coords(ref, aligned, name)
     return aligned
 
-def _eval_aux_keep(
-    aux: Any,
-    *,
-    lo_a: float | None,
-    hi_a: float | None,
-    inc_lo: bool,
-    inc_hi: bool,
-    na_vals: Sequence[int | float] | None,
-    ex_vals: Sequence[int | float] | None,
-    aux_nan_as_valid: bool,
-    tol: float,
-) -> Any:
-    is_aux_na = np.isnan(aux)
-    if na_vals is not None:
-        is_aux_na = is_aux_na | _match_normalized_values(aux, na_vals, tol)
-    valid_aux = np.isfinite(aux) & (~is_aux_na)
-    if lo_a is not None or hi_a is not None:
-        valid_aux = valid_aux & _in_bounds(aux, lo_a, hi_a, inc_lo=inc_lo, inc_hi=inc_hi)
-    keep_aux = (is_aux_na | valid_aux) if aux_nan_as_valid else valid_aux
-    if ex_vals is not None:
-        keep_aux = keep_aux & (~_match_normalized_values(aux, ex_vals, tol))
-    return keep_aux
-
-def _eval_data_keep(
-    data: Any,
-    *,
-    ex_vals: Sequence[int | float] | None,
-    ex_range: tuple[float | None, float | None] | None,
-    val_range: tuple[float | None, float | None] | None,
-    tol: float,
-) -> Any:
-    is_nan_d = np.isnan(data)
-    acc: Any = None
-    if ex_vals is not None:
-        c = ~((~is_nan_d) & _match_normalized_values(data, ex_vals, tol))
-        acc = c if acc is None else (acc & c)
-    if ex_range is not None:
-        lo_e, hi_e = ex_range
-        c = ~((~is_nan_d) & _in_bounds(data, lo_e, hi_e))
-        acc = c if acc is None else (acc & c)
-    if val_range is not None:
-        lo_v, hi_v = val_range
-        c = is_nan_d | (np.isfinite(data) & _in_bounds(data, lo_v, hi_v))
-        acc = c if acc is None else (acc & c)
-    assert acc is not None
-    return acc
-
 def _all_coords_equal(a: xr.DataArray, b: xr.DataArray) -> bool:
     if set(a.coords) != set(b.coords):
         return False
@@ -625,6 +793,10 @@ def _slice_single_da_for_region(
     if mask_renames:
         out = out.rename(mask_renames)
     return out
+
+# ============================================================================
+# Lazy tile-wise execution engine
+# ============================================================================
 
 _RUST_AUX_DTYPES: frozenset[np.dtype] = frozenset(
     {
@@ -1408,6 +1580,10 @@ class LazyMask:
             parts.append("data_rules=yes")
         return f"LazyMask({', '.join(parts)})"
 
+# ============================================================================
+# Lazy spec registry
+# ============================================================================
+
 _LAZY_SPEC_LOCK = threading.RLock()
 _LAZY_SPEC_REGISTRY: dict[
     int,
@@ -1471,6 +1647,10 @@ def unwrap_lazy_mask_spec(mask: Any) -> Any:
         ):
             return spec
     return mask
+
+# ============================================================================
+# Eager evaluation helpers and public API
+# ============================================================================
 
 def _horizontal_mask(mask, opened):
     """A positional 2-D horizontal mask broadcasts over a leading depth axis."""
@@ -1676,91 +1856,28 @@ def build_mask(
     single-read tile metadata attached) for Dask inputs, or an in-memory ``xarray.DataArray``
     / ``numpy.ndarray`` for in-memory inputs.
     """
-    if scope not in ("step", "pixel"):
-        raise ValueError(f"scope must be 'step' or 'pixel', got {scope!r}.")
-    eff_align = _validate_align_time(align_time)
-    max_frac = _check_finite_float(max_excluded_fraction, "max_excluded_fraction")
-    if not (0.0 <= max_frac <= 1.0):
-        raise ValueError(f"max_excluded_fraction must be in [0.0, 1.0], got {max_excluded_fraction!r}.")
-    tol = _check_finite_float(atol, "atol")
-    if tol < 0.0:
-        raise ValueError(f"atol must be >= 0, got {atol!r}.")
-    inc_lo, inc_hi = _parse_inclusive(aux_inclusive, "aux_inclusive")
-    if isinstance(time_dim, (bool, np.bool_)):
-        raise TypeError("time_dim must be a dimension name, axis integer, 'auto', or None, not bool.")
-
-    need_data = exclude_value is not None or exclude_range is not None or valid_range is not None
-    if aux is None and (
-        aux_max is not None
-        or aux_min is not None
-        or aux_exclude_value is not None
-        or aux_na_value is not None
-        or aux_nan_as_valid is not None
-        or not (inc_lo and inc_hi)
-    ):
-        raise ValueError(
-            "aux_max, aux_min, aux_inclusive, aux_exclude_value, aux_na_value, and aux_nan_as_valid require aux to be provided."
-        )
-    if not need_data and mask is None and aux is None:
-        raise ValueError("build_mask requires at least one criterion (mask, aux, exclude_value, exclude_range, or valid_range).")
-    if need_data and data is None:
-        raise ValueError("data must be provided when using exclude_value, exclude_range, or valid_range.")
-    if invert_mask and mask is None:
-        raise ValueError("invert_mask=True requires mask to be provided.")
-
-    if data is not None:
-        data = _as_numpy_or_da(data, "data")
-
-    m_arr: xr.DataArray | np.ndarray | None = None
-    if mask is not None:
-        m_arr = _check_bool_array(mask, "mask")
-
-    lo_a: float | None = None
-    hi_a: float | None = None
-    na_vals: list[int | float] | None = None
-    ex_vals: list[int | float] | None = None
-    aux_nan_valid_bool: bool | None = None
-    if aux is not None:
-        aux = _as_numpy_or_da(aux, "aux")
-        if aux_max is None and aux_min is None and aux_exclude_value is None and aux_na_value is None:
-            raise ValueError("aux requires at least one of aux_max, aux_min, aux_exclude_value, or aux_na_value.")
-        if aux_nan_as_valid is None or not isinstance(aux_nan_as_valid, (bool, np.bool_)):
-            raise ValueError(
-                "aux requires explicit boolean aux_nan_as_valid (True if aux=NaN means valid/ice-free, False if invalid)."
-            )
-        aux_nan_valid_bool = bool(aux_nan_as_valid)
-        lo_a = None if aux_min is None else _check_finite_float(aux_min, "aux_min")
-        hi_a = None if aux_max is None else _check_finite_float(aux_max, "aux_max")
-        if lo_a is not None and hi_a is not None:
-            if lo_a > hi_a:
-                raise ValueError(f"aux_min ({lo_a}) exceeds aux_max ({hi_a}).")
-            if lo_a == hi_a and not (inc_lo and inc_hi):
-                raise ValueError(f"aux_min == aux_max ({lo_a}) produces an empty interval with aux_inclusive={aux_inclusive!r}.")
-        na_vals = None if aux_na_value is None else _normalize_values(aux_na_value, "aux_na_value")
-        ex_vals = None if aux_exclude_value is None else _normalize_values(aux_exclude_value, "aux_exclude_value")
-        if aux_max is None and aux_min is None and aux_exclude_value is None and aux_nan_valid_bool:
-            raise ValueError(
-                "aux_na_value with aux_nan_as_valid=True has no effect without aux_max, aux_min, or aux_exclude_value "
-                "(use aux_nan_as_valid=False or aux_exclude_value to exclude those codes)."
-            )
-        if na_vals is not None and ex_vals is not None:
-            for a in na_vals:
-                for b in ex_vals:
-                    if _values_overlap(a, b, tol):
-                        raise ValueError(
-                            f"aux_na_value ({a}) and aux_exclude_value ({b}) must not overlap within 2*atol={2.0 * tol}."
-                        )
-
-    data_ex_vals: list[int | float] | None = None
-    data_ex_range: tuple[float | None, float | None] | None = None
-    data_valid_range: tuple[float | None, float | None] | None = None
-    if need_data:
-        if exclude_value is not None:
-            data_ex_vals = _normalize_values(exclude_value, "exclude_value")
-        if exclude_range is not None:
-            data_ex_range = _normalize_range(exclude_range, "exclude_range")
-        if valid_range is not None:
-            data_valid_range = _normalize_range(valid_range, "valid_range")
+    rules = _normalize_mask_rules(
+        data,
+        mask=mask,
+        invert_mask=invert_mask,
+        aux=aux,
+        aux_max=aux_max,
+        aux_min=aux_min,
+        aux_inclusive=aux_inclusive,
+        aux_exclude_value=aux_exclude_value,
+        aux_na_value=aux_na_value,
+        aux_nan_as_valid=aux_nan_as_valid,
+        exclude_value=exclude_value,
+        atol=atol,
+        exclude_range=exclude_range,
+        valid_range=valid_range,
+        scope=scope,
+        max_excluded_fraction=max_excluded_fraction,
+        time_dim=time_dim,
+        align_time=align_time,
+    )
+    m_arr, aux, data = rules.mask, rules.aux, rules.data
+    scope, max_frac, eff_align, time_dim = rules.scope, rules.max_excluded_fraction, rules.align_time, rules.time_dim
 
     ref_da: xr.DataArray | None = data if isinstance(data, xr.DataArray) else None
     if ref_da is None:
@@ -1769,7 +1886,7 @@ def build_mask(
             if isinstance(cand, xr.DataArray) and (ref_da is None or len(cand.dims) > len(ref_da.dims)):
                 ref_da = cand
 
-    active_inputs = [x for x in (m_arr, aux, data if need_data else None) if x is not None]
+    active_inputs = [x for x in (m_arr, aux, data if rules.needs_data else None) if x is not None]
     has_file_backed = any(_is_file_backed_non_dask(x) for x in active_inputs)
     has_dask = any(_is_dask_da(x) for x in active_inputs)
 
@@ -1781,7 +1898,7 @@ def build_mask(
 
         al_mask = _align_operand(m_arr)
         al_aux = _align_operand(aux)
-        al_data = _align_operand(data) if need_data else None
+        al_data = _align_operand(data) if rules.needs_data else None
         ops = [a for a in (al_mask, al_aux, al_data) if a is not None]
         full_dims = tuple(str(d) for d in ref_da.dims if any(d in a.dims for a in ops))
         full_sizes = {d: int(ref_da.sizes[d]) for d in full_dims}
@@ -1801,20 +1918,20 @@ def build_mask(
             max_excluded_fraction=max_frac,
             time_dim_name=t_name,
             mask_arr=al_mask,
-            invert_mask=invert_mask,
+            invert_mask=rules.invert_mask,
             aux_arr=al_aux,
-            aux_min=lo_a,
-            aux_max=hi_a,
-            inc_lo=inc_lo,
-            inc_hi=inc_hi,
-            aux_na_vals=na_vals,
-            aux_ex_vals=ex_vals,
-            aux_nan_as_valid=aux_nan_valid_bool,
+            aux_min=rules.aux_min,
+            aux_max=rules.aux_max,
+            inc_lo=rules.inc_lo,
+            inc_hi=rules.inc_hi,
+            aux_na_vals=rules.aux_na_vals,
+            aux_ex_vals=rules.aux_ex_vals,
+            aux_nan_as_valid=rules.aux_nan_as_valid,
             data_arr=al_data,
-            data_ex_vals=data_ex_vals,
-            data_ex_range=data_ex_range,
-            data_valid_range=data_valid_range,
-            tol=tol,
+            data_ex_vals=rules.exclude_values,
+            data_ex_range=rules.exclude_range,
+            data_valid_range=rules.valid_range,
+            tol=rules.tol,
             align_time=eff_align,
         )
 
@@ -1824,33 +1941,33 @@ def build_mask(
 
     conds: list[xr.DataArray | np.ndarray] = []
     if m_arr is not None:
-        conds.append(~m_arr if invert_mask else m_arr)
+        conds.append(~m_arr if rules.invert_mask else m_arr)
 
     if aux is not None:
-        assert aux_nan_valid_bool is not None
+        assert rules.aux_nan_as_valid is not None
         conds.append(
             _eval_aux_keep(
                 aux,
-                lo_a=lo_a,
-                hi_a=hi_a,
-                inc_lo=inc_lo,
-                inc_hi=inc_hi,
-                na_vals=na_vals,
-                ex_vals=ex_vals,
-                aux_nan_as_valid=aux_nan_valid_bool,
-                tol=tol,
+                lo_a=rules.aux_min,
+                hi_a=rules.aux_max,
+                inc_lo=rules.inc_lo,
+                inc_hi=rules.inc_hi,
+                na_vals=rules.aux_na_vals,
+                ex_vals=rules.aux_ex_vals,
+                aux_nan_as_valid=rules.aux_nan_as_valid,
+                tol=rules.tol,
             )
         )
 
-    if need_data:
+    if rules.needs_data:
         assert data is not None
         conds.append(
             _eval_data_keep(
                 data,
-                ex_vals=data_ex_vals,
-                ex_range=data_ex_range,
-                val_range=data_valid_range,
-                tol=tol,
+                ex_vals=rules.exclude_values,
+                ex_range=rules.exclude_range,
+                val_range=rules.valid_range,
+                tol=rules.tol,
             )
         )
 
