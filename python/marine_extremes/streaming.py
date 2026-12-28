@@ -57,7 +57,6 @@ from marine_extremes.inputs.cf_time import (  # noqa: F401
 from marine_extremes.inputs.io_workers import (  # noqa: F401
     _IO_WORKER_THREAD_ENV,
     _SPAWN_ENV_LOCK,
-    _SPAWN_ENV_REFCOUNT,
     _SPAWN_ENV_SAVED,
     _WORKER_BYTES,
     _init_io_worker,

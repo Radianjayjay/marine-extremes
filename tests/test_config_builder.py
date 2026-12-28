@@ -15,12 +15,10 @@ import yaml
 
 from marine_extremes import config as config_backend
 
-ROOT = Path(".")
-
 HTML_PATHS = (
-    ROOT / "index.html",
-    ROOT / "docs" / "config-builder.html",
-    ROOT / "docs" / "marine_extremes_overview.html",
+    Path("index.html"),
+    Path("docs") / "config-builder.html",
+    Path("docs") / "marine_extremes_overview.html",
 )
 
 PRIVATE_PATHS = ("/home/" + "radian", "/data1/", ".planning/")
@@ -424,11 +422,9 @@ def test_one_sided_percentile(tmp_path, event, value, unused):
     assert f"pctile_{unused}: null" in result["yaml"]
     config_backend.plan_from_config(_write_yaml(tmp_path, result))
 
-REPO_ROOT = Path(".")
-
 # From test_v1_r1_core_runtime_config_fixes.py
 def test_r1_s08_config_builder_threshold_window_cap_and_import() -> None:
-    html = (REPO_ROOT / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    html = BUILDER_PATH.read_text(encoding="utf-8")
     assert 'max="65535"' in html
     assert "fld-b-thi" in html and "fld-b-tlo" in html
 
@@ -514,7 +510,7 @@ const sampleObj = {
 importYaml(JSON.stringify(sampleObj));
 """
     proc = subprocess.run(
-        ["node", "-e", node_test, str(REPO_ROOT / "docs" / "config-builder.html")],
+        ["node", "-e", node_test, str(BUILDER_PATH)],
         capture_output=True,
         text=True,
         check=False,
@@ -555,7 +551,7 @@ class _BuilderControls(HTMLParser):
 def test_r2_13_config_builder_import_and_zarr_validation() -> None:
     if NODE is None:
         pytest.skip("Node.js is required to execute the config builder")
-    text = (ROOT / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    text = BUILDER_PATH.read_text(encoding="utf-8")
     parser = _BuilderControls()
     parser.feed(text)
     for control in parser.controls:
@@ -627,9 +623,9 @@ console.log(JSON.stringify({passthroughRestored, highLowImports: true, zeroGridE
 
 
 @pytest.fixture(autouse=True)
-def _builder_repo_cwd(monkeypatch, request):
+def _builder_repo_cwd(monkeypatch, repo_root):
     """Resolve collection-time page paths from pytest's root, not this file."""
-    monkeypatch.chdir(request.config.rootpath)
+    monkeypatch.chdir(repo_root)
 
 # Existing standalone builder and portal tests moved from test_config.py.
 def test_config_builder_fields_are_detect_params(repo_root):

@@ -9,7 +9,8 @@
 - 32 个测试文件保留全部 1,076 项用例，按函数和参数 ID 核对，数量与出现次数一致。测试仍以领域文件为主，保留 `tests/property/` 子目录。
 - `tests/synthetic_data.py` 提供合成数据。`tests/scientific_oracle.py` 独立计算参考值，科学对照与比对工具回归分别放在 `test_scientific_oracle.py` 和 `test_parity_validator.py`。
 - `inputs/` 负责输入解码、探测、清单、区域和瓦片。掩膜规则与执行在 `masking.py` 内分离。`baseline_specs.py` 管理基线定义，`catalog_store.py` 管理事件存储。`io/formats.py` 处理格式，`io/staging.py` 处理暂存发布，`sharding/merge_formats.py` 负责各格式的合并。
-- 对集成结果交叉复核科学行为、资源和测试覆盖、存储与发布。外部旧样本与集群实测单列状态。
+- 三路复核后，提交 `0c6943f` 修正整分片迭代和预读时对原有函数替换的支持。新增两项回归，现有 1,078 项。重新构建的 wheel 包含 51 个 Python 模块。31 个公开名称和其中 27 个函数或类的签名与整合前一致。
+- 合成数据对照共用同一个 Rust 扩展，只验证 Python 层的变化。已发布的 0.2.4 二进制包、外部旧版样本和集群实测仍需独立验收。
 
 ## 先用行为组织测试
 
