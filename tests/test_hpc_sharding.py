@@ -2,29 +2,48 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
-from concurrent.futures import ProcessPoolExecutor
+import shutil
+from concurrent.futures import Future, ProcessPoolExecutor
 from pathlib import Path
 
+import netCDF4
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 import xarray as xr
 import yaml
+import zarr
 
 import marine_extremes as mx
-from marine_extremes import _core
+import marine_extremes.api as api
+from marine_extremes import _core, runtime, spool
 from marine_extremes import runtime as runtime_mod
 from marine_extremes.config import main as run_cli_main
+from marine_extremes.io import common
+from marine_extremes.io import zarr as zarr_mod
+from marine_extremes.io.common import (
+    _output_lock,
+    publish_staged_outputs,
+)
+from marine_extremes.io.zarr import inspect_zarr_shards, region_plan, shard_marker_path, verified_marker
+from marine_extremes.io.zarr import inspect_zarr_shards as _rc3auditfixes_inspect_zarr_shards
+from marine_extremes.io.zarr import shard_marker_path as _r1ioshardingfixes_shard_marker_path
+from marine_extremes.io.zarr import shard_marker_path as _r2ioshardingparityfixes_shard_marker_path
 from marine_extremes.sharding import (
     ShardSpec,
     compute_shard_spatial_bounds,
     init_zarr_output,
     main_merge,
+    merge,
     merge_shards,
     parse_shard,
     shard_output_path,
 )
+from marine_extremes.sharding import catalog as shard_catalog
+from synthetic_data import _daily_sst, make_grid_da
 
 
 def _make_test_grid(
@@ -2168,3 +2187,895 @@ def test_zarr_inventory_protects_open_merge_and_delete(tmp_path, variable):
     with pytest.raises(ValueError, match="chunk"):
         mx.merge_shards(paths, target, delete_shards=True)
     assert not target.exists() and all(p.exists() for p in paths)
+
+def _grid() -> xr.DataArray:
+    rng = np.random.default_rng(42)
+    values = rng.normal(20.0, 2.0, size=(40, 2, 4)).astype(np.float32)
+    return xr.DataArray(
+        values,
+        dims=("time", "lat", "lon"),
+        coords={
+            "time": np.arange("2001-01-01", "2001-02-10", dtype="datetime64[D]"),
+            "lat": np.array([-10.0, 10.0]),
+            "lon": np.array([100.0, 110.0, 120.0, 130.0]),
+        },
+        name="sst",
+    )
+
+def _options(**overrides: object) -> dict[str, object]:
+    options: dict[str, object] = {
+        "baseline": mx.FixedThreshold(threshold_high=19.0),
+        "event": "high",
+        "min_duration": 1,
+        "max_gap": 0,
+        "return_clim": False,
+        "return_intensity_ts": True,
+        "return_daily_category_ts": False,
+    }
+    options.update(overrides)
+    return options
+
+# From test_v1_m1_safety_provenance_resume.py
+@pytest.mark.parametrize("filename", ["events.parquet", "events.nc"])
+def test_resume_file_shard_skips_only_verified_matching_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    da = _grid()
+    out = tmp_path / filename
+    with mx.detect(da, out=out, shard=(0, 2), **_options()) as first:
+        shard_path = Path(first.out_path)
+        assert shard_path.exists()
+        assert first.metadata["experiment_hash"]
+        assert not first.metadata.get("resumed", False)
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        raise AssertionError("verified shard was recomputed")
+
+    monkeypatch.setattr(api, "run_tiles", unexpected)
+    with mx.detect(da, out=out, shard=(0, 2), resume=True, **_options()) as resumed:
+        assert resumed.metadata["resumed"] is True
+        assert resumed.metadata["experiment_hash"] == first.metadata["experiment_hash"]
+    monkeypatch.undo()
+
+    # Corruption is never mistaken for a successful resume.
+    shard_path.write_bytes(b"corrupt parquet")
+    with mx.detect(da, out=out, shard=(0, 2), resume=True, **_options()) as recomputed:
+        assert not recomputed.metadata.get("resumed", False)
+        assert recomputed.metadata["experiment_hash"] == first.metadata["experiment_hash"]
+    assert shard_path.stat().st_size > len(b"corrupt parquet")
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_resume_zarr_marker_verification_and_partial_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    da = _grid()
+    store = tmp_path / "grid.zarr"
+    options = _options()
+    mx.init_zarr_output(da, store, shard_count=2, **options)
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, **options) as first:
+        run_id = first.metadata["run_id"]
+        assert not first.metadata.get("resumed", False)
+    marker = shard_marker_path(store, 0, 2)
+    payload = json.loads(marker.read_text())
+    assert payload["status"] == "complete"
+    assert payload["run_id"] == run_id
+    assert payload["companion_size"] > 0
+    assert len(payload["companion_sha256"]) == 64
+
+    with pytest.raises(ValueError, match="missing shards"):
+        mx.open(store)
+    with mx.open(store, allow_incomplete=True) as partial:
+        assert partial.metadata["missing_shards"] == [1]
+        assert partial.metadata["shard_completion"]["coverage_mask"] == [True, False]
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        raise AssertionError("verified zarr shard was recomputed")
+
+    monkeypatch.setattr(api, "run_tiles", unexpected)
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, resume=True, **options) as resumed:
+        assert resumed.metadata["resumed"] is True
+    monkeypatch.undo()
+
+    marker.unlink()
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, resume=True, **options) as recomputed:
+        assert not recomputed.metadata.get("resumed", False)
+    assert marker.exists()
+
+    # Only the coordinator can rotate a run.
+    changed = _options(min_duration=2)
+    with pytest.raises(ValueError, match="experiment mismatch"):
+        mx.detect(da, out=store, shard=(0, 2), zarr_region=True, resume=True, **changed)
+    assert marker.exists()
+    mx.init_zarr_output(da, store, shard_count=2, resume=True, **changed)
+    assert not marker.exists()
+    assert not Path(payload["companion_parquet"]).exists()
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, resume=True, **changed) as result:
+        assert result.metadata["run_id"] != run_id
+        assert not result.metadata.get("resumed", False)
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_empty_zarr_shard_writes_verifiable_completion_marker(tmp_path: Path) -> None:
+    da = _grid()
+    mask = xr.DataArray(
+        np.zeros((2, 4), dtype=bool), dims=("lat", "lon"), coords={"lat": da.lat, "lon": da.lon}
+    )
+    store = tmp_path / "empty.zarr"
+    options = _options(mask=mask)
+    mx.init_zarr_output(da, store, shard_count=2, **options)
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, **options) as result:
+        assert len(result.events) == 0
+    marker = json.loads(shard_marker_path(store, 0, 2).read_text())
+    assert marker["status"] == "complete"
+    assert marker["n_events"] == 0
+    with mx.open(store, allow_incomplete=True) as partial:
+        assert partial.metadata["shard_completion"]["coverage_mask"] == [True, False]
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_post_publish_pair_verification_restores_both_originals(tmp_path: Path) -> None:
+    from marine_extremes.io.common import publish_staged_outputs
+
+    destinations = [tmp_path / "events.nc", tmp_path / "clim.nc"]
+    staged = [tmp_path / ".events.tmp.nc", tmp_path / ".clim.tmp.nc"]
+    for destination, temporary in zip(destinations, staged, strict=True):
+        destination.write_bytes(b"original " + destination.name.encode())
+        temporary.write_bytes(b"replacement " + destination.name.encode())
+
+    def reject_published_pair() -> None:
+        raise OSError("simulated post-publish verification failure")
+
+    with pytest.raises(OSError, match="post-publish verification"):
+        publish_staged_outputs(zip(staged, destinations, strict=True), verify=reject_published_pair)
+    for destination in destinations:
+        assert destination.read_bytes() == b"original " + destination.name.encode()
+    assert not list(tmp_path.glob("*.old.*"))
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_init_zarr_resume_validates_shard_count_and_companion_integrity(tmp_path: Path) -> None:
+    da = _grid()
+    store = tmp_path / "grid.zarr"
+    options = _options()
+    mx.init_zarr_output(da, store, shard_count=2, **options)
+    with pytest.raises(ValueError, match="shard_count"):
+        mx.init_zarr_output(da, store, shard_count=3, resume=True, **options)
+    with pytest.raises(ValueError, match="event"):
+        mx.init_zarr_output(da, store, shard_count=2, resume=True, **_options(event="low"))
+
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, **options):
+        pass
+    marker = json.loads(shard_marker_path(store, 0, 2).read_text())
+    companion = Path(marker["companion_parquet"])
+    assert companion.is_file()
+    # Corrupt companion size: inspect_zarr_shards must flag shard 0 as mismatched.
+    companion.write_bytes(b"short")
+    with pytest.raises(ValueError, match="mismatched shards=\\[0\\]"):
+        mx.open(store)
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_sharded_minimal_provenance_reason_is_accurate(tmp_path: Path) -> None:
+    da = _grid()
+    out = tmp_path / "events.parquet"
+    with mx.detect(da, out=out, shard=(0, 2), **_options(provenance="minimal")) as res:
+        reason = res.metadata.get("hash_skipped_reason") or ""
+        assert "minimal" in reason
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_publish_staged_outputs_rejects_dangling_symlink(tmp_path: Path) -> None:
+    from marine_extremes.io.common import publish_staged_outputs
+
+    dangling = tmp_path / "dangling.parquet"
+    dangling.symlink_to(tmp_path / "nonexistent_target.parquet")
+    staged = tmp_path / ".staged.parquet"
+    staged.write_bytes(b"payload")
+    with pytest.raises(ValueError, match="symlink"):
+        publish_staged_outputs([(staged, dangling)])
+    assert dangling.is_symlink() and staged.read_bytes() == b"payload"
+
+# From test_v1_m1_safety_provenance_resume.py
+@pytest.mark.parametrize("region", [False, True])
+@pytest.mark.parametrize("suffix", [".nc", ".zarr"])
+def test_resume_checks_clim_root_metadata_and_output_schema(tmp_path, region, suffix):
+    da = _grid()
+    out = tmp_path / ("regions.zarr" if region else "result.nc")
+    options = _options(baseline=mx.FixedBaseline())
+    if region:
+        mx.init_zarr_output(da, out, shard_count=2, **options)
+    kwargs = dict(out=out, shard=(1, 2), zarr_region=region, clim_out=tmp_path / ("side" + suffix), **options)
+    with mx.detect(da, **kwargs) as result:
+        side = Path(result.metadata["clim_out"])
+    with mx.detect(da, resume=True, **kwargs) as result:
+        assert result.metadata["resumed"] and result.metadata["shard_index"] == 1
+    if suffix == ".nc":
+        import netCDF4
+
+        with netCDF4.Dataset(side, "r+") as nc:
+            nc.setncattr("shard_config_hash", "wrong")
+    else:
+        side.rename(tmp_path / "moved.zarr")
+    with mx.detect(da, resume=True, **kwargs) as result:
+        assert not result.metadata.get("resumed")
+    kwargs.update(return_daily_category_ts=True, events_dtype="float32")
+    if region:
+        with pytest.raises(ValueError, match="daily_category_ts"):
+            mx.detect(da, resume=True, **kwargs)
+    else:
+        with mx.detect(da, resume=True, **kwargs) as result:
+            assert not result.metadata.get("resumed") and result.daily_category_ts is not None
+        kwargs.update(events_dtype="float64")
+        with mx.detect(da, resume=True, **kwargs) as result:
+            assert not result.metadata.get("resumed")
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_region_rotation_only_removes_verified_companions(tmp_path):
+    da = _grid()
+    store = tmp_path / "c[1].zarr"
+    mx.init_zarr_output(da, store, shard_count=2, **_options())
+    sentinel = tmp_path / "c1.shard_notes_of_lab.parquet"
+    sentinel.write_bytes(b"lab")
+    other = tmp_path / "c[1].shard_notes_of_lab.parquet"
+    other.write_bytes(b"lab")
+    with mx.detect(da, out=store, shard=(0, 2), zarr_region=True, **_options()) as result:
+        companion = Path(result.metadata["zarr_region_events_path"])
+    mx.init_zarr_output(da, store, shard_count=2, resume=True, **_options(min_duration=2))
+    assert sentinel.read_bytes() == other.read_bytes() == b"lab"
+    assert not companion.exists()
+    companion.write_bytes(b"foreign")
+    with pytest.raises(FileExistsError, match="unverified companion"):
+        mx.init_zarr_output(da, store, shard_count=2, resume=True, **_options())
+    assert companion.read_bytes() == b"foreign"
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_foreign_ordinary_and_legacy_region_protection(tmp_path):
+    import zarr
+
+    da = _grid()
+    foreign = tmp_path / "foreign.zarr"
+    zarr.open_group(foreign, mode="w").attrs["experiment_hash"] = "someone else's"
+    ordinary = tmp_path / "ordinary.zarr"
+    with mx.detect(da, **_options()) as result:
+        with pytest.raises(FileExistsError, match="foreign"):
+            result.save(foreign)
+        result.save(ordinary)
+    legacy = mx.init_zarr_output(da, tmp_path / "legacy.zarr", shard_count=2, **_options())
+    del zarr.open_group(legacy, mode="r+").attrs["run_id"]
+    for path in (ordinary, legacy):
+        original = (path / "zarr.json").read_bytes()
+        with pytest.raises(ValueError, match="run_id"):
+            mx.init_zarr_output(da, path, shard_count=2, resume=True, **_options())
+        with pytest.raises(ValueError, match="run_id"):
+            mx.detect(da, out=path, shard=(0, 2), zarr_region=True, resume=True, **_options())
+        assert (path / "zarr.json").read_bytes() == original
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_marker_integrity_and_standalone_copy(tmp_path):
+    import zarr
+
+    da = _grid()
+    options = _options(baseline=mx.FixedBaseline(clim_data=da.astype("f8")))
+    path = mx.init_zarr_output(da, tmp_path / "x.zarr", shard_count=1, **options)
+    with mx.detect(da, out=path, shard=(0, 1), zarr_region=True, **options):
+        pass
+    with mx.open(path) as result:
+        assert result.metadata["working_dtype"] == "float64"
+        copy = result.save(tmp_path / "copy.zarr")
+    with mx.open(copy) as result:
+        assert "run_id" not in result.metadata
+        assert result.metadata["shard_completion"]["status"] == "not_sharded"
+    marker = shard_marker_path(path, 0, 1)
+    payload = json.loads(marker.read_text())
+    for bad in ("[", "[]", json.dumps({**payload, "companion_parquet": None}),
+                json.dumps({**payload, "companion_parquet": str(copy)}),
+                json.dumps({**payload, "shard_bounds": {}})):
+        marker.write_text(bad)
+        with pytest.raises(ValueError, match="mismatched shards"):
+            mx.open(path)
+    marker.write_text(json.dumps(payload))
+    companion = Path(payload["companion_parquet"])
+    companion.write_bytes(b"x" * companion.stat().st_size)
+    with pytest.raises(ValueError, match="mismatched shards"):
+        mx.open(path)
+    with mx.detect(da, out=path, shard=(0, 1), zarr_region=True, resume=True, **options) as result:
+        assert not result.metadata.get("resumed")
+    zarr.open_group(path, mode="r+").attrs["zarr_shard_bounds"] = []
+    with pytest.raises(ValueError, match="shard plan"):
+        mx.open(path)
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_interrupted_region_rewrite_invalidates_marker_and_locks_shard(tmp_path, monkeypatch):
+    da = _grid()
+    options = _options(baseline=mx.FixedBaseline())
+    path = mx.init_zarr_output(da, tmp_path / "x.zarr", shard_count=2, **options)
+    kwargs = dict(out=path, shard=(0, 2), zarr_region=True, clim_out=tmp_path / "side.nc", **options)
+    with mx.detect(da, **kwargs) as result:
+        side = Path(result.metadata["clim_out"])
+        original = side.read_bytes()
+    marker = shard_marker_path(path, 0, 2)
+    assert marker.exists()
+
+    def interrupted(*args, **kw):
+        assert not marker.exists()
+        with pytest.raises(ValueError, match="locked"):
+            mx.detect(da, **kwargs)
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(api, "run_tiles", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        mx.detect(da, **kwargs)
+    assert not marker.exists() and side.read_bytes() == original
+    monkeypatch.undo()
+    with mx.detect(da, resume=True, **kwargs) as result:
+        assert not result.metadata.get("resumed")
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_rollback_preserves_replaced_destination(tmp_path):
+    from marine_extremes.io.common import publish_staged_outputs
+
+    target, first, second = (tmp_path / name for name in ("target", "first", "second"))
+    target.write_text("original")
+    first.write_text("first")
+    second.write_text("second")
+
+    def interfere():
+        with pytest.raises(ValueError, match="locked"):
+            publish_staged_outputs([(second, target)])
+        second.replace(target)
+        raise RuntimeError("interleaved")
+
+    with pytest.raises(OSError, match="destination changed"):
+        publish_staged_outputs([(first, target)], verify=interfere)
+    assert target.read_text() == "second"
+    assert next(tmp_path.glob(".target.old.*")).read_text() == "original"
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_run_change_before_marker_rolls_back_both_companions(tmp_path, monkeypatch):
+    import zarr
+
+    from marine_extremes.io import zarr as adapter
+
+    da = _grid()
+    options = _options(baseline=mx.FixedBaseline())
+    path = mx.init_zarr_output(da, tmp_path / "x.zarr", shard_count=2, **options)
+    kwargs = dict(out=path, shard=(0, 2), zarr_region=True, clim_out=tmp_path / "side.nc", **options)
+    with mx.detect(da, **kwargs) as result:
+        files = [Path(result.metadata[k]) for k in ("clim_out", "zarr_region_events_path")]
+    originals = [p.stat().st_ino for p in files]
+    marker = shard_marker_path(path, 0, 2)
+    publish = adapter._write_shard_marker
+
+    def changed(*args):
+        assert not marker.exists()
+        assert all(p.stat().st_ino != ino for p, ino in zip(files, originals, strict=True))
+        zarr.open_group(path, mode="r+").attrs["run_id"] = "changed"
+        return publish(*args)
+
+    monkeypatch.setattr(adapter, "_write_shard_marker", changed)
+    with pytest.raises(ValueError, match="run_id changed"):
+        mx.detect(da, **kwargs)
+    assert not marker.exists()
+    assert [p.stat().st_ino for p in files] == originals
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_coordinator_publishes_complete_plan_and_reuses_matching_run(tmp_path, monkeypatch):
+    import zarr
+
+    from marine_extremes.sharding import zarr_init
+
+    publish = zarr_init.publish_staged_outputs
+    runs = []
+
+    def inspect(pairs):
+        stage, target = pairs[0]
+        assert stage != target
+        root = zarr.open_group(stage, mode="r")
+        assert len(zarr_init.region_plan(root)) == 2
+        runs.append(root.attrs["run_id"])
+        publish(pairs)
+
+    monkeypatch.setattr(zarr_init, "publish_staged_outputs", inspect)
+    da = _grid()
+    path = mx.init_zarr_output(da, tmp_path / "x.zarr", shard_count=2, **_options())
+    mx.init_zarr_output(da, path, shard_count=2, resume=True, **_options())
+    mx.init_zarr_output(da, path, shard_count=2, resume=True, **_options(min_duration=2))
+    assert len(set(runs)) == len(runs) == 2
+
+def _m2science_grid():
+    return xr.DataArray(np.full((10, 2, 2), 2.0), dims=('time', 'j', 'i'), name='sst', coords={'time': xr.date_range('2001', periods=10), 'j': [0, 1], 'i': [1, 2], 'nav_lat': (('j', 'i'), [[13.0, 13.0], [14.0, 14.0]]), 'nav_lon': (('j', 'i'), [[-170.0, 120.0], [-170.0, 120.0]])})
+
+# From test_v1_m2_science.py
+def test_region_workers_use_common_precision(tmp_path):
+    x = _m2science_grid().astype('f4')
+    ref = xr.full_like(x, 2.0 - 1e-08, dtype='f8')
+    base = mx.FixedBaseline(clim_data=ref)
+    out = mx.init_zarr_output(x, tmp_path / 'promoted.zarr', shard_count=2, baseline=base)
+    with pytest.raises(ValueError, match='experiment mismatch'):
+        mx.detect(x, out=out, shard=(0, 2), zarr_region=True, baseline=base, working_dtype='float32')
+    for i in range(2):
+        with mx.detect(x, out=out, shard=(i, 2), zarr_region=True, baseline=base) as result:
+            assert result.metadata['working_dtype'] == 'float64'
+            assert len(result.events) == 2
+
+def _m4perfplan_grid():
+    values = (np.arange(64 * 3 * 4) % 60).astype('i2').reshape(64, 3, 4)
+    values[11:22] = 78
+    values[25:27] = -1
+    values[42:46] = -2
+    return xr.DataArray(values, dims=('time', 'lat', 'lon'), name='sst', coords={'time': xr.date_range('2001', periods=64), 'lat': [1, 2, 3], 'lon': [101, 102, 103, 104]}, attrs={'valid_range': np.array([1, 80], 'i2'), '_Unsigned': 'true', '_FillValue': np.int16(-1), 'scale_factor': np.float32(0.25), 'add_offset': np.float32(5)})
+
+@pytest.fixture(scope='module')
+def inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp('packed')
+    result = {}
+    for n in (1, 2, 64):
+        paths = [root / f'set{n}-{n - i:02}.nc' for i in range(n)]
+        for i, path in enumerate(paths):
+            _m4perfplan_grid()[i * 64 // n:(i + 1) * 64 // n].to_netcdf(path, encoding={'sst': {'zlib': True, 'chunksizes': (1, 3, 4)}})
+        result[n] = paths[0] if n == 1 else paths[::-1]
+    return result
+
+# From test_v1_m4_perf_plan.py
+def test_serial_fallback_and_worker_error(inputs, tmp_path, monkeypatch):
+    monkeypatch.setenv('MX_SPOOL_WORKERS', '2')
+    monkeypatch.setattr(runtime, 'pool_cpu_count', lambda: 1)
+    assert 'unguarded' in mx.plan(inputs[2]).io_reason
+    monkeypatch.setattr(runtime, 'pool_cpu_count', lambda: 2)
+
+    def unavailable(**kwargs):
+        raise OSError('spawn unavailable')
+    monkeypatch.setattr(spool, 'ProcessPoolExecutor', unavailable)
+    with mx.detect(inputs[2]) as result:
+        assert result.metadata['io_workers'] == 1 and 'spawn unavailable' in result.metadata['io_reason']
+
+    class BrokenReader:
+
+        def __init__(self, **kwargs):
+            pass
+
+        def submit(self, fn, task):
+            future = Future()
+            future.set_exception(OSError('corrupt first slab'))
+            return future
+
+        def shutdown(self, **kwargs):
+            pass
+    monkeypatch.setattr(spool, 'ProcessPoolExecutor', BrokenReader)
+    for strategy in ('preread', 'transpose_spool'):
+        with pytest.raises(OSError, match='corrupt first slab'):
+            mx.detect(inputs[2], io_strategy=strategy, spool_dir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+OPTIONS = dict(
+    baseline=mx.FixedThreshold(0), return_clim=False, return_intensity_ts=True, return_daily_category_ts=False
+)
+
+# From test_v1_r1_io_sharding_fixes.py
+@pytest.mark.parametrize("ext", ["nc", "zarr"])
+def test_reserved_spatial_names_and_merge_chunks(tmp_path, ext):
+    da = make_grid_da(shape=(20, 2)).isel(time=slice(12)).rename(lat="events", lon="grid_offsets")
+    path = tmp_path / f"merged.{ext}"
+    paths = []
+    for i in range(2):
+        with mx.detect(da, out=path, shard=(i, 2), **OPTIONS) as result:
+            paths.append(result.out_path)
+    mx.merge_shards(paths, path)
+    with mx.open(path) as merged:
+        assert merged.events.spatial_dims == ("events", "grid_offsets")
+        assert merged.events.to_arrow()["pixel_idx"].to_pylist() == list(range(40))
+        assert merged.intensity_ts.encoding["chunks" if ext == "zarr" else "chunksizes"][0] == 16
+
+@pytest.fixture
+def grid():
+    return make_grid_da(shape=(4, 3)).isel(time=slice(12)).assign_coords(lat=np.arange(4))
+
+# From test_v1_r1_io_sharding_fixes.py
+@pytest.mark.parametrize(
+    "fmt,ext",
+    [
+        ("netcdf", "nc"),
+        ("parquet", "parquet"),
+        ("csv_entries", "csv"),
+        ("mat", "mat"),
+        ("mat_detectc", "mat"),
+        ("npz", "npz"),
+    ],
+)
+def test_save_respects_output_lock(tmp_path, grid, fmt, ext):
+    target = tmp_path / f"existing.{ext}"
+    target.write_bytes(b"original")
+    with mx.detect(grid, **OPTIONS) as result, common._output_lock(target):
+        with pytest.raises(ValueError, match="locked"):
+            result.save(target, out_format=fmt)
+    assert target.read_bytes() == b"original"
+    assert not list(tmp_path.glob(".*.tmp.*"))
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_clim_writer_respects_output_lock(tmp_path):
+    target = tmp_path / "clim.nc"
+    with common._output_lock(target), pytest.raises(ValueError, match="locked"):
+        mx.detect(make_grid_da(), baseline=mx.FixedBaseline(), clim_out=target)
+    assert not target.exists()
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_post_verify_replacement_retains_backup_and_rolls_back_pair(tmp_path):
+    a, b, x, y, other = [tmp_path / name for name in ("a", "b", "x", "y", "other")]
+    for path in (a, b, x, y, other):
+        path.write_text(path.name)
+    with pytest.raises(OSError, match="destination changed"):
+        common.publish_staged_outputs([(x, a), (y, b)], verify=lambda: other.replace(a))
+    assert a.read_text() == "other" and b.read_text() == "b"
+    assert next(tmp_path.glob(".a.old.*")).read_text() == "a"
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_foreign_directory_appears_after_preflight(tmp_path):
+    stage, target = tmp_path / "stage.zarr", tmp_path / "out.zarr"
+    common.validate_save_target(target)
+    stage.mkdir()
+    target.mkdir()
+    (target / "unrelated").write_text("keep")
+    with pytest.raises(FileExistsError, match="foreign"):
+        common.publish_staged_outputs([(stage, target)])
+    assert (target / "unrelated").read_text() == "keep"
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_delete_shards_skips_replaced_primary_and_companion(tmp_path, monkeypatch):
+    out, clim = tmp_path / "merged.parquet", tmp_path / "clim.zarr"
+    shards, companions = [], []
+    da = make_grid_da()
+    for i in range(2):
+        with mx.detect(da, out=out, clim_out=clim, shard=(i, 2), baseline=mx.FixedBaseline()) as result:
+            shards.append(result.out_path)
+            companions.append(Path(result.metadata["clim_out"]))
+
+    def replace_after_publication(pairs):
+        common.publish_staged_outputs(pairs)
+        for target in (shards[0], companions[1] / "zarr.json"):
+            stage = tmp_path / "replacement"
+            stage.write_bytes(b"new")
+            stage.replace(target)
+
+    monkeypatch.setattr(merge, "publish_staged_outputs", replace_after_publication)
+    with pytest.warns(UserWarning, match="changed during merge") as caught:
+        mx.merge_shards(shards, out, clim_out=clim, delete_shards=True)
+    assert len(caught) == 2
+    assert shards[0].read_bytes() == (companions[1] / "zarr.json").read_bytes() == b"new"
+    assert not shards[1].exists() and not companions[0].exists()
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_region_save_uses_worker_slice_and_resume_rejects_chunk_loss(tmp_path, grid):
+    store = mx.init_zarr_output(grid, tmp_path / 'regions.zarr', shard_count=2, **OPTIONS)
+    options = dict(out=store, shard=(1, 2), zarr_region=True, **OPTIONS)
+    for resume in (False, True):
+        with mx.detect(grid, resume=resume, **options) as result:
+            assert bool(result.metadata.get('resumed')) == resume
+            np.testing.assert_array_equal(result.intensity_ts.lat, result.events.spatial_coords['lat'])
+            with mx.open(result.save(tmp_path / 'worker.nc')) as saved:
+                np.testing.assert_array_equal(saved.intensity_ts.lat, grid.lat[2:])
+                np.testing.assert_allclose(saved.intensity_ts, grid[:, 2:].transpose('lat', 'lon', 'time'))
+    marker = json.loads(_r1ioshardingfixes_shard_marker_path(store, 1, 2).read_text())
+    assert set(marker['grid_chunks']) == {'intensity_ts', 'intensity_high_ts'}
+    key, size = marker['grid_chunks']['intensity_ts'][0]
+    chunk = store / key
+    assert chunk.stat().st_size == size and key.startswith('intensity_ts/c/1/')
+    root = zarr.open_group(store, mode='r')
+    bounds = region_plan(root)[1]
+    original = tmp_path / 'chunk'
+    chunk.rename(original)
+    chunk.symlink_to(original)
+    assert verified_marker(store, root.attrs, bounds) is None
+    chunk.unlink()
+    chunk.write_bytes(b'')
+    assert verified_marker(store, root.attrs, bounds) is None
+    chunk.unlink()
+    with mx.detect(grid, resume=True, **options) as result:
+        assert not result.metadata.get('resumed') and chunk.is_file()
+
+# From test_v1_r1_io_sharding_fixes.py
+@pytest.mark.parametrize('change_shape', [True, False])
+def test_save_rejects_mismatched_grids(tmp_path, grid, change_shape):
+    with mx.detect(grid, **OPTIONS) as result:
+        arr = result.intensity_ts
+        result.intensity_ts = arr.isel(lat=slice(1)) if change_shape else arr.assign_coords(lat=arr.lat + 1)
+        with pytest.raises(ValueError, match='spatial shape or coordinates'):
+            result.save(tmp_path / 'mismatch.nc')
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_region_init_resolves_squeeze_alias(tmp_path, grid):
+    da = grid.rename(lat='latitude', lon='longitude')
+    options = dict(region={'lat': [0, 0]}, squeeze_singleton='lat', **OPTIONS)
+    path = mx.init_zarr_output(da, tmp_path / 'region.zarr', shard_count=2, **options)
+    with mx.detect(da, out=path, zarr_region=True, shard=(0, 2), **options) as result:
+        assert result.intensity_ts.dims == ('longitude', 'time')
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_merged_trend_sample_count_preserves_int64(tmp_path):
+    da = make_grid_da()
+    out, clim = (tmp_path / 'merged.nc', tmp_path / 'clim.nc')
+    shards = []
+    for i in range(2):
+        with mx.detect(da, baseline=mx.DetrendedBaseline(), out=out, clim_out=clim, shard=(i, 2)) as result:
+            shards.append(result.out_path)
+    mx.merge_shards(shards, out, clim_out=clim)
+    with netCDF4.Dataset(clim) as ds:
+        assert ds['trend_n_fit'].dtype == np.dtype('int64')
+        np.testing.assert_array_equal(ds['trend_n_fit'][:], da.sizes['time'])
+
+def _write_shards(tmp_path, grid):
+    shards, clims = [], []
+    for i in range(2):
+        with mx.detect(grid, out=tmp_path / f"s{i}.parquet", clim_out=tmp_path / f"c{i}.nc", shard=(i, 2),
+                       baseline=mx.FixedBaseline(), **{k: v for k, v in OPTIONS.items() if k != "baseline"}) as result:
+            shards.append(Path(result.out_path))
+            clims.append(Path(result.metadata["clim_out"]))
+    return shards, clims
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_merge_aborts_when_shard_replaced_before_row_copy(tmp_path, grid):
+    shards, clims = _write_shards(tmp_path, grid)
+    dest, clim_dest = tmp_path / "merged.parquet", tmp_path / "merged_clim.nc"
+    real_stage = merge._stage_merge
+
+    def replace_then_stage(*args, **kwargs):
+        pq.write_table(pq.read_table(shards[0]).slice(0, 1), shards[0])  # replaced after identities were captured
+        return real_stage(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as monkey:
+        monkey.setattr(merge, "_stage_merge", replace_then_stage)
+        with pytest.raises(ValueError, match="changed during merge"):
+            merge.merge_shards(shards, dest, clim_out=clim_dest)
+    assert not dest.exists() and not clim_dest.exists()
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".")]
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_merged_catalog_offsets_match_per_shard_counts(tmp_path, grid, monkeypatch):
+    shards, _ = _write_shards(tmp_path, grid)
+    dest = tmp_path / "merged.parquet"
+    merge.merge_shards(shards, dest)
+    real_diff = np.diff
+
+    def blockwise_only(a, *args, **kwargs):
+        assert a.size <= shard_catalog._COUNT_BLOCK_PIXELS + 2, "full-grid np.diff allocated"
+        return real_diff(a, *args, **kwargs)
+
+    monkeypatch.setattr(shard_catalog, "_COUNT_BLOCK_PIXELS", 5)  # the 12-pixel grid spans several blocks
+    monkeypatch.setattr(shard_catalog.np, "diff", blockwise_only)
+    merged = mx.open(dest).events.grid_offsets
+    per_shard = [mx.open(s).events.grid_offsets for s in shards]
+    expected = np.concatenate([[0], np.concatenate([real_diff(m) for m in per_shard])]).cumsum()
+    assert np.array_equal(merged, expected)
+
+def _chunk_file(var_dir: Path) -> Path:
+    files = [p for p in (var_dir / "c").iterdir() if p.is_file()]  # chunk payloads only, never zarr.json
+    assert files, f"no chunks under {var_dir}"
+    return sorted(files)[0]
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize("kind", ["out", "clim_out"])
+def test_standalone_zarr_resume_rejects_missing_grid_chunk(tmp_path, grid, kind):
+    paths = dict(out=tmp_path / "s.zarr") if kind == "out" else dict(out=tmp_path / "s.parquet", clim_out=tmp_path / "c.zarr")
+    options = {**OPTIONS, "baseline": mx.FixedBaseline()} if kind == "clim_out" else OPTIONS
+    with mx.detect(grid, resume=True, shard=(0, 1), **paths, **options) as first:
+        store = Path(first.out_path if kind == "out" else first.metadata["clim_out"])
+    chunk = _chunk_file(store / "lat")  # a coordinate chunk: metadata-only verification never reads it
+    chunk.unlink()
+    with mx.detect(grid, resume=True, shard=(0, 1), **paths, **options) as second:
+        assert not second.metadata.get("resumed")
+    assert chunk.is_file(), "missing chunk was not recomputed"
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_region_completion_rejects_marker_hash_and_companion_row_mismatch(tmp_path, grid):
+    store = mx.init_zarr_output(grid, tmp_path / 'regions.zarr', shard_count=2, **OPTIONS)
+    companions = []
+    for i in range(2):
+        with mx.detect(grid, out=store, shard=(i, 2), zarr_region=True, **OPTIONS) as result:
+            companions.append(Path(result.metadata['zarr_region_events_path']))
+
+    def inspect():
+        root = zarr.open_group(store, mode='r')
+        return inspect_zarr_shards(root, store)
+    assert inspect()['status'] == 'complete'
+    marker_path = _r2ioshardingparityfixes_shard_marker_path(store, 0, 2)
+    marker = json.loads(marker_path.read_text())
+    marker_path.write_text(json.dumps({**marker, 'shard_config_hash': '0' * 64}))
+    report = inspect()
+    assert report['status'] == 'incomplete' and report['mismatched_shards'] == [0, 1], 'inconsistent shard_config_hash accepted'
+    marker_path.write_text(json.dumps(marker))
+    assert inspect()['status'] == 'complete'
+    table = pq.read_table(companions[1])
+    pq.write_table(table.slice(0, table.num_rows - 1), companions[1])
+    marker_path = _r2ioshardingparityfixes_shard_marker_path(store, 1, 2)
+    marker = json.loads(marker_path.read_text())
+    marker_path.write_text(json.dumps({**marker, 'companion_size': companions[1].stat().st_size, 'companion_sha256': zarr_mod.file_sha256(companions[1])}))
+    report = inspect()
+    assert report['status'] == 'incomplete' and report['mismatched_shards'] == [1], 'tampered companion row count accepted'
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize('name', ['lat+', 'a['])
+def test_zarr_resume_literal_dimension(tmp_path, grid, name):
+    data = grid.rename(lat=name)
+    for repeat in (False, True):
+        with mx.detect(data, out=tmp_path / 's.zarr', resume=True, shard=(0, 1), **OPTIONS) as result:
+            assert bool(result.metadata.get('resumed')) == repeat
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize('coord', ['lat', 'lon', 'time'])
+def test_shared_zarr_missing_coordinate(tmp_path, grid, coord):
+    store = mx.init_zarr_output(grid, tmp_path / 's.zarr', shard_count=2, **OPTIONS)
+    for i in range(2):
+        with mx.detect(grid, out=store, shard=(i, 2), zarr_region=True, **OPTIONS):
+            pass
+    _chunk_file(store / coord).unlink()
+    with pytest.raises(ValueError, match='coordinate'):
+        mx.open(store)
+
+# From test_v1_rc3_audit_fixes.py
+def test_f01_merge_shards_respects_destination_lock_and_restores_on_failure(tmp_path: Path) -> None:
+    da = _daily_sst()
+    base = mx.FixedBaseline("2000", "2002")
+    out_base = tmp_path / "merged.parquet"
+    clim_base = tmp_path / "clim.nc"
+    shards = []
+    for idx in range(2):
+        r = mx.detect(
+            da,
+            baseline=base,
+            shard=f"{idx}/2",
+            out=out_base,
+            clim_out=clim_base,
+            return_clim=True,
+        )
+        shards.append(r.out_path)
+        r.close()
+
+    # Pre-seed an existing clim_out and hold its lock to simulate concurrent publisher B.
+    clim_base.write_bytes(b"existing-clim-from-B")
+    with _output_lock(clim_base.resolve()):
+        with pytest.raises(ValueError, match="locked by another writer"):
+            mx.merge_shards(shards, out=out_base, clim_out=clim_base)
+    assert clim_base.read_bytes() == b"existing-clim-from-B"
+    assert not out_base.exists()
+
+# From test_v1_rc3_audit_fixes.py
+def test_f02_ordinary_zarr_cannot_replace_region_store(tmp_path: Path) -> None:
+    da = _daily_sst()
+    base = mx.FixedBaseline("2000", "2002")
+    store = tmp_path / "ocean.zarr"
+    mx.init_zarr_output(da, store, shard_count=2, baseline=base, return_clim=True)
+
+    # Ordinary detect(..., out=store) is rejected up front.
+    with pytest.raises(FileExistsError, match="zarr_region store"):
+        mx.detect(da, baseline=base, out=store, return_clim=True)
+
+    # Even direct publish_staged_outputs respects an active region worker's shared lock.
+    stage = tmp_path / ".stage.zarr"
+    stage.mkdir()
+    with _output_lock(store.resolve().with_suffix(".region"), shared=True):
+        with pytest.raises(ValueError, match="locked by another writer"):
+            publish_staged_outputs([(stage, store)])
+    # And without a worker lock, ordinary replacement is still refused.
+    with pytest.raises(FileExistsError, match="zarr_region store"):
+        publish_staged_outputs([(stage, store)])
+
+# From test_v1_rc3_audit_fixes.py
+def test_f03_resume_rejects_incomplete_detrended_clim_parquet_primary(tmp_path: Path) -> None:
+    da = _daily_sst(trend=0.005)
+    base = mx.DetrendedBaseline(method="linear", start="2000", end="2002")
+    out_pq = tmp_path / "events.parquet"
+    clim_zarr = tmp_path / "clim.zarr"
+
+    r0 = mx.detect(
+        da,
+        baseline=base,
+        shard="0/2",
+        out=out_pq,
+        clim_out=clim_zarr,
+        return_clim=True,
+        return_valid_count=True,
+    )
+    shard_clim = Path(r0.metadata["clim_out"])
+    r0.close()
+
+    # Valid resume succeeds.
+    r1 = mx.detect(
+        da,
+        baseline=base,
+        shard="0/2",
+        out=out_pq,
+        clim_out=clim_zarr,
+        return_clim=True,
+        return_valid_count=True,
+        resume=True,
+    )
+    assert r1.metadata.get("resumed") is True
+    r1.close()
+
+    # Delete a required replay column (`trend_scale`): resume must reject & recompute.
+    shutil.rmtree(shard_clim / "trend_scale")
+    r2 = mx.detect(
+        da,
+        baseline=base,
+        shard="0/2",
+        out=out_pq,
+        clim_out=clim_zarr,
+        return_clim=True,
+        return_valid_count=True,
+        resume=True,
+    )
+    assert not r2.metadata.get("resumed")
+    r2.close()
+    assert (shard_clim / "trend_scale").is_dir()
+
+    # Remove required replay attribute (`trend_time_origin`): resume must reject & recompute.
+    root = zarr.open_group(str(shard_clim), mode="r+")
+    del root.attrs["trend_time_origin"]
+    r3 = mx.detect(
+        da,
+        baseline=base,
+        shard="0/2",
+        out=out_pq,
+        clim_out=clim_zarr,
+        return_clim=True,
+        return_valid_count=True,
+        resume=True,
+    )
+    assert not r3.metadata.get("resumed")
+    r3.close()
+
+# From test_v1_rc3_audit_fixes.py
+def test_f05_damaged_modern_zarr_manifest_rejected(tmp_path: Path) -> None:
+    da = _daily_sst()
+    base = mx.FixedBaseline('2000', '2002')
+    store = tmp_path / 'damaged.zarr'
+    mx.init_zarr_output(da, store, shard_count=2, baseline=base, return_clim=True)
+    root = zarr.open_group(str(store), mode='r+')
+    del root.attrs['run_id']
+    with pytest.raises(ValueError, match='not initialized|invalid run_id|manifest'):
+        _rc3auditfixes_inspect_zarr_shards(zarr.open_group(str(store), mode='r'), store)
+    with pytest.raises(ValueError):
+        mx.open(store)
+
+# From test_v1_rc3_audit_fixes.py
+def test_f08_zarr_worker_hashes_only_own_shard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import marine_extremes.io.zarr as zarr_mod
+    da = _daily_sst(n_lat=6, n_lon=2)
+    base = mx.FixedBaseline('2000', '2002')
+    store = tmp_path / 'sharded.zarr'
+    mx.init_zarr_output(da, store, shard_count=3, baseline=base, return_clim=True)
+    for idx in range(2):
+        r = mx.detect(da, baseline=base, shard=f'{idx}/3', out=store, zarr_region=True, return_clim=True)
+        r.close()
+    hashed: list[Path] = []
+    real_sha = zarr_mod.file_sha256
+
+    def spy_sha(path: Path) -> str:
+        hashed.append(Path(path))
+        return real_sha(path)
+    monkeypatch.setattr(zarr_mod, 'file_sha256', spy_sha)
+    r2 = mx.detect(da, baseline=base, shard='2/3', out=store, zarr_region=True, return_clim=True)
+    r2.close()
+    assert hashed and all('shard_0002_of_0003' in p.name for p in hashed)
+    hashed.clear()
+    r1 = mx.detect(da, baseline=base, shard='1/3', out=store, zarr_region=True, return_clim=True, resume=True)
+    assert r1.metadata.get('resumed') is True
+    r1.close()
+    assert len(hashed) == 1 and 'shard_0001_of_0003' in hashed[0].name
+
+# From test_v1_rc3_audit_fixes.py
+def test_f09_init_zarr_output_matches_detrended_replay_working_dtype(tmp_path: Path) -> None:
+    da = _daily_sst(dtype=np.float32, trend=0.005)
+    clim_path = tmp_path / 'detrended_clim.nc'
+    ds_clim = mx.compute_climatology(da, baseline=mx.DetrendedBaseline(method='linear', start='2000', end='2002'), working_dtype='auto')
+    assert ds_clim['seas'].dtype == np.float64
+    assert ds_clim.attrs['trend_input_dtype'] == 'float32'
+    ds_clim.to_netcdf(clim_path)
+    ext = mx.ExternalClimatology(seas=clim_path, thresh_high=clim_path)
+    store = tmp_path / 'replay.zarr'
+    mx.init_zarr_output(da, store, shard_count=2, baseline=ext, return_intensity_ts=True, working_dtype='auto')
+    root = zarr.open_group(str(store), mode='r')
+    assert root.attrs['working_dtype'] == 'float32'
+    r0 = mx.detect(da, baseline=ext, shard='0/2', out=store, zarr_region=True, return_intensity_ts=True, working_dtype='auto')
+    r0.close()
+    root_rw = zarr.open_group(str(store), mode='r+')
+    root_rw.attrs['working_dtype'] = 'float64'
+    meta = json.loads(root_rw.attrs['marine_extremes_metadata_json'])
+    meta['working_dtype'] = 'float64'
+    root_rw.attrs['marine_extremes_metadata_json'] = json.dumps(meta)
+    with pytest.raises(ValueError, match='working_dtype'):
+        mx.detect(da, baseline=ext, shard='1/2', out=store, zarr_region=True, return_intensity_ts=True, working_dtype='auto')

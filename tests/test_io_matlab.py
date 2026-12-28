@@ -12,8 +12,9 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-from conftest import make_grid_da as _make_grid_da
 from marine_extremes import DetrendedBaseline, FixedBaseline
+from synthetic_data import make_grid_da
+from synthetic_data import make_grid_da as _make_grid_da
 
 MATLAB_BIN = Path("/usr/local/MATLAB/R2025b/bin/matlab")
 
@@ -335,3 +336,20 @@ def test_r2_mat_v73_lazy_grids_and_to_dataset_to_netcdf(tmp_path: Path):
         r.to_dataset().to_netcdf(ds_nc)
         with xr.open_dataset(ds_nc) as check_ds:
             assert "clim" in check_ds
+
+OPTIONS = dict(
+    baseline=mx.FixedThreshold(0), return_clim=False, return_intensity_ts=True, return_daily_category_ts=False
+)
+
+@pytest.fixture
+def grid():
+    return make_grid_da(shape=(4, 3)).isel(time=slice(12)).assign_coords(lat=np.arange(4))
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_mat_reserved_spatial_names(tmp_path, grid):
+    path = tmp_path / "reserved.mat"
+    mx.detect(grid.rename(lat="events", lon="grid_offsets"), out=path, **OPTIONS).close()
+    for eager in (True, False):
+        with mx.open(path, events_in_memory=eager) as result:
+            assert result.events.to_arrow()["coord_events"].to_pylist() == np.repeat(grid.lat.values, 3).tolist()
+            np.testing.assert_array_equal(result.events.grid_offsets, np.arange(13))

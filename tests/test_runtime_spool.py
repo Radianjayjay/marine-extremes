@@ -2,20 +2,41 @@
 
 from __future__ import annotations
 
+import builtins
+import json
+import os
+import shutil
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 import yaml
+import zarr
 
 import marine_extremes as mx
-from conftest import make_grid as _make_grid
-from conftest import make_sst_sic_grid as _make_sst_sic_grid
+from marine_extremes import api, config, runtime, spool, spool_cache, streaming
 from marine_extremes import api as api_mod
+from marine_extremes import runtime as _r01g03release_runtime
+from marine_extremes import runtime as _r1coreruntimeconfigfixes_runtime
+from marine_extremes import runtime as _r2coreruntimegeofixes_runtime
+from marine_extremes import runtime as _rc2iogeo_runtime
 from marine_extremes import runtime as runtime_mod
-from marine_extremes.streaming import SpatialTile
+from marine_extremes import spool as _rc2iogeo_spool
+from marine_extremes import streaming as _r2coreruntimegeofixes_streaming
+from marine_extremes import streaming as streaming_mod
+from marine_extremes.io import common
+from marine_extremes.io.zarr import _ZarrWriter
+from marine_extremes.spool import TileSpoolStore
+from marine_extremes.spool_cache import _files
+from marine_extremes.streaming import SpatialTile, estimate_max_tile_pixels, iter_spatial_tiles
+from synthetic_data import make_grid as _make_grid
+from synthetic_data import make_grid_da
+from synthetic_data import make_sst_sic_grid as _make_sst_sic_grid
 
 
 def test_memory_limit_auto(monkeypatch):
@@ -1345,3 +1366,830 @@ def test_serial_spool_limits(lazy_files, monkeypatch, limit):
     monkeypatch.setattr(spool, "ProcessPoolExecutor", lambda **kwargs: pytest.fail("expected batched reader"))
     with mx.open_spool(lazy_files) as handle:
         assert handle.spool._strips
+
+def _grid():
+    values = (np.arange(64 * 3 * 4) % 60).astype("i2").reshape(64, 3, 4)
+    values[11:22] = 78
+    values[25:27] = -1
+    values[42:46] = -2
+    return xr.DataArray(
+        values, dims=("time", "lat", "lon"), name="sst",
+        coords={"time": xr.date_range("2001", periods=64), "lat": [1, 2, 3], "lon": [101, 102, 103, 104]},
+        attrs={"valid_range": np.array([1, 80], "i2"), "_Unsigned": "true", "_FillValue": np.int16(-1),
+               "scale_factor": np.float32(0.25), "add_offset": np.float32(5)},
+    )
+
+@pytest.fixture(scope="module")
+def inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("packed")
+    result = {}
+    for n in (1, 2, 64):
+        paths = [root / f"set{n}-{n-i:02}.nc" for i in range(n)]
+        for i, path in enumerate(paths):
+            _grid()[i * 64 // n:(i + 1) * 64 // n].to_netcdf(
+                path, encoding={"sst": {"zlib": True, "chunksizes": (1, 3, 4)}}
+            )
+        result[n] = paths[0] if n == 1 else paths[::-1]
+    return result
+
+# From test_v1_m4_perf_plan.py
+@pytest.mark.parametrize("count", [1, 2, 64])
+@pytest.mark.parametrize("budget", ["1MiB", "12KiB"])
+def test_exact_strategies(inputs, count, budget, tmp_path, monkeypatch):
+    monkeypatch.delenv("MX_SPOOL_WORKERS", raising=False)
+    monkeypatch.setattr(runtime, "pool_cpu_count", lambda: 2)
+    options = dict(
+        event="both", baseline=mx.FixedThreshold(18, 9, 12), min_duration=2,
+        memory_limit=budget, region={"lat": [1, 2], "lon": [102, 104]},
+        spool_dir=tmp_path, return_diagnostics=True, return_event_category_ts=True,
+    )
+    with mx.detect(inputs[1], io_strategy="tile", **options) as reference:
+        fields = reference.to_dataset()
+        events = reference.events.to_pandas()
+        assert len(events)
+        for strategy in ("tile", "preread", "transpose_spool", "auto"):
+            estimate = mx.plan(inputs[count], io_strategy=strategy, **options)
+            with mx.detect(inputs[count], io_strategy=strategy, **options) as actual:
+                xr.testing.assert_equal(fields, actual.to_dataset())
+                pd.testing.assert_frame_equal(events, actual.events.to_pandas(), check_exact=True)
+                for key in ("source_file_count", "io_workers", "io_strategy", "n_tiles"):
+                    assert actual.metadata[key] == getattr(estimate, key)
+                assert actual.metadata["timing_breakdown"]["io_strategy"] == estimate.io_strategy
+                assert actual.metadata["io_reason"]
+                assert estimate.source_file_count == count
+                if strategy != "auto":
+                    assert estimate.io_strategy == strategy
+                elif budget == "1MiB":
+                    assert estimate.n_tiles == 1
+                    assert estimate.io_strategy == "tile"
+                elif count == 64:
+                    assert estimate.n_tiles > 1
+                if count == 64 and strategy != "tile":
+                    # B-26 enforces per-worker memory allowance (256 MiB/worker), so tiny budgets stay serial.
+                    assert estimate.io_workers == 1
+    assert not list(tmp_path.iterdir())
+
+# From test_v1_m4_perf_plan.py
+@pytest.mark.parametrize("event,tails", [("high", 2), ("low", 2), ("both", 3)])
+def test_resident_grid_matches_sink(event, tails):
+    data = _grid().astype("float32")
+    data.attrs.clear()
+    opts = dict(event=event, shard="0/2", return_valid_count=True, return_diagnostics=True,
+                return_event_category=True, clim_dtype="float32", intensity_dtype="float32")
+    estimate = mx.plan(data, **opts)
+    assert estimate.spatial_shape == (3, 4) and estimate.shard_spatial_shape == (2, 4)
+    assert estimate.resident_grid_bytes == 8 * (366 * (tails * 4 + 4) + 64 * (tails * 4 + 2 + 13))
+    opts["return_event_category_ts"] = opts.pop("return_event_category")
+    with mx.detect(data, **opts) as result:
+        assert sum(v.nbytes for v in result.to_dataset().data_vars.values()) == estimate.resident_grid_bytes
+    assert estimate.estimated_peak_rss_bytes >= estimate.resident_grid_bytes + estimate.working_buffer_bytes
+    assert estimate.estimated_events_bytes_range is None and estimate.events_estimate_reason
+    assert "I/O strategy" in estimate.summary()
+    json.dumps(estimate.to_dict())
+
+# From test_v1_m4_perf_plan.py
+def test_read_only_cli(inputs, tmp_path, monkeypatch, capsys):
+    import xarray.backends.netCDF4_ as backend
+
+    dest = tmp_path / "missing"
+    cfg = dict(data=list(map(str, inputs[2])), var="sst", cache_dir=str(dest / "cache"),
+               out=str(dest / "events.parquet"), clim_out=str(dest / "clim.nc"),
+               mask={"valid_range": [6, 19], "scope": "pixel"}, region={"lat": [1, 2]})
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(cfg))
+    before = list(streaming._PROBE_CACHE)
+    original = backend.NetCDF4ArrayWrapper.__getitem__
+
+    def guarded(self, key):
+        assert self.variable_name != "sst"
+        return original(self, key)
+
+    def fail(*args, **kwargs):
+        pytest.fail("unexpected field read, detection or output creation")
+
+    monkeypatch.setattr(backend.NetCDF4ArrayWrapper, "__getitem__", guarded)
+    monkeypatch.setattr(streaming, "_read_netcdf_slice", fail)
+    monkeypatch.setattr(api, "run_tiles", fail)
+    monkeypatch.setattr(config, "detect", fail)
+    monkeypatch.setattr(api, "create_result_sink", fail)
+    monkeypatch.setattr(spool, "ProcessPoolExecutor", fail)
+    config.main([str(path), "--dry-run", "--json", "--shard", "0/2"])
+    estimate = json.loads(capsys.readouterr().out)
+    assert estimate["io_strategy"] == "transpose_spool"
+    assert estimate["shard_spatial_shape"] == [1, 4]
+    assert estimate["source_file_count"] == 2
+    assert estimate["spool_disk_bytes"] > 0 and estimate["output_disk_bytes_est"] > 0
+    config.main([str(path), "--dry-run"])
+    assert "execution plan" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="2"):
+        config.main([str(path), "--dry-run", "--init-zarr", "--shards", "2"])
+    assert list(tmp_path.iterdir()) == [path]
+    assert before == list(streaming._PROBE_CACHE)
+
+# From test_v1_m4_perf_plan.py
+def test_quota_network_and_empty_shard(inputs, tmp_path, monkeypatch):
+    host = runtime.probe_host_resources()
+    host.update(hard_cap_bytes=512, auto_budget_bytes=409, avail_bytes=1024)
+    monkeypatch.setattr(runtime, "probe_host_resources", lambda: host)
+    monkeypatch.setattr(runtime, "is_network_filesystem", lambda path: (True, "nfs"))
+    plan = mx.plan(inputs[1], io_strategy="transpose_spool", spool_dir=tmp_path / "missing")
+    assert not plan.feasible and plan.tile_budget_bytes == 409
+    assert all(any(keyword in msg for msg in plan.warnings) for keyword in ("R01", "network", "resident grids"))
+    assert plan.recommendations and not list(tmp_path.iterdir())
+    empty = mx.plan(inputs[2], shard="15/16")
+    assert empty.io_reason == "empty shard" and empty.n_tiles == 0
+
+# From test_v1_m4_perf_plan.py
+def test_invalid_time_or_science_and_cache_reuse(inputs, tmp_path):
+    with pytest.raises(ValueError, match="duplicate|overlap"):
+        mx.plan([inputs[1], inputs[1]])
+    with pytest.raises(ValueError, match="missing calendar"):
+        mx.plan(inputs[64][::2])
+    with pytest.raises(ValueError, match="min_duration"):
+        mx.plan(inputs[1], min_duration=0)
+    with mx.open_spool(inputs[2], cache_dir=tmp_path) as handle:
+        estimate = mx.plan(handle)
+        assert estimate.spool_disk_bytes == 0 and estimate.source_file_count == 2
+        assert "reusing" in estimate.io_reason and not handle.closed
+    assert mx.plan(inputs[2], cache_dir=tmp_path).spool_disk_bytes == 0
+
+# From test_v1_m4_perf_plan.py
+def test_large_grid_plan_does_not_allocate_tiles_or_read_data(monkeypatch):
+    host = runtime.probe_host_resources()
+    host.update(hard_cap_bytes=2**30, avail_bytes=2**30)
+    monkeypatch.setattr(runtime, "probe_host_resources", lambda: host)
+
+    class HugeArray:
+        shape = (30, 10_000, 10_000)
+        dtype = np.dtype("float64")
+
+        def __array__(self, *args, **kwargs):
+            pytest.fail("planner attempted to materialize a field")
+
+    estimate = mx.plan(HugeArray(), time=xr.date_range("2001", periods=30), memory_limit=512)
+    assert estimate.n_tiles == 100_000_000
+    assert not estimate.feasible and estimate.resident_grid_bytes > 2**30
+
+# From test_v1_m4_perf_plan.py
+def test_dynamic_mask_and_thread_caps(inputs, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime, "pool_cpu_count", lambda: 2)
+    monkeypatch.setenv("MX_SPOOL_WORKERS", "99")
+    with streaming.open_path_dataset(inputs[2])[0] as ds:
+        mask = mx.build_mask(data=ds.sst, valid_range=(7, 21))
+        opts = dict(mask=mask, return_diagnostics=True, spool_dir=tmp_path, working_dtype="float32")
+        with mx.detect(ds.sst, io_strategy="tile", **opts) as serial:
+            for strategy in ["preread", "transpose_spool"]:
+                with mx.detect(ds.sst, io_strategy=strategy, **opts) as parallel:
+                    assert parallel.metadata["io_workers"] == 2
+                    xr.testing.assert_equal(serial.to_dataset(), parallel.to_dataset())
+                    pd.testing.assert_frame_equal(serial.events.to_pandas(), parallel.events.to_pandas(), check_exact=True)
+    resources = runtime.probe_host_resources()
+    resources["nofile_soft"] = 20
+    monkeypatch.setattr(runtime, "probe_host_resources", lambda: resources)
+    assert mx.plan(inputs[2]).io_workers == 1
+
+# From test_v1_m4_perf_plan.py
+def test_timeline_and_spool_threshold(inputs, monkeypatch):
+    monkeypatch.setattr(runtime, "pool_cpu_count", lambda: 2)
+    monkeypatch.setenv("MX_SPOOL_WORKERS", "2")
+    opened = streaming.open_data_input(inputs[2])
+    try:
+        tiles = list(streaming.iter_spatial_tiles(opened.spatial_dims, opened.spatial_shape, 100))
+        budget = 2 * 1024 * 1024 * 1024
+        assert api.choose_io_strategy(opened, "auto", None, budget, int(budget * 0.60), tiles)[0] == "transpose_spool"
+        direct = spool._plan_direct_multifile(opened, 12, np.dtype("f4"))
+        direct["intersecting"].pop(0)
+        with pytest.raises(ValueError, match="Gap or overlap"):
+            list(spool._direct_tasks(direct, 1, 12, np.dtype("f4")))
+    finally:
+        opened.close()
+
+# From test_v1_m4_perf_plan.py
+@pytest.mark.parametrize("years", [0, 10])
+def test_short_detection_external_reference_budget(monkeypatch, tmp_path, years):
+    host = runtime.probe_host_resources()
+    host.update(hard_cap_bytes=2**30, avail_bytes=2**30)
+    monkeypatch.setattr(runtime, "probe_host_resources", lambda: host)
+    data = xr.DataArray(np.broadcast_to(1., (5, 3600, 7200)), dims=("time", "y", "x"),
+                        coords={"time": xr.date_range("2001", periods=5)})
+    curve = xr.DataArray(np.ones(366), dims="doy")
+    if years:
+        curve = curve.expand_dims(year=np.arange(2000, 2000 + years))
+    estimate = mx.plan(data, baseline=mx.ExternalClimatology(curve, curve, curve),
+                       memory_limit="128MiB", out=tmp_path / "events.parquet")
+    slots = 2 * years * 366 + 3 * 5 if years else 4 * 366
+    assert estimate.n_tiles >= 3600 * 7200 * slots * 8 / 2**27
+    assert estimate.baseline_and_mask_bytes >= 3600 * 7200 / estimate.n_tiles * slots * 8
+    assert estimate.baseline_and_mask_bytes <= 2**27
+    assert estimate.feasible and estimate.estimated_peak_rss_bytes <= 2**30
+
+# From test_v1_m4_perf_plan.py
+def test_climatology_tile_reserves_grid_and_masks(monkeypatch):
+    from marine_extremes import baselines
+
+    data = _grid().astype("f8")
+    outputs = 12 * 366 * 3 * 8
+    mask = xr.ones_like(data, dtype=bool)
+    minimum = (2 * 64 * 8 + 16 + 366 * 3 * 8) * 3 // 2
+    with pytest.raises(MemoryError, match="minimum tile"):
+        mx.compute_climatology(data, mask=mask, memory_limit=outputs + mask.size + minimum - 1)
+
+    sizes = []
+    load = baselines.load_tile_as_pixels_x_time
+
+    def record(opened, tile, *args, **kwargs):
+        sizes.append(tile.n_pixels)
+        return load(opened, tile, *args, **kwargs)
+
+    monkeypatch.setattr(baselines, "load_tile_as_pixels_x_time", record)
+    mx.compute_climatology(data, mask=mask, memory_limit=outputs + mask.size + minimum)
+    assert sizes == [1] * 12
+
+# From test_v1_m4_perf_plan.py
+def test_plan_defers_lazy_scalar_ordering():
+    da = pytest.importorskip("dask.array")
+    from dask import delayed
+
+    calls = []
+
+    @delayed
+    def high():
+        calls.append(True)
+        return np.array(1.)
+
+    base = mx.FixedThreshold(xr.DataArray(da.from_delayed(high(), shape=(), dtype=float)), 2.)
+    estimate = mx.plan(_grid(), event="both", baseline=base)
+    assert not calls and any("scalar threshold" in warning for warning in estimate.warnings)
+    with pytest.raises(ValueError, match="threshold_high"):
+        mx.detect(_grid(), event="both", baseline=base)
+    assert calls
+
+# From test_v1_m4_perf_plan.py
+def test_lazy_execution_layout_and_alignment(monkeypatch):
+    from marine_extremes import execution
+
+    da = pytest.importorskip("dask.array")
+    data = xr.DataArray(da.zeros((5, 10000, 10000), chunks=(5, 10000, 10000)), dims=("time", "y", "x"),
+                        coords={"time": xr.date_range("2001", periods=5)})
+    data.encoding.update(original_shape=data.shape, preferred_chunks={"y": 1, "x": 1})
+    opened = streaming.open_data_input(data)
+    flat = execution._TileLayout(opened, 3, (9998, 10005))
+    assert json.dumps([tile.flat_end for tile in flat]) == "[10000, 10003, 10005]"
+    layout = execution._TileLayout(opened, 1, None)
+    assert len(layout) == 100_000_000
+    assert layout[0].flat_start == 0 and layout[-1].flat_end == len(layout)
+    monkeypatch.setattr(execution, "direct_reader_limits", lambda *a, **kw: (1, 0, ""))
+    monkeypatch.setattr(execution._TileLayout, "__iter__", lambda self: pytest.fail("enumerated tiles"))
+    assert execution.choose_io_strategy(opened, "auto", None, 100, 1, layout)[0] == "tile"
+    data.encoding["preferred_chunks"]["x"] = 2
+    assert execution.choose_io_strategy(opened, "auto", None, 100, 1, layout)[0] == "preread"
+
+_SCHEDULER_ENV_VARS = (
+    "SLURM_MEM_PER_NODE",
+    "SLURM_MEM_PER_CPU",
+    "SLURM_CPUS_PER_TASK",
+    "SLURM_CPUS_ON_NODE",
+    "SLURM_NTASKS_PER_NODE",
+    "SLURM_TASKS_PER_NODE",
+    "SLURM_NODEID",
+    "SLURM_STEP_NUM_TASKS",
+    "PBS_RESC_MEM",
+    "PBS_NP",
+    "NCPUS",
+    "OMPI_COMM_WORLD_LOCAL_SIZE",
+    "PMI_LOCAL_SIZE",
+)
+
+def _clear_scheduler_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in _SCHEDULER_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+def _forbid_cgroup_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+
+    def raise_oserror(self: Path, **kwargs: Any) -> str:
+        raise OSError('no cgroup fixture')
+    monkeypatch.setattr(_r01g03release_runtime.Path, 'read_text', raise_oserror)
+
+def _patch_meminfo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, meminfo_kb: int) -> None:
+    meminfo = tmp_path / 'meminfo'
+    meminfo.write_text(f'MemTotal: {meminfo_kb} kB\nMemAvailable: {meminfo_kb} kB\n', encoding='ascii')
+    real_open = builtins.open
+
+    def fake_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(file) == '/proc/meminfo':
+            return real_open(meminfo, *args, **kwargs)
+        return real_open(file, *args, **kwargs)
+    monkeypatch.setattr(builtins, 'open', fake_open)
+
+# From test_v1_r01_g03_release.py
+def test_r01_pbs_resc_mem_cap_smaller_than_floor_is_hard_ceiling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_scheduler_env(monkeypatch)
+    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
+    _forbid_cgroup_reads(monkeypatch)
+    monkeypatch.setenv('PBS_RESC_MEM', '256mb')
+    allowed = _r01g03release_runtime.parse_memory_limit('auto')
+    assert 0 < allowed <= 256 * 1024 ** 2
+    assert allowed == int(256 * 1000 ** 2 * 0.8)
+    probe = _r01g03release_runtime.probe_host_resources()
+    assert set(probe) == {'avail_bytes', 'hard_cap_bytes', 'scheduler_cap_bytes', 'cgroup_cap_bytes', 'auto_budget_bytes', 'cpu_quota', 'nofile_soft', 'nofile_hard'}
+    assert probe['avail_bytes'] == 64 * 1024 ** 3
+    assert probe['scheduler_cap_bytes'] == 256 * 1000 ** 2
+    assert probe['cgroup_cap_bytes'] is None
+    assert probe['hard_cap_bytes'] == 256 * 1000 ** 2
+    assert probe['auto_budget_bytes'] == allowed
+
+# From test_v1_r01_g03_release.py
+def test_r01_cgroup_cap_precedence_and_kernel_sentinels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_scheduler_env(monkeypatch)
+    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
+    monkeypatch.setenv('SLURM_MEM_PER_NODE', '1024')
+    cgroup_values = {'/sys/fs/cgroup/memory.max': 'max\n', '/sys/fs/cgroup/memory/memory.limit_in_bytes': '9223372036854771712\n'}
+
+    def fake_read_text(self: Path, **kwargs: Any) -> str:
+        key = str(self)
+        if key in cgroup_values:
+            return cgroup_values[key]
+        raise OSError(key)
+    monkeypatch.setattr(_r01g03release_runtime.Path, 'read_text', fake_read_text)
+    probe = _r01g03release_runtime.probe_host_resources()
+    assert probe['cgroup_cap_bytes'] is None
+    assert probe['scheduler_cap_bytes'] == 1024 * 1024 ** 2
+    assert probe['hard_cap_bytes'] == 1024 * 1024 ** 2
+    assert probe['auto_budget_bytes'] == int(1024 * 1024 ** 2 * 0.8)
+    cgroup_values['/sys/fs/cgroup/memory.max'] = '536870912\n'
+    probe = _r01g03release_runtime.probe_host_resources()
+    assert probe['cgroup_cap_bytes'] == 512 * 1024 ** 2
+    assert probe['hard_cap_bytes'] == 512 * 1024 ** 2
+    assert probe['auto_budget_bytes'] == int(512 * 1024 ** 2 * 0.8)
+    assert probe['auto_budget_bytes'] <= probe['hard_cap_bytes']
+
+# From test_v1_r01_g03_release.py
+def test_r01_hard_cap_never_exceeded_when_available_memory_is_tiny(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_scheduler_env(monkeypatch)
+    _patch_meminfo(monkeypatch, tmp_path, 1000)
+    _forbid_cgroup_reads(monkeypatch)
+    monkeypatch.setenv('SLURM_MEM_PER_NODE', '4096')
+    allowed = _r01g03release_runtime.parse_memory_limit('auto')
+    assert 0 < allowed <= 1000 * 1024
+    assert allowed == int(1000 * 1024 * 0.8)
+
+# From test_v1_r01_g03_release.py
+@pytest.mark.parametrize('value', [True, False, 0, -1, float('nan'), float('inf'), float('-inf'), 'nan', 'inf', '1' * 400 + 'GB', '-1GB', '0', 'automatic', None, object()])
+def test_r01_parse_memory_limit_rejects_invalid_values(value: Any) -> None:
+    with pytest.raises(ValueError):
+        _r01g03release_runtime.parse_memory_limit(value)
+
+# From test_v1_r01_g03_release.py
+def test_r01_nested_cgroup_usage_and_multitask_quotas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_scheduler_env(monkeypatch)
+    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
+    gib = 1024 ** 3
+    cgroup_files = {'/proc/self/cgroup': '0::/kubepods.slice/pod123\n', '/sys/fs/cgroup/memory.max': 'max\n', '/sys/fs/cgroup/kubepods.slice/memory.max': str(10 * gib) + '\n', '/sys/fs/cgroup/kubepods.slice/memory.current': str(9 * gib) + '\n', '/sys/fs/cgroup/kubepods.slice/pod123/memory.max': 'max\n'}
+
+    def fake_read_text(self: Path, **kwargs: Any) -> str:
+        key = str(self)
+        if key in cgroup_files:
+            return cgroup_files[key]
+        raise OSError(key)
+    monkeypatch.setattr(_r01g03release_runtime.Path, 'read_text', fake_read_text)
+    probe = _r01g03release_runtime.probe_host_resources()
+    assert probe['cgroup_cap_bytes'] == 10 * gib
+    assert probe['avail_bytes'] == 1 * gib
+    assert probe['auto_budget_bytes'] == _r01g03release_runtime._auto_memory_bytes() == int(1 * gib * 0.8)
+    monkeypatch.setenv('SLURM_MEM_PER_NODE', '0MB')
+    monkeypatch.setenv('SLURM_MEM_PER_CPU', '512')
+    assert _r01g03release_runtime._scheduler_memory_bytes() is None
+    _clear_scheduler_env(monkeypatch)
+    monkeypatch.setattr(_r01g03release_runtime.os, 'cpu_count', lambda: 64)
+    if hasattr(_r01g03release_runtime.os, 'sched_getaffinity'):
+        monkeypatch.setattr(_r01g03release_runtime.os, 'sched_getaffinity', lambda pid: set(range(32)))
+    monkeypatch.setenv('SLURM_NTASKS_PER_NODE', '4')
+    monkeypatch.setenv('SLURM_CPUS_ON_NODE', '32')
+    assert _r01g03release_runtime._cpu_quota() == 8
+    _clear_scheduler_env(monkeypatch)
+    monkeypatch.setenv('PBS_NP', '56')
+    monkeypatch.setenv('PBS_NUM_NODES', '2')
+    assert _r01g03release_runtime._cpu_quota() == 28
+
+# From test_v1_r01_g03_release.py
+def test_r01_unconstrained_auto_budget_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_scheduler_env(monkeypatch)
+    _forbid_cgroup_reads(monkeypatch)
+    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
+    assert _r01g03release_runtime.parse_memory_limit('auto') == int(64 * 1024 ** 3 * 0.8)
+
+# From test_v1_r01_g03_release.py
+@pytest.mark.parametrize('variable', ['SLURM_CPUS_ON_NODE', 'PBS_NP', 'NCPUS'])
+def test_node_quota_before_rank_affinity(monkeypatch, variable):
+    _clear_scheduler_env(monkeypatch)
+    monkeypatch.setenv('PBS_NUM_NODES', '1')
+    monkeypatch.setenv('OMPI_COMM_WORLD_LOCAL_SIZE', '4')
+    monkeypatch.setenv(variable, '32')
+    for pinned in (8, 32, 4):
+        monkeypatch.setattr(_r01g03release_runtime.os, 'sched_getaffinity', lambda pid, n=pinned: set(range(n)), raising=False)
+        assert _r01g03release_runtime._cpu_quota() == min(8, pinned)
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_m03_cgroup_auto_budget_ignores_reclaimable_page_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cg = tmp_path / 'cg'
+    cg.mkdir()
+    gib = 1024 ** 3
+    (cg / 'memory.max').write_text(str(64 * gib), encoding='ascii')
+    (cg / 'memory.current').write_text(str(63 * gib), encoding='ascii')
+    (cg / 'memory.stat').write_text(f'anon {3 * gib}\nfile {60 * gib}\n', encoding='ascii')
+    monkeypatch.setattr(_r1coreruntimeconfigfixes_runtime, '_cgroup_memory_dirs', lambda: [(cg, 'memory.max', 'memory.current')])
+    cap, avail = _r1coreruntimeconfigfixes_runtime._cgroup_memory_limits()
+    assert cap == 64 * gib
+    assert avail == 61 * gib
+    budget = _r1coreruntimeconfigfixes_runtime._compute_auto_memory_budget(avail, cap)
+    assert budget == int(61 * gib * 0.8)
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_m04_zarr_dir_fingerprint_skips_chunk_files(tmp_path: Path) -> None:
+    store = tmp_path / 'big.zarr'
+    (store / 'sst' / 'c' / '0').mkdir(parents=True)
+    (store / 'zarr.json').write_text('{"zarr_format": 3, "node_type": "group"}', encoding='utf-8')
+    (store / 'sst' / 'zarr.json').write_text('{"zarr_format": 3, "node_type": "array"}', encoding='utf-8')
+    for i in range(200):
+        (store / 'sst' / 'c' / '0' / str(i)).write_bytes(b'x')
+    fp1 = _files([store])
+    assert len(fp1) == 1 and fp1[0][1] == 'zarr_meta_sha256'
+    (store / 'sst' / 'c' / '0' / '999').write_bytes(b'y')
+    fp2 = _files([store])
+    assert fp2 == fp1
+    (store / 'sst' / 'zarr.json').write_text('{"zarr_format": 3, "node_type": "array", "v": 2}', encoding='utf-8')
+    fp3 = _files([store])
+    assert fp3 != fp1
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_m12_tile_sizing_accounts_for_high_frequency_events() -> None:
+    cap_normal = estimate_max_tile_pixels(1024 ** 3, 0, 1000, return_clim=False, return_intensity_ts=False, return_daily_category_ts=False, return_event_category_ts=False, extra_curves_count=3, n_input_time=1000, min_duration=5, n_event_dirs=1)
+    cap_dense = estimate_max_tile_pixels(1024 ** 3, 0, 1000, return_clim=False, return_intensity_ts=False, return_daily_category_ts=False, return_event_category_ts=False, extra_curves_count=3, n_input_time=1000, min_duration=1, n_event_dirs=2)
+    assert cap_dense < 10000
+    assert cap_dense < cap_normal
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_m16_float32_spool_handle_hash_distinct_from_float64(tmp_path: Path) -> None:
+    time = pd.date_range('2000-01-01', periods=365, freq='D')
+    da_f64 = xr.DataArray(np.full((365, 2, 2), 20.0 + 1e-08, dtype=np.float64), dims=('time', 'lat', 'lon'), coords={'time': time, 'lat': [0.0, 1.0], 'lon': [10.0, 11.0]}, name='sst')
+    ref_f64 = xr.full_like(da_f64, 19.0, dtype=np.float64)
+    base = mx.FixedBaseline(clim_data=ref_f64)
+    r_direct = mx.detect(da_f64, baseline=base, working_dtype='auto')
+    with mx.open_spool(da_f64, working_dtype='float32', spool_dir=tmp_path) as sp:
+        r_spool = mx.detect(sp, baseline=base, working_dtype='auto')
+    assert r_spool.metadata['experiment_hash'] != r_direct.metadata['experiment_hash']
+    r_direct.close()
+    r_spool.close()
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_s02_and_s04_flat_shard_bounded_preread_and_stale_spool_sweep(tmp_path: Path) -> None:
+    time = pd.date_range('2000-01-01', periods=30, freq='D')
+    da = xr.DataArray(np.arange(30 * 2 * 6, dtype=np.float32).reshape(30, 2, 6), dims=('time', 'lat', 'lon'), coords={'time': time, 'lat': [0.0, 1.0], 'lon': np.arange(6, dtype=float)}, name='sst')
+    nc = tmp_path / 'flat.nc'
+    da.to_netcdf(nc)
+    r_tile = mx.detect(nc, baseline=mx.FixedBaseline('2000', '2000'), shard='2/4', io_strategy='tile', return_clim=True)
+    r_pre = mx.detect(nc, baseline=mx.FixedBaseline('2000', '2000'), shard='2/4', io_strategy='preread', return_clim=True)
+    r_sp = mx.detect(nc, baseline=mx.FixedBaseline('2000', '2000'), shard='2/4', io_strategy='transpose_spool', spool_dir=tmp_path, return_clim=True)
+    assert np.allclose(r_tile.clim.values, r_pre.clim.values, equal_nan=True)
+    assert np.allclose(r_tile.clim.values, r_sp.clim.values, equal_nan=True)
+    r_tile.close()
+    r_pre.close()
+    r_sp.close()
+    stale = tmp_path / '.mx_spool_old_crash'
+    stale.mkdir()
+    old_t = 1000000000.0
+    os.utime(stale, (old_t, old_t))
+    cached = tmp_path / '.mx_spool_cached_keep'
+    cached.mkdir()
+    (cached / 'manifest.json').write_text('{}', encoding='utf-8')
+    os.utime(cached, (old_t, old_t))
+    removed = _r1coreruntimeconfigfixes_runtime.sweep_stale_spools(tmp_path)
+    assert removed == 1
+    assert not stale.exists()
+    assert cached.exists()
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_stale_sweep_excludes_locked_fresh_and_unrelated_files(tmp_path):
+    target = tmp_path / "result.nc"
+    old, locked, fresh, staged = [common._staging_path(target, object()) for _ in range(4)]
+    other = common._staging_path(tmp_path / "result.mat", object())
+    for path in (old, locked, fresh, staged, other):
+        path.write_text("data")
+        if path != fresh:
+            os.utime(path, (1, 1))
+    with common._output_lock(locked):
+        common.publish_staged_outputs([(staged, target)])
+    assert not old.exists()
+    assert all(p.exists() for p in (target, locked, fresh, other))
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_stale_sweep_skips_direct_file_lock(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    target = tmp_path / "result.nc"
+    locked = common._staging_path(target, object())
+    with locked.open("wb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        os.utime(locked, (1, 1))
+        common._sweep_stale_stages(target, set())
+        assert locked.exists()
+
+def _assert_same_result(actual, expected) -> None:
+    pd.testing.assert_frame_equal(actual.events.to_pandas(), expected.events.to_pandas(), check_exact=True)
+    for name in ("clim", "thresh_high", "n_valid"):
+        left, right = getattr(actual, name), getattr(expected, name)
+        if left is not None or right is not None:
+            np.testing.assert_array_equal(left.values, right.values)
+
+def _r2coreruntimegeofixes_grid(*, n_time: int=40, n_lat: int=4, n_lon: int=2, dtype=np.float64) -> xr.DataArray:
+    values = np.arange(n_time * n_lat * n_lon, dtype=dtype).reshape(n_time, n_lat, n_lon)
+    values = dtype(20) + np.sin(values / 17)
+    return xr.DataArray(values, dims=('time', 'lat', 'lon'), coords={'time': pd.date_range('2000-01-01', periods=n_time), 'lat': np.arange(n_lat, dtype=float), 'lon': np.arange(n_lon, dtype=float) + 100}, name='sst')
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_01_flat_shard_preread_uses_baked_absolute_mask_rows(tmp_path: Path) -> None:
+    data = _r2coreruntimegeofixes_grid(n_lat=2, n_lon=6)
+    mask = np.ones((2, 6), dtype=bool)
+    mask[1, 2] = False
+    mask[0, 5] = False
+    for shard in range(4):
+        options = dict(baseline=mx.FixedThreshold(20.0), mask=mask, region={'lon': [100, 103]}, shard=(shard, 4), return_clim=True, min_duration=1)
+        with mx.detect(data, io_strategy='tile', **options) as expected:
+            with mx.detect(data, io_strategy='preread', **options) as actual:
+                assert actual.metadata['timing_breakdown']['io_strategy'] == 'preread'
+                _assert_same_result(actual, expected)
+    assert not list(tmp_path.iterdir())
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_02_packed_auto_spool_matches_zarr_region_identity(tmp_path: Path) -> None:
+    path = tmp_path / 'packed.nc'
+    _r2coreruntimegeofixes_grid().to_netcdf(path, encoding={'sst': {'dtype': 'int16', 'scale_factor': 0.01, 'add_offset': 20.0}})
+    baseline = mx.FixedThreshold(20.0)
+    store = mx.init_zarr_output(path, tmp_path / 'packed.zarr', shard_count=2, baseline=baseline)
+    for rank in range(2):
+        with mx.open_spool(path, shard=(rank, 2), spool_dir=tmp_path / f'spool-{rank}') as spool:
+            assert not spool.forced_float32
+            with mx.detect(spool, baseline=baseline, shard=(rank, 2), out=store, zarr_region=True, return_clim=True):
+                pass
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_02_f32_spool_with_f64_external_climatology_matches_zarr(tmp_path: Path) -> None:
+    data = _r2coreruntimegeofixes_grid()
+    clim = mx.compute_climatology(data, baseline=mx.FixedBaseline('2000', '2000'))
+    external = mx.ExternalClimatology.from_dataset(clim)
+    with mx.open_spool(data, working_dtype='float32', spool_dir=tmp_path / 'init-spool') as full_spool:
+        store = mx.init_zarr_output(full_spool, tmp_path / 'external.zarr', shard_count=2, baseline=external, working_dtype='auto')
+    for rank in range(2):
+        with mx.open_spool(data, working_dtype='float32', shard=(rank, 2), spool_dir=tmp_path / f'worker-{rank}') as spool:
+            with mx.detect(spool, baseline=external, working_dtype='auto', shard=(rank, 2), out=store, zarr_region=True, return_clim=True):
+                pass
+
+def _write_v3_array(path: Path, chunks: dict[str, bytes]) -> None:
+    (path / 'sst').mkdir(parents=True)
+    (path / 'zarr.json').write_text('{"zarr_format":3,"node_type":"group"}')
+    (path / 'sst' / 'zarr.json').write_text('{"zarr_format":3,"node_type":"array"}')
+    for name, content in chunks.items():
+        chunk = path / 'sst' / name
+        chunk.parent.mkdir(parents=True, exist_ok=True)
+        chunk.write_bytes(content)
+
+def _zarr_identity(path: Path) -> str:
+    return spool_cache._files([path], include_zarr_chunks=True)[0][2]
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_03_v3_slash_chunk_overwrite_invalidates_identity(tmp_path: Path) -> None:
+    _write_v3_array(tmp_path / 'v3.zarr', {'c/0/0/0': b'before'})
+    before = _zarr_identity(tmp_path / 'v3.zarr')
+    (tmp_path / 'v3.zarr' / 'sst' / 'c' / '0' / '0' / '0').write_bytes(b'after!')
+    assert _zarr_identity(tmp_path / 'v3.zarr') != before
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_03_v2_chunk_and_variable_named_c_are_hashed(tmp_path: Path) -> None:
+    root = tmp_path / 'v2.zarr'
+    for variable in ('sst', 'c'):
+        (root / variable).mkdir(parents=True)
+        (root / variable / '.zarray').write_text('{"zarr_format":2}')
+        (root / variable / '0.0').write_bytes(b'before')
+    (root / '.zgroup').write_text('{"zarr_format":2}')
+    before = _zarr_identity(root)
+    (root / 'sst' / '0.0').write_bytes(b'after!')
+    assert _zarr_identity(root) != before
+    before = _zarr_identity(root)
+    (root / 'c' / '0.0').write_bytes(b'after!')
+    assert _zarr_identity(root) != before
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_03_overwrite_after_16384_chunks_invalidates_identity(tmp_path: Path) -> None:
+    root = tmp_path / 'large.zarr'
+    _write_v3_array(root, {'c/0': b'a', 'c/99999': b'b'})
+    chunks = root / 'sst' / 'c'
+    for i in range(1, 16384):
+        (chunks / str(i)).hardlink_to(chunks / '0')
+    before = _zarr_identity(root)
+    (chunks / '99999').write_bytes(b'c')
+    assert _zarr_identity(root) != before
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+@pytest.mark.parametrize('lazy', [False, True])
+def test_r2_04_external_threshold_validity_attrs_change_baseline_identity(lazy: bool) -> None:
+    threshold = xr.DataArray(np.full((2, 3), 20.0), dims=('lat', 'lon'), name='threshold')
+    if lazy:
+        threshold = threshold.chunk({})
+    base = mx.FixedThreshold(threshold_high=threshold, climatology=10.0)
+    before = spool_cache.baseline_identity(base, None)
+    threshold.attrs['valid_range'] = [2, 30]
+    assert spool_cache.baseline_identity(base, None) != before
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_05_cgroup_v2_counts_shmem_and_nonreclaimable_file(tmp_path: Path, monkeypatch) -> None:
+    gib = 1024 ** 3
+    (tmp_path / 'memory.max').write_text(str(8 * gib))
+    (tmp_path / 'memory.current').write_text(str(7 * gib))
+    (tmp_path / 'memory.stat').write_text(f'anon {gib}\nshmem {6 * gib}\nfile {6 * gib}\ninactive_file 0\nactive_file 0\n')
+    monkeypatch.setattr(_r2coreruntimegeofixes_runtime, '_cgroup_memory_dirs', lambda: [(tmp_path, 'memory.max', 'memory.current')])
+    cap, available = _r2coreruntimegeofixes_runtime._cgroup_memory_limits()
+    assert cap == 8 * gib
+    assert available is not None and available <= gib
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_06_locked_live_spool_survives_stale_sweep(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / 'spools'
+    root.mkdir()
+    with mx.open_spool(_r2coreruntimegeofixes_grid(n_lat=2), spool_dir=root):
+        live = next(root.glob('.mx_spool_*'))
+        abandoned = root / '.mx_spool_abandoned'
+        abandoned.mkdir()
+        (abandoned / '.mx.lock').write_bytes(b'\x00')
+        (abandoned / 'tile.bin').write_bytes(b'old')
+        old = time.time() - 26 * 3600
+        for directory in (live, abandoned):
+            for path in (directory, *directory.iterdir()):
+                os.utime(path, (old, old))
+        monkeypatch.setattr(time, 'time', lambda: old + 26 * 3600)
+        _r2coreruntimegeofixes_runtime.resolve_spool_root(root, None, 1)
+        assert live.is_dir()
+        assert not abandoned.exists()
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_07_event_budget_allows_zero_directions_and_bounds_dense_events() -> None:
+    common = dict(n_clim_time=400, n_det_time=400, return_clim=True, return_intensity_ts=True, return_daily_category_ts=True, return_event_category_ts=True, input_itemsize=8)
+    dense = _r2coreruntimegeofixes_streaming.estimate_max_tile_pixels(8 * 1024 ** 2, n_event_dirs=2, **common)
+    no_events = _r2coreruntimegeofixes_streaming.estimate_max_tile_pixels(8 * 1024 ** 2, n_event_dirs=0, **common)
+    assert dense >= 1
+    assert no_events > dense
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+@pytest.mark.parametrize('fraction', [0.75, 0.8, 0.85])
+def test_r2_07_explicit_preread_never_plans_over_budget(fraction: float, monkeypatch) -> None:
+    data = _r2coreruntimegeofixes_grid(n_time=120, n_lat=32, n_lon=16)
+    array_bytes = data.size * np.dtype(np.float64).itemsize
+    budget = int(array_bytes / fraction)
+    budgets = []
+    estimate = _r2coreruntimegeofixes_streaming.estimate_max_tile_pixels
+
+    def record_budget(memory_limit_bytes, *args, **kwargs):
+        budgets.append(memory_limit_bytes)
+        return estimate(memory_limit_bytes, *args, **kwargs)
+    monkeypatch.setattr(_r2coreruntimegeofixes_streaming, 'estimate_max_tile_pixels', record_budget)
+    plan = mx.plan(data, baseline=mx.FixedThreshold(20.0), io_strategy='preread', memory_limit=budget, return_clim=False, return_intensity=False, return_daily_category=False, return_event_category=False)
+    assert plan.feasible
+    assert budgets[-1] == budget - array_bytes
+    assert plan.estimated_peak_rss_bytes <= budget
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_07_flat_shard_preread_plan_is_feasible() -> None:
+    plan = mx.plan(_r2coreruntimegeofixes_grid(n_lat=2, n_lon=6), baseline=mx.FixedThreshold(20.0), io_strategy='preread', shard='3/4', memory_limit='8MiB')
+    assert plan.feasible
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_08_full_grid_threshold_slices_region_before_shard() -> None:
+    data = _r2coreruntimegeofixes_grid()
+    threshold = xr.DataArray(np.full(data.shape[1:], 20.0), dims=('lat', 'lon'), coords={'lat': data.lat, 'lon': data.lon})
+    baseline = mx.FixedThreshold(threshold_high=threshold, climatology=10.0)
+    region = {'lat': [1, 2]}
+    with mx.detect(data, baseline=baseline, region=region, return_clim=True) as expected:
+        parts = []
+        for rank in range(2):
+            part = mx.detect(data, baseline=baseline, region=region, shard=(rank, 2), return_clim=True)
+            parts.append(part)
+        actual_events = pd.concat([part.events.to_pandas() for part in parts], ignore_index=True)
+        expected_events = expected.events.to_pandas()
+        by = ['date_start', 'lat', 'lon']
+        pd.testing.assert_frame_equal(actual_events.sort_values(by).reset_index(drop=True), expected_events.sort_values(by).reset_index(drop=True), check_exact=True)
+        for part in parts:
+            part.close()
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_11_large_heatwaver_moving_plan_is_bounded() -> None:
+    data = _r2coreruntimegeofixes_grid(n_time=45 * 365, n_lat=2, n_lon=2, dtype=np.float32)
+    plan = mx.plan(data, baseline=mx.MovingBaseline(window_years=1), compat='heatwaveR', window_half_width=16500, memory_limit='64MiB', return_clim=False, return_intensity_ts=False)
+    assert plan.feasible
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_12_release_tile_is_indexed_not_quadratic(tmp_path: Path) -> None:
+    store = TileSpoolStore.__new__(TileSpoolStore)
+    store.cache_path = None
+    store._cached_strip = None
+    paths = []
+    for index in range(128):
+        path = tmp_path / f'{index}.bin'
+        path.touch()
+        paths.append(path)
+    store._tile_paths = {i: (paths[i], 1) for i in range(128)}
+    store._strips = [(i, i + 1, paths[i]) for i in range(128)]
+    store._strip_indices = {i: i for i in range(128)}
+    strips = store._strips
+    for index in range(128):
+        store.release_tile(index)
+    assert store._strips is strips and len(store._strips) == 128
+    assert not store._tile_paths and (not store._strip_indices)
+    assert not any(path.exists() for path in paths)
+
+OPTIONS = dict(
+    baseline=mx.FixedThreshold(0), return_clim=False, return_intensity_ts=True, return_daily_category_ts=False
+)
+
+@pytest.fixture
+def grid():
+    return make_grid_da(shape=(4, 3)).isel(time=slice(12)).assign_coords(lat=np.arange(4))
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_live_zarr_stage_survives_stale_sweep_and_publishes(tmp_path, grid):
+    target = tmp_path / "live.zarr"
+    with mx.detect(grid, **OPTIONS) as result:
+        spec = common.OutputSpec.from_result(result, "zarr")[0]
+        writer = _ZarrWriter(target, spec)
+        try:
+            tile = next(iter(iter_spatial_tiles(spec.spatial_dims, spec.spatial_shape, 12)))
+            writer.write_grid_tile("intensity_ts", tile, result.intensity_ts.values, 1)
+            # Nested chunk writes never touch the staging root mtime: a >24h-old directory looks abandoned.
+            os.utime(writer._tmp_path, (1, 1))
+            stage = writer._tmp_path
+
+            competitor = common._staging_path(target, object())  # a concurrent publisher on the same target
+            competitor.mkdir()
+            (competitor / ".zgroup").write_text('{"zarr_format": 2}')
+            common.publish_staged_outputs([(competitor, target)])
+            assert stage.is_dir(), "a live writer's staging directory was swept"
+            shutil.rmtree(target)  # the competitor won the destination; the live writer republishes below
+
+            writer.finalize(None, np.zeros(int(np.prod(spec.spatial_shape)) + 1, dtype=np.int64))
+        finally:
+            writer.close()
+        expected = np.asarray(result.intensity_ts.values)
+
+    reopened = mx.open(target)
+    assert np.array_equal(np.asarray(reopened.intensity_ts.values), expected)
+    recorded = json.loads(zarr.open_group(target, mode="r").attrs["marine_extremes_grid_chunks"])
+    chunks = [rel for entries in recorded.values() for rel, _size in entries]
+    assert chunks and all((target / rel).is_file() for rel in chunks)
+    assert not list(tmp_path.glob(".live.zarr.tmp.*")), "staging leftovers after publish"
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_abandoned_stage_of_dead_pid_is_swept(tmp_path):
+    target = tmp_path / "out.zarr"
+    dead_pid = 2**31 - 1  # above any kernel pid_max: os.kill(pid, 0) raises ProcessLookupError
+    stage = common._staging_path(target, object())
+    stage.mkdir()
+    abandoned = stage.with_name(stage.name.replace(f".tmp.{os.getpid()}.", f".tmp.{dead_pid}."))
+    stage.rename(abandoned)
+    os.utime(abandoned, (1, 1))
+
+    other = common._staging_path(target, object())
+    other.write_bytes(b"new")
+    common.publish_staged_outputs([(other, target)])
+    assert not abandoned.exists()
+    assert target.read_bytes() == b"new"
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize(("auto_limit", "expected"), [(10 * 2**30, 2**29), (64 * 2**20, 64 * 2**20)])
+def test_save_tile_budget_skips_event_dirs_and_caps(tmp_path, grid, monkeypatch, auto_limit, expected):
+    seen = {}
+
+    def fake_estimate(mem_bytes, *args, **kwargs):
+        seen.update(mem_bytes=mem_bytes, args=args)
+        return 4
+
+    monkeypatch.setattr(streaming_mod, "estimate_max_tile_pixels", fake_estimate)
+    monkeypatch.setattr(runtime_mod, "parse_memory_limit", lambda spec: auto_limit if spec == "auto" else 2**29)
+    with mx.detect(grid, **OPTIONS) as result:
+        result.save(tmp_path / "copy.zarr")
+    assert seen["args"][0] == 0  # n_event_dirs: save() streams events instead of detecting them
+    assert seen["mem_bytes"] == expected
+    assert (tmp_path / "copy.zarr").is_dir()
+
+# From test_v1_rc2_io_geo.py
+def test_reader_uses_one_allowance(monkeypatch):
+    mib = 1024 ** 2
+    da = SimpleNamespace(_in_memory=False, encoding={'_mx_source_paths': [Path('a.nc')]}, sizes={'time': 128}, nbytes=128 * mib)
+    opened = SimpleNamespace(da=da, source_file_count=128, time_dim='time')
+    monkeypatch.setenv('MX_SPOOL_WORKERS', '8')
+    monkeypatch.setattr(_rc2iogeo_runtime, 'pool_cpu_count', lambda: 8)
+    monkeypatch.setattr(_rc2iogeo_spool, 'detect_compressed_fullframe_netcdf', lambda *_: False)
+    monkeypatch.setattr(Path, 'read_text', lambda self: '0 0')
+    resources = {'avail_bytes': 4096 * mib, 'hard_cap_bytes': 512 * mib}
+    assert _rc2iogeo_spool.direct_reader_limits(opened, 4096 * mib, da.nbytes, resources=resources)[:2] == (1, 0)
+    resources['hard_cap_bytes'] = 4096 * mib
+    assert _rc2iogeo_spool.direct_reader_limits(opened, 512 * mib, da.nbytes, resources=resources)[:2] == (1, 0)
+    workers, steps, _ = _rc2iogeo_spool.direct_reader_limits(opened, 900 * mib, da.nbytes, resources=resources)
+    assert workers == 2 and steps > 0
+    assert 256 + workers * (256 + 8 * steps) <= 900

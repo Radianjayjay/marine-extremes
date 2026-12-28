@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 
@@ -12,8 +13,6 @@ import xarray as xr
 import yaml
 
 import marine_extremes as mx
-from conftest import make_grid_da as _make_grid_da
-from conftest import make_sst_sic_grid as _make_sst_sic_grid
 from marine_extremes import (
     CATEGORY_MISSING,
     DetectResult,
@@ -23,6 +22,9 @@ from marine_extremes import (
     MovingBaseline,
 )
 from marine_extremes.io import OutputSpec, _compute_bounded_chunks, open_file_writer
+from synthetic_data import make_grid_da
+from synthetic_data import make_grid_da as _make_grid_da
+from synthetic_data import make_sst_sic_grid as _make_sst_sic_grid
 
 
 def _make_io_grid(
@@ -1040,3 +1042,121 @@ def test_completed_tile_arrays_released_before_next_compute():
     )
     sink = SimpleNamespace(fmt="netcdf", record_tile=lambda *args, **kwargs: None)
     run_tiles(prepared, list(iter_spatial_tiles(("x",), (2,), 1)), sink, None, {}, time.perf_counter(), print)
+
+def _grid():
+    return xr.DataArray(
+        np.full((10, 2, 2), 2.), dims=("time", "j", "i"), name="sst",
+        coords={"time": xr.date_range("2001", periods=10), "j": [0, 1], "i": [1, 2],
+                "nav_lat": (("j", "i"), [[13., 13.], [14., 14.]]),
+                "nav_lon": (("j", "i"), [[-170., 120.], [-170., 120.]])},
+    )
+
+# From test_v1_m2_science.py
+@pytest.mark.parametrize("squeeze", [True, "depth"])
+def test_squeezed_alias_and_broadcast(tmp_path, squeeze):
+    data = _grid().expand_dims(depth=[0.], axis=1)
+    data.depth.attrs["units"] = "m"
+    other = data.rename(depth="zlev")
+    static = data.isel(time=0, depth=0, drop=True) > 0
+    with mx.detect(data, mask=static, baseline=mx.FixedBaseline(clim_data=other), squeeze_singleton=squeeze):
+        pass
+    with (mx.detect(data, mask=static, baseline=mx.FixedThreshold(1)) as labeled,
+          mx.detect(data, mask=static.values, baseline=mx.FixedThreshold(1)) as positional):
+        assert labeled.events.to_pandas().equals(positional.events.to_pandas())
+    wrong = other.assign_coords(zlev=[100.])
+    unit_conflict = other.copy(deep=True)
+    unit_conflict.zlev.attrs["units"] = "km"
+    opts = dict(squeeze_singleton=squeeze, shard=(0, 2))
+    with pytest.raises(ValueError, match="coordinate 'depth'"):
+        mx.detect(data, mask=wrong > 0, **opts)
+    with pytest.raises(ValueError, match="units"):
+        mx.detect(data, baseline=mx.FixedBaseline(clim_data=unit_conflict), **opts)
+    ds = mx.compute_climatology(wrong, squeeze_singleton=True)
+    with pytest.raises(ValueError, match="coordinate 'depth'"):
+        mx.compute_climatology(data, baseline=mx.FixedBaseline(clim_data=wrong), **opts)
+    path = tmp_path / "side.nc"
+    with mx.detect(wrong, squeeze_singleton=True, clim_out=path):
+        pass
+    with xr.open_dataset(path) as side, pytest.raises(ValueError, match="coordinate 'depth'"):
+        mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(side), **opts)
+    with mx.open_spool(wrong, squeeze_singleton=True, spool_dir=tmp_path, shard=(0, 2)) as spool:
+        for base in (mx.FixedBaseline(clim_data=spool), mx.FixedBaseline(clim_data=wrong),
+                     mx.FixedThreshold(wrong.isel(time=0, drop=True)), mx.ExternalClimatology.from_dataset(ds)):
+            with pytest.raises(ValueError, match="coordinate 'depth'"):
+                mx.detect(data, baseline=base, **opts)
+
+TH = mx.FixedThreshold(1)
+
+T = np.arange("2001-01-01", "2001-01-11", dtype="datetime64[D]")
+
+def field(axis: str = "x", labels=(0, 1), values: float = 2.0) -> xr.DataArray:
+    """Ten-day field that yields exactly one event per cell."""
+    data = np.full((T.size, len(labels)), values, dtype=np.float64)
+    return xr.DataArray(
+        data, dims=("time", axis), coords={"time": T, axis: list(labels)}, name="sst"
+    )
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("fmt", ["nc", "parquet"])
+def test_events_group_name_collision(tmp_path, fmt):
+    path = tmp_path / f"collision.{fmt}"
+    with mx.detect(field("events", [1, 2]), out=path, baseline=TH):
+        pass
+    with mx.open(path) as result:
+        assert result.events.sel(coord_events=2).pixel_idx.tolist() == [1]
+
+OPTIONS = dict(
+    baseline=mx.FixedThreshold(0), return_clim=False, return_intensity_ts=True, return_daily_category_ts=False
+)
+
+CLIM_OPTIONS = {**OPTIONS, "baseline": mx.FixedBaseline(), "return_clim": True}
+
+@pytest.fixture
+def grid():
+    return make_grid_da(shape=(4, 3)).isel(time=slice(12)).assign_coords(lat=np.arange(4))
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize(
+    ("rename", "options"),
+    [
+        ({"lat": "doy"}, CLIM_OPTIONS),
+        ({"lat": "year"}, {**CLIM_OPTIONS, "baseline": mx.MovingBaseline(window_years=2, center=True, boundary="clamp")}),
+        ({"lat": "clim"}, CLIM_OPTIONS),
+        ({"lat": "intensity_ts"}, OPTIONS),
+    ],
+)
+def test_colliding_spatial_dim_rejected_upfront(grid, rename, options):
+    with pytest.raises(ValueError, match="collide with output variable or dimension names"):
+        mx.detect(grid.rename(**rename), **options)
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_to_dataset_rejects_colliding_spatial_dim(grid):
+    with mx.detect(grid, **CLIM_OPTIONS) as result:
+        colliding = dataclasses.replace(result, intensity_ts=result.intensity_ts.rename(lat="clim"))
+        with pytest.raises(ValueError, match="collide with output variable names"):
+            colliding.to_dataset()
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize("fmt", ["mat_detectc", "feather"])
+def test_reserved_spatial_dim_reopens(tmp_path, grid, fmt):
+    renamed = grid.rename(lon="pixel")
+    out = tmp_path / ("events.mat" if fmt == "mat_detectc" else "events.feather")
+    with mx.detect(renamed, out=out, out_format=fmt, **OPTIONS):
+        pass
+    reopened = mx.open(out)
+    assert reopened.events.spatial_dims == ("lat", "pixel")
+    assert set(reopened.events.spatial_coords["pixel"].tolist()) <= set(np.asarray(renamed["pixel"].values).tolist())
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_netcdf_event_table_keeps_reserved_long_string_coords(tmp_path, grid):
+    lat_vals = [f"station-{i}-" + "é" * 130 for i in range(4)]  # > 256 UTF-8 bytes each
+    da = grid.assign_coords(lat=np.array(lat_vals)).rename(lat="event_type", lon="coord_event_type")
+    out = tmp_path / "e.nc"
+    with mx.detect(da, out=out, **OPTIONS):
+        pass
+    reopened = mx.open(out)
+    assert reopened.events.spatial_dims == ("event_type", "coord_event_type")
+    assert reopened.events.spatial_coords["event_type"].tolist() == lat_vals
+    table = reopened.events.to_arrow()  # the /events string columns are sized per event-table column name
+    assert set(table["coord_event_type"].to_pylist()) == set(lat_vals)
+    assert set(table["coord_coord_event_type"].to_pylist()) == set(np.asarray(da.coord_event_type.values).tolist())

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import csv
+import re
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -12,9 +16,22 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-from conftest import make_grid as _make_grid
-from conftest import make_grid_da as _make_grid_da
-from conftest import make_sst_sic_grid as _make_sst_sic_grid
+from marine_extremes import catalog as catalog_mod
+from marine_extremes import geography, runtime
+from marine_extremes.catalog import EventSummaryAccumulator
+from marine_extremes.io import common, tabular
+from marine_extremes.io.common import (
+    _decode_csr_counts,
+    _encode_csr_counts,
+)
+from marine_extremes.io.sinks import FileResultSink
+from marine_extremes.io.tabular import _CsvAdapter, _CsvEntriesWriter
+from marine_extremes.io.tabular import _CsvAdapter as _rc2iogeo_CsvAdapter
+from marine_extremes.sharding import ShardSpec, merge_shards, shard_output_path
+from synthetic_data import make_grid as _make_grid
+from synthetic_data import make_grid_da
+from synthetic_data import make_grid_da as _make_grid_da
+from synthetic_data import make_sst_sic_grid as _make_sst_sic_grid
 
 
 @pytest.mark.parametrize(
@@ -549,3 +566,632 @@ def test_legacy_parquet_ordered_batches_and_one_open_per_scan(tmp_path, monkeypa
         monkeypatch.setattr(pq, "ParquetFile", record)
         assert pa.concat_tables(list(result.events.iter_chunks(1))).equals(table)
         assert len(opens) == 1
+
+def _options(**overrides: object) -> dict[str, object]:
+    options: dict[str, object] = {
+        "baseline": mx.FixedThreshold(threshold_high=19.0),
+        "event": "high",
+        "min_duration": 1,
+        "max_gap": 0,
+        "return_clim": False,
+        "return_intensity_ts": True,
+        "return_daily_category_ts": False,
+    }
+    options.update(overrides)
+    return options
+
+# From test_v1_m1_safety_provenance_resume.py
+def test_csv_string_coords_roundtrip_and_nullable_cells(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    values = rng.normal(25.0, 1.0, size=(30, 2)).astype(np.float32)
+    da = xr.DataArray(
+        values,
+        dims=("time", "station"),
+        coords={
+            "time": np.arange("2001-01-01", "2001-01-31", dtype="datetime64[D]"),
+            "station": np.array(["001", "NA"]),
+        },
+        name="sst",
+    )
+    out = tmp_path / "stations.csv"
+    with mx.detect(da, out=out, **_options(return_intensity_ts=False)) as direct:
+        assert direct.events.to_pandas()["station"].tolist() == ["001", "NA"]
+    with mx.open(out) as reopened:
+        assert reopened.events.to_pandas()["station"].tolist() == ["001", "NA"]
+
+    # Inject an empty numeric cell to ensure keep_default_na=False does not crash float parsing.
+    import csv
+
+    with out.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.reader(handle))
+    col_idx = rows[0].index("int_mean")
+    rows[1][col_idx] = ""
+    with out.open("w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle).writerows(rows)
+
+    with mx.open(out) as reopened_null:
+        df = reopened_null.events.to_pandas()
+        assert df["station"].tolist() == ["001", "NA"]
+        assert np.isnan(df.loc[0, "int_mean"])
+
+EXPECTED_MAPPING = {
+    "pixel": ("pixel", "coord_pixel_idx"),
+    "event_type": ("coord_event_type", "event_type_idx"),
+    "lon": ("lon", "lon_idx"),
+}
+
+T = np.arange("2001-01-01", "2001-01-11", dtype="datetime64[D]")
+
+def field(axis: str = "x", labels=(0, 1), values: float = 2.0) -> xr.DataArray:
+    """Ten-day field that yields exactly one event per cell."""
+    data = np.full((T.size, len(labels)), values, dtype=np.float64)
+    return xr.DataArray(
+        data, dims=("time", axis), coords={"time": T, axis: list(labels)}, name="sst"
+    )
+
+TH = mx.FixedThreshold(1)
+
+def with_catalog(da: xr.DataArray, fmt: str, tmp_path, check, **kw) -> None:
+    """Run ``check(events)`` against a memory catalog or a reopened on-disk catalog."""
+    if fmt == "memory":
+        with mx.detect(da, baseline=TH, **kw) as res:
+            check(res.events)
+        return
+    out = tmp_path / f"events.{fmt}"
+    with mx.detect(da, baseline=TH, out=out, **kw):
+        pass
+    check(mx.EventCatalog.open(out))
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("axis", ["pixel", "event_type", "lon"])
+@pytest.mark.parametrize("fmt", ["memory", "parquet", "nc", "zarr"])
+def test_g02_reserved_columns(tmp_path, axis, fmt):
+    x = field(axis, [7, 8]).expand_dims(depth=[0, 10], axis=1)
+    coord_col, idx_col = EXPECTED_MAPPING[axis]
+
+    def check(events):
+        df = events.to_pandas()
+        assert df.pixel_idx.tolist() == [0, 1, 2, 3]  # canonical global flat pixel index
+        assert df.event_type.tolist() == ["high"] * 4  # canonical event direction
+        assert events.spatial_columns[axis] == (coord_col, idx_col)
+        assert events.spatial_columns["depth"] == ("depth", "depth_idx")
+        assert coord_col in df.columns and idx_col in df.columns
+        np.testing.assert_array_equal(np.asarray(events.count_map()).ravel(), [1, 1, 1, 1])
+        got = events.sel(depth=0, **{axis: 7})
+        assert len(got) == 1
+        assert got[coord_col].tolist() == [7]
+        assert got.event_type.tolist() == ["high"]
+        other = events.sel(depth=10, **{axis: 8})
+        assert other[coord_col].tolist() == [8]
+        assert len(events.to_entries()) == 4
+
+    with_catalog(x, fmt, tmp_path, check)
+
+# From test_v1_m3_geo_catalog.py
+def test_g02_sharded_and_merged_catalogs(tmp_path):
+    x = field("pixel", [7, 8]).expand_dims(depth=[0, 10], axis=1)
+    base = tmp_path / "sharded.parquet"
+    shards = []
+    for i in range(2):
+        with mx.detect(x, baseline=TH, out=base, shard=f"{i}/2"):
+            pass
+        shards.append(shard_output_path(base, ShardSpec(i, 2)))
+    merged_path = tmp_path / "merged.parquet"
+    merge_shards(shards, merged_path)
+
+    for events in (mx.EventCatalog.open(merged_path), mx.open_shards(shards)):
+        df = events.to_pandas()
+        assert df.pixel_idx.tolist() == [0, 1, 2, 3]
+        assert df.event_type.tolist() == ["high"] * 4
+        assert events.spatial_columns["pixel"] == ("pixel", "coord_pixel_idx")
+        np.testing.assert_array_equal(np.asarray(events.count_map()).ravel(), [1, 1, 1, 1])
+
+# From test_v1_m3_geo_catalog.py
+def test_g02_empty_catalog_keeps_canonical_columns():
+    x = field("pixel", [7, 8], values=np.nan).expand_dims(depth=[0, 10], axis=1)
+    with mx.detect(x, baseline=TH) as res:
+        events = res.events
+        df = events.to_pandas()
+        assert len(df) == 0
+        assert "pixel_idx" in df.columns and "event_type" in df.columns
+        assert df.pixel_idx.dtype == np.int64
+        assert "category" in str(df.event_type.dtype)
+        assert events.spatial_columns["pixel"] == ("pixel", "coord_pixel_idx")
+        np.testing.assert_array_equal(np.asarray(events.count_map()).ravel(), [0, 0, 0, 0])
+        assert sum(len(frame) for frame in events.iter_filtered()) == 0
+
+def _multi_row_group_catalog(tmp_path):
+    """20 events over a 2x5 lat/lon grid, stored as 10 Parquet row groups of 2 rows."""
+    time = np.arange("2001-01-01", "2001-02-10", dtype="datetime64[D]")
+    values = np.zeros((time.size, 2, 5))
+    values[0:5] = 2.0
+    values[20:25] = 2.0
+    da = xr.DataArray(
+        values,
+        dims=("time", "lat", "lon"),
+        coords={"time": time, "lat": [0.0, 1.0], "lon": [0.0, 10.0, 20.0, 30.0, 40.0]},
+        name="sst",
+    )
+    dense = tmp_path / "dense.parquet"
+    with mx.detect(da, baseline=TH, out=dense) as res:
+        assert len(res.events) == 20
+    table = pq.ParquetFile(dense).read()
+    small = tmp_path / "small.parquet"
+    pq.write_table(table, small, row_group_size=2)
+    return mx.EventCatalog.open(small), pq.ParquetFile(small).num_row_groups
+
+# From test_v1_m3_geo_catalog.py
+def test_m42_pushdown_reads_fewer_rows_and_columns(tmp_path):
+    catalog, num_row_groups = _multi_row_group_catalog(tmp_path)
+    assert num_row_groups >= 5
+    n_columns = len(catalog.to_pandas().columns)
+
+    np.testing.assert_array_equal(np.asarray(catalog.count_map()).ravel(), [2] * 10)
+    stats = catalog.query_stats
+    assert stats["columns_read"] == 0 and stats["rows_read"] == 0
+    assert stats["full_scan"] is False
+
+    np.testing.assert_array_equal(np.asarray(catalog.count_map(event_type="high")).ravel(), [2] * 10)
+    assert catalog.query_stats["columns_read"] <= 2
+
+    sel = catalog.sel(lat=0.0, lon=10.0)
+    assert len(sel) == 2
+    stats = catalog.query_stats
+    assert stats["rows_read"] == 2
+    assert stats["row_groups_read"] < num_row_groups
+    assert stats["full_scan"] is False
+
+    frames = list(catalog.iter_filtered(region={"lat": [0.0, 0.0], "lon": [10.0, 10.0]}))
+    assert sum(len(frame) for frame in frames) == 2
+    stats = catalog.query_stats
+    assert stats["rows_read"] == 2
+    assert stats["row_groups_read"] < num_row_groups
+    assert stats["full_scan"] is False
+
+    projected = list(catalog.iter_filtered(columns=["pixel_idx", "duration"]))
+    assert all(list(frame.columns) == ["pixel_idx", "duration"] for frame in projected)
+    assert catalog.query_stats["columns_read"] <= 2
+    assert catalog.query_stats["columns_read"] < n_columns
+
+# From test_v1_m3_geo_catalog.py
+def test_m42_results_match_full_table_reference(tmp_path):
+    catalog, _ = _multi_row_group_catalog(tmp_path)
+    ref = catalog.to_pandas()
+    region = {"lon": [5.0, 35.0]}
+
+    lon = np.asarray(catalog.spatial_coords["lon"], dtype=float)
+    idx, _wrap = geography.cyclic_lon_selection(lon, *region["lon"])
+    lon_mask = np.zeros(lon.size, dtype=bool)
+    lon_mask[idx] = True
+    keep_pixel = np.broadcast_to(lon_mask, catalog.spatial_shape).reshape(-1).copy()
+    expected = ref[keep_pixel[ref.pixel_idx.to_numpy()]]
+
+    got = catalog.filter(region=region)
+    pd.testing.assert_frame_equal(got, expected)
+
+    counts = np.zeros(catalog.n_pixels, dtype=np.int64)
+    np.add.at(counts, expected.pixel_idx.to_numpy(), 1)
+    np.testing.assert_array_equal(np.asarray(catalog.count_map(region=region)).ravel(), counts)
+
+    agg = catalog.aggregate("all", region=region)
+    assert int(agg.n_events.iloc[0]) == len(expected)
+    assert int(agg.duration_total.iloc[0]) == int(expected.duration.sum())
+
+    chunked = pd.concat(list(catalog.iter_filtered(region=region, chunk_rows=3)))
+    pd.testing.assert_frame_equal(chunked, expected)
+
+    point = catalog.sel(lat=1.0, lon=30.0)
+    expected_point = ref[(ref.pixel_idx == 8)]
+    pd.testing.assert_frame_equal(point.reset_index(drop=True), expected_point.reset_index(drop=True))
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("dim", ["pixel", "event_type", "duration"])
+def test_g02_csv_reopen_and_entries_preserve_reserved_columns(tmp_path, dim):
+    da = field(dim, [10.0, 20.0])
+    csv_path = tmp_path / f"{dim}.csv"
+    with mx.detect(da, out=csv_path, baseline=TH) as res:
+        entries = res.events.to_entries()
+        assert entries["event_type"].tolist() == ["high", "high"]
+        assert entries["duration"].tolist() == [10, 10]
+        if dim in ("event_type", "duration"):
+            assert f"coord_{dim}" in entries.columns
+            assert entries[f"coord_{dim}"].tolist() == [10.0, 20.0]
+
+    with mx.open(csv_path) as reopened:
+        assert reopened.events.spatial_dims == (dim,)
+        np.testing.assert_array_equal(reopened.events.spatial_coords[dim], [10.0, 20.0])
+        df = reopened.events.to_pandas()
+        assert df["event_type"].astype(str).tolist() == ["high", "high"]
+        assert df["duration"].tolist() == [10, 10]
+
+    # Zero-row CSV still preserves spatial_dims from its header.
+    empty_csv = tmp_path / f"{dim}_empty.csv"
+    with mx.detect(da, out=empty_csv, baseline=mx.FixedThreshold(100.0)):
+        pass
+    with mx.open(empty_csv) as empty_reopened:
+        assert empty_reopened.events.spatial_dims == (dim,)
+        assert len(empty_reopened.events) == 0
+
+# From test_v1_m3_geo_catalog.py
+def test_m42_single_row_group_read_once_across_disjoint_runs_and_empty_projection(tmp_path):
+    # 10 pixels in ONE single Parquet row group; selecting disjoint pixels must decode that row group ONCE.
+    time = pd.date_range("2020-01-01", periods=10, freq="D")
+    da = xr.DataArray(
+        np.full((10, 2, 5), 2.0),
+        dims=("time", "lat", "lon"),
+        coords={"time": time, "lat": [0.0, 1.0], "lon": [0.0, 10.0, 20.0, 30.0, 40.0]},
+        name="sst",
+    )
+    pq_path = tmp_path / "single_rg.parquet"
+    with mx.detect(da, out=pq_path, baseline=TH):
+        pass
+    with mx.open(pq_path) as res:
+        cat = res.events
+        # Two disjoint runs (lat=0 lon=10..20 and lat=1 lon=10..20) inside the same row group.
+        df = cat.filter(region={"lon": [10.0, 20.0]})
+        assert len(df) == 4
+        assert cat.query_stats["row_groups_read"] == 1
+
+        # Empty iter_filtered must honor requested columns without leaking filter columns.
+        empty_chunks = list(cat.iter_filtered(event_type="low", columns=["duration"], min_duration=999))
+        assert len(empty_chunks) == 1
+        assert list(empty_chunks[0].columns) == ["duration"]
+
+        # iter_chunks resets and records query_stats for both projected and unprojected calls.
+        _ = list(cat.iter_chunks(columns=["duration"]))
+        assert cat.query_stats["columns_read"] == 1
+        assert cat.query_stats["rows_read"] == len(cat)
+        _ = list(cat.iter_chunks())
+        assert cat.query_stats["rows_read"] == len(cat)
+        assert cat.query_stats["full_scan"] is True
+
+# From test_v1_m3_geo_catalog.py
+def test_m42_shard_store_iter_chunks_protocol_and_spawn_env_refcount(tmp_path):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from marine_extremes.streaming import _single_thread_spawn_env
+
+    da = field("lat", [0.0, 1.0, 2.0, 3.0])
+    out = tmp_path / "sharded.parquet"
+    for i in range(2):
+        with mx.detect(da, out=out, shard=(i, 2), baseline=TH):
+            pass
+    cat = mx.open_shards(sorted(tmp_path.glob("sharded.shard_*.parquet")))
+    chunks = list(cat._store.iter_chunks(2, chunk_rows=1, columns=["duration"]))
+    assert sum(c.num_rows for c in chunks) == 2
+    assert all(c.column_names == ["duration"] for c in chunks)
+
+    # Concurrent _single_thread_spawn_env must restore original env without clobbering.
+    orig = os.environ.get("OPENBLAS_NUM_THREADS")
+    os.environ["OPENBLAS_NUM_THREADS"] = "7"
+    try:
+        def enter_and_check(_: int) -> str:
+            with _single_thread_spawn_env():
+                return os.environ["OPENBLAS_NUM_THREADS"]
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            seen = list(ex.map(enter_and_check, range(8)))
+        assert seen == ["1"] * 8
+        assert os.environ["OPENBLAS_NUM_THREADS"] == "7"
+    finally:
+        if orig is None:
+            os.environ.pop("OPENBLAS_NUM_THREADS", None)
+        else:
+            os.environ["OPENBLAS_NUM_THREADS"] = orig
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("sharded", [False, True])
+def test_arrow_projection_and_bounded_region_batches(tmp_path, monkeypatch, sharded):
+    da = field("x", range(0, 360, 30))
+    da.x.attrs["units"] = "degreeE"
+    path = tmp_path / "bounded.parquet"
+    for shard in ([(0, 2), (1, 2)] if sharded else [None]):
+        with mx.detect(da, out=path, shard=shard, baseline=TH):
+            pass
+    cat = mx.open_shards(tmp_path) if sharded else mx.EventCatalog.open(path)
+    assert cat.sel(x=-90).pixel_idx.tolist() == [9]
+    calls = []
+    original = pq.ParquetFile.iter_batches
+
+    def observed(self, *args, **kwargs):
+        calls.append((kwargs["batch_size"], kwargs["columns"]))
+        yield from original(self, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", observed)
+    assert sum(len(t) for t in cat.iter_chunks(2, columns=["duration"])) == 12
+    assert calls and all(size <= 2 and cols == ["duration"] for size, cols in calls)
+    calls.clear()
+    frames = list(cat.iter_filtered(region={"lon": [0, 360]}, chunk_rows=2, columns=["duration"]))
+    assert max(map(len, frames)) <= 2
+    assert pd.concat(frames).index.tolist() == list(range(12))
+    assert calls and all(size <= 2 and cols == ["pixel_idx", "duration"] for size, cols in calls)
+
+def _smoke_field() -> xr.DataArray:
+    time = np.arange("2001-01-01", "2001-02-10", dtype="datetime64[D]")
+    values = np.where(np.arange(time.size) % 5 == 0, 2.0, 0.0)
+    data = np.broadcast_to(values[:, None, None], (time.size, 2, 2)).copy()
+    return xr.DataArray(
+        data,
+        dims=("time", "lat", "lon"),
+        coords={"time": time, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
+        name="sst",
+    )
+
+# From test_v1_r01_g03_release.py
+@pytest.mark.parametrize("folder", ["model=CanESM", "event_type=both", "ordinary"])
+def test_g03_single_parquet_file_has_no_hive_partition_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    path = tmp_path / folder / "events.parquet"
+    with mx.detect(_smoke_field(), baseline=mx.FixedThreshold(1.0), out=path):
+        pass
+
+    def fail_read_table(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("single-file Parquet reads must not call pq.read_table")
+
+    monkeypatch.setattr(tabular.pq, "read_table", fail_read_table)
+    with mx.open(path) as lazy, mx.open(path, events_in_memory=True) as eager:
+        expected = eager.events.to_pandas()
+        actual = lazy.events.to_pandas()
+        assert actual.columns.tolist() == expected.columns.tolist()
+        assert "model" not in actual.columns
+        assert actual.equals(expected)
+
+# From test_v1_r01_g03_release.py
+def test_g04_csv_adapter_optional_dtype_and_keep_default_na(tmp_path: Path) -> None:
+    csv_path = tmp_path / "stations.csv"
+    csv_path.write_text("station,event_type\nNA,high\nOC,low\n001,high\n", encoding="utf-8")
+
+    table = tabular._CsvAdapter.read_events(
+        csv_path,
+        dtype={"station": str},
+        keep_default_na=False,
+    )
+    assert table.column("station").to_pylist() == ["NA", "OC", "001"]
+
+    _, catalog, _, _ = tabular._CsvAdapter().open(
+        csv_path,
+        events_in_memory=True,
+        dtype={"station": str},
+        keep_default_na=False,
+    )
+    assert catalog is not None
+
+OPTIONS = dict(
+    baseline=mx.FixedThreshold(0), return_clim=False, return_intensity_ts=True, return_daily_category_ts=False
+)
+
+@pytest.fixture
+def grid():
+    return make_grid_da(shape=(4, 3)).isel(time=slice(12)).assign_coords(lat=np.arange(4))
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_parquet_releases_writer_offsets_before_reopen(tmp_path, grid, monkeypatch):
+    close = FileResultSink.close
+    sizes = []
+
+    def record(sink):
+        sizes.append(sink._offsets.size)
+        close(sink)
+
+    monkeypatch.setattr(FileResultSink, "close", record)
+    with mx.detect(grid, out=tmp_path / "result.parquet", **OPTIONS) as result:
+        assert sizes[0] == 0
+        np.testing.assert_array_equal(result.events.grid_offsets, np.arange(13))
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_csr_decode_bounded_across_unaligned_input_and_output_blocks(monkeypatch):
+    offsets = np.random.default_rng(7).integers(0, 1 << 24, size=1_100_000, dtype=np.int64).cumsum()
+    offsets[0] = 0
+    encoded = common._encode_csr_counts(offsets)
+    decoder = common.zlib.decompressobj()
+
+    class BoundedDecoder:
+        def decompress(self, data, max_length):
+            assert 0 < max_length <= 8 << 20
+            return decoder.decompress(data, max_length)
+
+        def __getattr__(self, name):
+            return getattr(decoder, name)
+
+    monkeypatch.setattr(common.zlib, "decompressobj", BoundedDecoder)
+    np.testing.assert_array_equal(common._decode_csr_counts(encoded, offsets.nbytes), offsets)
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_csr_rejects_trailing_bytes_after_full_output_block():
+    offsets = np.zeros((1 << 20) + 2, dtype=np.int64)
+    raw = base64.b64decode(common._encode_csr_counts(offsets))
+    with pytest.raises(ValueError, match="Trailing"):
+        common._decode_csr_counts(base64.b64encode(raw + b"x"), offsets.nbytes)
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_csv_mixed_calendar_chunks(tmp_path):
+    path = tmp_path / "events.csv"
+    path.write_text("date_start,date_end\n2001-02-01,2001-02-02\n2001-02-29,2001-02-30\n")
+    table = _CsvAdapter.read_events(path, mem_bytes=4096)
+    assert table["date_start"].to_pylist() == ["2001-02-01", "2001-02-29"]
+    assert table["date_end"].to_pylist() == ["2001-02-02", "2001-02-30"]
+
+# From test_v1_r1_io_sharding_fixes.py
+def test_entries_sort_hard_memory_limit(tmp_path, grid):
+    with mx.detect(grid, **OPTIONS) as result:
+        writer = _CsvEntriesWriter(
+            tmp_path / "entries.csv", common.OutputSpec.from_result(result, "csv_entries")[0], mem_bytes=1
+        )
+        with pytest.raises(MemoryError, match="memory_limit"):
+            writer.write_events_table(result.events.to_arrow())
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_csv_round_trips_coord_escaped_dims(tmp_path, grid):
+    da = grid.rename(lat="x", lon="coord_x")
+    out = tmp_path / "e.csv"
+    with mx.detect(da, out=out, out_format="csv", **OPTIONS):
+        pass
+    reopened = mx.open(out)
+    assert reopened.events.spatial_dims == ("x", "coord_x")
+    coords = reopened.events.spatial_coords
+    assert coords["x"].tolist() == np.asarray(da.x.values).tolist()
+    assert coords["coord_x"].tolist() == np.asarray(da.coord_x.values).tolist()
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize("bad_token", ["", "yes", "1.0"])
+def test_csv_string_stations_and_invalid_boolean_token(tmp_path, grid, bad_token):
+    stations = ["001", "NA", "10", "5"]
+    out = tmp_path / "e.csv"
+    with mx.detect(grid.assign_coords(lat=stations), out=out, out_format="csv", **OPTIONS):
+        pass
+    assert mx.open(out).events.spatial_coords["lat"].tolist() == stations
+
+    with out.open(newline="") as fh:
+        rows = list(csv.reader(fh))
+    col = rows[0].index("truncated_start")
+    assert rows[1][col] in ("True", "False", "true", "false", "1", "0")
+    rows[1][col] = bad_token
+    with out.open("w", newline="") as fh:
+        csv.writer(fh).writerows(rows)
+    with pytest.raises(ValueError, match="invalid boolean token"):
+        mx.open(out)
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_row_runs_and_iter_filtered_match_full_scan(tmp_path, grid):
+    with mx.detect(grid, out=tmp_path / "e.parquet", **OPTIONS):
+        pass
+    cat = mx.open(tmp_path / "e.parquet").events
+    n = cat.n_pixels
+    masks = {
+        "sparse": np.arange(n) % 3 == 0,
+        "dense": np.arange(n) % 3 != 0,
+        "single": np.arange(n) == n // 2,
+        "empty": np.zeros(n, dtype=bool),
+        "all": np.ones(n, dtype=bool),
+        "random": np.random.default_rng(0).random(n) < 0.5,
+    }
+    for name, mask in masks.items():
+        expected = np.zeros(int(cat.grid_offsets[-1]), dtype=bool)
+        for pix in np.flatnonzero(mask):
+            expected[cat.grid_offsets[pix] : cat.grid_offsets[pix + 1]] = True
+        covered = np.zeros(expected.size, dtype=bool)
+        for start, stop in cat._row_runs(mask):
+            covered[start:stop] = True
+        assert np.array_equal(covered, expected), name
+
+    table = cat.to_arrow()
+    pixels = table["pixel_idx"].to_numpy()
+    for lat_limit in ([1, 2], [0, 0], [3, 3], [0, 3]):
+        mask = (pixels // 3 >= lat_limit[0]) & (pixels // 3 <= lat_limit[1])
+        frames = list(cat.iter_filtered(columns=["pixel_idx"], region={"lat": lat_limit}))
+        got = pd.concat(frames)["pixel_idx"].to_numpy() if frames else np.array([], dtype=np.int64)
+        assert np.array_equal(np.sort(got), np.sort(pixels[mask])), lat_limit
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+def test_offset_validation_catches_errors_beyond_block_boundary():
+    block = catalog_mod._CSR_BLOCK_PIXELS
+    n_pixels = 2 * block + 2
+    offsets = np.zeros(n_pixels + 1, dtype=np.int64)
+    offsets[block + 5 :] = -1
+    with pytest.raises(ValueError, match=re.escape(f"got -1 at index {block + 5}")):
+        catalog_mod._validate_csr_offsets_structure(offsets, n_pixels)
+    offsets = np.arange(n_pixels + 1, dtype=np.int64)
+    offsets[block + 7] = 0
+    with pytest.raises(ValueError, match="monotonically non-decreasing"):
+        catalog_mod._validate_csr_offsets_structure(offsets, n_pixels)
+    offsets = np.arange(n_pixels + 1, dtype=np.uint64)
+    offsets[block + 9] = np.uint64(2**63)
+    with pytest.raises(ValueError, match="exceeding int64 max"):
+        catalog_mod._validate_csr_offsets_structure(offsets, n_pixels)
+
+# From test_v1_r2_io_sharding_parity_fixes.py
+@pytest.mark.parametrize("dims", [("coord_pixel", "lon"), ("pixel", "coord_pixel"), ("x_idx", "x")])
+def test_csv_collision_roundtrip(tmp_path, grid, dims):
+    data = grid.rename(lat=dims[0], lon=dims[1])
+    path = tmp_path / "events.csv"
+    with mx.detect(data, out=path, **OPTIONS):
+        pass
+    with mx.open(path) as result:
+        assert result.events.spatial_dims == dims
+        for d in dims:
+            np.testing.assert_array_equal(result.events.spatial_coords[d], data[d])
+
+# From test_v1_rc2_io_geo.py
+@pytest.mark.parametrize("dim", ["station", "station_idx", "pixel_idx", "duration"])
+@pytest.mark.parametrize("labels", [["001", "002"], ["1e3", "2e3"], [" 1", "2 "], ["NA", "OC"]])
+def test_csv_string_coordinates(tmp_path, dim, labels):
+    da = xr.DataArray(
+        np.ones((10, 2)), dims=("time", dim),
+        coords={"time": pd.date_range("2001-01-01", periods=10), dim: labels},
+    )
+    path = tmp_path / "events.csv"
+    with mx.detect(da, out=path, baseline=mx.FixedThreshold(0)) as direct, mx.open(path) as reopened:
+        for result in (direct, reopened):
+            cat = result.events
+            assert cat.spatial_dims == (dim,)
+            assert cat.spatial_coords[dim].tolist() == labels
+            table = cat.to_arrow()
+            assert table.column(cat.spatial_columns[dim][0]).to_pylist() == labels
+            assert table.column("duration").to_pylist() == [10, 10]
+            assert table.column("pixel_idx").to_pylist() == [0, 1]
+
+# From test_v1_rc2_io_geo.py
+def test_csv_chunks_and_memory_guard(tmp_path, monkeypatch):
+    path = tmp_path / 'numeric.csv'
+    path.write_text('station_idx,station,x_idx,x\n0,101,0,1\n1,102,1,002\n')
+    original = pd.read_csv
+
+    def bounded(*args, **kwargs):
+        if kwargs.get('nrows') != 0:
+            assert kwargs['chunksize'] > 0
+            kwargs['chunksize'] = 1
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pd, 'read_csv', bounded)
+    table = _rc2iogeo_CsvAdapter.read_events(path)
+    assert table.column('station').to_pylist() == ['101', '102']
+    assert table.column('x').to_pylist() == ['1', '002']
+    cat = mx.EventCatalog.open(path, dtype={'station': int}, keep_default_na=False)
+    assert cat.spatial_coords['station'].tolist() == [101, 102]
+    with pytest.raises(MemoryError, match='memory_limit'):
+        _rc2iogeo_CsvAdapter.read_events(path, mem_bytes=1)
+    monkeypatch.setattr(runtime, 'parse_memory_limit', lambda _: 100)
+    with pytest.raises(MemoryError, match='memory_limit'):
+        mx.open(path)
+
+# From test_v1_rc2_io_geo.py
+def test_csv_sparse_grid_budget(tmp_path):
+    path = tmp_path / 'sparse.csv'
+    path.write_text('x_idx,x\n100000000,1\n')
+    with pytest.raises(MemoryError, match='spatial grid'):
+        _rc2iogeo_CsvAdapter().open(path, events_in_memory=True, mem_bytes=65536)
+
+# From test_v1_rc2_io_geo.py
+def test_b15_public_mx_open_csv_dtype_override(tmp_path):
+    t = xr.date_range('2001-01-01', periods=10, freq='D')
+    da = xr.DataArray(np.full((10, 2), 2.0), dims=('time', 'station'), coords={'time': t, 'station': ['100', '200']}, name='sst')
+    csv_path = tmp_path / 'stations.csv'
+    pq_path = tmp_path / 'stations.parquet'
+    with mx.detect(da, out=csv_path, baseline=mx.FixedThreshold(1.0)):
+        pass
+    with mx.detect(da, out=pq_path, baseline=mx.FixedThreshold(1.0)):
+        pass
+    with mx.open(csv_path, dtype={'station': str}, keep_default_na=False) as reopened:
+        assert reopened.events.to_pandas()['station'].tolist() == ['100', '200']
+    with pytest.raises(ValueError, match='CSV'):
+        mx.open(pq_path, dtype={'station': str})
+
+# From test_v1_rc3_audit_fixes.py
+def test_f04_streaming_csr_encode_and_summary_finalize_exact() -> None:
+    counts = np.array([0, 3, 0, 1, 7, 2, 0, 5, 4, 0, 9, 1, 2, 0, 6], dtype=np.int64)
+    offsets = np.concatenate(([0], np.cumsum(counts)))
+    enc_small = _encode_csr_counts(offsets, block_pixels=4)
+    enc_full = _encode_csr_counts(offsets, block_pixels=100)
+    assert np.array_equal(_decode_csr_counts(enc_small), offsets)
+    assert np.array_equal(_decode_csr_counts(enc_full), offsets)
+
+    acc = EventSummaryAccumulator()
+    summary = acc.finalize(offsets, ("lat", "lon"), (3, 5))
+    assert summary["n_events"] == int(counts.sum())
+    assert summary["spatial_counts"] == {
+        "n_pixels": counts.size,
+        "pixels_with_events": int(np.count_nonzero(counts)),
+        "max_events_per_pixel": int(counts.max()),
+        "mean_events_per_pixel": float(counts.mean()),
+    }

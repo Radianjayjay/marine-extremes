@@ -562,8 +562,8 @@ def test_multichunk_query_and_summarize_parity(tmp_path: Path, monkeypatch: pyte
     assert chunk_calls >= 12 and got == ref
 
 
-def test_skill_markdown_frontmatter():
-    skill_path = Path(__file__).resolve().parents[1] / "skills" / "marine-extremes" / "SKILL.md"
+def test_skill_markdown_frontmatter(repo_root):
+    skill_path = repo_root / "skills" / "marine-extremes" / "SKILL.md"
     assert skill_path.is_file()
     text = skill_path.read_text(encoding="utf-8")
     assert text.startswith("---\n")

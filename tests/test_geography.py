@@ -1,11 +1,20 @@
 """Coordinate retention and spherical selection independent of storage layout."""
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 
 import marine_extremes as mx
+from marine_extremes import geography
+from synthetic_data import make_grid_da
+
+try:  # The MCP server is an optional extra.
+    from marine_extremes import mcp_server
+except Exception:  # pragma: no cover - optional dependency
+    mcp_server = None
 
 
 def _grid(curved=False):
@@ -567,3 +576,229 @@ def test_parquet_iter_chunks_uses_sequential_scan(tmp_path, monkeypatch):
         assert len(chunks) == len(expected)
         for i, chunk in enumerate(chunks):
             assert chunk.equals(expected.slice(i, 1))
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize(
+    "values,lo,hi,expected",
+    [
+        ((-179.0, -170.0, 0.0, 170.0, 179.0), 170, -170, [0, 1, 3, 4]),  # antimeridian wrap
+        ((350.0, 0.0, 10.0), 350, 10, [0, 1, 2]),  # prime-meridian wrap
+        ((0.0, 90.0, 180.0, 270.0), 0, 360, [0, 1, 2, 3]),  # full circle (0-360)
+        ((-180.0, -90.0, 0.0, 90.0), -180, 180, [0, 1, 2, 3]),  # full circle (+-180)
+        ((-180.0, -90.0, 0.0, 90.0), 170, 180, [0]),  # inclusive periodic endpoint
+        ((0.0, 90.0, 180.0, 270.0), 350, 360, [0]),  # inclusive periodic endpoint
+        ((10.0, 20.0), 10, 10, [0]),  # zero-width point bounds
+        ((170.0, 179.0, -179.0, -170.0), 170, -170, [0, 1, 2, 3]),  # non-monotonic wrapped
+    ],
+)
+def test_g01_cyclic_lon_selection(values, lo, hi, expected):
+    idx, _wrap = geography.cyclic_lon_selection(values, lo, hi)
+    assert sorted(idx.tolist()) == expected
+
+# From test_v1_m3_geo_catalog.py
+def test_g01_cyclic_angle_distance():
+    dist = geography.cyclic_angle_distance([0.0, 90.0, 180.0, 270.0], -90.0)
+    np.testing.assert_allclose(dist, [90.0, 180.0, 90.0, 0.0])
+
+# From test_v1_m3_geo_catalog.py
+def test_g01_role_detection():
+    assert geography.coord_role("x", {"standard_name": "longitude"})["role"] == "longitude"
+    assert geography.coord_role("x", {"axis": "X", "units": "degrees_east"})["role"] == "longitude"
+    assert geography.coord_role("xt_ocean")["role"] == "longitude"
+    assert geography.coord_role("nav_lon")["role"] == "longitude"
+    assert "role" not in geography.coord_role("x", {"units": "m"})
+    assert not geography.role_is_longitude(geography.coord_role("x", {"units": "m"}))
+    assert geography.role_is_longitude(geography.coord_role("lon"))
+
+CF_LON_ATTRS = {"standard_name": "longitude", "units": "degrees_east", "axis": "X"}
+
+WRAP = {"lon": [170, -170]}
+
+T = np.arange("2001-01-01", "2001-01-11", dtype="datetime64[D]")
+
+def field(axis: str = "x", labels=(0, 1), values: float = 2.0) -> xr.DataArray:
+    """Ten-day field that yields exactly one event per cell."""
+    data = np.full((T.size, len(labels)), values, dtype=np.float64)
+    return xr.DataArray(
+        data, dims=("time", axis), coords={"time": T, axis: list(labels)}, name="sst"
+    )
+
+TH = mx.FixedThreshold(1)
+
+def with_catalog(da: xr.DataArray, fmt: str, tmp_path, check, **kw) -> None:
+    """Run ``check(events)`` against a memory catalog or a reopened on-disk catalog."""
+    if fmt == "memory":
+        with mx.detect(da, baseline=TH, **kw) as res:
+            check(res.events)
+        return
+    out = tmp_path / f"events.{fmt}"
+    with mx.detect(da, baseline=TH, out=out, **kw):
+        pass
+    check(mx.EventCatalog.open(out))
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("fmt", ["memory", "parquet", "nc", "zarr"])
+def test_g01_cf_longitude_survives_reopen(tmp_path, fmt):
+    """A dim named ``x`` is longitude only because of its CF metadata, in detect and in the catalog."""
+    x = field("x", (-179.0, -170.0, 0.0, 170.0, 179.0))
+    x.x.attrs.update(CF_LON_ATTRS)
+
+    def check(events):
+        assert events.is_longitude_dim("x")
+        assert "x" in events.longitude_dims
+        np.testing.assert_array_equal(events.count_map(region=WRAP), [1, 1, 0, 1, 1])
+        np.testing.assert_array_equal(events.count_map(region={"x": [170, -170]}), [1, 1, 0, 1, 1])
+        got = events.filter(region=WRAP)
+        assert sorted(got.pixel_idx.tolist()) == [0, 1, 3, 4]
+        assert int(events.aggregate("all", region=WRAP).n_events.iloc[0]) == 4
+
+    with_catalog(x, fmt, tmp_path, check)
+
+# From test_v1_m3_geo_catalog.py
+def test_g01_projected_x_is_never_wrapped():
+    """Without CF longitude metadata a projected ``x`` axis keeps plain interval semantics."""
+    x = field("x", (-179.0, -170.0, 0.0, 170.0, 179.0))
+    x.x.attrs.update(units="m", standard_name="projection_x_coordinate")
+    with mx.detect(x, baseline=TH) as res:
+        events = res.events
+        assert not events.is_longitude_dim("x")
+        np.testing.assert_array_equal(events.count_map(region={"x": [0.0, 179.0]}), [0, 0, 1, 1, 1])
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize(
+    "lons,bounds",
+    [([-180.0, -90.0, 0.0, 90.0], [170, 180]), ([0.0, 90.0, 180.0, 270.0], [350, 360])],
+)
+@pytest.mark.parametrize("fmt", ["memory", "parquet"])
+def test_g01_inclusive_endpoint(tmp_path, lons, bounds, fmt):
+    def check(events):
+        np.testing.assert_array_equal(events.count_map(region={"lon": bounds}), [1, 0, 0, 0])
+        got = events.filter(region={"lon": bounds})
+        assert got.lon.tolist() == [lons[0]]
+
+    with_catalog(field("lon", lons), fmt, tmp_path, check)
+
+# From test_v1_m3_geo_catalog.py
+def test_g01_cropped_wrap_region_refilters():
+    """A wrap crop leaves non-monotonic coordinates that must still be filterable."""
+    with mx.detect(field("lon", (-179.0, -170.0, 0.0, 170.0, 179.0)), region=WRAP, baseline=TH) as res:
+        events = res.events
+        coords = np.asarray(events.spatial_coords["lon"], dtype=float)
+        assert coords.size == 4
+        assert not np.all(np.diff(coords) > 0)  # non-monotonic after the wrap crop
+        np.testing.assert_array_equal(events.count_map(region={"lon": [178, -178]}), [0, 1, 1, 0])
+        assert len(events.filter(region={"lon": [178, -178]})) == 2
+        assert int(events.aggregate("all", region={"lon": [178, -178]}).n_events.iloc[0]) == 2
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("fmt", ["memory", "parquet"])
+def test_g01_regular_longitude_nearest(tmp_path, fmt):
+    def check(events):
+        assert events.sel(lon=-90.0).lon.tolist() == [270.0]
+        assert events.sel(lon=90.0).lon.tolist() == [90.0]
+        # Equidistant target: the choice must be deterministic across repeated lookups.
+        first = events.sel(lon=45.0).lon.tolist()
+        assert first == events.sel(lon=45.0).lon.tolist()
+        assert first[0] in (0.0, 90.0)
+
+    with_catalog(field("lon", (0.0, 90.0, 180.0, 270.0)), fmt, tmp_path, check)
+
+# From test_v1_m3_geo_catalog.py
+def test_g01_longitude_conventions_and_descending_axes():
+    with mx.detect(field("lon", (270.0, 180.0, 90.0, 0.0)), baseline=TH) as res:
+        events = res.events
+        np.testing.assert_array_equal(events.count_map(region={"lon": [80, 100]}), [0, 0, 1, 0])
+        # 350 -> 10 going east covers 0 but not 270 (which is 80 degrees west of 350).
+        np.testing.assert_array_equal(events.count_map(region={"lon": [350, 10]}), [0, 0, 0, 1])
+    with mx.detect(field("xt_ocean", (350.0, 10.0)), baseline=TH) as res:
+        events = res.events
+        assert events.is_longitude_dim("xt_ocean")
+        np.testing.assert_array_equal(events.count_map(region={"xt_ocean": [345, 15]}), [1, 1])
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.skipif(mcp_server is None, reason="MCP server unavailable")
+def test_g01_mcp_honors_cyclic_longitude(tmp_path):
+    path = tmp_path / "mcp.parquet"
+    with mx.detect(field("lon", (0.0, 90.0, 180.0, 270.0)), baseline=TH, out=path):
+        pass
+    got = mcp_server.query_events(str(path), coords={"lon": -90.0})
+    assert got["total_matched"] == 1
+    assert [row["lon"] for row in got["events"]] == [270.0]
+    summary = mcp_server.summarize_result(str(path), region={"lon": [350, 360]})
+    assert summary["groups"][0]["n_events"] == 1
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("unit", ["degrees_east", "degree_east", "degrees_E", "degree_E", "degreesE", "degreeE"])
+def test_units_only_crop_and_no_role_leak(unit):
+    da = field("x", [0, 90, 180, 270])
+    da.x.attrs["units"] = unit
+    assert geography.coord_attrs_are_latitude({"units": unit.replace("east", "north").replace("E", "N")})
+    with mx.detect(da, baseline=TH, region={"lon": [270, 0]}) as result:
+        assert result.events.spatial_coords["x"].tolist() == [270, 0]
+        assert result.events.is_longitude_dim("x")
+    for labels in ([270, 0], [0, 90, 180, 270]):
+        with mx.detect(field("x", labels), baseline=TH) as result:
+            assert not result.events.is_longitude_dim("x")
+
+# From test_v1_m3_geo_catalog.py
+@pytest.mark.parametrize("fmt", ["nc", "parquet", "zarr"])
+@pytest.mark.parametrize("dim", ["duration", "grid_offsets"])
+def test_backend_names_and_mapped_selector(tmp_path, fmt, dim):
+    def check(events):
+        assert events.sel(**{f"coord_{dim}": 7}).pixel_idx.tolist() == [0]
+        with pytest.raises(KeyError, match="Duplicate"):
+            events.sel(**{dim: 7, f"coord_{dim}": 8})
+
+    with_catalog(field(dim, [7, 8]), fmt, tmp_path, check)
+
+# From test_v1_m3_geo_catalog.py
+def test_mapped_selector_ambiguity():
+    da = field("duration", [1, 2]).expand_dims(coord_duration=[3, 4], axis=2)
+    with mx.detect(da, baseline=TH) as result, pytest.raises(ValueError, match="Ambiguous"):
+        result.events.sel(coord_duration=1)
+
+OPTIONS = dict(
+    baseline=mx.FixedThreshold(0), return_clim=False, return_intensity_ts=True, return_daily_category_ts=False
+)
+
+@pytest.fixture
+def grid():
+    return make_grid_da(shape=(4, 3)).isel(time=slice(12)).assign_coords(lat=np.arange(4))
+
+# From test_v1_r1_io_sharding_fixes.py
+@pytest.mark.parametrize("ext", ["npz", "mat"])
+def test_persisted_cyclic_longitude(tmp_path, grid, ext):
+    da = grid.isel(lat=0, drop=True).rename(lon="x").assign_coords(x=[-175, 0, 175])
+    da.x.attrs["standard_name"] = "longitude"
+    path = tmp_path / f"cyclic.{ext}"
+    mx.detect(da, out=path, **OPTIONS).close()
+    with mx.open(path) as result:
+        np.testing.assert_array_equal(result.events.count_map(region={"x": [170, -170]}), [1, 0, 1])
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_09_curvilinear_cf_units_support_region_selection_and_roundtrip(tmp_path: Path) -> None:
+    values = np.full((20, 2, 3), 25.0)
+    data = xr.DataArray(
+        values,
+        dims=("time", "nlat", "nlon"),
+        coords={
+            "time": pd.date_range("2001-01-01", periods=20),
+            "TLAT": (("nlat", "nlon"), [[10.0, 10.0, 10.0], [20.0, 20.0, 20.0]], {"units": "degrees_north"}),
+            "TLONG": (("nlat", "nlon"), [[100.0, 110.0, 120.0], [100.0, 110.0, 120.0]], {"units": "degrees_east"}),
+        },
+        name="sst",
+    )
+    with mx.detect(
+        data,
+        baseline=mx.FixedThreshold(20.0),
+        region={"lat": [15, 25], "lon": [105, 115]},
+        min_duration=1,
+    ) as result:
+        assert len(result.events) > 0
+        assert len(result.events.sel(lat=20.1, lon=110.1)) > 0
+        assert result.events.geographic_coords["lat"].dims == ("nlat", "nlon")
+        for suffix in ("nc", "zarr"):
+            path = result.save(tmp_path / f"curvilinear.{suffix}")
+            with mx.open(path) as reopened:
+                assert reopened.events.geographic_coords["lat"].shape == (2, 3)
+                assert len(reopened.events.sel(lat=20.1, lon=110.1)) > 0

@@ -16,7 +16,17 @@ from marine_extremes.baselines import (
     FixedThreshold,
     MovingBaseline,
 )
-from marine_extremes.config import _load_config, _parse_baseline, _parse_mask, run_from_config
+from marine_extremes.config import (
+    _load_config,
+    _parse_baseline,
+    _parse_mask,
+    init_zarr_from_config,
+    run_from_config,
+)
+from marine_extremes.config import _load_config as _m2validationconfig_load_config
+from marine_extremes.config import _parse_baseline as _m2validationconfig_parse_baseline
+from marine_extremes.config import _parse_mask as _m2validationconfig_parse_mask
+from marine_extremes.config import run_from_config as _r1coreruntimeconfigfixes_run_from_config
 
 
 @pytest.fixture
@@ -260,13 +270,13 @@ def test_run_from_config_moving(sample_nc, tmp_path):
     assert len(result.events.to_pandas()) >= 0
 
 
-def test_root_config_covers_all_detect_params():
+def test_root_config_covers_all_detect_params(repo_root):
     """Every detect() parameter must be settable via the root config.yaml."""
     import inspect
 
     from marine_extremes.api import detect
 
-    root = Path(__file__).resolve().parent.parent / "config.yaml"
+    root = repo_root / "config.yaml"
     cfg = _load_config(root)
     commented = set()
     for line in root.read_text(encoding="utf-8").splitlines():
@@ -277,507 +287,20 @@ def test_root_config_covers_all_detect_params():
     assert not missing, f"detect() params missing from config.yaml: {sorted(missing)}"
 
 
-def test_config_builder_fields_are_detect_params():
-    """Every field id in docs/config-builder.html must map to a real detect() parameter."""
-    import inspect
-    import re
-
-    from marine_extremes.api import detect
-
-    html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
-    ids = set(re.findall(r'<(?:input|select|textarea)\b[^>]*\bid="([^"]+)"', html))
-    assert {"data", "var", "event", "out"} <= ids
-    params = set(inspect.signature(detect).parameters)
-    ui_only = {
-        "preset", "view-mode", "steps", "cells", "yaml-file",
-        "data", "dp-on", "dp-start", "dp-end", "rg-on", "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on",
-        "lb-val", "bkind", "b-start", "b-end", "b-window", "b-center", "b-boundary", "b-method", "b-deseas",
-        "b-dstart", "b-dend", "b-thi", "b-tlo", "b-tclim", "b-seas", "b-xhi", "b-xlo", "mask-mode",
-        "m-aux-var", "m-aux-file", "m-aux-max", "m-aux-inc", "m-aux-naval", "m-aux-exval", "m-aux-nan",
-        "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1", "m-vr0", "m-vr1", "m-file-path",
-        "m-file-var", "m-invert",
-    }
-    unknown = ids - params - ui_only
-    assert not unknown, f"config-builder.html ids not in detect(): {sorted(unknown)}"
 
 
-def test_config_builder_language_toggle():
-    """EN mode must leave no Chinese in dropdown options; bilingual options carry both texts."""
-    import re
-
-    html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
-    cjk = re.compile(r"[\u4e00-\u9fff]")
-    for option in re.findall(r"<option\b[^>]*>[^<]*</option>", html):
-        text = re.sub(r"<[^>]+>", "", option.split(">", 1)[1].rsplit("<", 1)[0])
-        attrs = option.split(">", 1)[0]
-        if cjk.search(text):
-            assert "data-en=" in attrs and "data-zh=" in attrs, f"option mixes languages without data-en/data-zh: {option}"
-        if "data-en=" in attrs:
-            en = re.search(r'data-en="([^"]*)"', attrs).group(1)
-            zh = re.search(r'data-zh="([^"]*)"', attrs).group(1)
-            assert not cjk.search(en), f"data-en contains Chinese: {en}"
-            assert cjk.search(zh), f"data-zh has no Chinese: {zh}"
-    assert "querySelectorAll(\"option[data-en]\")" in html, "setLang must swap option texts"
 
 
-@pytest.fixture
-def run_page_script():
-    """Run the standalone pages in an isolated Node context with a minimal DOM."""
-    import re
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node not available in PATH")
-
-    html = (Path(__file__).resolve().parent.parent / "docs" / "config-builder.html").read_text(encoding="utf-8")
-    overview = Path(__file__).resolve().parents[1] / "index.html"
-    scripts = [re.search(r"<script[^>]*>(.*?)</script>", page, re.S).group(1)
-               for page in (html, overview.read_text(encoding="utf-8"))]
-
-    scripts.append(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)[1])
-    # Extract default form values/checked flags directly from HTML so the stub mirrors the real page.
-    defaults: dict[str, dict[str, object]] = {}
-    for m in re.finditer(r'<(input|select)\b([^>]*)>', html):
-        tag, attrs = m.group(1), m.group(2)
-        id_m = re.search(r'\bid="([^"]+)"', attrs)
-        if not id_m:
-            continue
-        fid = id_m.group(1)
-        if tag == "input":
-            val_m = re.search(r'\bvalue="([^"]*)"', attrs)
-            defaults[fid] = {
-                "value": val_m.group(1) if val_m else "",
-                "type": "checkbox" if 'type="checkbox"' in attrs else "text",
-                "checked": bool(re.search(r'\bchecked\b', attrs)),
-            }
-        else:
-            sel_block = html[m.end(): html.find("</select>", m.end())]
-            opt_sel = re.search(r'<option\b[^>]*\bselected\b[^>]*\bvalue="([^"]*)"', sel_block) or re.search(
-                r'<option\b[^>]*\bvalue="([^"]*)"[^>]*\bselected\b', sel_block
-            )
-            opt_first = re.search(r'<option\b[^>]*\bvalue="([^"]*)"', sel_block)
-            defaults[fid] = {"value": (opt_sel or opt_first).group(1) if (opt_sel or opt_first) else "", "checked": False}
-
-    harness = r"""
-const vm = require("vm");
-const defaults = __DEFAULTS__;
-const [scriptSrc, overviewSrc, parserSrc] = __SCRIPTS__;
-
-function makeEl(id) {
-  const init = defaults[id] || {};
-  const classes = new Set();
-  return {
-    id,
-    dataset: {},
-    type: init.type,
-    closest: () => null,
-    value: init.value ?? "",
-    checked: Boolean(init.checked),
-    innerHTML: "",
-    textContent: "",
-    classList: {
-      toggle(c, force) { if (force === undefined) { classes.has(c) ? classes.delete(c) : classes.add(c); } else if (force) { classes.add(c); } else { classes.delete(c); } },
-      add(c) { classes.add(c); },
-      remove(c) { classes.delete(c); },
-      contains(c) { return classes.has(c); },
-    },
-    addEventListener(event, callback) { this[event] = callback; },
-    appendChild() {},
-    setAttribute() {},
-    getAttribute() { return ""; },
-  };
-}
-
-function loadPage(source = scriptSrc, navigator = { language: "en" }, storage = new Map()) {
-  const els = {};
-  const getEl = (id) => (els[id] ||= makeEl(id));
-  const ctx = {
-    console,
-    setTimeout,
-    clearTimeout,
-    URLSearchParams,
-    document: {
-      documentElement: { lang: "en" },
-      body: { classList: makeEl("_body").classList },
-      getElementById: getEl,
-      querySelector: () => null,
-      querySelectorAll: selector => selector.startsWith(".form-col ") ? Object.keys(defaults).map(getEl) : [],
-      addEventListener() {},
-      createElement: () => makeEl("_tmp"),
-    },
-    navigator,
-    window: { location: { search: "" }, addEventListener(event, callback) { this[event] = callback; } },
-    localStorage: {
-      getItem: key => storage.get(key),
-      setItem: (key, value) => storage.set(key, value),
-      removeItem: key => storage.delete(key),
-    },
-    module: { exports: {} },
-  };
-  vm.runInNewContext(source, ctx);
-  return { ctx, getEl, language: () => ctx.document.documentElement.lang };
-}
-"""
-    setup = harness.replace("__DEFAULTS__", json.dumps(defaults)).replace("__SCRIPTS__", json.dumps(scripts))
-
-    def run(scenarios):
-        return subprocess.run([node], input=setup + scenarios, capture_output=True, text=True, check=True).stdout
-
-    return run
 
 
-def test_builder_import_and_preview(run_page_script):
-    run_page_script(r"""
-const assert = require("node:assert/strict");
-const { ctx, getEl } = loadPage();
-ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
-const yaml = () => getEl("yaml").textContent;
-const original = yaml();
-ctx.importYaml("data: model.nc\nout: results.csv\nfreq: monthly\nmax_gap: 0\nthreshold_method: percentile\nprogress: false\n");
-assert.match(yaml(), /min_duration: 1/);
-assert.doesNotMatch(yaml(), /1982|sst|threshold_method: std/);
-assert.match(ctx.pythonReader(ctx.buildConfig().cfg), /read_csv/);
-assert.ok(getEl("agent").textContent.includes(yaml()));
-const monthly = yaml();
-for (const extra of ["unknown: 1", "baseline: {kind: fixed, typo: 2}", "out: bad.nc", "mask: ["]) {
-  assert.throws(() => ctx.importYaml(monthly + extra));
-  assert.equal(yaml(), monthly);
-}
-ctx.importYaml(original);
-assert.equal(yaml(), original);
-getEl("b-start").value = "2025";
-assert.ok(ctx.buildConfig().blocked);
-getEl("b-start").value = "1982";
-getEl("pctile_low").value = "95";
-assert.ok(ctx.buildConfig().blocked);
-""")
 
 
-def test_builder_requires_confirmed_paths_and_marks_invalid_fields(run_page_script):
-    run_page_script(r"""
-const assert = require("node:assert/strict");
-const {ctx, getEl} = loadPage();
-ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
-const check = blocked => {
-  ctx.render();
-  for (const id of ["dl-btn", "copy-btn"]) assert.equal(getEl(id).disabled, blocked);
-  assert.equal(getEl("agent-box").classList.contains("hidden"), blocked);
-};
-check(true);
-getEl("preset").value = "era5";
-getEl("preset").change();
-check(true);
-getEl("confirm-paths").click();
-check(false);
-getEl("min_duration").value = "0";
-check(true);
-assert.ok(ctx.buildConfig().invalid.has("min_duration"));
-getEl("min_duration").value = "5";
-getEl("out").value = getEl("data").value;
-check(true);
-assert.ok(ctx.buildConfig().invalid.has("out"));
-getEl("out").value = "events.nc";
-getEl("bkind").value = "external";
-getEl("b-seas").value = "clim.nc";
-check(true);
-assert.ok(ctx.buildConfig().invalid.has("b-xhi"));
-assert.ok(ctx.buildConfig().invalid.has("b-xlo"));
-getEl("b-xhi").value = "clim.nc";
-check(true);
-getEl("event").value = "high";
-check(false);
-getEl("event").value = "low";
-check(true);
-getEl("b-xlo").value = "clim.nc";
-getEl("event").value = "both";
-check(false);
-ctx.importYaml("data: ocean.nc\nout: events.nc\n");
-check(false);
-""")
 
 
-def test_portal_workbench_redirect_and_readme_links():
-    """Root portal embeds real 3-site workbench data; legacy overview redirects; README is PyPI-safe."""
-    import re
-
-    root = Path(__file__).resolve().parent.parent
-    portal = (root / "index.html").read_text(encoding="utf-8")
-    m = re.search(r"const WB_DATA = (\{.*?\});\n", portal)
-    assert m, "index.html must embed WB_DATA"
-    wb = json.loads(m.group(1))
-    assert [s["id"] for s in wb["sites"]] == ["nepac", "tasman", "scs"]
-    expected_combos = {"fixed_p90", "fixed_p95", "moving_p90", "moving_p95", "detrended_p90", "detrended_p95"}
-    assert [(s["lat"], s["lon"], s["year"]) for s in wb["sites"]] == [
-        (46, 215, 2019), (-42, 150, 2016), (20, 115, 2024)
-    ]
-    for site in wb["sites"]:
-        assert set(site["combos"].keys()) == expected_combos
-        assert len(site["sst"]) == site["n"]
-        for c in site["combos"].values():
-            assert len(c["h"]) == site["n"] and len(c["l"]) == site["n"]
-            for flag, key in [(1, "h"), (0, "l")]:
-                events = [event for event in c["ev"] if event[0] == flag]
-                assert len(events) == c["m"][key + "n"]
-                assert sum(event[2] - event[1] + 1 for event in events) == c["m"][key + "d"]
-            assert max((event[5] for event in c["ev"]), default=0) == c["m"]["md"]
-    assert 'href="docs/config-builder.html"' in portal
-
-    redirect = (root / "docs" / "marine_extremes_overview.html").read_text(encoding="utf-8")
-    assert "../index.html" in redirect and "window.location.hash" in redirect
-
-    builder = (root / "docs" / "config-builder.html").read_text(encoding="utf-8")
-    assert 'href="../index.html"' in builder
-
-    readme_en = (root / "README.md").read_text(encoding="utf-8")
-    assert "https://radianjayjay.github.io/marine-extremes/" in readme_en
-    assert "https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/hero-overview-en.png" in readme_en
-    assert 'src="docs/' not in readme_en, "PyPI README.md must use absolute raw image URLs"
 
 
-def test_pages_follow_browser_and_share_manual_language(run_page_script):
-    run_page_script(r"""
-const assert = require("node:assert/strict");
-for (const source of [scriptSrc, overviewSrc]) {
-  const storage = new Map([["mx-lang", "en"]]); // 0.2.0 wrote this even on a first visit
-  const nav = { languages: ["fr", "zh-Hant-TW", "en"] };
-  const page = loadPage(source, nav, storage);
-  assert.equal(page.language(), "zh-CN");
-  assert.equal(storage.size, 1);
-  nav.languages = ["en-US", "zh-CN"];
-  page.ctx.window.languagechange();
-  assert.equal(page.language(), "en");
-  page.getEl("lang-zh").click();
-  assert.equal(page.language(), "zh-CN");
-  for (const next of [scriptSrc, overviewSrc]) {
-    assert.equal(loadPage(next, nav, storage).language(), "zh-CN");
-  }
-  page.getEl("lang-en").click();
-  assert.equal(loadPage(source, {language: "zh-CN"}, storage).language(), "zh-CN");
-  assert.equal(loadPage(source, {language: "es"}).language(), "en");
-  const blocked = loadPage(source, {language: "zh"}, null);
-  assert.equal(blocked.language(), "zh-CN");
-  blocked.getEl("lang-en").click();
-  assert.equal(blocked.language(), "en");
-}
-""")
 
 
-def test_config_builder_yaml_serialization_and_edge_cases(run_page_script):
-    """Generated YAML must survive PyYAML on globs, Windows paths, and bad inputs."""
-    scenarios = r"""
-function runScenario(overrides) {
-  const { ctx, getEl } = loadPage();
-  for (const [k, v] of Object.entries(overrides)) {
-    const el = getEl(k);
-    if (typeof v === "boolean") el.checked = v;
-    else el.value = String(v);
-  }
-  const { cfg, warns, blocked } = ctx.module.exports.buildConfig();
-  ctx.module.exports.syncVisibility();
-  const yamlText = ctx.module.exports.emitYaml(cfg);
-  return {
-    yamlText,
-    warns, blocked,
-    hints: blocked ? [] : ctx.module.exports.runHints(cfg, false),
-    matLayoutHidden: getEl("fld-mat_layout").classList.contains("hidden"),
-    compatHidden: getEl("fld-compat").classList.contains("hidden"),
-    climWinHidden: getEl("fld-clim-windows").classList.contains("hidden"),
-    pctilesHidden: getEl("fld-pctiles").classList.contains("hidden"),
-    stdsHidden: getEl("fld-stds").classList.contains("hidden"),
-  };
-}
-
-function runMonthlyToggleScenario(extraOverrides) {
-  const { ctx, getEl } = loadPage();
-  getEl("freq").value = "monthly";
-  ctx.module.exports.onFreqChange();
-  for (const [k, v] of Object.entries(extraOverrides || {})) {
-    const el = getEl(k);
-    if (typeof v === "boolean") el.checked = v;
-    else el.value = String(v);
-  }
-  ctx.module.exports.syncVisibility();
-  const { cfg, warns } = ctx.module.exports.buildConfig();
-  return {
-    yamlText: ctx.module.exports.emitYaml(cfg),
-    warns,
-    bkindHidden: getEl("bkind").classList.contains("hidden"),
-    bFixedHidden: getEl("b-fixed").classList.contains("hidden"),
-    bMovingHidden: getEl("b-moving").classList.contains("hidden"),
-    compatHidden: getEl("fld-compat").classList.contains("hidden"),
-    maxGapHidden: getEl("fld-max-gap").classList.contains("hidden"),
-    calendarHidden: getEl("fld-calendar").classList.contains("hidden"),
-    climWinHidden: getEl("fld-clim-windows").classList.contains("hidden"),
-    maxPadHidden: getEl("fld-max-pad").classList.contains("hidden"),
-    pctilesHidden: getEl("fld-pctiles").classList.contains("hidden"),
-    stdsHidden: getEl("fld-stds").classList.contains("hidden"),
-    stdLowHidden: getEl("fld-std-low").classList.contains("hidden"),
-  };
-}
-
-const results = {
-  globStar: runScenario({ data: "*.nc" }),
-  globBracket: runScenario({ data: "[12]*.nc" }),
-  yamlDotNan: runScenario({ data: ".nan" }),
-  matDetectc: runScenario({ out: "outputs/res.nc", out_format: "mat_detectc", mat_layout: "detectc" }),
-  matV73Detectc: runScenario({ out: "outputs/res.nc", out_format: "mat", mat_layout: "detectc" }),
-  winPath: runScenario({ out: "C:\\v1.0\\result", out_format: "mat" }),
-  badMaskNums: runScenario({ "mask-mode": "values", "m-exval": "-2.0 C", "m-exr0": "abc", "m-exr1": "-2" }),
-  emptyMinDur: runScenario({ min_duration: "" }),
-  monthlyStd: runMonthlyToggleScenario({ bkind: "moving", calendar: "noleap", out_format: "mat_detectc", std_low: "1.5" }),
-  monthlyHighOnly: runMonthlyToggleScenario({ event: "high", std_low: "" }),
-  csvEntries: runScenario({ out: "outputs/res.nc", out_format: "csv_entries" }),
-  auxMask: runScenario({
-    "mask-mode": "aux",
-    "m-aux-var": "sic",
-    "m-aux-max": "15",
-    "m-aux-inc": "left",
-    "m-aux-naval": "255",
-    "m-aux-exval": "253, 254",
-    "m-aux-nan": "true",
-  }),
-  auxMaskOverlap: runScenario({
-    "mask-mode": "aux",
-    "m-aux-var": "sic",
-    "m-aux-max": "15",
-    "m-aux-naval": "254, 255",
-    "m-aux-exval": "255",
-    "m-aux-nan": "true",
-  }),
-  auxMaskNoRule: runScenario({
-    "mask-mode": "aux",
-    "m-aux-var": "sic",
-    "m-aux-max": "",
-    "m-aux-naval": "255",
-    "m-aux-exval": "",
-    "m-aux-nan": "true",
-  }),
-  auxMaskBad: runScenario({
-    "mask-mode": "aux",
-    "m-aux-var": "sic",
-    "m-aux-max": "15",
-    "m-aux-naval": "notnum",
-    "m-aux-exval": "Infinity",
-    "m-aux-nan": "true",
-  }),
-  missingMask: runScenario({"mask-mode":"file"}),
-  partialMask: runScenario({"mask-mode":"values", "m-exval":"99,abc", "m-vr0":"2"}),
-  missingBound: runScenario({"lb-on":true,"lb-val":""}),
-  badClim: runScenario({clim_out:"clim.csv"}),
-  badCount: runScenario({min_valid_count:-1}),
-  tiny: runScenario({pctile_low:1e-7, "rg-on":true, "rg-lat0":-1e-7}),
-  persistent: runScenario({ cache_dir: "scratch/cache" }),
-  badPersistent: runScenario({ cache_dir: "scratch/cache", io_strategy: "tile" }),
-  cacheConflict: runScenario({ cache_dir: "cache", spool_dir: "tmp" }),
-  shardManualZarr: runScenario({ out: "outputs/res.zarr", shard: "1/4", zarr_region: true }),
-  shardAutoZarr: runScenario({ out: "outputs/res.zarr", shard: "auto", zarr_region: true }),
-  shardExplicit: runScenario({ out: "outputs/res.parquet", shard: "0/16" }),
-  shardBadAndZarrWarn: runScenario({ out: "outputs/res.nc", shard: "16/16", zarr_region: true }),
-};
-process.stdout.write(JSON.stringify(results));
-"""
-    res = json.loads(run_page_script(scenarios))
-
-    for case in ("missingMask", "partialMask", "missingBound", "badClim", "badCount",
-                 "auxMaskOverlap", "auxMaskNoRule", "auxMaskBad"):
-        assert res[case]["blocked"] and not res[case]["hints"], case
-    tiny = yaml.safe_load(res["tiny"]["yamlText"])
-    assert tiny["pctile_low"] == 1e-7 and tiny["region"]["lat"][0] == -1e-7
-
-    # 1. Globs starting with '*' / '[' and YAML special float '.nan' stay quoted strings under PyYAML.
-    assert yaml.safe_load(res["globStar"]["yamlText"])["data"] == "*.nc"
-    assert yaml.safe_load(res["globBracket"]["yamlText"])["data"] == "[12]*.nc"
-    assert yaml.safe_load(res["yamlDotNan"]["yamlText"])["data"] == ".nan"
-
-    # 2. mat_detectc hides #fld-mat_layout and omits mat_layout; mat exposes it and emits detectc.
-    assert res["matDetectc"]["matLayoutHidden"] is True
-    parsed_dc = yaml.safe_load(res["matDetectc"]["yamlText"])
-    assert parsed_dc["out_format"] == "mat_detectc"
-    assert "mat_layout" not in parsed_dc
-
-    assert res["matV73Detectc"]["matLayoutHidden"] is False
-    parsed_mat = yaml.safe_load(res["matV73Detectc"]["yamlText"])
-    assert parsed_mat["out_format"] == "mat"
-    assert parsed_mat["mat_layout"] == "detectc"
-
-    # 3. Windows path with dot in parent folder appends .mat cleanly and round-trips through PyYAML.
-    parsed_win = yaml.safe_load(res["winPath"]["yamlText"])
-    assert parsed_win["out"] == r"C:\v1.0\result.mat"
-
-    # 4. Non-numeric value-mask fields and empty min_duration warn instead of emitting NaN / null.
-    assert "NaN" not in res["badMaskNums"]["yamlText"]
-    assert len(res["badMaskNums"]["warns"]) >= 2
-    assert "min_duration" not in yaml.safe_load(res["emptyMinDur"]["yamlText"])
-    assert res["emptyMinDur"]["warns"]
-
-    # 5. Monthly toggle hides baseline.kind (shows start/end only), defaults to std (1σ), hides all daily-only controls.
-    ms = res["monthlyStd"]
-    assert ms["bkindHidden"] is True and ms["bFixedHidden"] is False and ms["bMovingHidden"] is True
-    assert ms["compatHidden"] is True and ms["maxGapHidden"] is True
-    assert ms["calendarHidden"] is True and ms["climWinHidden"] is True and ms["maxPadHidden"] is True
-    assert ms["pctilesHidden"] is True and ms["stdsHidden"] is False
-    parsed_ms = yaml.safe_load(ms["yamlText"])
-    assert parsed_ms["freq"] == "monthly"
-    assert parsed_ms["baseline"] == {"kind": "fixed", "start": "1982-01-01", "end": "2011-12-31"}
-    assert parsed_ms["data"] == "data/SST_monthly_1982_2025.nc"
-    assert parsed_ms["threshold_method"] == "std"
-    assert parsed_ms["std_high"] == 1.0 and parsed_ms["std_low"] == 1.5
-    assert parsed_ms["min_duration"] == 1
-    for daily_key in ("pctile_high", "pctile_low", "max_gap", "compat", "calendar", "out_format"):
-        assert daily_key not in parsed_ms
-
-    # 5b. High-only event hides & omits std_low without warning even if std_low is blank.
-    mh = res["monthlyHighOnly"]
-    assert mh["stdLowHidden"] is True and not mh["warns"]
-    parsed_mh = yaml.safe_load(mh["yamlText"])
-    assert parsed_mh["std_high"] == 1.0 and "std_low" not in parsed_mh
-
-    # 6. csv_entries rewrites .nc -> .csv and emits out_format: csv_entries.
-    parsed_ce = yaml.safe_load(res["csvEntries"]["yamlText"])
-    assert parsed_ce["out"] == "outputs/res.csv"
-    assert parsed_ce["out_format"] == "csv_entries"
-
-    # 7. Auxiliary mask builder serializes aux_na_value / aux_exclude_value and catches overlap / no-op / bad numbers.
-    parsed_aux = yaml.safe_load(res["auxMask"]["yamlText"])["mask"]
-    assert not res["auxMask"]["warns"]
-    assert parsed_aux["aux"] == "sic"
-    assert parsed_aux["aux_max"] == 15
-    assert parsed_aux["aux_inclusive"] == "left"
-    assert parsed_aux["aux_na_value"] == 255
-    assert parsed_aux["aux_exclude_value"] == [253, 254]
-    assert parsed_aux["aux_nan_as_valid"] is True
-
-    assert any("overlap" in w[1].lower() for w in res["auxMaskOverlap"]["warns"])
-    assert any("aux_na_value" in w[1] for w in res["auxMaskNoRule"]["warns"])
-    assert len(res["auxMaskBad"]["warns"]) >= 2
-    assert "NaN" not in res["auxMaskBad"]["yamlText"] and "Infinity" not in res["auxMaskBad"]["yamlText"]
-
-    # 8. HPC shard and zarr_region controls serialize cleanly and warn on invalid shard / non-zarr output.
-    assert yaml.safe_load(res["persistent"]["yamlText"])["cache_dir"] == "scratch/cache"
-    assert any("cache_dir" in w[1] for w in res["badPersistent"]["warns"])
-    assert res["badPersistent"]["blocked"] and res["cacheConflict"]["blocked"]
-    assert res["shardBadAndZarrWarn"]["blocked"]
-    assert not res["persistent"]["blocked"]
-    assert res["shardManualZarr"]["hints"][0][1].endswith("--init-zarr --shards 4")
-    assert "res.shard_*_of_0004.parquet" in res["shardManualZarr"]["hints"][-1][1]
-    assert res["shardAutoZarr"]["hints"][0][1].endswith("--init-zarr --shards N")
-    assert res["shardExplicit"]["hints"][0][1] == "marine-extremes-run config.yaml --dry-run"
-    assert res["shardExplicit"]["hints"][1][1] == "marine-extremes-run config.yaml"
-    assert "res.shard_*_of_0016.parquet" in res["shardExplicit"]["hints"][-1][1]
-    parsed_sz = yaml.safe_load(res["shardAutoZarr"]["yamlText"])
-    assert not res["shardAutoZarr"]["warns"]
-    assert parsed_sz["shard"] == "auto" and parsed_sz["zarr_region"] is True
-
-    parsed_se = yaml.safe_load(res["shardExplicit"]["yamlText"])
-    assert not res["shardExplicit"]["warns"]
-    assert parsed_se["shard"] == "0/16" and "zarr_region" not in parsed_se
-
-    assert any("shard" in w[1].lower() for w in res["shardBadAndZarrWarn"]["warns"])
-    assert any("zarr_region" in w[1] for w in res["shardBadAndZarrWarn"]["warns"])
-    parsed_sbad = yaml.safe_load(res["shardBadAndZarrWarn"]["yamlText"])
-    assert "shard" not in parsed_sbad and parsed_sbad["zarr_region"] is True
 
 
 def test_out_format_rewrites_conflicting_extension(sample_nc, tmp_path):
@@ -1275,3 +798,129 @@ def test_external_harmonic_diagnostics_yaml(tmp_path, sample_nc):
     with run_from_config(config) as result:
         np.testing.assert_allclose(result.anomaly_ts, reference.anomaly_ts)
         assert result.events.to_arrow().equals(reference.events.to_arrow())
+
+# From test_v1_m2_validation_config.py
+def test_i05_rejects_duplicate_yaml_keys_top_and_nested(tmp_path):
+    top = tmp_path / 'top.yaml'
+    top.write_text('data: a.nc\nthreshold_high: 1\nthreshold_high: 10\n', encoding='utf-8')
+    with pytest.raises(ValueError, match="duplicate key 'threshold_high'"):
+        _m2validationconfig_load_config(top)
+    nested = tmp_path / 'nested.yaml'
+    nested.write_text('data: a.nc\nbaseline:\n  kind: threshold\n  threshold_high: 1\n  threshold_high: 10\n', encoding='utf-8')
+    with pytest.raises(ValueError, match="duplicate key 'threshold_high'.*line"):
+        _m2validationconfig_load_config(nested)
+
+# From test_v1_m2_validation_config.py
+def test_i05_rejects_duplicate_json_keys_with_nested_path(tmp_path):
+    path = tmp_path / 'dup.json'
+    path.write_text(json.dumps({'data': 'a.nc', 'baseline': {'kind': 'threshold', 'threshold_high': 1}}).replace('"threshold_high": 1', '"threshold_high": 1, "threshold_high": 10'), encoding='utf-8')
+    with pytest.raises(ValueError) as exc:
+        _m2validationconfig_load_config(path)
+    msg = str(exc.value)
+    assert "duplicate key 'threshold_high'" in msg
+    assert '$.baseline.threshold_high' in msg
+
+# From test_v1_m2_validation_config.py
+def test_i05_yaml_merge_keys_follow_merge_semantics(tmp_path):
+    path = tmp_path / 'merge.yaml'
+    path.write_text('data: a.nc\ndefaults: &defaults\n  threshold_high: 20\nbaseline:\n  <<: *defaults\n  threshold_high: 25\n', encoding='utf-8')
+    loaded = _m2validationconfig_load_config(path)
+    assert loaded['baseline']['threshold_high'] == 25
+    dup = tmp_path / 'merge_dup.yaml'
+    dup.write_text('defaults: &defaults\n  threshold_high: 20\nbaseline:\n  <<: *defaults\n  threshold_high: 25\n  threshold_high: 30\n', encoding='utf-8')
+    with pytest.raises(ValueError, match="duplicate key 'threshold_high'"):
+        _m2validationconfig_load_config(dup)
+
+# From test_v1_m2_validation_config.py
+def test_i05_rejects_string_booleans_in_config_schema(tmp_path):
+    p = tmp_path / 'bool.yaml'
+    p.write_text('data: a.nc\nreturn_clim: "false"\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='must be a boolean'):
+        _m2validationconfig_load_config(p)
+    pj = tmp_path / 'bool.json'
+    pj.write_text(json.dumps({'data': 'a.nc', 'progress': 'true'}), encoding='utf-8')
+    with pytest.raises(ValueError, match='must be a boolean'):
+        _m2validationconfig_load_config(pj)
+    with pytest.raises(ValueError, match='must be a boolean'):
+        _m2validationconfig_parse_baseline({'kind': 'detrended', 'deseasonalize': 'false'})
+    with pytest.raises(ValueError, match='must be a boolean'):
+        _m2validationconfig_parse_mask({'invert_mask': 'false'})
+    with pytest.raises(ValueError, match='must be a boolean'):
+        _m2validationconfig_parse_mask({'invert_mask': True, 'aux_nan_as_valid': 'true'})
+
+# From test_v1_m2_validation_config.py
+def test_i05_valid_yaml_and_json_real_booleans_still_load(tmp_path):
+    cfg = {'data': 'a.nc', 'return_clim': False, 'progress': True}
+    y = tmp_path / 'ok.yaml'
+    y.write_text(yaml.safe_dump(cfg), encoding='utf-8')
+    assert _m2validationconfig_load_config(y) == cfg
+    j = tmp_path / 'ok.json'
+    j.write_text(json.dumps(cfg), encoding='utf-8')
+    assert _m2validationconfig_load_config(j) == cfg
+
+# From test_v1_m2_validation_config.py
+def test_s10_moving_baseline_window_years_strict_in_config():
+    b = _m2validationconfig_parse_baseline({'kind': 'moving', 'window_years': np.int64(11)})
+    assert b.window_years == 11
+    with pytest.raises(ValueError, match='window_years'):
+        _m2validationconfig_parse_baseline({'kind': 'moving', 'window_years': 11.5})
+    with pytest.raises(ValueError, match='window_years'):
+        _m2validationconfig_parse_baseline({'kind': 'moving', 'window_years': True})
+    with pytest.raises(ValueError, match='window_years'):
+        _m2validationconfig_parse_baseline({'kind': 'moving', 'window_years': 0})
+
+# From test_v1_m2_validation_config.py
+def test_i05_duplicate_yaml_merge_keys_rejected(tmp_path):
+    cfg = tmp_path / 'dup_merge.yaml'
+    cfg.write_text('a: &a {x: 1}\nb:\n  <<: *a\n  <<: {x: 2}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='duplicate merge key'):
+        _m2validationconfig_load_config(cfg)
+
+# From test_v1_m2_validation_config.py
+def test_config_resume_all_entry_points(tmp_path, monkeypatch):
+    from marine_extremes import config, planning, sharding
+
+    def receive(*args, **kwargs):
+        return kwargs['resume']
+    monkeypatch.setattr(config, 'detect', receive)
+    monkeypatch.setattr(planning, 'plan', receive)
+    monkeypatch.setattr(sharding, 'init_zarr_output', receive)
+    path = tmp_path / 'resume.yaml'
+    for value in ('"true"', 'true', 'false'):
+        path.write_text(f'data: input.nc\nout: result.zarr\nresume: {value}\n')
+        if value == '"true"':
+            with pytest.raises((TypeError, ValueError), match='resume'):
+                config.run_from_config(path)
+            continue
+        for cli in (False, True):
+            expected = cli or value == 'true'
+            assert config.run_from_config(path, resume=cli) is expected
+            assert config.plan_from_config(path, resume=cli) is expected
+            assert config.init_zarr_from_config(path, shard_count=2, resume=cli) is expected
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_m17_and_s07_cli_mask_region_hash_parity_and_init_zarr_provenance_guard(tmp_path: Path) -> None:
+    time = pd.date_range('2000-01-01', periods=40, freq='D')
+    lat = np.array([0.0, 1.0, 2.0, 3.0])
+    lon = np.array([10.0, 11.0])
+    da = xr.DataArray(np.full((40, 4, 2), 20.0, dtype=np.float32), dims=('time', 'lat', 'lon'), coords={'time': time, 'lat': lat, 'lon': lon}, name='sst')
+    mask_da = xr.DataArray(np.array([[0.1, 0.2], [0.3, 0.4], [0.4, 0.2], [0.9, 0.9]], dtype=np.float32), dims=('lat', 'lon'), coords={'lat': lat, 'lon': lon}, name='siconc')
+    data_nc = tmp_path / 'sst.nc'
+    mask_nc = tmp_path / 'mask.nc'
+    da.to_netcdf(data_nc)
+    mask_da.to_netcdf(mask_nc)
+    store = tmp_path / 'region.zarr'
+    reg = {'lat': [0.0, 2.0], 'lon': [10.0, 11.0]}
+    with xr.open_dataarray(mask_nc) as m_open:
+        py_mask = mx.build_mask(aux=m_open, aux_max=0.5, aux_nan_as_valid=True)
+        mx.init_zarr_output(data_nc, store, shard_count=2, baseline=mx.FixedBaseline('2000', '2000'), mask=py_mask, region=reg)
+    cfg = {'data': str(data_nc), 'out': str(store), 'baseline': {'kind': 'fixed', 'start': '2000', 'end': '2000'}, 'region': reg, 'mask': {'aux_file': str(mask_nc), 'aux': 'siconc', 'aux_max': 0.5, 'aux_nan_as_valid': True}}
+    cfg_path = tmp_path / 'cfg.yaml'
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding='utf-8')
+    r0 = _r1coreruntimeconfigfixes_run_from_config(cfg_path, shard='0/2', zarr_region=True)
+    r0.close()
+    cfg_off = dict(cfg, out=str(tmp_path / 'bad.zarr'), provenance='off')
+    cfg_off_path = tmp_path / 'cfg_off.yaml'
+    cfg_off_path.write_text(yaml.safe_dump(cfg_off), encoding='utf-8')
+    with pytest.raises(ValueError, match='provenance'):
+        init_zarr_from_config(cfg_off_path, shard_count=2)

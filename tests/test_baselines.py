@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -10,8 +11,17 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-from conftest import make_grid as _make_grid
-from conftest import make_grid_da as _make_grid_da
+from marine_extremes import streaming
+from marine_extremes.parameters import (
+    _normalize_percentile,
+    _resolve_freq_defaults,
+    _thresholds,
+    _validate_common_params,
+    validate_int_param,
+    validate_percentile_pair,
+)
+from synthetic_data import make_grid as _make_grid
+from synthetic_data import make_grid_da as _make_grid_da
 
 
 def _synthetic_grid(
@@ -351,3 +361,324 @@ def test_flat_climatology_shard_checks_full_output_budget(base):
     data = _synthetic_grid(n_years=2, shape=(2, 3))
     with pytest.raises(MemoryError, match="GiB.*memory_limit.*clim_out="):
         mx.compute_climatology(data, baseline=base, shard=(0, 3), memory_limit=40_000)
+
+def _series(values, dates=None):
+    if dates is None:
+        dates = xr.date_range("2001-01-01", periods=len(values))
+    return xr.DataArray(values, dims="time", coords={"time": dates}, name="sst")
+
+# From test_v1_m2_science.py
+@pytest.mark.parametrize("reverse", [True, False])
+def test_reference_february_29(reverse):
+    leap = xr.date_range("2001-02-28", periods=3, calendar="all_leap", use_cftime=True)
+    greg = xr.date_range("2004-02-28", periods=3)
+    ref, target = (greg, leap) if reverse else (leap, greg)
+    data = _series([0., 5., 0.], target)
+    reference = _series([0., 10., 0.], ref)
+    opts = dict(smooth_width=1, window_half_width=0)
+    ds = mx.compute_climatology(reference, **opts)
+    with (
+        mx.detect(data, baseline=mx.FixedBaseline(clim_data=reference), min_duration=1,
+                  calendar="all_leap" if reverse else "standard", **opts) as a,
+        mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(ds), min_duration=1, **opts) as b,
+    ):
+        np.testing.assert_array_equal(a.thresh_high, ds.thresh_high)
+        assert a.thresh_high[59] == (0 if reverse else 10)
+        assert a.events.to_pandas().equals(b.events.to_pandas())
+
+# From test_v1_m2_science.py
+@pytest.mark.parametrize("dtype", ["auto", "float32", "float64"])
+def test_external_working_precision(dtype):
+    target = _series(np.ones(5, "f4"))
+    ref = _series(np.full(5, 1 - 1e-8))
+    for base in (mx.FixedBaseline(clim_data=ref), mx.MovingBaseline(clim_data=ref),
+                 mx.ExternalClimatology.from_dataset(mx.compute_climatology(ref)),
+                 mx.FixedThreshold(xr.DataArray(1. - 1e-8))):
+        with mx.detect(target, baseline=base, working_dtype=dtype) as r:
+            assert r.metadata["working_dtype"] == ("float64" if dtype == "auto" else dtype)
+            assert len(r.events) == (0 if dtype == "float32" else 1)
+    with mx.detect(target, baseline=mx.FixedBaseline(clim_data=ref.astype("f4"))) as r:
+        assert r.metadata["working_dtype"] == "float32"
+
+# From test_v1_m2_science.py
+@pytest.mark.parametrize("method,deseasonalize", [("linear", True), ("quadratic", True), ("quadratic", False)])
+@pytest.mark.parametrize("calendar,freq", [("standard", "daily"), ("360_day", "monthly"), ("noleap", "daily")])
+def test_replay_exact_subperiod(tmp_path, method, deseasonalize, calendar, freq):
+    monthly = freq == "monthly"
+    n = 84 if monthly else 1460
+    dates = xr.date_range("2001", periods=n, freq="MS" if monthly else "D",
+                          calendar=calendar, use_cftime=calendar != "standard")
+    t = np.arange(n)
+    data = xr.DataArray(
+        np.random.default_rng(25).normal(20, .5, (n, 4)) + (t[:, None] / n) ** 2,
+        dims=("time", "x"), coords={"time": dates, "x": [1, 2, 3, 4]},
+    )
+    data[::9, 1] = np.nan
+    data[:, 2] = np.nan
+    mask = xr.ones_like(data, dtype=bool)
+    mask[::3, 3] = False
+    base = mx.DetrendedBaseline(method=method, deseasonalize=deseasonalize, fit_period=(dates[7], dates[-12]))
+    ds = mx.compute_climatology(data, baseline=base, mask=mask, freq=freq)
+    assert ds.attrs["detrend_schema_version"] == 1
+    assert ds.trend_n_fit[2] == 0 and ds.trend_n_fit[1] < ds.trend_n_fit[0]
+    assert ds.trend_quad_per_step2.dims == ("x",)
+    common = dict(event="both", min_duration=1, freq=freq)
+    side = tmp_path / ("side.zarr" if monthly else "side.nc")
+    standalone = tmp_path / ("standalone.nc" if monthly else "standalone.zarr")
+    if monthly:
+        ds.to_netcdf(standalone)
+    else:
+        ds.to_zarr(standalone, consolidated=False)
+    with (
+        mx.detect(data, baseline=base, mask=mask, detect_period=(dates[5], dates[-7]), clim_out=side, **common) as direct,
+        streaming.open_path_dataset(side)[0] as saved,
+        streaming.open_path_dataset(standalone)[0] as back,
+    ):
+        assert len(direct.events)
+        for k in ds.data_vars:
+            np.testing.assert_array_equal(ds[k], saved[k])
+        for source in (ds, saved, back):
+            with mx.detect(data[5:-6], baseline=mx.ExternalClimatology.from_dataset(source),
+                           mask=mask[5:-6], **common) as replay:
+                assert direct.events.to_pandas().equals(replay.events.to_pandas())
+                np.testing.assert_array_equal(direct.intensity_ts, replay.intensity_ts)
+
+# From test_v1_m2_science.py
+def test_incomplete_or_double_detrending():
+    x = _series(np.arange(20.))
+    ds = mx.compute_climatology(x, baseline=mx.DetrendedBaseline())
+    for broken in (ds.drop_vars("trend_t_mean"), ds[["seas", "thresh_high", "trend_slope_per_step"]]):
+        with pytest.raises(ValueError, match="centering"):
+            mx.ExternalClimatology.from_dataset(broken)
+    with pytest.raises(ValueError, match="twice"):
+        mx.detect(x.assign_attrs(detrended=True), baseline=mx.ExternalClimatology.from_dataset(ds))
+    with pytest.raises(ValueError, match="window_years"):
+        mx.MovingBaseline(window_years=1.5)
+
+# From test_v1_m2_science.py
+def test_packed_auto_detrend_replay(tmp_path):
+    data = _series(np.full(25, 1.00000001))
+    data.encoding["dtype"] = "int16"
+    base = mx.DetrendedBaseline()
+    path = tmp_path / "side.nc"
+    with mx.detect(data, baseline=base, clim_out=path) as direct, xr.open_dataset(path) as side:
+        assert not len(direct.events)
+        for ds in (mx.compute_climatology(data, baseline=base), side):
+            assert ds.attrs["trend_input_dtype"] == "float32"
+            with mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(ds)) as replay:
+                assert replay.metadata["working_dtype"] == "float32"
+                assert not len(replay.events)
+                np.testing.assert_array_equal(direct.intensity_ts, replay.intensity_ts)
+
+# From test_v1_m2_science.py
+def test_detrend_sources_share_one_snapshot_and_model(tmp_path, monkeypatch):
+    from marine_extremes import baselines
+
+    data = _series(np.arange(25.))
+    base = mx.DetrendedBaseline(deseasonalize=False)
+    ds = mx.compute_climatology(data, baseline=base)
+    other = mx.compute_climatology(20 * data, baseline=base)
+    a, b = tmp_path / "a.nc", tmp_path / "b.nc"
+    ds.to_netcdf(a)
+    other.to_netcdf(b)
+    opened = []
+
+    def record(path):
+        opened.append(path)
+        return streaming.open_path_dataset(path)
+
+    monkeypatch.setattr(baselines, "open_path_dataset", record)
+    with mx.detect(data, baseline=mx.ExternalClimatology(a, str(a), a), event="both"):
+        assert opened == [a]
+    with pytest.raises(ValueError, match="matching seasonal model"):
+        mx.detect(data, baseline=mx.ExternalClimatology(a, b))
+    with mx.detect(data, baseline=mx.ExternalClimatology(ds, ds.drop_vars("seas"))):
+        pass
+    other.attrs = ds.attrs.copy()
+    with pytest.raises(ValueError, match="matching seasonal model parameters"):
+        mx.detect(data, baseline=mx.ExternalClimatology(ds, other))
+
+# From test_v1_m2_science.py
+@pytest.mark.parametrize("key,value", [
+    ("trend_n_fit", -1), ("trend_n_fit", 2.5), ("trend_raw_quadratic", 2),
+    *((k, np.nan) for k in ("trend_t_mean", "trend_scale", "trend_a1", "trend_a2", "trend_u2_mean", "trend_fit_mean")),
+])
+def test_corrupt_replay(key, value):
+    x = _series(np.arange(25.))
+    ds = mx.compute_climatology(x, baseline=mx.DetrendedBaseline())
+    ds[key] = value
+    with pytest.raises(ValueError, match=key):
+        mx.detect(x, baseline=mx.ExternalClimatology.from_dataset(ds))
+    if np.isnan(value):
+        ds["trend_n_fit"] = 1
+        with mx.detect(x, baseline=mx.ExternalClimatology.from_dataset(ds)) as result:
+            assert np.isnan(result.intensity_ts).all()
+
+# From test_v1_m2_validation_config.py
+def test_s10_validate_int_param_accepts_int_and_numpy_int():
+    assert validate_int_param("x", 5) == 5
+    assert validate_int_param("x", np.int64(7), minimum=0) == 7
+    assert validate_int_param("x", 3, minimum=0, maximum=5) == 3
+
+# From test_v1_m2_validation_config.py
+@pytest.mark.parametrize("bad", [True, False, np.bool_(True), 5.0, 5.9, -0.9, "5", None, float("nan"), float("inf")])
+def test_s10_validate_int_param_rejects_bool_float_and_nonfinite(bad):
+    with pytest.raises(ValueError, match="must be an integer"):
+        validate_int_param("x", bad)
+
+# From test_v1_m2_validation_config.py
+@pytest.mark.parametrize(
+    "name,bad",
+    [
+        ("min_duration", 5.9),
+        ("min_duration", True),
+        ("max_gap", -0.9),
+        ("max_gap", 2.5),
+        ("max_pad_length", -0.1),
+        ("max_pad_length", True),
+        ("window_half_width", -0.7),
+        ("window_half_width", 2.0),
+        ("smooth_width", 2.9),
+        ("smooth_width", False),
+        ("min_valid_count", 0.5),
+        ("min_valid_count", True),
+    ],
+)
+def test_s10_common_params_reject_bad_integer_values(name, bad):
+    kwargs = dict(
+        min_valid_fraction=0.0,
+        min_valid_count=0,
+        window_half_width=5,
+        smooth_width=31,
+        min_duration=5,
+        max_gap=2,
+        max_pad_length=0,
+    )
+    kwargs[name] = bad
+    with pytest.raises(ValueError, match=name):
+        _validate_common_params(**kwargs)
+
+# From test_v1_m2_validation_config.py
+@pytest.mark.parametrize("name,bad", [("min_duration", 5.9), ("min_duration", True), ("max_gap", -0.9), ("window_half_width", -0.7), ("smooth_width", 2.5)])
+def test_s10_resolve_freq_defaults_does_not_truncate_floats(name, bad):
+    kwargs = dict(window_half_width=None, smooth_width=None, min_duration=None, max_gap=None)
+    kwargs[name] = bad
+    with pytest.raises(ValueError, match=name):
+        _resolve_freq_defaults("daily", **kwargs)
+
+# From test_v1_m2_validation_config.py
+def test_s10_percentile_normalization_and_pair_rules():
+    assert _normalize_percentile(0.1, "p") == pytest.approx(0.1)
+    assert _normalize_percentile(5, "p") == pytest.approx(0.05)
+    assert _normalize_percentile(1, "p") == pytest.approx(1.0)
+    assert _normalize_percentile(100, "p") == pytest.approx(1.0)
+
+    lo, hi = validate_percentile_pair(0.1, 0.9)
+    assert (lo, hi) == (pytest.approx(0.1), pytest.approx(0.9))
+    lo, hi = validate_percentile_pair(5, 95)
+    assert (lo, hi) == (pytest.approx(0.05), pytest.approx(0.95))
+    lo, hi = validate_percentile_pair(0.5, 1)
+    assert (lo, hi) == (pytest.approx(0.5), pytest.approx(1.0))
+    # Missing unselected side is permitted for one-sided events.
+    lo, hi = validate_percentile_pair(None, 0.9, event="high")
+    assert np.isnan(lo)
+    assert hi == pytest.approx(0.9)
+
+# From test_v1_m2_validation_config.py
+@pytest.mark.parametrize("bad", [True, False, np.bool_(True), "0.9", float("nan"), float("inf"), -0.01, 101])
+def test_s10_percentile_rejects_invalid_scalars(bad):
+    with pytest.raises(ValueError, match="p"):
+        _normalize_percentile(bad, "p")
+
+# From test_v1_m2_validation_config.py
+@pytest.mark.parametrize("lo,hi", [(0.9, 0.1), (0.5, 0.5), (90, 10), (1, 100)])
+def test_s10_percentile_pair_rejects_inverted_or_equal(lo, hi):
+    with pytest.raises(ValueError, match="strictly less than"):
+        validate_percentile_pair(lo, hi)
+
+# From test_v1_m2_validation_config.py
+def test_s10_thresholds_reject_inverted_for_both_and_one_sided():
+    with pytest.raises(ValueError, match="strictly less than"):
+        _thresholds("both", "percentile", 0.1, 0.9, 1.0, 1.0)
+    with pytest.raises(ValueError, match="strictly less than"):
+        _thresholds("high", "percentile", 0.1, 0.9, 1.0, 1.0)
+    with pytest.raises(ValueError, match="pctile_high"):
+        _thresholds("both", "percentile", None, 0.1, 1.0, 1.0)
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_m01_constant_float64_std_baseline_no_false_events() -> None:
+    time = pd.date_range("1991-01-01", periods=30 * 12, freq="MS")
+    da = xr.DataArray(
+        np.full((time.size, 2, 1), 20.1, dtype=np.float64),
+        dims=("time", "lat", "lon"),
+        coords={"time": time, "lat": [0.0, 1.0], "lon": [10.0]},
+        name="sst",
+    )
+    for ev in ("low", "high", "both"):
+        res = mx.detect(
+            da,
+            baseline=mx.FixedBaseline("1991", "2020"),
+            freq="monthly",
+            event=ev,
+            threshold_method="std",
+            std_high=0.5,
+            std_low=0.5,
+            return_clim=True,
+        )
+        assert len(res.events) == 0, f"Unexpected events for constant series under event={ev}"
+        assert np.all(res.clim.values == 20.1)
+        if res.thresh_high is not None:
+            assert np.all(res.thresh_high.values == 20.1)
+        if res.thresh_low is not None:
+            assert np.all(res.thresh_low.values == 20.1)
+        res.close()
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_m02_external_and_fixed_threshold_dataset_valid_range_masked(tmp_path: Path) -> None:
+    time = pd.date_range("2000-01-01", periods=10, freq="D")
+    da = xr.DataArray(
+        np.full((10, 1), 3.0, dtype=np.float64),
+        dims=("time", "lat"),
+        coords={"time": time, "lat": [0.0]},
+        name="sst",
+    )
+    # Seasonal threshold=1.0 is outside valid_range=[2, 30] -> must be masked as NaN -> 0 events.
+    clim_nc = tmp_path / "ext_clim.nc"
+    ds_clim = xr.Dataset(
+        {
+            "seas": xr.DataArray(np.full((1, 366), 2.5, dtype=np.float64), dims=("lat", "doy")),
+            "thresh_high": xr.DataArray(
+                np.full((1, 366), 1.0, dtype=np.float64),
+                dims=("lat", "doy"),
+                attrs={"valid_range": [2.0, 30.0]},
+            ),
+        },
+        coords={"lat": [0.0], "doy": np.arange(1, 367, dtype=np.int32)},
+    )
+    ds_clim.to_netcdf(clim_nc)
+
+    r_path = mx.detect(da, baseline=mx.ExternalClimatology(seas=clim_nc, thresh_high=clim_nc), min_duration=5)
+    with xr.open_dataset(clim_nc) as opened_ds:
+        r_ds = mx.detect(da, baseline=mx.ExternalClimatology.from_dataset(opened_ds), min_duration=5)
+    assert len(r_path.events) == 0
+    assert len(r_ds.events) == 0
+    r_path.close()
+    r_ds.close()
+
+    # Same for FixedThreshold with a caller-supplied DataArray having valid_range.
+    th_da = xr.DataArray(
+        np.array([1.0], dtype=np.float64),
+        dims=("lat",),
+        coords={"lat": [0.0]},
+        attrs={"valid_range": [2.0, 30.0]},
+    )
+    r_ft = mx.detect(da, baseline=mx.FixedThreshold(threshold_high=th_da), min_duration=5)
+    assert len(r_ft.events) == 0
+    r_ft.close()
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_14_constant_series_ulp_migration_is_documented(repo_root: Path) -> None:
+    for path in (repo_root / "CHANGELOG.md", repo_root / "docs" / "reference.md", repo_root / "docs" / "reference.zh-CN.md"):
+        text = path.read_text(encoding="utf-8")
+        assert "1 ULP" in text
+        assert re.search(r"sd\s*=\s*0\.0", text)

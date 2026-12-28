@@ -10,8 +10,17 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-from conftest import make_grid_da as _make_grid_da
-from marine_extremes.calendar import dates_to_yyyymmdd
+from marine_extremes import calendar
+from marine_extremes.calendar import (
+    SUPPORTED_CALENDARS,
+    build_period_mask,
+    date_to_ymd_key,
+    dates_to_yyyymmdd,
+    encode_time_axis,
+    validate_calendar,
+)
+from marine_extremes.calendar import encode_time_axis as _r1coreruntimeconfigfixes_encode_time_axis
+from synthetic_data import make_grid_da as _make_grid_da
 
 
 @pytest.mark.parametrize(
@@ -334,3 +343,121 @@ def test_extended_year_iso_offset_crosses_year(offset):
 
     cal = encode_time_axis(np.array([f"12000-01-01T00:00:00{offset}"]), freq="daily")
     assert cal.raw_time[0] == np.datetime64("11999-12-31T16:00:00")
+
+def _series(values, dates=None):
+    if dates is None:
+        dates = xr.date_range("2001-01-01", periods=len(values))
+    return xr.DataArray(values, dims="time", coords={"time": dates}, name="sst")
+
+# From test_v1_m2_science.py
+@pytest.mark.parametrize("cal", ["standard", "noleap"])
+def test_reject_calendar_grid_mismatch(cal):
+    ref = _series([0., 1.], xr.date_range("2001", periods=2, calendar="360_day", use_cftime=True))
+    target = _series([2., 2.], xr.date_range("2001", periods=2, calendar=cal, use_cftime=True))
+    for base in (mx.FixedBaseline(clim_data=ref), mx.MovingBaseline(clim_data=ref),
+                 mx.ExternalClimatology.from_dataset(mx.compute_climatology(ref))):
+        with pytest.raises(ValueError, match="incompatible"):
+            mx.detect(target, baseline=base)
+
+# From test_v1_m2_science.py
+def test_reference_epoch_and_coordinate_identity():
+    data = _series(np.ones(25))
+    reference = _series(np.zeros(25), np.arange(25))
+
+    def hashes(epoch, axis="T"):
+        reference.time.attrs.update(units=f"days since {epoch}", axis=axis)
+        with mx.detect(data, baseline=mx.FixedBaseline(clim_data=reference)) as result:
+            return result.metadata["baseline_hash"], result.metadata["experiment_hash"]
+
+    january = hashes("2000-01-01")
+    for other in (hashes("2000-07-01"), hashes("2000-01-01", "t")):
+        assert all(a != b for a, b in zip(january, other, strict=True))
+
+# From test_v1_m2_validation_config.py
+@pytest.mark.parametrize("calendar", sorted(SUPPORTED_CALENDARS))
+def test_s07_supported_calendars_encode_dates(calendar):
+    cal = encode_time_axis(["2001-01-01", "2001-01-02", "2001-01-03"], calendar=calendar)
+    assert cal.calendar == calendar
+    expected = 360 if calendar == "360_day" else (365 if calendar in ("noleap", "365_day") else 366)
+    assert cal.year_len == expected
+
+# From test_v1_m2_validation_config.py
+def test_s07_alias_families_validate():
+    assert validate_calendar("gregorian") == "gregorian"
+    assert validate_calendar(" Standard ") == "standard"
+    assert validate_calendar("365_day") == "365_day"
+    assert validate_calendar("366_day") == "366_day"
+    assert validate_calendar(None) is None
+
+# From test_v1_m2_validation_config.py
+@pytest.mark.parametrize("bad", ["bogus", "", "gregorianish", 360, True])
+def test_s07_rejects_unknown_calendar_with_supported_list(bad):
+    with pytest.raises(ValueError, match="Supported calendars") as exc:
+        encode_time_axis(["2001-01-01", "2001-01-02"], calendar=bad)
+    assert "360_day" in str(exc.value)
+    assert "proleptic_gregorian" in str(exc.value)
+
+# From test_v1_m2_validation_config.py
+def test_s07_rejects_conflicting_explicit_and_cf_calendar():
+    da = xr.DataArray(
+        np.array([0.0, 1.0]),
+        dims="time",
+        attrs={"units": "days since 2001-01-01", "calendar": "360_day"},
+    )
+    with pytest.raises(ValueError, match="conflicts with CF metadata calendar"):
+        encode_time_axis(da, calendar="noleap")
+
+# From test_v1_m2_validation_config.py
+def test_s07_rejects_unknown_cf_calendar():
+    da = xr.DataArray(
+        np.array([0.0, 1.0]),
+        dims="time",
+        attrs={"units": "days since 2001-01-01", "calendar": "bogus"},
+    )
+    with pytest.raises(ValueError, match="Unsupported CF metadata calendar"):
+        encode_time_axis(da)
+
+# From test_v1_m2_validation_config.py
+def test_calendar_declarations_agree():
+    dates = xr.DataArray(np.array(["2000-02-28", "2000-03-01"], dtype="datetime64[D]"), attrs={"calendar": "noleap"})
+    cal = encode_time_axis(dates)
+    assert cal.calendar == "noleap" and cal.doys.tolist() == [59, 60]
+    dates.encoding["calendar"] = "360_day"
+    with pytest.raises(ValueError, match="conflicts"):
+        encode_time_axis(dates)
+    with pytest.raises(ValueError, match="February 29"):
+        encode_time_axis(xr.DataArray([np.datetime64("2000-02-29")], attrs={"calendar": "noleap"}))
+    dates = xr.DataArray(xr.date_range("2001", periods=2, calendar="noleap", use_cftime=True), attrs={"calendar": "360_day"})
+    with pytest.raises(ValueError, match="conflicts"):
+        encode_time_axis(dates)
+
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_s05_and_s06_non_gregorian_iso_and_bce_datetime64() -> None:
+    cal = _r1coreruntimeconfigfixes_encode_time_axis(['2001-02-28', '2001-02-29', '2001-02-30'], calendar='360_day')
+    assert cal.calendar == '360_day'
+    assert cal.days.tolist() == [28, 29, 30]
+    cal_all = _r1coreruntimeconfigfixes_encode_time_axis(['2001-02-28', '2001-02-29', '2001-03-01'], calendar='all_leap')
+    assert cal_all.days.tolist() == [28, 29, 1]
+    cal_jul = _r1coreruntimeconfigfixes_encode_time_axis(['1900-02-28', '1900-02-29', '1900-03-01'], calendar='julian')
+    assert cal_jul.days.tolist() == [28, 29, 1]
+    key = date_to_ymd_key(np.datetime64('-0001-01-01', 'D'))
+    assert key == -10000 + 101
+    cal_bce = _r1coreruntimeconfigfixes_encode_time_axis(np.array([np.datetime64('-0001-01-01', 'D'), np.datetime64('-0001-01-02', 'D')]))
+    mask = build_period_mask(cal_bce, start=np.datetime64('-0001-01-01', 'D'), end=np.datetime64('-0001-01-01', 'D'))
+    assert mask.tolist() == [1, 0]
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+def test_r2_10_360_day_iso_offset_preserves_microseconds_and_normalizes_utc() -> None:
+    info = calendar.encode_time_axis(
+        np.array(["2001-02-30T00:30:00.123456+01:00"]), calendar="360_day"
+    )
+    value = info.raw_time[0]
+    assert (value.year, value.month, value.day) == (2001, 2, 29)
+    assert (value.hour, value.minute, value.second, value.microsecond) == (23, 30, 0, 123456)
+
+# From test_v1_r2_core_runtime_geo_fixes.py
+@pytest.mark.parametrize("offset", ["+00:00", "+00", "Z", "-00:00"])
+def test_r2_10_noleap_iso_zero_offsets_are_accepted(offset: str) -> None:
+    info = calendar.encode_time_axis(np.array([f"2001-01-01T00:00:00{offset}"]), calendar="noleap")
+    value = info.raw_time[0]
+    assert (value.year, value.month, value.day, value.hour, value.microsecond) == (2001, 1, 1, 0, 0)

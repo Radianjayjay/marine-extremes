@@ -16,11 +16,11 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-from conftest import make_grid as _make_grid
-from conftest import make_sst_sic_grid as _make_sst_sic_grid
 from marine_extremes import api as api_mod
 from marine_extremes import runtime as runtime_mod
 from marine_extremes import streaming as streaming_mod
+from synthetic_data import make_grid as _make_grid
+from synthetic_data import make_sst_sic_grid as _make_sst_sic_grid
 
 
 def test_multifile_glob_streaming_matches_inmemory_bit_for_bit(tmp_path: Path):

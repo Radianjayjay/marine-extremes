@@ -1,6 +1,4 @@
-"""Stage M3.2 public API surface and contract regression suite for marine-extremes v1.0.0."""
-
-from __future__ import annotations
+"""Public API surface and export-contract tests."""
 
 import ast
 import asyncio
@@ -55,7 +53,16 @@ EXPECTED_EXPORTS = {
     "run_from_config",
 }
 
-# Exact parameter-name locks plus key defaults for the documented public callables.
+# From test_v1_api_contract.py
+def test_public_all_exports_are_locked_and_documented() -> None:
+    assert isinstance(mx.__all__, (list, tuple))
+    assert len(mx.__all__) == len(set(mx.__all__)), "duplicate names in marine_extremes.__all__"
+    assert set(mx.__all__) == EXPECTED_EXPORTS
+    for name in mx.__all__:
+        obj = getattr(mx, name)
+        assert getattr(obj, "__doc__", None), f"exported symbol {name!r} lacks a docstring"
+    assert re.match(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+|(?:\.post\d+)|(?:\.dev\d+)|[.\-+][A-Za-z0-9.\-+]+)?$", mx.__version__)
+
 EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, Any]]] = {
     "detect": (
         (
@@ -198,7 +205,6 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
     "plot_diagnostics": (("result", "indices"), {}, {"indices": inspect.Parameter.VAR_KEYWORD}),
 }
 
-
 POSITIONAL_ARGS: dict[str, tuple[str, ...]] = {
     "detect": ("data",),
     "compute_climatology": ("data",),
@@ -214,102 +220,7 @@ POSITIONAL_ARGS: dict[str, tuple[str, ...]] = {
     "plot_diagnostics": ("result",),
 }
 
-
-def _daily_sst(*, years: int = 5) -> xr.DataArray:
-    dates = pd.date_range("2000-01-01", periods=365 * years + int(years >= 4), freq="D")
-    nt = dates.size
-    rng = np.random.default_rng(20260101)
-    seasonal = 20.0 + 3.0 * np.sin(2.0 * np.pi * np.arange(nt) / 365.25)[:, None, None]
-    noise = rng.normal(0.0, 0.5, size=(nt, 2, 2))
-    noise[100:115] += 6.0
-    noise[400:412] -= 6.0
-    return xr.DataArray(
-        seasonal + noise,
-        coords={"time": dates, "lat": [-30.0, -29.0], "lon": [150.0, 151.0]},
-        dims=("time", "lat", "lon"),
-        name="sst",
-    )
-
-
-def _monthly_sst() -> xr.DataArray:
-    dates = pd.date_range("2000-01-01", periods=60, freq="MS")
-    rng = np.random.default_rng(20260102)
-    arr = (
-        20.0
-        + 3.0 * np.sin(2.0 * np.pi * (np.arange(dates.size) % 12) / 12.0)[:, None, None]
-        + rng.normal(0.0, 0.3, size=(dates.size, 2, 2))
-    )
-    arr[20:24] += 8.0
-    arr[40:43] -= 8.0
-    return xr.DataArray(
-        arr,
-        coords={"time": dates, "lat": [-30.0, -29.0], "lon": [150.0, 151.0]},
-        dims=("time", "lat", "lon"),
-        name="sst",
-    )
-
-
-def _assert_da_values_equal(left: xr.DataArray, right: xr.DataArray) -> None:
-    assert left.dims == right.dims and left.shape == right.shape
-    assert left.dtype == right.dtype
-    assert set(left.coords) == set(right.coords)
-    for coord in left.coords:
-        np.testing.assert_array_equal(left.coords[coord].values, right.coords[coord].values)
-    np.testing.assert_array_equal(left.values, right.values)
-
-
-def _assert_positive_int(value: Any, label: str) -> int:
-    assert isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)), (
-        f"{label} must be an integer, got {value!r}"
-    )
-    assert int(value) > 0, f"{label} must be positive, got {value!r}"
-    return int(value)
-
-
-def _run_cli_callable(module: str, attr: str, *args: str) -> subprocess.CompletedProcess[str]:
-    python_dir = Path(mx.__file__).resolve().parent.parent
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(python_dir) + os.pathsep + env.get("PYTHONPATH", "")
-    return subprocess.run(
-        [sys.executable, "-c", f"from {module} import {attr}; {attr}()", *args],
-        capture_output=True, text=True, env=env, check=False,
-    )
-
-
-def _extract_tool_text(call_res: object) -> str:
-    content = getattr(call_res, "content", None)
-    if content is None:
-        content = call_res[0] if isinstance(call_res, tuple) and len(call_res) == 2 else call_res
-    return content[0].text
-
-
-def _is_error(res: object) -> bool:
-    return bool(getattr(res, "is_error", getattr(res, "isError", False)))
-
-
-def _call_mcp_tool(server: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    res = asyncio.run(server.call_tool(name, arguments))
-    assert not _is_error(res), f"MCP tool {name} returned an error: {res!r}"
-    payload = json.loads(_extract_tool_text(res))
-    assert isinstance(payload, dict)
-    return payload
-
-
-# ---------------------------------------------------------------------------
-# Public API surface
-# ---------------------------------------------------------------------------
-
-
-def test_public_all_exports_are_locked_and_documented() -> None:
-    assert isinstance(mx.__all__, (list, tuple))
-    assert len(mx.__all__) == len(set(mx.__all__)), "duplicate names in marine_extremes.__all__"
-    assert set(mx.__all__) == EXPECTED_EXPORTS
-    for name in mx.__all__:
-        obj = getattr(mx, name)
-        assert getattr(obj, "__doc__", None), f"exported symbol {name!r} lacks a docstring"
-    assert re.match(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+|(?:\.post\d+)|(?:\.dev\d+)|[.\-+][A-Za-z0-9.\-+]+)?$", mx.__version__)
-
-
+# From test_v1_api_contract.py
 @pytest.mark.parametrize("name", sorted(EXPECTED_SIGNATURES))
 def test_public_callable_signature_and_defaults(name: str) -> None:
     params, defaults, kinds = EXPECTED_SIGNATURES[name]
@@ -340,7 +251,29 @@ def test_public_callable_signature_and_defaults(name: str) -> None:
         if pname not in kinds or kinds[pname] is not inspect.Parameter.VAR_KEYWORD:
             assert param.default == expected, f"{name}.{pname} default changed"
 
+def _assert_positive_int(value: Any, label: str) -> int:
+    assert isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)), (
+        f"{label} must be an integer, got {value!r}"
+    )
+    assert int(value) > 0, f"{label} must be positive, got {value!r}"
+    return int(value)
 
+def _daily_sst(*, years: int = 5) -> xr.DataArray:
+    dates = pd.date_range("2000-01-01", periods=365 * years + int(years >= 4), freq="D")
+    nt = dates.size
+    rng = np.random.default_rng(20260101)
+    seasonal = 20.0 + 3.0 * np.sin(2.0 * np.pi * np.arange(nt) / 365.25)[:, None, None]
+    noise = rng.normal(0.0, 0.5, size=(nt, 2, 2))
+    noise[100:115] += 6.0
+    noise[400:412] -= 6.0
+    return xr.DataArray(
+        seasonal + noise,
+        coords={"time": dates, "lat": [-30.0, -29.0], "lon": [150.0, 151.0]},
+        dims=("time", "lat", "lon"),
+        name="sst",
+    )
+
+# From test_v1_api_contract.py
 def test_schema_version_metadata_exists_and_is_positive() -> None:
     import marine_extremes.baselines as baselines_mod
     import marine_extremes.parameters as parameters_mod
@@ -388,12 +321,16 @@ def test_schema_version_metadata_exists_and_is_positive() -> None:
     assert spool_format_values, "spool cache format version must exist as a positive integer"
     assert len(set(spool_format_values)) == 1
 
+def _run_cli_callable(module: str, attr: str, *args: str) -> subprocess.CompletedProcess[str]:
+    python_dir = Path(mx.__file__).resolve().parent.parent
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(python_dir) + os.pathsep + env.get("PYTHONPATH", "")
+    return subprocess.run(
+        [sys.executable, "-c", f"from {module} import {attr}; {attr}()", *args],
+        capture_output=True, text=True, env=env, check=False,
+    )
 
-# ---------------------------------------------------------------------------
-# CLI surface and exit codes
-# ---------------------------------------------------------------------------
-
-
+# From test_v1_api_contract.py
 def test_cli_help_surfaces_and_invalid_config_exit_code(tmp_path: Path) -> None:
     run_help = _run_cli_callable("marine_extremes.config", "main", "--help")
     assert run_help.returncode == 0, run_help.stderr
@@ -420,12 +357,23 @@ def test_cli_help_surfaces_and_invalid_config_exit_code(tmp_path: Path) -> None:
     bad_init = _run_cli_callable("marine_extremes.config", "main", str(invalid), "--init-zarr")
     assert bad_init.returncode != 0
 
+def _extract_tool_text(call_res: object) -> str:
+    content = getattr(call_res, "content", None)
+    if content is None:
+        content = call_res[0] if isinstance(call_res, tuple) and len(call_res) == 2 else call_res
+    return content[0].text
 
-# ---------------------------------------------------------------------------
-# MCP tools: schemas and return payloads
-# ---------------------------------------------------------------------------
+def _is_error(res: object) -> bool:
+    return bool(getattr(res, "is_error", getattr(res, "isError", False)))
 
+def _call_mcp_tool(server: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    res = asyncio.run(server.call_tool(name, arguments))
+    assert not _is_error(res), f"MCP tool {name} returned an error: {res!r}"
+    payload = json.loads(_extract_tool_text(res))
+    assert isinstance(payload, dict)
+    return payload
 
+# From test_v1_api_contract.py
 def test_mcp_five_tools_schemas_and_payload_structures(tmp_path: Path) -> None:
     pytest.importorskip("mcp")
     from marine_extremes import mcp_server
@@ -513,12 +461,32 @@ def test_mcp_five_tools_schemas_and_payload_structures(tmp_path: Path) -> None:
     assert {"result_path", "by", "region", "groups"} <= set(grouped)
     assert grouped["by"] == "year" and isinstance(grouped["groups"], list)
 
+def _assert_da_values_equal(left: xr.DataArray, right: xr.DataArray) -> None:
+    assert left.dims == right.dims and left.shape == right.shape
+    assert left.dtype == right.dtype
+    assert set(left.coords) == set(right.coords)
+    for coord in left.coords:
+        np.testing.assert_array_equal(left.coords[coord].values, right.coords[coord].values)
+    np.testing.assert_array_equal(left.values, right.values)
 
-# ---------------------------------------------------------------------------
-# Monthly compatibility and result.clim vs companion NetCDF seas
-# ---------------------------------------------------------------------------
+def _monthly_sst() -> xr.DataArray:
+    dates = pd.date_range("2000-01-01", periods=60, freq="MS")
+    rng = np.random.default_rng(20260102)
+    arr = (
+        20.0
+        + 3.0 * np.sin(2.0 * np.pi * (np.arange(dates.size) % 12) / 12.0)[:, None, None]
+        + rng.normal(0.0, 0.3, size=(dates.size, 2, 2))
+    )
+    arr[20:24] += 8.0
+    arr[40:43] -= 8.0
+    return xr.DataArray(
+        arr,
+        coords={"time": dates, "lat": [-30.0, -29.0], "lon": [150.0, 151.0]},
+        dims=("time", "lat", "lon"),
+        name="sst",
+    )
 
-
+# From test_v1_api_contract.py
 def test_monthly_doy_compat_and_clim_vs_companion_seas(tmp_path: Path) -> None:
     da = _monthly_sst()
     out_nc = tmp_path / "monthly.nc"
@@ -561,17 +529,13 @@ def test_monthly_doy_compat_and_clim_vs_companion_seas(tmp_path: Path) -> None:
     replayed = mx.detect(da, freq="monthly", event="both", max_gap=0, baseline=external)
     pd.testing.assert_frame_equal(replayed.events.to_pandas(), result.events.to_pandas())
 
-
-# ---------------------------------------------------------------------------
-# Round-trip contracts across all 7 formats
-# ---------------------------------------------------------------------------
-
 GRID_FIELDS = (
     "clim", "thresh_high", "thresh_low", "n_valid", "intensity_ts", "intensity_high_ts",
     "intensity_low_ts", "daily_category_ts", "event_category_ts", "anomaly_ts",
     "standardized_anomaly_ts", "valid_ts", "exceedance_high_ts", "exceedance_low_ts",
     "event_high_ts", "event_low_ts",
 )
+
 STABLE_METADATA_KEYS = (
     "event", "freq", "calendar", "date_resolution", "compat", "compat_profile",
     "threshold_method", "pctile_high", "pctile_low", "max_gap", "max_pad_length",
@@ -579,7 +543,7 @@ STABLE_METADATA_KEYS = (
     "variable", "det_time_len", "provenance_schema", "diagnostics",
 )
 
-
+# From test_v1_api_contract.py
 @pytest.mark.parametrize("extension", [".nc", ".zarr", ".mat", ".npz"])
 def test_round_trip_grid_formats_lossless(tmp_path: Path, extension: str) -> None:
     da = _daily_sst()
@@ -629,7 +593,7 @@ def test_round_trip_grid_formats_lossless(tmp_path: Path, extension: str) -> Non
         reopened.close()
         result.close()
 
-
+# From test_v1_api_contract.py
 @pytest.mark.parametrize("extension", [".parquet", ".feather", ".csv"])
 def test_round_trip_tabular_formats_and_documented_limits(tmp_path: Path, extension: str) -> None:
     da = _daily_sst()
@@ -678,14 +642,14 @@ def test_round_trip_tabular_formats_and_documented_limits(tmp_path: Path, extens
         result.close()
         reopened.close()
 
-
+# From test_v1_api_contract.py
 def test_tabular_grid_request_rejected_cleanly(tmp_path: Path) -> None:
     da = _daily_sst()
     with pytest.raises(ValueError, match="return_diagnostics requires"):
         mx.detect(da, event="both", return_diagnostics=True, out=tmp_path / "bad.parquet")
     assert not (tmp_path / "bad.parquet").exists()
 
-
+# From test_v1_api_contract.py
 def test_parquet_csr_footer_absent_triggers_rebuild_contract(tmp_path: Path) -> None:
     da = _daily_sst()
     source = tmp_path / "source.parquet"

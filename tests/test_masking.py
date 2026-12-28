@@ -11,7 +11,7 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-from conftest import make_sst_sic_grid as _make_sst_sic_grid
+from synthetic_data import make_sst_sic_grid as _make_sst_sic_grid
 
 
 def _make_synthetic_grid(n_years: int = 8, n_lat: int = 2, n_lon: int = 3) -> xr.DataArray:
@@ -245,8 +245,8 @@ def test_mask_validation_and_alignment_errors() -> None:
         mx.build_mask(arr, valid_range=(5.0, 1.0))
 
 
-def test_real_oisst_arctic_ice_edge_box() -> None:
-    oisst = Path(__file__).resolve().parent.parent / "OISST_1982_2025_r360x180.nc"
+def test_real_oisst_arctic_ice_edge_box(repo_root, ) -> None:
+    oisst = repo_root / "OISST_1982_2025_r360x180.nc"
     if not oisst.exists():
         pytest.skip("Real OISST dataset not present")
     with xr.open_dataset(oisst) as ds:

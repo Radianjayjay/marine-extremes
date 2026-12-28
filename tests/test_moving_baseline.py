@@ -10,7 +10,9 @@ import pytest
 import xarray as xr
 
 import marine_extremes as mx
-from conftest import make_grid as _make_grid
+from marine_extremes import streaming
+from marine_extremes import streaming as _m4perfplan_streaming
+from synthetic_data import make_grid as _make_grid
 
 
 def _synthetic_grid(
@@ -275,3 +277,56 @@ def test_indexed_rows_and_moving_tile_spool_parity(tmp_path: Path) -> None:
     finally:
         ds_sst.close()
         ds_sic.close()
+
+def _series(values, dates=None):
+    if dates is None:
+        dates = xr.date_range("2001-01-01", periods=len(values))
+    return xr.DataArray(values, dims="time", coords={"time": dates}, name="sst")
+
+# From test_v1_m2_science.py
+def test_external_moving_target_years():
+    from marine_extremes.baselines import run_climatology_only
+    from marine_extremes.calendar import encode_time_axis
+
+    reference = _series(np.arange(25.), xr.date_range("1999", periods=25))
+    data = _series(np.arange(25.), xr.date_range("2000", periods=25))
+    base = mx.MovingBaseline(3, boundary="shrink", clim_data=reference)
+    ds = run_climatology_only(
+        base, streaming.open_data_input(reference), tile_dtype=reference.dtype, cal=encode_time_axis(reference.time),
+        cal_target=encode_time_axis(data.time), prof=mx.resolve_compat("standard"), freq="daily",
+        p_hi=0.9, p_lo=0.1, w_half=5, sm_w=31, min_valid_fraction=0, mem_bytes=2**20,
+    )
+    np.testing.assert_array_equal(ds.year, [2000])
+    with mx.detect(data, baseline=base) as direct, mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(ds)) as replay:
+        np.testing.assert_array_equal(ds.seas, direct.clim)
+        np.testing.assert_array_equal(direct.intensity_ts, replay.intensity_ts)
+
+# From test_v1_m4_perf_plan.py
+def test_plan_moving_baseline_no_clim_matches_detect_tiles(tmp_path):
+    from marine_extremes.execution import _count_shard_tiles
+    t = xr.date_range('2000-01-01', periods=365 * 4, freq='D')
+    da = xr.DataArray(np.ones((len(t), 8, 8), dtype='f4'), dims=('time', 'lat', 'lon'), coords={'time': t, 'lat': np.arange(8.0), 'lon': np.arange(8.0)}, name='sst')
+    opts = dict(baseline=mx.MovingBaseline(window_years=3), return_clim=False, return_valid_count=False, return_intensity_ts=False, return_daily_category_ts=False, memory_limit='2MB')
+    est = mx.plan(da, **opts)
+    with mx.detect(da, **opts) as res:
+        assert est.n_tiles == res.metadata['timing_breakdown']['n_tiles']
+    for shape, cap, lo, hi in [((5, 7), 4, 3, 31), ((3, 4, 5), 7, 5, 53), ((10, 10), 15, 0, 100)]:
+        tiles = list(_m4perfplan_streaming.iter_shard_tiles(('a', 'b', 'c')[:len(shape)], shape, cap, lo, hi))
+        c, largest = _count_shard_tiles(shape, cap, lo, hi)
+        assert c == len(tiles)
+        assert largest == max(tile.n_pixels for tile in tiles)
+    huge_count, huge_largest = _count_shard_tiles((10000, 10000), 1, 123, 99999876)
+    assert huge_count == 99999876 - 123
+    assert huge_largest == 1
+
+# From test_v1_rc2_io_geo.py
+def test_a16_compute_climatology_external_moving_uses_target_years():
+    ref_time = xr.date_range("1999-01-01", "1999-12-01", freq="MS")
+    tgt_time = xr.date_range("2000-01-01", "2000-12-01", freq="MS")
+    ref = xr.DataArray(np.full(len(ref_time), 20.0), dims=("time",), coords={"time": ref_time}, name="sst")
+    tgt = xr.DataArray(np.full(len(tgt_time), 25.0), dims=("time",), coords={"time": tgt_time}, name="sst")
+    base = mx.MovingBaseline(window_years=5, boundary="shrink", clim_data=ref)
+    clim_ds = mx.compute_climatology(tgt, baseline=base, freq="monthly")
+    assert clim_ds.coords["year"].values.tolist() == [2000]
+    with mx.detect(tgt, baseline=mx.ExternalClimatology.from_dataset(clim_ds), freq="monthly") as replay:
+        assert len(replay.events) == 1

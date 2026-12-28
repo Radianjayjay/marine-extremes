@@ -1,6 +1,5 @@
-from __future__ import annotations
+"""CI/release workflow tests, separated from runtime and IO domains."""
 
-import builtins
 import os
 import re
 import subprocess
@@ -8,271 +7,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
-import xarray as xr
 import yaml
 
-import marine_extremes as mx
-from marine_extremes import runtime
-from marine_extremes.io import tabular
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-_SCHEDULER_ENV_VARS = (
-    "SLURM_MEM_PER_NODE",
-    "SLURM_MEM_PER_CPU",
-    "SLURM_CPUS_PER_TASK",
-    "SLURM_CPUS_ON_NODE",
-    "SLURM_NTASKS_PER_NODE",
-    "SLURM_TASKS_PER_NODE",
-    "SLURM_NODEID",
-    "SLURM_STEP_NUM_TASKS",
-    "PBS_RESC_MEM",
-    "PBS_NP",
-    "NCPUS",
-    "OMPI_COMM_WORLD_LOCAL_SIZE",
-    "PMI_LOCAL_SIZE",
-)
-
-
-def _clear_scheduler_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in _SCHEDULER_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
-
-
-def _patch_meminfo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, meminfo_kb: int) -> None:
-    meminfo = tmp_path / "meminfo"
-    meminfo.write_text(f"MemTotal: {meminfo_kb} kB\nMemAvailable: {meminfo_kb} kB\n", encoding="ascii")
-    real_open = builtins.open
-
-    def fake_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        if str(file) == "/proc/meminfo":
-            return real_open(meminfo, *args, **kwargs)
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", fake_open)
-
-
-def _forbid_cgroup_reads(monkeypatch: pytest.MonkeyPatch) -> None:
-    def raise_oserror(self: Path, **kwargs: Any) -> str:
-        raise OSError("no cgroup fixture")
-
-    monkeypatch.setattr(runtime.Path, "read_text", raise_oserror)
-
-
-def test_r01_pbs_resc_mem_cap_smaller_than_floor_is_hard_ceiling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _clear_scheduler_env(monkeypatch)
-    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
-    _forbid_cgroup_reads(monkeypatch)
-    monkeypatch.setenv("PBS_RESC_MEM", "256mb")
-
-    allowed = runtime.parse_memory_limit("auto")
-    assert 0 < allowed <= 256 * 1024**2
-    assert allowed == int(256 * 1000**2 * 0.8)
-
-    probe = runtime.probe_host_resources()
-    assert set(probe) == {
-        "avail_bytes",
-        "hard_cap_bytes",
-        "scheduler_cap_bytes",
-        "cgroup_cap_bytes",
-        "auto_budget_bytes",
-        "cpu_quota",
-        "nofile_soft",
-        "nofile_hard",
-    }
-    assert probe["avail_bytes"] == 64 * 1024**3
-    assert probe["scheduler_cap_bytes"] == 256 * 1000**2
-    assert probe["cgroup_cap_bytes"] is None
-    assert probe["hard_cap_bytes"] == 256 * 1000**2
-    assert probe["auto_budget_bytes"] == allowed
-
-
-def test_r01_cgroup_cap_precedence_and_kernel_sentinels(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _clear_scheduler_env(monkeypatch)
-    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
-    monkeypatch.setenv("SLURM_MEM_PER_NODE", "1024")
-
-    cgroup_values = {
-        "/sys/fs/cgroup/memory.max": "max\n",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712\n",
-    }
-
-    def fake_read_text(self: Path, **kwargs: Any) -> str:
-        key = str(self)
-        if key in cgroup_values:
-            return cgroup_values[key]
-        raise OSError(key)
-
-    monkeypatch.setattr(runtime.Path, "read_text", fake_read_text)
-    probe = runtime.probe_host_resources()
-    assert probe["cgroup_cap_bytes"] is None
-    assert probe["scheduler_cap_bytes"] == 1024 * 1024**2
-    assert probe["hard_cap_bytes"] == 1024 * 1024**2
-    assert probe["auto_budget_bytes"] == int(1024 * 1024**2 * 0.8)
-
-    cgroup_values["/sys/fs/cgroup/memory.max"] = "536870912\n"
-    probe = runtime.probe_host_resources()
-    assert probe["cgroup_cap_bytes"] == 512 * 1024**2
-    assert probe["hard_cap_bytes"] == 512 * 1024**2
-    assert probe["auto_budget_bytes"] == int(512 * 1024**2 * 0.8)
-    assert probe["auto_budget_bytes"] <= probe["hard_cap_bytes"]
-
-
-def test_r01_hard_cap_never_exceeded_when_available_memory_is_tiny(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _clear_scheduler_env(monkeypatch)
-    _patch_meminfo(monkeypatch, tmp_path, 1000)
-    _forbid_cgroup_reads(monkeypatch)
-    monkeypatch.setenv("SLURM_MEM_PER_NODE", "4096")
-
-    allowed = runtime.parse_memory_limit("auto")
-    assert 0 < allowed <= 1000 * 1024
-    assert allowed == int(1000 * 1024 * 0.8)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        True,
-        False,
-        0,
-        -1,
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        "nan",
-        "inf",
-        "1" * 400 + "GB",
-        "-1GB",
-        "0",
-        "automatic",
-        None,
-        object(),
-    ],
-)
-def test_r01_parse_memory_limit_rejects_invalid_values(value: Any) -> None:
-    with pytest.raises(ValueError):
-        runtime.parse_memory_limit(value)
-
-
-def test_r01_nested_cgroup_usage_and_multitask_quotas(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _clear_scheduler_env(monkeypatch)
-    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
-
-    gib = 1024**3
-    cgroup_files = {
-        "/proc/self/cgroup": "0::/kubepods.slice/pod123\n",
-        "/sys/fs/cgroup/memory.max": "max\n",
-        "/sys/fs/cgroup/kubepods.slice/memory.max": str(10 * gib) + "\n",
-        "/sys/fs/cgroup/kubepods.slice/memory.current": str(9 * gib) + "\n",
-        "/sys/fs/cgroup/kubepods.slice/pod123/memory.max": "max\n",
-    }
-
-    def fake_read_text(self: Path, **kwargs: Any) -> str:
-        key = str(self)
-        if key in cgroup_files:
-            return cgroup_files[key]
-        raise OSError(key)
-
-    monkeypatch.setattr(runtime.Path, "read_text", fake_read_text)
-    probe = runtime.probe_host_resources()
-    assert probe["cgroup_cap_bytes"] == 10 * gib
-    assert probe["avail_bytes"] == 1 * gib
-    assert probe["auto_budget_bytes"] == runtime._auto_memory_bytes() == int(1 * gib * 0.8)
-
-    # SLURM_MEM_PER_NODE=0MB acts as unlimited sentinel (does not fall back to SLURM_MEM_PER_CPU).
-    monkeypatch.setenv("SLURM_MEM_PER_NODE", "0MB")
-    monkeypatch.setenv("SLURM_MEM_PER_CPU", "512")
-    assert runtime._scheduler_memory_bytes() is None
-
-    # Multi-task PBS / Slurm CPU division avoids oversubscription.
-    _clear_scheduler_env(monkeypatch)
-    monkeypatch.setattr(runtime.os, "cpu_count", lambda: 64)
-    if hasattr(runtime.os, "sched_getaffinity"):
-        monkeypatch.setattr(runtime.os, "sched_getaffinity", lambda pid: set(range(32)))
-    monkeypatch.setenv("SLURM_NTASKS_PER_NODE", "4")
-    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "32")
-    assert runtime._cpu_quota() == 8
-
-    _clear_scheduler_env(monkeypatch)
-    monkeypatch.setenv("PBS_NP", "56")
-    monkeypatch.setenv("PBS_NUM_NODES", "2")
-    assert runtime._cpu_quota() == 28
-
-
-def test_r01_unconstrained_auto_budget_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_scheduler_env(monkeypatch)
-    _forbid_cgroup_reads(monkeypatch)
-    _patch_meminfo(monkeypatch, tmp_path, 64 * 1024 * 1024)
-    assert runtime.parse_memory_limit("auto") == int(64 * 1024**3 * 0.8)
-
-
-def _smoke_field() -> xr.DataArray:
-    time = np.arange("2001-01-01", "2001-02-10", dtype="datetime64[D]")
-    values = np.where(np.arange(time.size) % 5 == 0, 2.0, 0.0)
-    data = np.broadcast_to(values[:, None, None], (time.size, 2, 2)).copy()
-    return xr.DataArray(
-        data,
-        dims=("time", "lat", "lon"),
-        coords={"time": time, "lat": [0.0, 1.0], "lon": [10.0, 11.0]},
-        name="sst",
-    )
-
-
-@pytest.mark.parametrize("folder", ["model=CanESM", "event_type=both", "ordinary"])
-def test_g03_single_parquet_file_has_no_hive_partition_columns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
-) -> None:
-    path = tmp_path / folder / "events.parquet"
-    with mx.detect(_smoke_field(), baseline=mx.FixedThreshold(1.0), out=path):
-        pass
-
-    def fail_read_table(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("single-file Parquet reads must not call pq.read_table")
-
-    monkeypatch.setattr(tabular.pq, "read_table", fail_read_table)
-    with mx.open(path) as lazy, mx.open(path, events_in_memory=True) as eager:
-        expected = eager.events.to_pandas()
-        actual = lazy.events.to_pandas()
-        assert actual.columns.tolist() == expected.columns.tolist()
-        assert "model" not in actual.columns
-        assert actual.equals(expected)
-
-
-def test_g04_csv_adapter_optional_dtype_and_keep_default_na(tmp_path: Path) -> None:
-    csv_path = tmp_path / "stations.csv"
-    csv_path.write_text("station,event_type\nNA,high\nOC,low\n001,high\n", encoding="utf-8")
-
-    table = tabular._CsvAdapter.read_events(
-        csv_path,
-        dtype={"station": str},
-        keep_default_na=False,
-    )
-    assert table.column("station").to_pylist() == ["NA", "OC", "001"]
-
-    _, catalog, _, _ = tabular._CsvAdapter().open(
-        csv_path,
-        events_in_memory=True,
-        dtype={"station": str},
-        keep_default_na=False,
-    )
-    assert catalog is not None
-
-
-def _load_workflow(name: str) -> dict[str, Any]:
-    data = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+def _load_workflow(repo_root: Path, name: str) -> dict[str, Any]:
+    data = yaml.safe_load((repo_root / ".github" / "workflows" / name).read_text(encoding="utf-8"))
     assert isinstance(data, dict)
     return data
-
 
 def _workflow_triggers(workflow: dict[str, Any]) -> dict[str, Any]:
     triggers = workflow.get("on")
@@ -281,9 +23,9 @@ def _workflow_triggers(workflow: dict[str, Any]) -> dict[str, Any]:
     assert isinstance(triggers, dict)
     return triggers
 
-
-def test_ci_workflow_matrix_extras_and_checks() -> None:
-    workflow = _load_workflow("ci.yml")
+# From test_v1_r01_g03_release.py
+def test_ci_workflow_matrix_extras_and_checks(repo_root) -> None:
+    workflow = _load_workflow(repo_root, "ci.yml")
     triggers = _workflow_triggers(workflow)
     assert "push" in triggers and "pull_request" in triggers
     assert workflow["env"]["MPLBACKEND"] == "Agg"
@@ -301,16 +43,8 @@ def test_ci_workflow_matrix_extras_and_checks() -> None:
     assert "[io,plot,mcp,dev]" in runs
     assert "MPLBACKEND" in str(workflow["env"])
 
-
-def _extract_python_heredoc(run: str) -> str:
-    match = re.search(r"python - <<'PY'\n(.*?)\nPY\s*$", run, flags=re.S)
-    assert match is not None, f"Could not find python heredoc in step:\n{run}"
-    return match.group(1)
-
-
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
-
 
 def _make_release_repo(
     tmp_path: Path,
@@ -345,8 +79,13 @@ def _make_release_repo(
         _git(repo, "commit", "-q", "-m", "post-tag")
     return repo
 
+def _extract_python_heredoc(run: str) -> str:
+    match = re.search(r"python - <<'PY'\n(.*?)\nPY\s*$", run, flags=re.S)
+    assert match is not None, f"Could not find python heredoc in step:\n{run}"
+    return match.group(1)
 
 def _run_version_guard(
+    repo_root: Path,
     tmp_path: Path,
     repo: Path,
     *,
@@ -356,7 +95,7 @@ def _run_version_guard(
     event_tag: str = "v1.0.0",
     input_tag: str = "",
 ) -> subprocess.CompletedProcess[str]:
-    workflow = _load_workflow("release.yml")
+    workflow = _load_workflow(repo_root, "release.yml")
     guard_step = next(step for step in workflow["jobs"]["verify"]["steps"] if step.get("id") == "version_guard")
     code = _extract_python_heredoc(guard_step["run"])
     output_file = tmp_path / "github_output.txt"
@@ -380,7 +119,7 @@ def _run_version_guard(
         text=True,
     )
 
-
+# From test_v1_r01_g03_release.py
 @pytest.mark.parametrize(
     ("tag", "py_ver", "cargo_ver", "init_ver", "expected_prerelease"),
     [
@@ -392,7 +131,7 @@ def _run_version_guard(
         ("v2.3.4.dev1", "2.3.4.dev1", "2.3.4-dev.1", "2.3.4.dev1", "true"),
     ],
 )
-def test_release_version_guard_accepts_exact_mappings(
+def test_release_version_guard_accepts_exact_mappings(repo_root,
     tmp_path: Path,
     tag: str,
     py_ver: str,
@@ -407,7 +146,7 @@ def test_release_version_guard_accepts_exact_mappings(
         init_ver=init_ver,
         tag=tag,
     )
-    result = _run_version_guard(tmp_path, repo, ref_name=tag, event_tag=tag)
+    result = _run_version_guard(repo_root, tmp_path, repo, ref_name=tag, event_tag=tag)
     assert result.returncode == 0, result.stderr
     output = (tmp_path / "github_output.txt").read_text(encoding="utf-8")
     assert f"is_prerelease={expected_prerelease}" in output
@@ -415,7 +154,7 @@ def test_release_version_guard_accepts_exact_mappings(
     assert f"py_version={py_ver}" in output
     assert f"cargo_version={cargo_ver}" in output
 
-
+# From test_v1_r01_g03_release.py
 @pytest.mark.parametrize(
     ("tag", "py_ver", "cargo_ver", "init_ver"),
     [
@@ -428,7 +167,7 @@ def test_release_version_guard_accepts_exact_mappings(
         ("v1.0.0-rc", "1.0.0-rc", "1.0.0-rc", "1.0.0-rc"),
     ],
 )
-def test_release_version_guard_rejects_mismatched_or_masqueraded_versions(
+def test_release_version_guard_rejects_mismatched_or_masqueraded_versions(repo_root,
     tmp_path: Path,
     tag: str,
     py_ver: str,
@@ -442,19 +181,20 @@ def test_release_version_guard_rejects_mismatched_or_masqueraded_versions(
         init_ver=init_ver,
         tag=tag,
     )
-    result = _run_version_guard(tmp_path, repo, ref_name=tag, event_tag=tag)
+    result = _run_version_guard(repo_root, tmp_path, repo, ref_name=tag, event_tag=tag)
     assert result.returncode != 0
 
-
-def test_release_version_guard_rejects_commit_tag_divergence_and_non_tag_release(
+# From test_v1_r01_g03_release.py
+def test_release_version_guard_rejects_commit_tag_divergence_and_non_tag_release(repo_root,
     tmp_path: Path,
 ) -> None:
     repo_moved = _make_release_repo(tmp_path / "moved", tag="v1.0.0", extra_commit=True)
-    result = _run_version_guard(tmp_path / "moved", repo_moved, ref_name="v1.0.0", event_tag="v1.0.0")
+    result = _run_version_guard(repo_root, tmp_path / "moved", repo_moved, ref_name="v1.0.0", event_tag="v1.0.0")
     assert result.returncode != 0
 
     repo_branch = _make_release_repo(tmp_path / "branch", tag="v1.0.0")
     result = _run_version_guard(
+        repo_root,
         tmp_path / "branch",
         repo_branch,
         ref_type="branch",
@@ -464,13 +204,14 @@ def test_release_version_guard_rejects_commit_tag_divergence_and_non_tag_release
     assert result.returncode != 0
 
     repo_missing = _make_release_repo(tmp_path / "missing", tag=None)
-    result = _run_version_guard(tmp_path / "missing", repo_missing, ref_name="v1.0.0", event_tag="v1.0.0")
+    result = _run_version_guard(repo_root, tmp_path / "missing", repo_missing, ref_name="v1.0.0", event_tag="v1.0.0")
     assert result.returncode != 0
 
-
-def test_release_version_guard_manual_dispatch_with_exact_tag_commit(tmp_path: Path) -> None:
+# From test_v1_r01_g03_release.py
+def test_release_version_guard_manual_dispatch_with_exact_tag_commit(repo_root, tmp_path: Path) -> None:
     repo = _make_release_repo(tmp_path, tag="v1.0.0")
     result = _run_version_guard(
+        repo_root,
         tmp_path,
         repo,
         event="workflow_dispatch",
@@ -481,6 +222,27 @@ def test_release_version_guard_manual_dispatch_with_exact_tag_commit(tmp_path: P
     )
     assert result.returncode == 0, result.stderr
 
+def _condition_context(
+    *,
+    event_name: str,
+    ref_type: str,
+    ref_name: str,
+    release_tag_input: str,
+    publish_requested: bool,
+    verified_tag: str,
+    verify_result: str = "success",
+    wheels_result: str = "success",
+    sdist_result: str = "success",
+) -> dict[str, Any]:
+    return {
+        "github": {"event_name": event_name, "ref_type": ref_type, "ref_name": ref_name},
+        "inputs": {"release_tag": release_tag_input, "publish_to_pypi": publish_requested},
+        "needs": {
+            "verify": {"result": verify_result, "outputs": {"release_tag": verified_tag}},
+            "wheels": {"result": wheels_result},
+            "sdist": {"result": sdist_result},
+        },
+    }
 
 def _eval_condition(expr: str, context: dict[str, Any]) -> bool:
     code = re.sub(
@@ -508,32 +270,9 @@ def _eval_condition(expr: str, context: dict[str, Any]) -> bool:
     code = code.replace("&&", " and ").replace("||", " or ")
     return bool(eval(code, {"__builtins__": {}, "always": lambda: True}, {"ctx": context}))
 
-
-def _condition_context(
-    *,
-    event_name: str,
-    ref_type: str,
-    ref_name: str,
-    release_tag_input: str,
-    publish_requested: bool,
-    verified_tag: str,
-    verify_result: str = "success",
-    wheels_result: str = "success",
-    sdist_result: str = "success",
-) -> dict[str, Any]:
-    return {
-        "github": {"event_name": event_name, "ref_type": ref_type, "ref_name": ref_name},
-        "inputs": {"release_tag": release_tag_input, "publish_to_pypi": publish_requested},
-        "needs": {
-            "verify": {"result": verify_result, "outputs": {"release_tag": verified_tag}},
-            "wheels": {"result": wheels_result},
-            "sdist": {"result": sdist_result},
-        },
-    }
-
-
-def test_release_publish_condition_blocks_manual_dispatch_without_tag_and_failures() -> None:
-    workflow = _load_workflow("release.yml")
+# From test_v1_r01_g03_release.py
+def test_release_publish_condition_blocks_manual_dispatch_without_tag_and_failures(repo_root) -> None:
+    workflow = _load_workflow(repo_root, "release.yml")
     publish = workflow["jobs"]["publish"]
     condition = str(publish["if"])
     assert set(publish["needs"]) == {"verify", "wheels", "sdist"}
@@ -589,9 +328,14 @@ def test_release_publish_condition_blocks_manual_dispatch_without_tag_and_failur
     assert _eval_condition(guard_if, {**no_tag, "inputs": {"release_tag": "v1.0.0"}}) is True
     assert _eval_condition(guard_if, {**no_tag, "github": {"event_name": "release"}}) is True
 
+def workflows_sdist_has_checksum(workflow: dict[str, Any]) -> bool:
+    steps = workflow["jobs"]["sdist"]["steps"]
+    runs = "\n".join(str(step.get("run", "")) for step in steps)
+    return "SHA256SUMS.txt" in runs and "*.tar.gz" in runs
 
-def test_release_workflow_builds_smoke_tests_and_checksums_all_wheels() -> None:
-    workflow = _load_workflow("release.yml")
+# From test_v1_r01_g03_release.py
+def test_release_workflow_builds_smoke_tests_and_checksums_all_wheels(repo_root) -> None:
+    workflow = _load_workflow(repo_root, "release.yml")
     wheels_job = workflow["jobs"]["wheels"]
     assert wheels_job["needs"] == "verify"
     entries = wheels_job["strategy"]["matrix"]["include"]
@@ -628,15 +372,9 @@ def test_release_workflow_builds_smoke_tests_and_checksums_all_wheels() -> None:
     assert rebuild.index("maturin build --release --locked") < rebuild.index("pip install wheels/*.whl")
     assert "import marine_extremes as mx" in rebuild and "EXPECTED_PY_VERSION" in rebuild
 
-
-def workflows_sdist_has_checksum(workflow: dict[str, Any]) -> bool:
-    steps = workflow["jobs"]["sdist"]["steps"]
-    runs = "\n".join(str(step.get("run", "")) for step in steps)
-    return "SHA256SUMS.txt" in runs and "*.tar.gz" in runs
-
-
-def test_release_workflow_gates_uploads_with_strict_checks_and_prerelease_marking() -> None:
-    workflow = _load_workflow("release.yml")
+# From test_v1_r01_g03_release.py
+def test_release_workflow_gates_uploads_with_strict_checks_and_prerelease_marking(repo_root) -> None:
+    workflow = _load_workflow(repo_root, "release.yml")
     verify = workflow["jobs"]["verify"]
     guard_step = next(step for step in verify["steps"] if step.get("id") == "version_guard")
     guard_run = str(guard_step["run"])
@@ -672,13 +410,9 @@ def test_release_workflow_gates_uploads_with_strict_checks_and_prerelease_markin
     assert "sdist_count != 1" in publish_steps_runs
     assert "Publish blocked" in publish_steps_runs
 
-
-@pytest.mark.parametrize("variable", ["SLURM_CPUS_ON_NODE", "PBS_NP", "NCPUS"])
-def test_node_quota_before_rank_affinity(monkeypatch, variable):
-    _clear_scheduler_env(monkeypatch)
-    monkeypatch.setenv("PBS_NUM_NODES", "1")
-    monkeypatch.setenv("OMPI_COMM_WORLD_LOCAL_SIZE", "4")
-    monkeypatch.setenv(variable, "32")
-    for pinned in (8, 32, 4):
-        monkeypatch.setattr(runtime.os, "sched_getaffinity", lambda pid, n=pinned: set(range(n)), raising=False)
-        assert runtime._cpu_quota() == min(8, pinned)
+# From test_v1_r1_core_runtime_config_fixes.py
+def test_r1_s01_release_workflow_build_only_sdist_check(repo_root: Path) -> None:
+    text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "manifest_versions" in text
+    assert "steps.manifest_versions.outputs.py_version" in text
+    assert 'os.environ.get("EXPECTED_PY_VERSION", "")' in text
