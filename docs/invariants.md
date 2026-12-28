@@ -61,7 +61,7 @@ The scheduler uses saturating `i64` arithmetic. Even half of `i64::MAX` exceeds 
 
 **Verification boundary.** The property test enumerates actual reference years using signed distances in `i128`. It checks direct sample indices at zero day half-width, detection assignments and bitwise curve agreement against the resulting mask. Generated cases include gapped years, both directions and boundaries, odd and even widths through `usize::MAX`, repeated detections and both `i32` extremes. The curve comparison shares the climatology kernel. Separate tests check the union of overlapping day windows and monthly percentile and standard-deviation results. Year selection applies to nominal window centers, so a nonzero day half-width can still include neighboring buffer samples.
 
-*References:* `src/baseline/moving.rs::build_moving_schedule`, `src/proptests.rs::{moving_schedule_matches_naive_year_masks, merged_window_runs_match_boolean_inclusion, long_window_run_splits_without_losing_samples}`, `tests/test_v1_m2_s01_rust.py`.
+*References:* `src/baseline/moving.rs::build_moving_schedule`, `src/proptests.rs::{moving_schedule_matches_naive_year_masks, merged_window_runs_match_boolean_inclusion, long_window_run_splits_without_losing_samples}`, `tests/test_detect.py`.
 
 ### INV-C03 — Centered linear detrending matches naive OLS (PROVEN)
 
@@ -88,7 +88,7 @@ For quadratic fits, `scale = max(1, (max(F) - min(F))/2)` and `u2_mean = mean_F(
 
 `FixedPlan.run_detrended_tile` returns these arrays in active-row order. `FixedPlan.compute_detrended_climatology(..., replay_out=d)` populates dictionary `d` in input-row order and preserves the five-item return tuple. The Rust and binding tests cover missing samples, partial fit masks, later steps, seasonal adjustment and fallbacks. They check the per-step polynomial within `1e-12` on the test series and exact replay with normalized coefficients. File metadata and calendar alignment are caller responsibilities.
 
-*References:* `src/baseline/detrend.rs::tests`, `tests/test_v1_m2_s01_rust.py::test_replay_masked_subset_on_later_steps`.
+*References:* `src/baseline/detrend.rs::tests`, `tests/test_detect.py::test_replay_masked_subset_on_later_steps`.
 
 ## 2. Event state machine
 

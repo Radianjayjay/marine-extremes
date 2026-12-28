@@ -168,4 +168,3 @@ def _daily_sst(
         name="sst",
         attrs={"units": "degC"},
     )
-

@@ -727,4 +727,3 @@ def _assert_event_frames_close(
                 f"column {c} mismatch at {np.flatnonzero(~ok)[:5]}: "
                 f"actual={av[~ok][:5]} expected={ev[~ok][:5]}"
             )
-

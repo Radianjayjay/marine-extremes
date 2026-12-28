@@ -245,7 +245,7 @@ def test_mask_validation_and_alignment_errors() -> None:
         mx.build_mask(arr, valid_range=(5.0, 1.0))
 
 
-def test_real_oisst_arctic_ice_edge_box(repo_root, ) -> None:
+def test_real_oisst_arctic_ice_edge_box(repo_root) -> None:
     oisst = repo_root / "OISST_1982_2025_r360x180.nc"
     if not oisst.exists():
         pytest.skip("Real OISST dataset not present")
