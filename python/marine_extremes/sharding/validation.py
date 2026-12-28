@@ -250,23 +250,23 @@ def verify_shard_identity(meta: dict[str, Any], expected: dict[str, Any]) -> Non
             raise ValueError(f"Shard {key} mismatch.")
 
 
-def _verify_arrays(path: Path, expected: dict[str, tuple[tuple[int, ...], Any]]) -> dict[str, Any]:
+def _verify_arrays(
+    path: Path, expected: dict[str, tuple[tuple[int, ...], Any]], *, opens_result: bool = False,
+) -> dict[str, Any]:
     from contextlib import ExitStack
 
     with ExitStack() as stack:
         if path.is_dir():
             import zarr
 
-            from marine_extremes.io.zarr import _verify_grid_chunks
+            from marine_extremes.io.zarr import _verify_store_chunks
 
             root = zarr.open_group(str(path), mode="r")
             arrays = root
             meta = dict(root.attrs)
-            # Without the writer's chunk inventory a store with deleted chunks cannot be told apart from a complete one.
-            recorded = meta.get("marine_extremes_grid_chunks")
-            if recorded is None:
-                raise ValueError(f"Zarr store '{path}' has no grid chunk inventory; it cannot be verified.")
-            _verify_grid_chunks(path, json.loads(recorded))
+            # Primary stores are verified by DetectResult.open immediately after schema checks.
+            if not opens_result or meta.get("marine_extremes_grid_chunks") is None:
+                _verify_store_chunks(root, path)
         else:
             import netCDF4
 
@@ -358,7 +358,7 @@ def open_verified_shard(
             result.metadata.update(events.metadata, out_format="zarr")
         else:
             if fmt != "parquet":
-                _verify_arrays(out_path, {n: (sh, dt) for n, _, sh, dt, _ in spec.grid_var_specs()})
+                _verify_arrays(out_path, {n: (sh, dt) for n, _, sh, dt, _ in spec.grid_var_specs()}, opens_result=True)
             result = DetectResult.open(out_path)
             verify_shard_identity(result.metadata, spec.attrs)
         if result.events is None:

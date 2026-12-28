@@ -22,7 +22,6 @@ from marine_extremes.streaming import (
 )
 
 _ZARR_META_FILES = frozenset({"zarr.json", ".zmetadata", ".zgroup", ".zarray", ".zattrs"})
-_ZARR_CHUNK_STAT_BUDGET = 16384
 
 
 def _is_zarr_dir(path: Path) -> bool:
@@ -41,74 +40,30 @@ def _is_zarr_array(root: str, filenames: list[str]) -> bool:
         return False
 
 
-def _hash_zarr_chunks(h: Any, root: str, store: Path, budget: list[int]) -> bool:
-    """Stream chunk stats in sorted per-directory order without a store-wide file list."""
-    def visit(cur: str) -> bool:
-        try:
-            with os.scandir(cur) as it:
-                entries = sorted(it, key=lambda entry: entry.name)
-        except OSError:
-            return False
-        for entry in entries:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    if visit(entry.path):
-                        return True
-                    continue
-                if entry.name in _ZARR_META_FILES or not entry.is_file(follow_symlinks=False):
-                    continue
-                if budget[0] <= 0:
-                    st = os.stat(root)
-                    h.update(f"{root}:chunk_budget_exceeded:{st.st_mtime_ns}\0".encode())
-                    return True
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            budget[0] -= 1
-            rel = os.path.relpath(entry.path, store)
-            h.update(f"{rel}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\0".encode())
-        return False
-    return visit(root)
-
-
 def _fingerprint_dir(path: Path, *, include_zarr_chunks: bool = True) -> tuple[str, str, str]:
-    """Fingerprint directory metadata and bounded Zarr chunk stats in O(1) global memory."""
+    """Hash file stats in directory order. A directory timestamp misses in-place chunk updates."""
     h = hashlib.sha256()
     zarr_dir = _is_zarr_dir(path)
     root_st = path.stat()
     h.update(f"root:{root_st.st_ino}:{root_st.st_mtime_ns}\0".encode())
-    # shortcut: Bound MDS stat storms; beyond the cap, use each array root mtime plus an explicit marker.
-    chunk_budget = [_ZARR_CHUNK_STAT_BUDGET]
-    chunks_exceeded = False
-    for cur_root, dirnames, filenames in os.walk(path):
-        dirnames.sort()
-        filenames.sort()
-        is_array = zarr_dir and _is_zarr_array(cur_root, filenames)
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for root, dirs, files in os.walk(path, onerror=fail):
         if zarr_dir:
-            # Only shard markers at group level are skipped; an array may be named "c".
-            if not is_array:
-                dirnames[:] = [d for d in dirnames if d != ".mx_shards"]
-            files_iter = (f for f in filenames if f in _ZARR_META_FILES)
-        else:
-            files_iter = iter(filenames)
-        rel_dir = os.path.relpath(cur_root, path)
-        for fname in files_iter:
-            fpath = os.path.join(cur_root, fname)
-            try:
-                st = os.stat(fpath)
-            except OSError:
-                continue
-            h.update(f"{rel_dir}/{fname}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\0".encode())
-        if is_array:
-            dirnames.clear()
-            if include_zarr_chunks:
-                if chunks_exceeded:
-                    st = os.stat(cur_root)
-                    h.update(f"{cur_root}:chunk_budget_exceeded:{st.st_mtime_ns}\0".encode())
-                else:
-                    chunks_exceeded = _hash_zarr_chunks(h, cur_root, path, chunk_budget)
-            else:
-                dirnames.clear()
+            if ".mx_shards" in dirs:
+                dirs.remove(".mx_shards")
+            if not include_zarr_chunks:
+                if _is_zarr_array(root, files):
+                    dirs.clear()
+                files = _ZARR_META_FILES.intersection(files)
+        dirs.sort()
+        for name in sorted(files):
+            file = Path(root) / name
+            st = file.stat()
+            rel = file.relative_to(path)
+            h.update(f"{rel}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\0".encode())
     return (str(path), "zarr_meta_sha256" if zarr_dir else "dir_sha256", h.hexdigest())
 
 

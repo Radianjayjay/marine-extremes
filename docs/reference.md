@@ -231,7 +231,7 @@ Each `marine-extremes` process parallelizes across cores on one node with Rayon 
 
 ### Reuse input strips and query shards directly
 
-Temporary strips are deleted on close. With `cache_dir`, reopening checks file identity, size and timestamps, variable, coordinates, region, mask and auxiliary inputs, shard, precision and strip sizes. Changing the baseline or threshold can reuse the same input. File checks do not scan every byte. Use a trusted, dedicated directory and remove caches only after all readers finish. Pass the original path if a lazy source cannot be identified. Missing or truncated strips raise an error. Move the damaged directory aside to rebuild. The cache identity has changed; strips made by earlier versions are not reused.
+Temporary strips are deleted on close. With `cache_dir`, reopening checks file identity, size and timestamps, variable, coordinates, region, mask and auxiliary inputs, shard, precision and strip sizes. Changing the baseline or threshold can reuse the same input. File checks do not scan every byte. For local Zarr inputs, cache and provenance checks now read file metadata for every chunk. On shared storage this can increase startup time. Use a trusted, dedicated directory and remove caches only after all readers finish. Pass the original path if a lazy source cannot be identified. Missing or truncated strips raise an error. Move the damaged directory aside to rebuild. The cache identity has changed; strips made by earlier versions are not reused.
 
 ```python
 import marine_extremes as mx
@@ -325,6 +325,8 @@ mx.merge_shards(
 
 `merge_shards` / `marine-extremes-merge` validates shard completeness (no missing or duplicate indices), matching `shard_config_hash`, grid coordinates, and contiguous spatial coverage before atomically writing the merged target (and optionally deleting shard files only after atomic replacement). For metadata-bearing shards, the scientific hash includes source and mask identity. File identity uses paths and file stats, not content hashing; unverified CSV or legacy shards cannot guarantee provenance. For `.parquet`, event rows stream in batches. The CSR index scales with the number of grid cells, and cached summaries are combined across shards.
 
+For standalone Zarr results, `mx.open()` checks recorded chunk paths and sizes when an inventory is present. Legacy stores without one remain readable but cannot be verified for merge or resume. Merging checks every input inventory before publication and records a new one for the merged store. Size checks cannot detect same-size content changes.
+
 ### Workflow B: Zarr zero-merge concurrent region writes
 
 When `out` is a `.zarr` store, pre-initialize the full grid once so chunk boundaries along the outer spatial axis align strictly to the GCD of all shard widths (guaranteeing zero chunk sharing and zero lock contention across concurrent nodes). Use a fresh output stem: no existing Zarr store or companion Parquet files may be present. Initialize and run every worker with the same input, detection settings, region, mask, and baseline; use the same YAML file with `--init-zarr` and `--zarr-region`:
@@ -411,7 +413,7 @@ marine-extremes-run config.yaml --dry-run --json
 
 - **Verified shard resume**: `marine-extremes-run config.yaml --shard auto --resume` or Python `resume=True` skips only shards whose `.mx_shards/` completion marker and provenance verify. Unverified or partial shards are recomputed.
 - **Provenance verbosity**: `provenance="full"` (default rich metadata), `"minimal"` (compact identity fields), or `"off"` (omit optional provenance). Detect-time metadata is consistent across direct, sharded, and reopen paths (`I04`).
-- **Zarr `.mx_shards/` markers**: Zarr region writes maintain completion markers under `.mx_shards/` inside the store. `mx.open(...)` rejects incomplete sharded stores by default; pass `allow_incomplete=True` only when you deliberately want to inspect a partial store. Legacy sharded Zarr stores without markers open read-only with a warning and are never mutated or auto-deleted.
+- **Zarr `.mx_shards/` markers**: Zarr region writes maintain completion markers under `.mx_shards/` inside the store. Opening a region store also checks the shared coordinate chunk inventory. For earlier release candidates with markers but no coordinate inventory, keep the original store and initialize a new output path. `allow_incomplete=True` cannot restore missing coordinates. `mx.open(...)` rejects incomplete sharded stores by default; pass `allow_incomplete=True` only when you deliberately want to inspect a partial store. Legacy sharded Zarr stores without markers open read-only with a warning and are never mutated or auto-deleted.
 
 ### `EventCatalog` query pushdown and `query_stats`
 

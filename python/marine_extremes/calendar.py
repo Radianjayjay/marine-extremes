@@ -59,6 +59,7 @@ _ISO_FALLBACK_RE = re.compile(
     r"^\s*(\d{1,6})[-/](\d{1,2})[-/](\d{1,2})"
     r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?\s*$"
 )
+_ISO_OFFSET_SUFFIX = re.compile(r"([+-]\d{2}(?::?\d{2})?)\s*$")
 _CF_ISO_TIME_RE = re.compile(
     r"^(?P<hour>\d{2}):(?P<minute>\d{2})(?::(?P<second>\d{2})(?:\.(?P<fraction>\d+))?)?"
     r"(?P<offset>Z|[+-]\d{2}(?::?\d{2})?)?$"
@@ -270,8 +271,19 @@ def _extract_cf_time_attrs(time_values: Any) -> tuple[str | None, str | None]:
                 cf_cal = cf_cal or declared
     return cf_units, cf_cal
 
+def _offset_minutes(offset: str) -> int:
+    hours, minutes = int(offset[1:3]), int(offset[3:].lstrip(":") or 0)
+    if hours > 23 or minutes > 59:
+        raise ValueError(f"Invalid ISO timezone offset '{offset}'")
+    return (hours * 60 + minutes) * (1 if offset[0] == "+" else -1)
+
+
 def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
     """Parse date/datetime string arrays across both in-range ns and out-of-ns years."""
+    # pandas can silently normalize invalid minutes into additional hours.
+    for s in strs:
+        if ":" in s and (match := _ISO_OFFSET_SUFFIX.search(s)):
+            _offset_minutes(match[1])
     try:
         try:
             idx = pd.to_datetime(strs, format="mixed")
@@ -289,10 +301,7 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
                 yy, mo, dd, hh, mm, ss, tz = m_iso.groups()
                 dt_s = np.datetime64(f"{int(yy):04d}-{int(mo):02d}-{int(dd):02d}T{int(hh or 0):02d}:{int(mm or 0):02d}:{int(ss or 0):02d}", "s")
                 if tz and tz != "Z":
-                    sign = 1 if tz[0] == "+" else -1
-                    digits = tz[1:].replace(":", "")
-                    off_s = sign * (int(digits[:2]) * 3600 + int(digits[2:4]) * 60)
-                    dt_s = dt_s - np.timedelta64(off_s, "s")
+                    dt_s -= np.timedelta64(_offset_minutes(tz), "m")
                 parsed.append(dt_s)
             else:
                 key = date_to_ymd_key(s)
@@ -448,12 +457,7 @@ def encode_time_axis(
                         y, mo, d, hh, mm, ss, microsecond=microsecond, calendar=cal_hint
                     )
                     if offset and offset != "Z":
-                        offset_hours = int(offset[1:3])
-                        offset_minutes = int(offset[3:].lstrip(":") or 0)
-                        if offset_hours > 23 or offset_minutes > 59:
-                            raise ValueError(f"Invalid ISO timezone offset in '{s}'")
-                        delta = dt.timedelta(hours=offset_hours, minutes=offset_minutes)
-                        value = value - delta if offset[0] == "+" else value + delta
+                        value -= dt.timedelta(minutes=_offset_minutes(offset))
                     cftime_objs.append(value)
                 raw = np.empty(len(cftime_objs), dtype=object)
                 raw[:] = cftime_objs

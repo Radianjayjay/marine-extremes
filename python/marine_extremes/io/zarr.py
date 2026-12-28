@@ -136,7 +136,7 @@ def _shard_grid_chunks(root: Any, path: Path, bounds: Any) -> dict[str, list[tup
     return chunks
 
 
-def _store_grid_chunks(root: Any, path: Path) -> dict[str, list[tuple[str, int]]]:
+def _store_grid_chunks(root: Any, path: Path, *, coordinates_only: bool = False) -> dict[str, list[tuple[str, int]]]:
     """Materialized chunk inventory of a standalone store (grid, coordinate and event chunks)."""
     groups = [("", root)]
     if events_group := root.attrs.get("marine_extremes_events_group"):
@@ -144,6 +144,8 @@ def _store_grid_chunks(root: Any, path: Path) -> dict[str, list[tuple[str, int]]
     chunks = {}
     for prefix, group in groups:
         for name, arr in group.arrays():
+            if coordinates_only and name in ALL_GRID_VAR_NAMES:
+                continue
             entries = chunks[f"{prefix}{name}"] = []
             for idx in np.ndindex(arr.cdata_shape):
                 key = f"{prefix}{name}/{arr.metadata.encode_chunk_key(idx)}"
@@ -160,8 +162,28 @@ def _verify_grid_chunks(path: Path, chunks: Any) -> None:
         raise ValueError("Invalid Zarr chunk inventory.")
     for name, entries in chunks.items():
         for key, size in entries:
-            if not re.fullmatch(rf"{name}/c(?:/[0-9]+)+", key) or type(size) is not int or _grid_chunk_size(path / key) != size:
+            # A scalar Zarr v3 array stores its only chunk at c, without indices.
+            if not re.fullmatch(rf"{re.escape(name)}/c(?:/[0-9]+)*", key) or type(size) is not int or _grid_chunk_size(path / key) != size:
                 raise ValueError(f"Missing or corrupt Zarr chunk '{key}'.")
+
+
+def _verify_store_chunks(root: Any, path: Path, *, required: bool = True) -> None:
+    """Allow legacy stores without an inventory only for ordinary reads."""
+    recorded = root.attrs.get("marine_extremes_grid_chunks")
+    if recorded is None:
+        if required:
+            raise ValueError(f"Zarr store '{path}' has no grid chunk inventory; it cannot be verified.")
+        return
+    try:
+        chunks = json.loads(recorded)
+        names = set(root.array_keys())
+        if group := root.attrs.get("marine_extremes_events_group"):
+            names.update(f"{group}/{name}" for name in root[group].array_keys())
+        if not isinstance(chunks, dict) or chunks.keys() != names:
+            raise ValueError("Array inventory mismatch")
+        _verify_grid_chunks(path, chunks)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid Zarr chunk inventory or damaged chunk in '{path}': {exc}") from exc
 
 
 def _write_shard_marker(spec: OutputSpec, store_path: Path, n_events: int) -> Path:
@@ -212,7 +234,7 @@ def region_schema(root: Any) -> dict[str, Any]:
         return {k: {"shape": list(a.shape), "dtype": str(a.dtype)} for k, a in root.arrays()}
 
 
-def region_plan(root: Any) -> list[Any]:
+def region_plan(root: Any, *, verify_coordinates: bool = True) -> list[Any]:
     from marine_extremes.sharding.partition import ShardSpec, compute_shard_spatial_bounds
 
     attrs = root.attrs
@@ -234,9 +256,19 @@ def region_plan(root: Any) -> list[Any]:
             "spatial_shape": list(shape), "spatial_dims": json.loads(attrs["marine_extremes_spatial_dims"])
         } or attrs["zarr_schema_spec"] != region_schema(root):
             raise ValueError
-        return plan
     except (IndexError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("Zarr store not initialized for zarr_region or invalid run_id, schema or shard plan.") from exc
+
+    if verify_coordinates:
+        chunks = attrs.get("zarr_coordinate_chunks")
+        try:
+            if (not isinstance(chunks, dict) or chunks != meta.get("zarr_coordinate_chunks")
+                    or chunks.keys() != set(attrs["zarr_schema_spec"]) - ALL_GRID_VAR_NAMES):
+                raise ValueError
+            _verify_grid_chunks(Path(root.store.root), chunks)
+        except (OSError, TypeError, ValueError) as exc:
+            raise ValueError("Missing or invalid Zarr coordinate chunks or inventory. Reinitialize the store.") from exc
+    return plan
 
 
 def verified_marker(path: Path, attrs: Any, bounds: Any) -> dict[str, Any] | None:
@@ -293,6 +325,7 @@ def inspect_zarr_shards(root: Any, store_path: Path, *, shard_index: int | None 
         or (store_path / ".mx_shards").exists()
     )
     if count <= 0 and not is_modern:
+        _verify_store_chunks(root, store_path, required=False)
         return {"status": "not_sharded", "missing_shards": [], "mismatched_shards": []}
     if run_id is None and not is_modern:
         if count > 1:

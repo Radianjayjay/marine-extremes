@@ -411,3 +411,34 @@ def test_verify_parity_integer_coords_compare_exactly(parity):
                                    {"station": np.array([big, big], dtype=np.int64)}, diag)
     assert diag.diff_count == 1
     assert (diag.first_diff["index"], diag.first_diff["ref"], diag.first_diff["cand"]) == (1, big + 1, big)
+
+
+@pytest.mark.parametrize("dims", [("coord_pixel", "lon"), ("pixel", "coord_pixel"), ("x_idx", "x")])
+def test_csv_collision_roundtrip(tmp_path, grid, dims):
+    data = grid.rename(lat=dims[0], lon=dims[1])
+    path = tmp_path / "events.csv"
+    with mx.detect(data, out=path, **OPTIONS):
+        pass
+    with mx.open(path) as result:
+        assert result.events.spatial_dims == dims
+        for d in dims:
+            np.testing.assert_array_equal(result.events.spatial_coords[d], data[d])
+
+
+@pytest.mark.parametrize("name", ["lat+", "a["])
+def test_zarr_resume_literal_dimension(tmp_path, grid, name):
+    data = grid.rename(lat=name)
+    for repeat in (False, True):
+        with mx.detect(data, out=tmp_path / "s.zarr", resume=True, shard=(0, 1), **OPTIONS) as result:
+            assert bool(result.metadata.get("resumed")) == repeat
+
+
+@pytest.mark.parametrize("coord", ["lat", "lon", "time"])
+def test_shared_zarr_missing_coordinate(tmp_path, grid, coord):
+    store = mx.init_zarr_output(grid, tmp_path / "s.zarr", shard_count=2, **OPTIONS)
+    for i in range(2):
+        with mx.detect(grid, out=store, shard=(i, 2), zarr_region=True, **OPTIONS):
+            pass
+    _chunk_file(store / coord).unlink()
+    with pytest.raises(ValueError, match="coordinate"):
+        mx.open(store)

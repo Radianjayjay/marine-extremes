@@ -151,16 +151,15 @@ def test_r2_03_v2_chunk_and_variable_named_c_are_hashed(tmp_path: Path) -> None:
     assert _zarr_identity(root) != before
 
 
-def test_r2_03_chunk_budget_stops_statting_later_arrays(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "budget.zarr"
-    _write_v3_array(root, {"c/0": b"a", "c/1": b"b"})
-    _write_v3_array(tmp_path / "other.zarr", {"c/0": b"a"})
-    other = tmp_path / "other.zarr" / "sst"
-    other.rename(root / "z")
-    monkeypatch.setattr(spool_cache, "_ZARR_CHUNK_STAT_BUDGET", 1)
+def test_r2_03_overwrite_after_16384_chunks_invalidates_identity(tmp_path: Path) -> None:
+    root = tmp_path / "large.zarr"
+    _write_v3_array(root, {"c/0": b"a", "c/99999": b"b"})
+    chunks = root / "sst" / "c"
+    for i in range(1, 16384):
+        (chunks / str(i)).hardlink_to(chunks / "0")
     before = _zarr_identity(root)
-    (root / "z" / "c" / "0").write_bytes(b"changed")
-    assert _zarr_identity(root) == before
+    (chunks / "99999").write_bytes(b"c")
+    assert _zarr_identity(root) != before
 
 
 @pytest.mark.parametrize("lazy", [False, True])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -420,29 +421,30 @@ class _CsvAdapter:
         dims: list[str] = []
         mapping: dict[str, tuple[str | None, str]] = {}
         used: set[str] = set()
-        for col in column_names:
-            if col in used or not (col.endswith("_idx") and col != "pixel_idx"):
+        for i, col in enumerate(column_names):
+            if col in used or col in RESERVED_EVENT_COLUMNS:
                 continue
-            stem = col.removesuffix("_idx")
-            if stem.startswith("coord_"):
-                base = stem.removeprefix("coord_")
-                dim = base if f"{base}_idx" in RESERVED_EVENT_COLUMNS else stem
-            else:
-                dim = stem
-            # Prefer the plain column of a non-reserved dim (as the writer does); one column backs at most one dim.
-            coord_col: str | None = next(
-                (c for c in (dim, f"coord_{dim}") if c not in RESERVED_EVENT_COLUMNS and c in col_set and c not in used),
-                None,
-            )
+            match = re.fullmatch(r"(.+)_idx(?:_[0-9]+)?", col)
+            if not match:
+                continue
+            stem = match[1]
+            # The writer emits index then coordinate. Replay its escaping for both possible names.
+            candidates = []
+            for dim in dict.fromkeys((stem, stem.removeprefix("coord_"))):
+                if dim in mapping:
+                    continue
+                coord, index = spatial_event_columns([*dims, dim])[dim]
+                if index == col:
+                    candidates.append((dim, coord if coord in col_set else None))
+            if not candidates:
+                raise ValueError(f"Invalid CSV spatial index column {col!r}.")
+            following = column_names[i + 1] if i + 1 < len(column_names) else None
+            dim, coord_col = max(candidates, key=lambda pair: (
+                pair[1] is not None and pair[1] == following, pair[1] is not None,
+            ))
             used.update((coord_col, col))
             dims.append(dim)
             mapping[dim] = (coord_col, col)
-        expected = spatial_event_columns(dims)
-        if any(mapping[d][1] != expected[d][1] or (mapping[d][0] is not None and mapping[d][0] != expected[d][0]) for d in dims):
-            raise ValueError(
-                f"CSV spatial index columns {[m[1] for m in mapping.values()]} do not match the marine-extremes naming "
-                f"for dimensions {dims}; rename the conflicting columns."
-            )
         return tuple(dims), mapping
 
     @staticmethod

@@ -316,3 +316,21 @@ def test_numeric_model_dates_roundtrip(calendar, dates):
     assert name == calendar
     np.testing.assert_equal(np.diff(days), 1)
     np.testing.assert_equal(encode_time_axis(cf_days_to_time(days, units, name)).ymd_keys, dates)
+
+
+@pytest.mark.parametrize("calendar", ["standard", "360_day"])
+@pytest.mark.parametrize("offset", ["+01:99", "-0160", "+24"])
+def test_invalid_iso_offset_rejected_before_normalization(calendar, offset):
+    from marine_extremes.calendar import encode_time_axis
+
+    times = np.array([f"2000-01-01T00:00:00{offset}"])
+    with pytest.raises(ValueError, match="timezone offset"):
+        encode_time_axis(times, freq="daily", calendar=calendar)
+
+
+@pytest.mark.parametrize("offset", ["+08", "+0800", "+08:00"])
+def test_extended_year_iso_offset_crosses_year(offset):
+    from marine_extremes.calendar import encode_time_axis
+
+    cal = encode_time_axis(np.array([f"12000-01-01T00:00:00{offset}"]), freq="daily")
+    assert cal.raw_time[0] == np.datetime64("11999-12-31T16:00:00")

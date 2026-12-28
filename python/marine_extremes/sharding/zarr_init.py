@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from marine_extremes.io.common import _output_lock, publish_staged_outputs, validate_save_target
-from marine_extremes.io.zarr import _shard_bounds_dict, region_plan, region_schema, verified_marker
+from marine_extremes.io.zarr import _shard_bounds_dict, _store_grid_chunks, region_plan, region_schema, verified_marker
 from marine_extremes.sharding.partition import zarr_region_events_path
 from marine_extremes.sharding.region import init_zarr_output as init_zarr_output
 
@@ -27,6 +27,7 @@ def publish_region(stage: Path, path: Path, bounds: list[Any], resume: bool, rei
             "spatial_dims": json.loads(root.attrs["marine_extremes_spatial_dims"]),
         },
         "zarr_schema_spec": region_schema(root),
+        "zarr_coordinate_chunks": _store_grid_chunks(root, stage, coordinates_only=True),
     }
     root.attrs.update({**plan, "marine_extremes_metadata_json": json.dumps({**metadata, **plan})})
     with _output_lock(path.with_suffix(".region")):
@@ -34,7 +35,7 @@ def publish_region(stage: Path, path: Path, bounds: list[Any], resume: bool, rei
         owned = {}
         if path.exists():
             old = zarr.open_group(str(path), mode="r")
-            previous = region_plan(old)
+            previous = region_plan(old, verify_coordinates=not reinitialize)
             if not reinitialize:
                 for key in ("zarr_shard_count", "event", "freq"):
                     if old.attrs[key] != root.attrs[key]:

@@ -47,7 +47,12 @@ from marine_extremes.io.common import (
 )
 from marine_extremes.io.netcdf import _nc_events_group, _set_nc_attrs, _write_nc_spatial_coords
 from marine_extremes.io.tabular import _PARQUET_ROW_GROUP_ROWS, _parquet_writer_kwargs
-from marine_extremes.io.zarr import _create_zarr_grid_shell, _zarr_events_group
+from marine_extremes.io.zarr import (
+    _create_zarr_grid_shell,
+    _store_grid_chunks,
+    _verify_store_chunks,
+    _zarr_events_group,
+)
 from marine_extremes.streaming import _paths_overlap, iter_shard_tiles, validate_output_path
 
 from .catalog import _merge_parquet_summaries, parquet_index
@@ -849,6 +854,7 @@ def _merge_zarr_shards(
 
     def _scan_one(p: Path):
         root = zarr.open_group(str(p), mode="r")
+        _verify_store_chunks(root, p)
         meta_json = root.attrs.get("marine_extremes_metadata_json")
         is_det = bool(meta_json)
         meta = json.loads(meta_json) if meta_json else dict(root.attrs)
@@ -916,6 +922,7 @@ def _merge_zarr_shards(
         on_ordered(ordered)
     ref = ordered[0]
     merged_meta = _merge_metadata_dicts(ordered, clim_out_path=clim_out_path)
+    merged_meta.pop("marine_extremes_grid_chunks", None)
     is_outer = ref.outer_start is not None and bool(ref.spatial_dims)
 
     tmp_path = _staging_path(out_path, object())
@@ -1024,6 +1031,7 @@ def _merge_zarr_shards(
             finalize_events=_finalize_events,
         )
 
+        dst_root.attrs["marine_extremes_grid_chunks"] = json.dumps(_store_grid_chunks(dst_root, tmp_path))
         return ordered, tmp_path
     except BaseException:
         _cleanup_path(tmp_path)

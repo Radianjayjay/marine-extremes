@@ -2148,3 +2148,23 @@ def test_zarr_merge_requires_shard_metadata(tmp_path):
         pass
     with pytest.raises(ValueError, match="missing shard metadata"):
         mx.merge_shards([path], tmp_path / "merged.zarr")
+
+
+@pytest.mark.parametrize("variable", ["intensity_ts", "events/duration", "lat"])
+def test_zarr_inventory_protects_open_merge_and_delete(tmp_path, variable):
+    data = _make_test_grid(n_lat=4, n_lon=2, end="2000-01-20")
+    paths = []
+    for rank in range(2):
+        with mx.detect(data, baseline=mx.FixedThreshold(0), out=tmp_path / "s.zarr", shard=(rank, 2)) as result:
+            paths.append(result.out_path)
+    merged = tmp_path / "merged.zarr"
+    mx.merge_shards(paths, merged)
+    for store in (merged, paths[1]):
+        chunk = next(p for p in (store / variable / "c").rglob("*") if p.is_file())
+        chunk.unlink()
+        with pytest.raises(ValueError, match="chunk"):
+            mx.open(store)
+    target = tmp_path / "bad.zarr"
+    with pytest.raises(ValueError, match="chunk"):
+        mx.merge_shards(paths, target, delete_shards=True)
+    assert not target.exists() and all(p.exists() for p in paths)

@@ -18,12 +18,13 @@ from marine_extremes import runtime as runtime_mod
 from marine_extremes.streaming import SpatialTile
 
 
-def test_memory_limit_auto():
+def test_memory_limit_auto(monkeypatch):
     from marine_extremes.runtime import parse_memory_limit
 
-    auto = parse_memory_limit("auto")
-    assert auto >= 512 * 1024**2
-    assert parse_memory_limit("AUTO") == parse_memory_limit("auto")
+    assert parse_memory_limit("auto") > 0
+    # Compare spellings against one fixed budget, independent of other processes.
+    monkeypatch.setattr(runtime_mod, "_memory_limits", lambda: (2**30, None, None, None))
+    assert parse_memory_limit("AUTO") == parse_memory_limit("auto") == int(0.8 * 2**30)
     assert parse_memory_limit("4GB") == 4 * 1000**3
     with pytest.raises(ValueError):
         parse_memory_limit("automatic")
