@@ -118,7 +118,9 @@ def iter_shard_tiles(
         return
     total_pixels = int(math.prod(spatial_shape))
     if flat_start == 0 and flat_end == total_pixels:
-        yield from iter_spatial_tiles(spatial_dims, spatial_shape, max_tile_pixels)
+        from marine_extremes import streaming
+
+        yield from streaming.iter_spatial_tiles(spatial_dims, spatial_shape, max_tile_pixels)
         return
 
     max_tile_pixels = max(1, int(max_tile_pixels))
@@ -550,6 +552,7 @@ def preread_time_batched(
     flat_bounds: tuple[int, int] | None = None,
 ) -> int:
     """Read into a time-last RAM array, preserving the full timeline and baking in the mask."""
+    from marine_extremes import streaming
     from marine_extremes.spool import read_direct_multifile
     # shortcut: always reads full 0..n_time so slice indices (det_slice/clim_slice/fit_mask) stay unchanged
     dt = np.dtype(tile_dtype)
@@ -571,7 +574,7 @@ def preread_time_batched(
     if not (is_full and read_direct_multifile(opened, dt, remaining, total_pixels, store)):
         for t0 in range(0, n_time, batch_steps):
             t1 = min(n_time, t0 + batch_steps)
-            arr_mem[:, t0:t1] = load_tile_as_pixels_x_time(opened, read_tile, slice(t0, t1), dtype=dt)
+            arr_mem[:, t0:t1] = streaming.load_tile_as_pixels_x_time(opened, read_tile, slice(t0, t1), dtype=dt)
 
     encoding = opened.da.encoding
     opened.preread_bytes = int(arr_mem.nbytes)

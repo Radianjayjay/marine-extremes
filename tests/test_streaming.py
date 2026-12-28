@@ -8,6 +8,7 @@ import shutil
 import warnings
 from collections import namedtuple
 from pathlib import Path
+from unittest.mock import patch
 
 import netCDF4
 import numpy as np
@@ -1310,3 +1311,24 @@ with open_path_dataset(paths)[0] as ds, mx.open_spool(ds.sst) as handle:
                           capture_output=True, text=True)
     assert "fork()" not in proc.stderr
     assert (tmp_path / "runs").read_text() == "x"
+
+
+def test_full_shard_uses_streaming_tile_iterator():
+    with patch.object(streaming_mod, "iter_spatial_tiles", wraps=streaming_mod.iter_spatial_tiles) as iterator:
+        tiles = list(streaming_mod.iter_shard_tiles(("lat", "lon"), (4, 4), 4, 0, 16))
+    iterator.assert_called_once_with(("lat", "lon"), (4, 4), 4)
+    assert [(tile.flat_start, tile.flat_end) for tile in tiles] == [(0, 4), (4, 8), (8, 12), (12, 16)]
+
+
+def test_preread_uses_streaming_tile_loader():
+    data = xr.DataArray(
+        np.arange(12.0).reshape(6, 2), dims=("time", "x"), coords={"time": pd.date_range("2001", periods=6)}
+    )
+    opened = streaming_mod.open_data_input(data)
+    try:
+        with patch.object(streaming_mod, "load_tile_as_pixels_x_time", wraps=streaming_mod.load_tile_as_pixels_x_time) as load:
+            streaming_mod.preread_time_batched(opened, np.dtype("float64"), 16 * 1024**2)
+        load.assert_called_once()
+        np.testing.assert_array_equal(opened.da.values, data.values.T)
+    finally:
+        opened.close()
