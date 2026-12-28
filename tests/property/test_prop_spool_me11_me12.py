@@ -79,6 +79,8 @@ def test_multiprocess_direct_spool_matches_fallback_raw_bits(lengths, n_lat, n_l
             start += length
         with (
             patch("marine_extremes.spool.ProcessPoolExecutor", wraps=ProcessPoolExecutor) as pool,
+            # Exercise real spawn regardless of RSS retained by earlier tests.
+            patch.object(spool_module, "_reader_allowance", return_value=768 * 1024**2),
             patch.dict(os.environ, {"MX_SPOOL_WORKERS": "2"}),
         ):
             with patch("marine_extremes.spool._load_tile_2d", wraps=mx.streaming._load_tile_2d) as fallback:
