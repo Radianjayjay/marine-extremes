@@ -1,22 +1,15 @@
-"""Shared persistence constants, OutputSpec, staging helpers, and format resolution."""
+"""Shared persistence constants, OutputSpec, column codecs, and writer protocol."""
 
 from __future__ import annotations
 
 import base64
 import json
 import math
-import os
-import re
-import shutil
-import time
-import uuid
 import zlib
-from collections.abc import Callable, Container, Iterable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
+from collections.abc import Container, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 import pyarrow as pa
@@ -25,18 +18,44 @@ import xarray as xr
 from marine_extremes import _core, geography
 from marine_extremes.calendar import dates_to_yyyymmdd
 from marine_extremes.catalog import DATE_EVENT_COLS, encode_event_type_codes, is_str_dtype, to_str_list
+from marine_extremes.io.formats import (  # noqa: F401
+    _EXT_TO_FORMAT,
+    _FORMAT_TO_EXT,
+    GRID_CAPABLE_FORMATS,
+    TABULAR_ONLY_FORMATS,
+    MatLayout,
+    OutFormat,
+    align_out_suffix,
+    detect_file_format,
+    normalize_mat_layout,
+    resolve_out_format,
+)
+from marine_extremes.io.staging import (  # noqa: F401
+    _HELD_EXCLUSIVE_LOCKS,
+    _PENDING_PUBLISH_VERIFY,
+    _cleanup_path,
+    _output_lock,
+    _paths_overlap,
+    _publish_locked,
+    _remove_published,
+    _replace_directory,
+    _stage_owner_alive_elsewhere,
+    _StageLock,
+    _staging_path,
+    _sweep_stale_stages,
+    _zarr_store_attrs,
+    _zarr_store_is_owned,
+    _zarr_store_is_region,
+    publish_staged_outputs,
+    publish_verification,
+    validate_save_target,
+)
 from marine_extremes.streaming import SpatialTile
 
 if TYPE_CHECKING:
     from marine_extremes.result import DetectResult
 
 CATEGORY_MISSING: int = int(_core.CATEGORY_MISSING)
-
-OutFormat = Literal["netcdf", "mat", "mat_detectc", "zarr", "npz", "parquet", "feather", "csv", "csv_entries"]
-MatLayout = Literal["v73", "detectc"]
-
-GRID_CAPABLE_FORMATS: frozenset[str] = frozenset({"netcdf", "mat", "mat_detectc", "zarr", "npz"})
-TABULAR_ONLY_FORMATS: frozenset[str] = frozenset({"parquet", "feather", "csv", "csv_entries"})
 
 TREND_VAR_KEYS: tuple[tuple[str, str], ...] = (
     ("intercept", "trend_intercept"),
@@ -106,20 +125,6 @@ def grid_var_attrs(name: str, units: str = "") -> dict[str, Any]:
     if name in ("daily_category_ts", "event_category_ts"):
         attrs["missing_value_code"] = CATEGORY_MISSING
     return attrs
-
-_EXT_TO_FORMAT: dict[str, OutFormat] = {
-    ".nc": "netcdf",
-    ".nc4": "netcdf",
-    ".cdf": "netcdf",
-    ".mat": "mat",
-    ".zarr": "zarr",
-    ".npz": "npz",
-    ".parquet": "parquet",
-    ".pq": "parquet",
-    ".feather": "feather",
-    ".ipc": "feather",
-    ".csv": "csv",
-}
 
 _NP_TO_MATLAB_CLASS: dict[np.dtype, bytes] = {
     np.dtype(t): c
@@ -399,344 +404,6 @@ def standalone_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     }
     return {k: v for k, v in metadata.items() if k not in region_keys}
 
-
-def _staging_path(path: Path, owner: Any) -> Path:
-    """Build a unique sibling temp path for atomic replacement on finalize."""
-    suffix = path.suffix
-    stem = path.name[: -len(suffix)] if suffix else path.name
-    return path.parent / f".{stem}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}{suffix}"
-
-def _cleanup_path(path: Path | None) -> None:
-    """Best-effort removal of an uncommitted staging file, symlink, or directory."""
-    if path is None or not (path.exists() or path.is_symlink()):
-        return
-    try:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            path.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-def _paths_overlap(a: Path, b: Path) -> bool:
-    """Return whether two resolved paths are identical or nested."""
-    ar, br = a.resolve(strict=False), b.resolve(strict=False)
-    return ar == br or ar in br.parents or br in ar.parents
-
-
-def _zarr_store_attrs(path: Path) -> dict[str, Any]:
-    """Read root attributes from a Zarr v2/v3 directory without opening it for writing."""
-    try:
-        if (path / "zarr.json").is_file():
-            raw = json.loads((path / "zarr.json").read_text(encoding="utf-8"))
-            attrs = raw.get("attributes", {}) if isinstance(raw, dict) else {}
-        elif (path / ".zattrs").is_file():
-            attrs = json.loads((path / ".zattrs").read_text(encoding="utf-8"))
-        else:
-            return {}
-    except (OSError, ValueError, TypeError):
-        return {}
-    return attrs if isinstance(attrs, dict) else {}
-
-
-def _zarr_store_is_owned(path: Path) -> bool:
-    """Recognize stores written by marine-extremes without opening them for writing."""
-    attrs = _zarr_store_attrs(path)
-    return any(
-        key in attrs
-        for key in ("marine_extremes_format", "marine_extremes_metadata_json", "marine_extremes_zarr_region_init")
-    )
-
-
-def _zarr_store_is_region(path: Path) -> bool:
-    """Return True when a Zarr directory is a coordinator-initialized region store."""
-    attrs = _zarr_store_attrs(path)
-    if attrs.get("marine_extremes_zarr_region_init") is True or "zarr_shard_bounds" in attrs:
-        return True
-    try:
-        meta = json.loads(attrs.get("marine_extremes_metadata_json", "{}"))
-    except (TypeError, ValueError):
-        meta = {}
-    return isinstance(meta, dict) and (
-        meta.get("marine_extremes_zarr_region_init") is True or "zarr_shard_bounds" in meta
-    )
-
-
-def validate_save_target(
-    path: str | Path,
-    *,
-    fmt: str | None = None,
-    protected_paths: Iterable[str | Path] = (),
-    companion_paths: Iterable[str | Path] = (),
-    overwrite: bool = True,
-    allow_region_store: bool = False,
-) -> Path:
-    """Validate an output and its companions before creating staging artifacts.
-
-    The guard rejects input/output collisions, nested outputs, final-component symlinks,
-    plain directories, and existing Zarr stores not owned by marine-extremes. It never
-    mutates the target. Public ``EventCatalog.save()`` integrations should call this
-    helper immediately after converting their destination to ``Path``.
-    """
-    raw = Path(path).expanduser()
-    if raw.is_symlink():
-        raise ValueError(f"Output target '{raw}' is a symlink; refusing to replace it.")
-    resolved = raw.resolve(strict=False)
-    effective_fmt = fmt or _EXT_TO_FORMAT.get(raw.suffix.lower())
-    companions = tuple(Path(p).expanduser() for p in companion_paths)
-    protected = tuple(Path(p).expanduser().resolve(strict=False) for p in protected_paths)
-    targets = [resolved, *(p.resolve(strict=False) for p in companions)]
-    for i, target in enumerate(targets):
-        original = raw if i == 0 else companions[i - 1]
-        target_fmt = effective_fmt if i == 0 else _EXT_TO_FORMAT.get(original.suffix.lower())
-        if original.is_symlink():
-            raise ValueError(f"Output target '{original}' is a symlink; refusing to replace it.")
-        for pp in protected:
-            if _paths_overlap(target, pp):
-                raise ValueError(f"Output target '{target}' overlaps protected input/companion path '{pp}'.")
-        for previous in targets[:i]:
-            if _paths_overlap(target, previous):
-                raise ValueError(f"Output targets '{previous}' and '{target}' must not overlap.")
-        if not target.exists():
-            continue
-        if not overwrite:
-            raise FileExistsError(f"Output target already exists: '{target}'.")
-        if target.is_dir():
-            if target_fmt != "zarr":
-                raise ValueError(f"Output target '{target}' is a directory, not a {target_fmt or 'file'} output.")
-            if not _zarr_store_is_owned(target):
-                raise FileExistsError(
-                    f"Refusing to overwrite foreign or unrecognized Zarr directory '{target}'. "
-                    "Choose a fresh path or remove it explicitly after verifying its contents."
-                )
-            if not allow_region_store and _zarr_store_is_region(target):
-                raise FileExistsError(
-                    f"Refusing to replace zarr_region store '{target}' with an ordinary output. "
-                    "Use init_zarr_output(..., reinitialize=True) or choose a fresh path."
-                )
-        elif target_fmt == "zarr":
-            raise FileExistsError(f"Refusing to replace non-Zarr file '{target}' with a Zarr store.")
-    return resolved
-
-
-def _remove_published(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    elif path.exists() or path.is_symlink():
-        path.unlink()
-
-
-_HELD_EXCLUSIVE_LOCKS: set[Path] = set()
-
-
-@contextmanager
-def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
-    lock = path.with_name(f".{path.name}.mx.lock")
-    lock_key = lock.parent.resolve(strict=False) / lock.name
-    try:
-        handle = lock.open("x+b")
-        created = True
-    except FileExistsError:
-        handle = lock.open("r+b")
-        created = False
-    with handle:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBRLCK if shared else msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-                fcntl.flock(handle, mode | fcntl.LOCK_NB)
-            # An earlier holder may have unlinked this inode after we opened it.
-            identity = os.fstat(handle.fileno())
-            if not os.path.samestat(identity, lock.lstat()):
-                raise OSError("lock replaced")
-        except OSError as exc:
-            raise ValueError(f"Output is locked by another writer: '{path}'.") from exc
-        if not shared:
-            _HELD_EXCLUSIVE_LOCKS.add(lock_key)
-        try:
-            yield
-        finally:
-            if not shared:
-                _HELD_EXCLUSIVE_LOCKS.discard(lock_key)
-            if transient and created and lock.exists() and os.path.samestat(identity, lock.lstat()):
-                if os.name == "nt":
-                    handle.close()
-                lock.unlink()
-
-
-class _StageLock:
-    """Exclusive lock held for a staging path's whole lifetime so stale-stage sweeps skip live writers."""
-
-    def __init__(self, stage: Path) -> None:
-        self._lock: Any = _output_lock(stage, transient=True)
-        self._lock.__enter__()
-
-    def release(self) -> None:
-        if self._lock is not None:
-            self._lock.__exit__(None, None, None)
-            self._lock = None
-
-
-def _stage_owner_alive_elsewhere(stage: Path) -> bool:
-    """True when another live process on this host created ``stage`` (never checked on Windows)."""
-    if os.name == "nt":  # os.kill(pid, 0) terminates the target on Windows.
-        return False
-    pid = int(stage.name.rsplit(".tmp.", 1)[1].split(".", 1)[0])
-    if pid == os.getpid():
-        # This process protects its own stages through _StageLock and the ``active`` set instead.
-        return False
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, OverflowError):
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _sweep_stale_stages(target: Path, active: set[Path]) -> None:
-    """Remove only abandoned siblings matching _staging_path's exact naming convention."""
-    pattern = re.compile(rf"\.{re.escape(target.stem)}\.tmp\.\d+\.\d+\.[0-9a-f]{{8}}{re.escape(target.suffix)}")
-    cutoff = time.time() - 86400
-    for stage in target.parent.iterdir():
-        if stage in active or not pattern.fullmatch(stage.name):
-            continue
-        try:
-            if stage.is_symlink() or stage.lstat().st_mtime >= cutoff or _stage_owner_alive_elsewhere(stage):
-                continue
-            with _output_lock(stage, transient=True), ExitStack() as locks:
-                if os.name != "nt" and stage.is_file():
-                    # HDF5 writers can lock the staging file itself.
-                    import fcntl
-
-                    handle = locks.enter_context(stage.open("rb"))
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if stage.lstat().st_mtime < cutoff:
-                    _cleanup_path(stage)
-        except (OSError, ValueError):
-            continue
-
-
-#: Thread-scoped check run inside every ``publish_staged_outputs`` until its ``publish_verification`` block exits.
-_PENDING_PUBLISH_VERIFY: ContextVar[Callable[[], None] | None] = ContextVar("pending_publish_verify", default=None)
-
-
-@contextmanager
-def publish_verification(check: Callable[[], None]) -> Iterator[None]:
-    """Run ``check`` inside each ``publish_staged_outputs`` call made on this thread until the block exits.
-
-    The check runs after the destinations are replaced and rolls them back when it fails, exactly like the
-    ``verify`` argument, for callers that cannot thread that argument through to the actual publisher.
-    """
-    token = _PENDING_PUBLISH_VERIFY.set(check)
-    try:
-        yield
-    finally:
-        _PENDING_PUBLISH_VERIFY.reset(token)
-
-
-def publish_staged_outputs(
-    items: Iterable[tuple[str | Path, str | Path]],
-    *,
-    verify: Callable[[], None] | None = None,
-) -> None:
-    """Publish sibling staging paths as one recoverable transaction.
-
-    All originals are moved to unique backups before any new artifact is published.
-    On failure, published artifacts are removed and every original is restored. A
-    backup is deleted only after the whole transaction succeeds; failed restoration
-    leaves it in place and reports its exact recovery path.
-    """
-    verify = verify or _PENDING_PUBLISH_VERIFY.get()
-    pairs = [(Path(src), Path(dst)) for src, dst in items]
-    if not pairs:
-        return
-    for src, dst in pairs:
-        if src.parent.resolve(strict=False) != dst.parent.resolve(strict=False):
-            raise ValueError(f"Staged output '{src}' and destination '{dst}' must be on the same filesystem.")
-        if not src.exists():
-            raise FileNotFoundError(f"Staged output is missing or was not completely written: '{src}'.")
-    with ExitStack() as locks:
-        targets = sorted({dst.parent.resolve() / dst.name for _, dst in pairs})
-        if len(targets) != len(pairs):
-            raise ValueError("Duplicate publication destination.")
-        active = {src.parent.resolve() / src.name for src, _ in pairs}
-        for target in targets:
-            locks.enter_context(_output_lock(target, transient=True))
-            _sweep_stale_stages(target, active)
-        _publish_locked(pairs, verify)
-
-
-def _publish_locked(pairs: list[tuple[Path, Path]], verify: Callable[[], None] | None) -> None:
-    backups: list[tuple[Path, Path | None]] = []
-    published: list[tuple[Path, os.stat_result]] = []
-    try:
-        for src, dst in pairs:
-            backup: Path | None = None
-            if dst.exists() or dst.is_symlink():
-                original = dst.lstat()
-                region = dst.with_suffix(".region")
-                region_lock_key = region.parent.resolve() / f".{region.name}.mx.lock"
-                is_region_locked = region_lock_key in _HELD_EXCLUSIVE_LOCKS
-                # Surface an active worker lock before refusing ordinary region replacement.
-                check_workers = dst.is_dir() and not is_region_locked and _zarr_store_is_region(dst)
-                with _output_lock(region, transient=True) if check_workers else nullcontext():
-                    validate_save_target(dst, fmt="zarr" if src.is_dir() else "file", allow_region_store=is_region_locked)
-                backup = dst.parent / f".{dst.name}.old.{os.getpid()}.{uuid.uuid4().hex}"
-                os.replace(dst, backup)
-            backups.append((dst, backup))
-            if backup is not None and not os.path.samestat(original, backup.lstat()):
-                raise OSError(f"Output destination changed before backup: '{dst}'.")
-        for src, dst in pairs:
-            identity = src.lstat()
-            os.replace(src, dst)
-            published.append((dst, identity))
-        for _, dst in pairs:
-            if not dst.exists():
-                raise OSError(f"Published output '{dst}' is missing after replacement.")
-        if verify is not None:
-            verify()
-        for dst, identity in published:
-            if not os.path.samestat(identity, dst.lstat()):
-                raise OSError(f"Published destination changed during publication: '{dst}'.")
-    except BaseException as publish_error:
-        recovery_errors: list[str] = []
-        for dst, identity in reversed(published):
-            try:
-                if (dst.exists() or dst.is_symlink()) and os.path.samestat(identity, dst.lstat()):
-                    _remove_published(dst)
-            except BaseException as exc:
-                recovery_errors.append(f"remove new '{dst}': {exc}")
-        for dst, backup in reversed(backups):
-            if backup is None or not (backup.exists() or backup.is_symlink()):
-                continue
-            try:
-                if dst.exists() or dst.is_symlink():
-                    raise OSError("destination changed during publication")
-                os.replace(backup, dst)
-            except BaseException as exc:
-                recovery_errors.append(f"restore '{dst}' from backup '{backup}': {exc}")
-        if recovery_errors:
-            raise OSError(
-                f"Output publication failed: {publish_error}. Rollback also failed; "
-                f"original backups were retained where possible. " + "; ".join(recovery_errors)
-            ) from publish_error
-        raise
-    else:
-        for _, backup in backups:
-            if backup is not None and (backup.exists() or backup.is_symlink()):
-                _cleanup_path(backup)
-
-
-def _replace_directory(src_dir: Path, dst: Path) -> None:
-    """Swap a staged directory into place with recoverable rollback."""
-    publish_staged_outputs(((src_dir, dst),))
-
 def _compute_bounded_chunks(
     shape: tuple[int, ...],
     itemsize: int,
@@ -919,118 +586,6 @@ def _common_meta_attrs(spec: OutputSpec, fmt: OutFormat, *, include_coords: bool
     if include_coords:
         out["marine_extremes_spatial_coords_json"] = json.dumps(_serialize_spatial_coords(spec.spatial_coords))
     return out
-
-# ============================================================================
-# Format normalization & magic-byte detection
-# ============================================================================
-
-def normalize_mat_layout(mat_layout: str) -> MatLayout:
-    lay = str(mat_layout).lower()
-    if lay in ("v73", "hdf5", "struct"):
-        return "v73"
-    if lay in ("detectc", "cell"):
-        return "detectc"
-    raise ValueError(f"Unsupported mat_layout='{mat_layout}'. Expected 'v73' or 'detectc'.")
-
-def resolve_out_format(
-    path: str | Path,
-    out_format: str | None = None,
-    mat_layout: str = "v73",
-) -> OutFormat:
-    """Resolve single-file output format from explicit ``out_format`` or file extension."""
-    lay = normalize_mat_layout(mat_layout)
-    if out_format is not None:
-        f = str(out_format).lower().lstrip(".")
-        mat_fmt: OutFormat = "mat_detectc" if lay == "detectc" else "mat"
-        aliases: dict[str, OutFormat] = {
-            k: v for ks, v in (
-                (("netcdf", "nc", "nc4", "netcdf4"), "netcdf"), (("mat", "mat73", "matlab"), mat_fmt),
-                (("mat_detectc", "mat_cell", "detectc"), "mat_detectc"), (("zarr",), "zarr"),
-                (("npz", "numpy"), "npz"), (("parquet", "pq"), "parquet"),
-                (("feather", "ipc", "arrow"), "feather"), (("csv",), "csv"),
-                (("csv_entries", "entries"), "csv_entries"),
-            ) for k in ks
-        }
-        if f in aliases:
-            return aliases[f]
-        raise ValueError(
-            f"Unsupported out_format='{out_format}'. Supported formats: "
-            "'netcdf' (.nc), 'mat' (.mat v7.3), 'mat_detectc' (.mat v7.3 cell), 'zarr' (.zarr), "
-            "'npz' (.npz), 'parquet' (.parquet), 'feather' (.feather), 'csv' (.csv), 'csv_entries' (.csv)."
-        )
-
-    suffix = Path(path).suffix.lower()
-    if suffix not in _EXT_TO_FORMAT:
-        raise ValueError(
-            f"Cannot infer output format from path '{path}'. "
-            "Use a supported extension (.nc, .mat, .zarr, .npz, .parquet, .feather, .csv) "
-            "or specify out_format explicitly."
-        )
-    fmt = _EXT_TO_FORMAT[suffix]
-    return "mat_detectc" if (fmt == "mat" and lay == "detectc") else fmt
-
-_FORMAT_TO_EXT: dict[OutFormat, str] = {
-    "netcdf": ".nc",
-    "mat": ".mat",
-    "mat_detectc": ".mat",
-    "zarr": ".zarr",
-    "npz": ".npz",
-    "parquet": ".parquet",
-    "feather": ".feather",
-    "csv": ".csv",
-    "csv_entries": ".csv",
-}
-
-def align_out_suffix(path: Path, fmt: OutFormat, out_format: str | None) -> Path:
-    """With an explicit out_format, make the extension match so name and content agree."""
-    if out_format is None or not str(path).strip() or not path.name:
-        return path
-    ext, suffix = _FORMAT_TO_EXT[fmt], path.suffix.lower()
-    if suffix == ext:
-        return path
-    return path.with_suffix(ext) if suffix in _EXT_TO_FORMAT else path.with_name(path.name + ext)
-
-def detect_file_format(path: Path) -> OutFormat:
-    """Detect format of an existing marine-extremes output using magic bytes, Zarr markers, or extension."""
-    if not path.exists():
-        raise FileNotFoundError(f"Output path does not exist: {path}")
-    if path.is_dir():
-        if (path / "zarr.json").exists() or (path / ".zgroup").exists():
-            return "zarr"
-        raise IsADirectoryError(
-            f"Expected a marine-extremes output file or .zarr store, got plain directory '{path}'."
-        )
-    with open(path, "rb") as fh:
-        head = fh.read(16)
-    if head.startswith(b"MATLAB 5.0"):
-        raise ValueError(
-            f"'{path}' is a legacy MATLAB v5 file; marine-extremes reads only v7.3 .mat files. "
-            "Re-run detection to produce a v7.3 file, or convert it in MATLAB: "
-            "load the file, then save(..., '-v7.3')."
-        )
-    for magic, fmt in (
-        (b"PAR1", "parquet"),
-        (b"ARROW1", "feather"),
-        (b"PK\x03\x04", "npz"),
-        (b"\x89HDF\r\n\x1a\n", "netcdf"),
-        (b"CDF", "netcdf"),
-    ):
-        if head.startswith(magic):
-            return fmt  # type: ignore[return-value]
-    if head.startswith(b"MATLAB 7.3"):
-        import h5py
-
-        try:
-            with h5py.File(str(path), "r") as fh:
-                if "MHW" in fh and "marine_extremes_meta_json" in fh:
-                    return "mat_detectc"
-        except OSError:
-            pass
-        return "mat"
-    suffix = path.suffix.lower()
-    if suffix in _EXT_TO_FORMAT:
-        return _EXT_TO_FORMAT[suffix]
-    raise ValueError(f"Unable to detect marine-extremes file format for '{path}'.")
 
 # ============================================================================
 # Shared writer protocol & buffered-grid base
