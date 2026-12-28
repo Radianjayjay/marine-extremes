@@ -461,3 +461,18 @@ def test_r2_10_noleap_iso_zero_offsets_are_accepted(offset: str) -> None:
     info = calendar.encode_time_axis(np.array([f"2001-01-01T00:00:00{offset}"]), calendar="noleap")
     value = info.raw_time[0]
     assert (value.year, value.month, value.day, value.hour, value.microsecond) == (2001, 1, 1, 0, 0)
+
+
+def test_period_clipping_warns_only_outside_requested_precision():
+    import warnings
+
+    time = xr.DataArray(pd.date_range("2001-01-15", periods=3, freq="D"), dims="time")
+    cal = encode_time_axis(time, freq="daily", calendar=None)
+    for start, end in (("1998-01-01", None), (None, "2001-01-18")):
+        with pytest.warns(UserWarning, match="clipped to available data"):
+            assert cal.extract_period_slice(start, end) == slice(0, 3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert cal.extract_period_slice(2001, "2001-01") == slice(0, 3)
+        with pytest.raises(ValueError, match="zero time steps"):
+            cal.extract_period_slice(1990, 1991)

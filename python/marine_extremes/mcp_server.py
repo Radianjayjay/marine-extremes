@@ -30,7 +30,8 @@ except ImportError:  # pragma: no cover
 
 
 # MCP SDK v2 dispatches sync tools on anyio worker threads; serialize file I/O and warnings.catch_warnings.
-_MCP_IO_LOCK = threading.Lock()
+_MCP_IO_LOCK = threading.RLock()
+_MCP_READ_WORKER = threading.Lock()
 
 
 def _to_jsonable(val: Any) -> Any:
@@ -503,14 +504,33 @@ def summarize_result(
             res.close()
 
 
-def _wrap_tool(fn: Any, err_cls: type[Exception]) -> Any:
+def _wrap_tool(fn: Any, err_cls: type[Exception] | None) -> Any:
     """Wrap a tool function so expected input/I/O failures surface as MCP ToolError."""
+
+    read_only = fn in (inspect_dataset, query_events, summarize_result)
 
     @functools.wraps(fn)
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
         try:
-            return fn(*args, **kwargs)
+            if not read_only:
+                return fn(*args, **kwargs)
+            if _MCP_IO_LOCK.acquire(blocking=False):
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    _MCP_IO_LOCK.release()
+
+            # Keep netCDF/HDF5 and warning state isolated from a running detection.
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            with _MCP_READ_WORKER, ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn")
+            ) as worker:
+                return worker.submit(fn, *args, **kwargs).result()
         except (LookupError, ValueError, TypeError, OSError, ImportError, NotImplementedError, MemoryError) as exc:
+            if err_cls is None:
+                raise
             raise err_cls(str(exc)) from exc
 
     return _wrapped
@@ -565,7 +585,7 @@ def create_mcp_server() -> Any:
         ),
     )
     for fn in (inspect_dataset, run_config, detect_extremes, query_events, summarize_result):
-        server.tool()(_wrap_tool(fn, tool_error_cls) if tool_error_cls is not None else fn)
+        server.tool()(_wrap_tool(fn, tool_error_cls))
     return server
 
 

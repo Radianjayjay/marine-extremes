@@ -611,3 +611,15 @@ def test_mcp_paired_coordinates_and_diagnostics(tmp_path):
         assert ds.event_high_ts.sum() == 20
     answer = mcp_server.query_events(str(out), coords={"lat": 6., "lon": 180.})
     assert answer["events"][0]["pixel_idx"] == 1
+
+
+def test_registered_inspection_does_not_wait_for_detection(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "series.nc"
+    xr.Dataset({"sst": ("time", np.ones(5))}, coords={"time": pd.date_range("2001", periods=5)}).to_netcdf(path)
+    inspect = mcp_server._wrap_tool(mcp_server.inspect_dataset, ValueError)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with mcp_server._MCP_IO_LOCK:
+            result = pool.submit(inspect, str(path)).result(timeout=30)
+    assert result["time_range"]["n_steps"] == 5

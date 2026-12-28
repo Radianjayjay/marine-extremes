@@ -7,6 +7,7 @@ import hashlib
 import multiprocessing as _mp
 import re
 import stat as stat_mod
+import threading
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -51,23 +52,41 @@ def metadata_only():
     finally:
         _METADATA_ONLY.reset(token)
 _PROBE_CACHE_MAX_ENTRIES = 65_536
+_PROBE_TIME_LIMIT = 64 << 20
+_probe_time_bytes = 0
+_probe_lock = threading.Lock()
 _PROBE_CACHE: OrderedDict[tuple[Any, ...], _FileProbe] = OrderedDict()
 
 def _probe_cache_get(key: tuple[Any, ...] | None) -> _FileProbe | None:
     if key is None:
         return None
-    probe = _PROBE_CACHE.get(key)
-    if probe is not None:
-        _PROBE_CACHE.move_to_end(key)
-    return probe
+    with _probe_lock:
+        probe = _PROBE_CACHE.get(key)
+        if probe is not None:
+            _PROBE_CACHE.move_to_end(key)
+        return probe
+
 
 def _probe_cache_put(key: tuple[Any, ...] | None, probe: _FileProbe) -> None:
+    global _probe_time_bytes
     if key is None:
         return
-    _PROBE_CACHE[key] = probe
-    _PROBE_CACHE.move_to_end(key)
-    while len(_PROBE_CACHE) > _PROBE_CACHE_MAX_ENTRIES:
-        _PROBE_CACHE.popitem(last=False)
+    size = probe.time_days.nbytes if probe.time_days is not None else 0
+    with _probe_lock:
+        if not _PROBE_CACHE:
+            _probe_time_bytes = 0
+        old = _PROBE_CACHE.pop(key, None)
+        if old is not None and old.time_days is not None:
+            _probe_time_bytes -= old.time_days.nbytes
+        if size > _PROBE_TIME_LIMIT:
+            return
+        _PROBE_CACHE[key] = probe
+        _probe_time_bytes += size
+        while len(_PROBE_CACHE) > _PROBE_CACHE_MAX_ENTRIES or _probe_time_bytes > _PROBE_TIME_LIMIT:
+            _, old = _PROBE_CACHE.popitem(last=False)
+            if old.time_days is not None:
+                _probe_time_bytes -= old.time_days.nbytes
+
 
 @dataclass(frozen=True)
 class _VarMeta:

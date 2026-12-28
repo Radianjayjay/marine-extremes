@@ -54,7 +54,7 @@
 | `squeeze_singleton` | `False` | `False` 保留全部维度。`True` 在按 `region` 裁剪后压缩长度为 1 的非时间维，但保留因裁剪而只剩一行或一列的水平维。传入维度名（如 `"depth"`）或名称列表可显式压缩指定维度，裁剪后长度不为 1 时报错。 |
 | `calendar` | `None` | 显式指定日历（`"standard"`、`"gregorian"`、`"proleptic_gregorian"`、`"noleap"`、`"365_day"`、`"360_day"`、`"all_leap"`、`"366_day"`、`"julian"`）。设为 `None` 时自动读 `cftime` 日历，`datetime64` 默认按公历处理。 |
 | `freq` | `"daily"` | 时间步长尺度。`"daily"` 对应 Hobday (2016) 逐日默认参数（`window_half_width=5`、`smooth_width=31`、`min_duration=5`、`max_gap=2`）；`"monthly"` 对应 Jacox (2020) 逐月默认参数（`window_half_width=0`、`smooth_width=1`、`min_duration=1`、`max_gap=0`）。 |
-| `detect_period` | `None` | 传入 `(start, end)`（日期字符串、整数年份或 `None` 表示不设上限）限定输出事件与格点时间序列的连续时段，只控制输出窗口，与气候态基准期互不影响；`None` 对全时段检测。 |
+| `detect_period` | `None` | 传入 `(start, end)`（日期字符串、整数年份或 `None` 表示不设上限）限定输出事件与格点时间序列的连续时段，只控制输出窗口，与气候态基准期互不影响；`None` 对全时段检测。按指定的日期精度判断，边界超出输入范围时会发出警告并取交集。没有交集时报错。 |
 
 ### 事件、基线与算法参数
 
@@ -130,7 +130,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `out_format` | `None` | 强制指定输出格式，优先级高于 `out` 扩展名（若后缀对不上会自动改写成所选格式的后缀）：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`、`"csv_entries"`（`"entries"`）。 |
 | `mat_layout` | `"v73"` | `.mat` 写入布局，两档都是无 2 GB 上限的 v7.3 HDF5：`"v73"` 流式写入格点场、事件结构体与 CSR `grid_offsets`（支持 O(1) 懒查表）；`"detectc"` 缓冲组装并写入兼容 MATLAB `m_mhw1.0` 的 `MHW` 元胞结构。 |
 | `clim_out` | `None` | 可选轻量化气候态副输出路径（`.nc`/`.zarr`），同遍流式写出 `seas`、`thresh_high`、`thresh_low`（及可选 `n_valid`、`trend_*`），即使主输出 `out` 为表格格式（`.parquet`/`.csv`/`.feather`）或纯内存也可用；格式与 `mx.compute_climatology()` 及 `ExternalClimatology.from_dataset()` 完全一致。 |
-| `shard` | `None` | Zarr 初始化和各分片的输出精度应保持一致。降精度写入 float32 缓存后，转回 float64 无法恢复已丢失的精度。0 起始空间分片规格（`"auto"`、`"i/N"`、`(i, N)` 或 `mx.ShardSpec(i, N)`，满足 `0 <= i < N`），同样支持 `compute_climatology()`、`open_spool()`、`run_from_config()` 与 `marine-extremes-run --shard`。`"auto"` 自动识别 Slurm 作业数组（`SLURM_ARRAY_TASK_ID`）、PBS 作业数组（`PBS_ARRAY_INDEX`/`PBS_ARRAYID` 配合 `PBS_ARRAY_RANGE` 或 `MX_SHARD_COUNT`）及 MPI rank/size（`OMPI_COMM_WORLD_RANK`/`SIZE`、`PMI_RANK`/`SIZE`）。除非启用 `zarr_region=True`，输出（含 `clim_out`）自动追加 `stem.shard_0000_of_0016.ext` 后缀。 |
+| `shard` | `None` | Zarr 初始化和各分片的输出精度应保持一致。降精度写入 float32 缓存后，转回 float64 无法恢复已丢失的精度。0 起始空间分片规格（`"auto"`、`"i/N"`、`(i, N)` 或 `mx.ShardSpec(i, N)`，满足 `0 <= i < N`），同样支持 `compute_climatology()`、`open_spool()`、`run_from_config()` 与 `marine-extremes-run --shard`。`"auto"` 自动识别 Slurm 作业数组（`SLURM_ARRAY_TASK_ID`）、PBS 作业数组（`PBS_ARRAY_INDEX`/`PBS_ARRAYID` 配合 `PBS_ARRAY_RANGE` 或 `MX_SHARD_COUNT`）及 MPI rank/size（`OMPI_COMM_WORLD_RANK`/`SIZE`、`PMI_RANK`/`SIZE`）。除非启用 `zarr_region=True`，输出（含 `clim_out`）自动追加 `stem.shard_0000_of_0016.ext` 后缀。已有分片标签的编号和总数必须与请求一致。匹配时直接沿用。 |
 | `zarr_region` | `False` | Zarr 零合并并发区域写入模式。须配合 `shard=...` 及经 `mx.init_zarr_output(..., shard_count=N)` 或 `marine-extremes-run config.yaml --init-zarr --shards N` 预初始化的 `.zarr` 存储（块边界按分片宽度最大公约数严格对齐，无分块锁冲突）。格点场直接并发写入各自空间区域、免合片；事件表写入配套分片 Parquet（`stem.shard_0000_of_0016.parquet`）。 |
 | `progress` | `False` | 向 `stderr` 节流打印分块进度与 ETA（同时写入 `logging.getLogger("marine_extremes")`）。结构化耗时拆解（`io_strategy`、`n_tiles`、`preread_sec`、`io_sec`、`prep_sec`、`compute_sec`、`write_sec`、`total_sec`）始终记录在返回的 `result.metadata["timing_breakdown"]`（落盘元数据记录 finalize 前瓦片耗时，`.feather` 仅在内存中保留）。 |
 
@@ -272,6 +272,8 @@ slope = events.annual_count_trend(range(1991, 2021), event_type="high")
 `cache_dir` 会让 `auto` 选择条带缓存。它可传给 `detect()` 或 `open_spool()`。计算气候态时先打开缓存，再调用 `mx.compute_climatology(sp)`。运行时看 `result.metadata["io_reason"]` 和 `result.metadata.get("cache_hit")`。后者缺失表示未使用持久缓存。临时盘不足时自动策略会告警并回退，显式指定的缓存目录需要足够的可用空间。
 
 ### MCP 数据检查与运行
+
+当服务正在读写文件或执行检测时，可以用独立进程逐个处理并发的只读请求。请只查询已完成的输出，并为该进程预留内存。
 
 用户要求先看文件时，`inspect_dataset` 会读取指定输入的元数据和坐标。通配符可能打开多个文件。查看 `data_vars` 中的单位和维度，并结合 `recommended_var`、`time_range` 和 `notes` 判断是否需要补充信息。至少有 3 个时间点且通过相应日历连续性检查时，`recommended_freq` 返回 `daily` 或 `monthly`，否则为 `null`。建议只反映时间坐标，无法判断变量是否为日均值或月均值，也无法排除变量内部缺测。
 

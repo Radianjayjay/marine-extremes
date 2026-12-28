@@ -423,6 +423,7 @@ def test_one_sided_percentile(tmp_path, event, value, unused):
     config_backend.plan_from_config(_write_yaml(tmp_path, result))
 
 # From test_v1_r1_core_runtime_config_fixes.py
+@pytest.mark.skipif(NODE is None, reason="Node.js is required")
 def test_r1_s08_config_builder_threshold_window_cap_and_import() -> None:
     html = BUILDER_PATH.read_text(encoding="utf-8")
     assert 'max="65535"' in html
@@ -510,7 +511,7 @@ const sampleObj = {
 importYaml(JSON.stringify(sampleObj));
 """
     proc = subprocess.run(
-        ["node", "-e", node_test, str(BUILDER_PATH)],
+        [NODE, "-e", node_test, str(BUILDER_PATH)],
         capture_output=True,
         text=True,
         check=False,

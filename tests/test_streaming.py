@@ -1332,3 +1332,19 @@ def test_preread_uses_streaming_tile_loader():
         np.testing.assert_array_equal(opened.da.values, data.values.T)
     finally:
         opened.close()
+
+
+def test_probe_time_budget_evicts_lru_and_skips_oversized_entries(monkeypatch):
+    from collections import OrderedDict
+
+    from marine_extremes.inputs import probe
+
+    monkeypatch.setattr(probe, "_PROBE_CACHE", OrderedDict())
+    monkeypatch.setattr(probe, "_probe_time_bytes", 0)
+    monkeypatch.setattr(probe, "_PROBE_TIME_LIMIT", 16)
+    for key in "aba":
+        probe._probe_cache_put((key,), probe._FileProbe(key, np.zeros(1)))
+    probe._probe_cache_put(("c",), probe._FileProbe("c", np.zeros(1)))
+    probe._probe_cache_put(("d",), probe._FileProbe("d", np.zeros(3)))
+    assert list(probe._PROBE_CACHE) == [("a",), ("c",)]
+    assert probe._probe_time_bytes == 16

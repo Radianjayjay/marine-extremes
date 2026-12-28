@@ -1890,7 +1890,7 @@ def test_stale_sweep_skips_direct_file_lock(tmp_path):
     with locked.open("wb") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         os.utime(locked, (1, 1))
-        common._sweep_stale_stages(target, set())
+        common._sweep_stale_stages(target.parent, {(target.stem, target.suffix)}, set())
         assert locked.exists()
 
 def _assert_same_result(actual, expected) -> None:
@@ -2193,3 +2193,34 @@ def test_reader_uses_one_allowance(monkeypatch):
     workers, steps, _ = _rc2iogeo_spool.direct_reader_limits(opened, 900 * mib, da.nbytes, resources=resources)
     assert workers == 2 and steps > 0
     assert 256 + workers * (256 + 8 * steps) <= 900
+
+
+def test_publication_sweeps_once_and_ignores_foreign_pid(tmp_path, monkeypatch):
+    from marine_extremes.io import staging
+
+    pairs = []
+    for name in ("a.nc", "b.nc"):
+        target = tmp_path / name
+        stage = common._staging_path(target, object())
+        stage.write_bytes(b"new")
+        pairs.append((stage, target))
+    foreign = tmp_path / f".a.tmp.{os.getppid()}.0123456789abcdef.123.12345678.nc"
+    foreign.write_bytes(b"old")
+    os.utime(foreign, (1, 1))
+    unrelated = tmp_path / ".a.nc.tmp.123.456.12345678"
+    unrelated.write_bytes(b"keep")
+    os.utime(unrelated, (1, 1))
+    scans = []
+    original = Path.iterdir
+
+    def counted(path):
+        scans.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", counted)
+    monkeypatch.setattr(staging, "_HOST_ID", "fedcba9876543210")
+    common.publish_staged_outputs(pairs)
+    assert scans == [tmp_path.resolve()]
+    assert not foreign.exists()
+    assert unrelated.exists()
+    assert all(target.read_bytes() == b"new" for _, target in pairs)

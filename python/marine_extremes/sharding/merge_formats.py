@@ -7,7 +7,6 @@ import csv
 import heapq
 import json
 import math
-import re
 import shutil
 import tempfile
 import warnings
@@ -45,7 +44,7 @@ from marine_extremes.io.zarr import (
 )
 from marine_extremes.sharding import merge as _merge
 from marine_extremes.sharding.catalog import _merge_parquet_summaries, parquet_index
-from marine_extremes.sharding.partition import SHARD_META_KEYS, ShardSpec
+from marine_extremes.sharding.partition import _SHARD_FILENAME_RE, SHARD_META_KEYS, ShardSpec
 from marine_extremes.sharding.validation import (
     _coords_equal,
     _extract_shard_csr_slice,
@@ -56,7 +55,6 @@ from marine_extremes.sharding.validation import (
 )
 from marine_extremes.streaming import iter_shard_tiles
 
-_SHARD_FILENAME_RE = re.compile(r"\.shard_(\d+)_of_(\d+)(?:\.[^.]+)?$")
 
 def _validate_grid_shard_schemas(
     paths: list[Path],

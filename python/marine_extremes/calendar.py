@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -154,6 +155,23 @@ class CalendarInfo:
         lo, hi = int(idx[0]), int(idx[-1]) + 1
         if not np.all(mask[lo:hi]):
             raise ValueError("Detection time range must be contiguous.")
+        for bound, i in ((start, 0), (end, -1)):
+            if bound is None:
+                continue
+            # Compare at the requested precision, including month-stamped monthly data.
+            match = _DATE_RE.match(bound) if isinstance(bound, str) else None
+            year_only = isinstance(bound, (int, np.integer)) or (match and match[4] and not match[5])
+            month_only = self.freq == "monthly" or (match and match[5] and not match[6])
+            scale = 10000 if year_only else 100 if month_only else 1
+            requested = date_to_ymd_key(bound, is_end=i == -1) // scale
+            edge = (int(self.years[i]) * 10000 + int(self.months[i]) * 100 + int(self.days[i])) // scale
+            if (i == 0 and requested < edge) or (i == -1 and requested > edge):
+                warnings.warn(
+                    f"Requested period {start!r} to {end!r} clipped to available data "
+                    f"({self.raw_time[lo]} to {self.raw_time[hi - 1]}).",
+                    stacklevel=3,
+                )
+                break
         return slice(lo, hi)
 
     def slice_with_window_buffer(self, start: Any | None, end: Any | None, window_half_width: int) -> tuple[slice, np.ndarray]:

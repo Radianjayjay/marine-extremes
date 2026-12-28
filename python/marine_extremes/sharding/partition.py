@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+_SHARD_FILENAME_RE = re.compile(r"\.shard_(\d+)_of_(\d+)(?:\.[^.]+)?$")
+
 SHARD_META_KEYS: frozenset[str] = frozenset(
     {
         "shard_index",
@@ -271,6 +273,11 @@ def shard_output_path(path: Path, shard: ShardSpec) -> Path:
     """Format a shard-specific output path: ``stem.shard_{index:04d}_of_{count:04d}.ext``."""
     p = Path(path)
     tag = f".shard_{shard.index:04d}_of_{shard.count:04d}"
+    match = _SHARD_FILENAME_RE.search(p.name)
+    if match:
+        if tuple(map(int, match.groups())) != (shard.index, shard.count):
+            raise ValueError(f"Output path '{p}' conflicts with requested shard {tag}.")
+        return p
     if p.suffix:
         return p.with_name(f"{p.stem}{tag}{p.suffix}")
     return p.with_name(f"{p.name}{tag}")

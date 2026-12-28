@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
@@ -14,14 +16,20 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from marine_extremes.inputs.paths import _paths_overlap
 from marine_extremes.io.formats import _EXT_TO_FORMAT
+
+_HOST_ID = hashlib.blake2s(socket.gethostname().encode(), digest_size=8).hexdigest()
+_STAGE_NAME = re.compile(
+    r"\.(.+)\.tmp\.(\d+)\.(?:([0-9a-f]{16})\.)?\d+\.[0-9a-f]{8}(\.[^.]+)?"
+)
 
 
 def _staging_path(path: Path, owner: Any) -> Path:
     """Build a unique sibling temp path for atomic replacement on finalize."""
     suffix = path.suffix
     stem = path.name[: -len(suffix)] if suffix else path.name
-    return path.parent / f".{stem}.tmp.{os.getpid()}.{id(owner)}.{uuid.uuid4().hex[:8]}{suffix}"
+    return path.parent / f".{stem}.tmp.{os.getpid()}.{_HOST_ID}.{id(owner)}.{uuid.uuid4().hex[:8]}{suffix}"
 
 def _cleanup_path(path: Path | None) -> None:
     """Best-effort removal of an uncommitted staging file, symlink, or directory."""
@@ -34,12 +42,6 @@ def _cleanup_path(path: Path | None) -> None:
             path.unlink(missing_ok=True)
     except Exception:
         pass
-
-def _paths_overlap(a: Path, b: Path) -> bool:
-    """Return whether two resolved paths are identical or nested."""
-    ar, br = a.resolve(strict=False), b.resolve(strict=False)
-    return ar == br or ar in br.parents or br in ar.parents
-
 
 def _zarr_store_attrs(path: Path) -> dict[str, Any]:
     """Read root attributes from a Zarr v2/v3 directory without opening it for writing."""
@@ -199,11 +201,12 @@ class _StageLock:
             self._lock = None
 
 
-def _stage_owner_alive_elsewhere(stage: Path) -> bool:
+def _stage_owner_alive_elsewhere(pid: int, host: str | None) -> bool:
     """True when another live process on this host created ``stage`` (never checked on Windows)."""
     if os.name == "nt":  # os.kill(pid, 0) terminates the target on Windows.
         return False
-    pid = int(stage.name.rsplit(".tmp.", 1)[1].split(".", 1)[0])
+    if host is not None and host != _HOST_ID:
+        return False
     if pid == os.getpid():
         # This process protects its own stages through _StageLock and the ``active`` set instead.
         return False
@@ -216,15 +219,18 @@ def _stage_owner_alive_elsewhere(stage: Path) -> bool:
     return True
 
 
-def _sweep_stale_stages(target: Path, active: set[Path]) -> None:
-    """Remove only abandoned siblings matching _staging_path's exact naming convention."""
-    pattern = re.compile(rf"\.{re.escape(target.stem)}\.tmp\.\d+\.\d+\.[0-9a-f]{{8}}{re.escape(target.suffix)}")
+def _sweep_stale_stages(parent: Path, targets: set[tuple[str, str]], active: set[Path]) -> None:
+    """Check all publication targets in this directory in one pass."""
     cutoff = time.time() - 86400
-    for stage in target.parent.iterdir():
-        if stage in active or not pattern.fullmatch(stage.name):
+    for stage in parent.iterdir():
+        match = _STAGE_NAME.fullmatch(stage.name)
+        if not match or stage in active:
+            continue
+        stem, pid, host, suffix = match.groups()
+        if (stem, suffix or "") not in targets:
             continue
         try:
-            if stage.is_symlink() or stage.lstat().st_mtime >= cutoff or _stage_owner_alive_elsewhere(stage):
+            if stage.is_symlink() or stage.lstat().st_mtime >= cutoff or _stage_owner_alive_elsewhere(int(pid), host):
                 continue
             with _output_lock(stage, transient=True), ExitStack() as locks:
                 if os.name != "nt" and stage.is_file():
@@ -283,9 +289,12 @@ def publish_staged_outputs(
         if len(targets) != len(pairs):
             raise ValueError("Duplicate publication destination.")
         active = {src.parent.resolve() / src.name for src, _ in pairs}
+        by_parent: dict[Path, set[tuple[str, str]]] = {}
         for target in targets:
             locks.enter_context(_output_lock(target, transient=True))
-            _sweep_stale_stages(target, active)
+            by_parent.setdefault(target.parent, set()).add((target.stem, target.suffix))
+        for parent, names in by_parent.items():
+            _sweep_stale_stages(parent, names, active)
         _publish_locked(pairs, verify)
 
 

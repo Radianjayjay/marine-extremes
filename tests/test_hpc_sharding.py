@@ -3079,3 +3079,12 @@ def test_f09_init_zarr_output_matches_detrended_replay_working_dtype(tmp_path: P
     root_rw.attrs['marine_extremes_metadata_json'] = json.dumps(meta)
     with pytest.raises(ValueError, match='working_dtype'):
         mx.detect(da, baseline=ext, shard='1/2', out=store, zarr_region=True, return_intensity_ts=True, working_dtype='auto')
+
+
+def test_shard_output_path_is_idempotent_and_rejects_conflicts():
+    spec = ShardSpec(0, 2)
+    for name in ("result.parquet", "result"):
+        path = shard_output_path(Path(name), spec)
+        assert shard_output_path(path, spec) == path
+        with pytest.raises(ValueError, match="conflicts"):
+            shard_output_path(path, ShardSpec(1, 2))
