@@ -736,6 +736,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         resume=args.resume,
     ) as result:
         dest = result.out_path if result.out_path is not None else "in-memory"
+        if paths := result.metadata.get("output_paths"):
+            dest = f"{len(paths)} files ({paths[0]} ... {paths[-1]})"
         n_events = len(result.events) if result.events is not None else 0
         print(f"Done: {n_events} events -> {dest}")
 

@@ -947,6 +947,7 @@ class SpoolHandle:
     ) -> None:
         self.da = da_meta
         self.da.encoding["_mx_decode_policy"] = spool.decode_policy
+        self.da.encoding["_mx_decoded_dtype"] = str(source_dtype)
         self.time_dim = time_dim
         self.spatial_dims = spatial_dims
         self.spatial_shape = spatial_shape

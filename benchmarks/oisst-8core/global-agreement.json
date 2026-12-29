@@ -1,0 +1,35 @@
+{
+  "single_double": {
+    "left_catalog": "float32",
+    "right_catalog": "float64",
+    "left": 4344043,
+    "right": 4344899,
+    "same": 4336896,
+    "left_only": 7147,
+    "right_only": 8003,
+    "cells_differ": 6105,
+    "cells_counts_differ": 1532
+  },
+  "single_matlab": {
+    "left_catalog": "float32",
+    "right_catalog": "m_mhw detectc_cpu",
+    "left": 4344043,
+    "right": 4344899,
+    "same": 4336896,
+    "left_only": 7147,
+    "right_only": 8003,
+    "cells_differ": 6105,
+    "cells_counts_differ": 1532
+  },
+  "double_matlab": {
+    "left_catalog": "float64",
+    "right_catalog": "m_mhw detectc_cpu",
+    "left": 4344899,
+    "right": 4344899,
+    "same": 4344897,
+    "left_only": 2,
+    "right_only": 2,
+    "cells_differ": 2,
+    "cells_counts_differ": 0
+  }
+}

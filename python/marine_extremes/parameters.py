@@ -228,7 +228,7 @@ def _experiment_metadata(params, base, input_hash, cal_det, tile_dtype) -> dict[
 
     fields = {
         **params, "marine_extremes_version": __version__, "provenance_schema": 2,
-        "working_dtype": str(tile_dtype), "calendar": cal_det.calendar,
+        "working_dtype": str(tile_dtype), "compute_dtype": "float64", "calendar": cal_det.calendar,
         "detect_period": [str(cal_det.raw_time[0]), str(cal_det.raw_time[-1])],
         "det_time_len": len(cal_det.raw_time),
     }
@@ -241,6 +241,7 @@ def _experiment_metadata(params, base, input_hash, cal_det, tile_dtype) -> dict[
 def _output_metadata(opened, var, base, cal_det, clim_dtype, intensity_dtype, events_dtype, diagnostics):
     """Keep the initialized store and its writers on the same output schema."""
     fields = {
+        "decoded_dtype": opened.decoded_dtype, "decode_policy": opened.decode_policy,
         "variable": opened.da.name or var or "value",
         "units": str(opened.da.attrs.get("units", "")),
         "baseline": repr(base),

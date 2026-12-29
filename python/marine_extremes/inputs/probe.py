@@ -521,7 +521,7 @@ def _probe_file_netcdf4(
                     return None
                 if vname in hash_specs:
                     attrs_l = {str(k).lower() for k in ncvar.ncattrs()}
-                    if mask_and_scale and (attrs_l & _CF_RANGE_ATTR_KEYS):
+                    if mask_and_scale and (attrs_l & (_CF_RANGE_ATTR_KEYS | {"scale_factor", "add_offset"})):
                         return None
                 matched_var_meta[vname] = template_var_meta[vname]
 

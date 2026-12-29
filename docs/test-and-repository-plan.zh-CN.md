@@ -8,7 +8,7 @@
 
 - 32 个测试文件保留全部 1,076 项用例，按函数和参数 ID 核对，数量与出现次数一致。测试仍以领域文件为主，保留 `tests/property/` 子目录。
 - `tests/synthetic_data.py` 提供合成数据。`tests/scientific_oracle.py` 独立计算参考值，科学对照与比对工具回归分别放在 `test_scientific_oracle.py` 和 `test_parity_validator.py`。
-- `inputs/` 负责输入解码、探测、清单、区域和瓦片。掩膜规则与执行在 `masking.py` 内分离。`baseline_specs.py` 管理基线定义，`catalog_store.py` 管理事件存储。`io/formats.py` 处理格式，`io/staging.py` 处理暂存发布，`sharding/merge_formats.py` 负责各格式的合并。
+- `inputs/` 负责输入解码、探测、清单、区域和分块。掩膜规则与执行在 `masking.py` 内分离。`baseline_specs.py` 管理基线定义，`catalog_store.py` 管理事件存储。`io/formats.py` 处理格式，`io/staging.py` 处理暂存发布，`sharding/merge_formats.py` 负责各格式的合并。
 - 三路复核后，提交 `0c6943f` 修正整分片迭代和预读时对原有函数替换的支持。新增两项回归，现有 1,078 项。重新构建的 wheel 包含 51 个 Python 模块。31 个公开名称和其中 27 个函数或类的签名与整合前一致。
 - 合成数据对照共用同一个 Rust 扩展，只验证 Python 层的变化。已发布的 0.2.4 二进制包、外部旧版样本和集群实测仍需独立验收。
 
@@ -49,7 +49,7 @@
 ## 生产代码与 CI
 
 - 先统一规则。独立 Zarr 的清单校验由 `io/zarr.py` 负责，合并模块负责顺序、拼接、发布和删除。共享 Zarr 另验公共坐标和各分片标记。时间偏移解析统一归日历模块。
-- 再按职责拆 `streaming.py`。先迁独立的 CF 打包值解码，再迁多文件探测与清单构造。输入打开、资源关闭、瓦片读取分步调整。每步检查直接读取、预读、spool 和外部基线结果。保持公共 API 和 Rust 数值实现稳定。
+- 再按职责拆 `streaming.py`。先迁独立的 CF 打包值解码，再迁多文件探测与清单构造。输入打开、资源关闭、分块读取分步调整。每步检查直接读取、预读、spool 和外部基线结果。保持公共 API 和 Rust 数值实现稳定。
 - 现有 CI 保留 Python 3.11–3.14 的完整测试和 Rust 检查。先测量耗时，再决定是否按文件分组并行。各组使用独立临时目录，核对用例并集和重复项。仅注册 pytest 标记不会自动分组。
 - 本地快速检查可用 `python -m pytest tests/test_calendars.py tests/test_hpc_sharding.py -k 'iso_offset or inventory_protects'`。完整回归用 `python -m pytest -q -rs --durations=15`。外部旧版样本用 `MX_LEGACY_SAMPLES_DIR` 单独验收，缺样本明确列为未验证。
 - 在单独的集群验收中按相同输入和配置比较旧版与候选版，保存版本、耗时、峰值内存、事件和格点差异。预期科学差异逐项对照迁移文档。未解释的数值变化、静默损坏、失败后删除源分片均阻止发布。

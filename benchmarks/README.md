@@ -1,5 +1,7 @@
 # marine-extremes benchmarks
 
+The [global OISST benchmark](oisst-8core/README.md) compares single and double precision using eight physical cores. Timings for other tools come from separate eight-core runs on cluster nodes. Historical benchmarks below document their own hardware and workloads.
+
 All benchmark scripts live at their stable top-level paths for backward
 compatibility, with shared array generation and measurement helpers under
 `benchmarks/common/`:
@@ -88,7 +90,7 @@ Competitor parity re-runs and Group HPC M6 benchmarks are explicitly **deferred/
 
 ## Group HPC cluster results (M4: v0.2.5 vs v0.2.4, Wave 0–3)
 
-All numbers below were measured on the same Torque/PBS cluster (`Intel Xeon Gold 6132`, dual-socket 28 cores/node, CentOS 6 `Linux 2.6.32-696.el6.x86_64`, `RAYON_NUM_THREADS=24`, `OPENBLAS_NUM_THREADS=1`, `ulimit -n=1024`, Python 3.11.13). Every benchmark ran in an isolated compute node (`node02`/`node03`/`node04`), and all v0.2.5 event counts matched v0.2.4 with **0-diff parity**.
+All numbers below were measured on the same Torque/PBS cluster (dual-socket 28 cores/node, CentOS 6 `Linux 2.6.32-696.el6.x86_64`, `RAYON_NUM_THREADS=24`, `OPENBLAS_NUM_THREADS=1`, `ulimit -n=1024`, Python 3.11.13). Every benchmark ran in an isolated compute node (`node02`/`node03`/`node04`), and all v0.2.5 event counts matched v0.2.4 with **0-diff parity**.
 
 ### Direct v0.2.5 vs v0.2.4 apples-to-apples regressions (M4)
 
@@ -123,7 +125,7 @@ All numbers below were measured on the same Torque/PBS cluster (`Intel Xeon Gold
 **Host / environment record (M4 & `full_suite_025` HPC cluster)**
 
 - Cluster / partition: Torque/PBS `batch` (M4 spot regressions: `node02–node04`; `full_suite_025` Waves 1–3: all 4 nodes `node01–node04`, `112` physical cores)
-- CPU model / cores: Dual-socket Intel Xeon Gold 6132 @ 2.60 GHz (28 physical cores / node)
+- CPU cores: 28 physical cores per node
 - OS / kernel: CentOS 6 (`Linux 2.6.32-696.el6.x86_64`, glibc 2.17; `manylinux2014_x86_64` ABI3 wheel; `numpy<2.3`)
 - Python / Rust: Python 3.11.13 (cluster) / Python 3.14.7 (local), PyO3 `abi3-py311`, Rust release profile (`opt-level=3`, `lto=thin`)
 - Baseline vs candidate: `v0.2.4` (`backup/pre-v0.2.5`, `2b902b5`) vs `v0.2.5` (`feat/v0.2.5`)

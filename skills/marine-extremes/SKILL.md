@@ -1,14 +1,16 @@
 ---
 name: marine-extremes
 description: >
-  Use marine-extremes for marine heatwaves (MHW, 海洋热浪), marine cold spells
-  (MCS, 海洋冷事件), high or low extremes of temperature, salinity, oxygen,
-  pH, pCO2 and chlorophyll. Inspect daily or monthly station, NetCDF and Zarr
+  Use marine-extremes for high and low extremes in scalar ocean variables such as
+  salinity, oxygen, pH, pCO2, chlorophyll and temperature. Temperature examples
+  include marine heatwaves (MHW, 海洋热浪) and marine cold spells (MCS, 海洋冷事件). Inspect daily or monthly station, NetCDF and Zarr
   data, prepare or run config.yaml locally or on HPC, query saved events and
   Parquet shards, and analyze anomalies, thresholds and compound events.
 ---
 
 # Marine extremes
+
+Use the [marine-extremes](https://github.com/Radianjayjay/marine-extremes) Python package. Import it with `import marine_extremes as mx` or run configurations with `marine-extremes-run`.
 
 Respond in the user's language. Start with the requested outcome. Explain a baseline as the period defining normal conditions, and a detection period as the dates searched for events. Distinguish advice, prepared commands, submitted jobs and verified results.
 
@@ -20,8 +22,8 @@ Respond in the user's language. Start with the requested outcome. Explain a base
 | “What is in my file?” or “不知道变量名，请先检查” | Inspect the specified input only. Report findings and stop if the user requested inspection only. |
 | “Review this config” or “write commands for me” | Read or prepare the text. `run_config` and the CLI both **execute** the job. |
 | An authorized run with a config, explicit settings or accepted defaults | Reuse the settings. Resolve only consequential gaps and conflicts before running. |
-| New detection without settings | Ask once who runs it and where, if unknown. Immediately offer the configuration page. Avoid unsolicited file searches, probes, tests or benchmarks. |
-| No data, wants a demonstration | Use 13 daily values in °C (`[20] + [24]*5 + [20] + [16]*5 + [20]`) with `event="both"` and `mx.FixedThreshold(threshold_high=23, threshold_low=17, climatology=20)` or `python examples/quickstart.py` from the matching checkout. Label simulation and illustrative thresholds clearly. |
+| New detection without settings | Start with a clickable link to the Config Builder (see below). Guide the user through paths, variable, high/low/both and baseline. Use metadata and coordinates from the specified input to help fill the form. Ask for the copied AI prompt or downloaded `config.yaml`. Do not assume SST or start a trial without approval. |
+| No data, wants a demonstration | Ask which ocean variable to simulate. Use 13 daily values and thresholds in its units. For temperature in °C, use (`[20] + [24]*5 + [20] + [16]*5 + [20]`) with `event="both"` and `mx.FixedThreshold(threshold_high=23, threshold_low=17, climatology=20)` or `python examples/quickstart.py` from the matching checkout. Label simulation and illustrative thresholds clearly. |
 
 Respect the requested scope. An inspection does not authorize a trial. A trial does not authorize processing the full dataset. Never ask for passwords or private keys.
 
@@ -40,9 +42,19 @@ python -c 'import sys; from marine_extremes.mcp_server import inspect_dataset; p
 
 ## Prepare one configuration
 
+Default to one output. For NetCDF splits set `output_layout` to `input`, `yearly`, `monthly` or `latitude` (optional `lat_chunk_size`, default 20 rows). Leave `shard` unset. Confirm scratch space for the full result and use fresh filenames. Events stay in their start period. Read actual paths from `metadata.output_paths`.
+
 Ask about missing execution details together. Options include running here, on an authorized compute node, through PBS/Slurm, or preparing files for the user to upload. On a cluster, clarify the scheduler or compute node before launching a large job.
 
-Use `docs/config-builder.html` from the same checkout for development builds. If unavailable, ask for the checkout location or offer chat configuration. For releases offer the [hosted builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Explain how to open the HTML locally, switch language, paste known values, download `config.yaml` and return it. Keep private paths out of URLs. The page generates YAML and commands. It cannot inspect the server or launch the job.
+Use `docs/config-builder.html` from the same checkout for development builds. If the local page is unavailable or the user is using a release, link to the [hosted builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Guide beginners to open the HTML locally (or via the hosted link), switch language, pick a dataset preset, fill in their paths, and either download `config.yaml` or click **Copy AI Prompt** beside the preview and send it back to you. Keep private paths out of URLs. The page generates YAML and commands; it cannot inspect the server or launch the job. If the user pastes YAML, save it to a fresh file. Check paths relative to the execution directory and run `marine-extremes-run config.yaml --dry-run` with the actual filename. Report the memory estimate. For a guided first run, report scope and output paths and wait for approval to run the configuration directly. A trial is optional. Only if requested, propose a small trial, wait for approval, and use a separate configuration and fresh output paths. Explain trial results and ask before running the original configuration. The trial preference is in the prompt, never a YAML field.
+
+### MCP tools quick map (local stdio server `marine-extremes-mcp`)
+
+- `inspect_dataset(path)` — read-only metadata, variable candidates, units, calendar and coverage.
+- `detect_extremes(...)` — direct detection with explicit arguments (supports `return_diagnostics`).
+- `run_config(config_path)` — execute a reviewed `config.yaml` (prefer `--dry-run` / `mx.plan` first for large grids).
+- `query_events(result_path, ...)` — filter or rank saved events (single file or complete Parquet shard set).
+- `summarize_result(result_path, ...)` — annual, seasonal or overall event counts without recomputing.
 
 If the user prefers chat or cannot open the page, ask short multiple-choice questions about unresolved choices. Use the matching `config.yaml` template and consult `docs/reference.md` or `docs/reference.zh-CN.md` for details. Keep settings already provided.
 
@@ -75,7 +87,7 @@ If the user prefers chat or cannot open the page, ask short multiple-choice ques
 
 ## Run and verify
 
-For the formal `1.0.0` release, install `python -m pip install "marine-extremes[io]==1.0.0"` in a Python 3.11+ environment once it is published on PyPI. `1.0.0rc2` is a local wheel/source release candidate (not yet a PyPI release): install the local wheel `dist/marine_extremes-1.0.0rc2-*.whl` or, for a source build, activate a virtual environment with Rust available, install `maturin`, and run `maturin develop --release --extras io,mcp` from the matching checkout (use `--locked` with Cargo/`maturin` where supported). Include `mcp` for the stdio server or `plot` for Matplotlib. Check the actual interpreter and available API on the target host. During development the package version alone may not identify the build.
+For Python 3.11+, install `python -m pip install "marine-extremes[io]"` if needed. For a source build, activate a virtual environment with Rust available, install `maturin`, and run `maturin develop --release --extras io,mcp` from the matching checkout. Include `mcp` for the stdio server or `plot` for Matplotlib. Check the actual interpreter and available API on the target host. During development the package version alone may not identify the build.
 
 - **Short jobs.** Run `marine-extremes-run config.yaml`, `python -m marine_extremes.config config.yaml` or MCP `run_config`. For direct arguments use `mx.detect(...)` or `detect_extremes`. Prefer YAML for masks and external climatology. Use `with mx.detect(...) as result:` or close the result after use.
 - **SSH terminal and file transfer only.** Prepare the config, scheduler script if needed and copyable upload, run, watch and download steps. Reuse an existing environment. If missing, provide an idempotent setup script using a user-owned environment and matching package. Print and reuse its absolute interpreter path. Activation inside a setup script ends when it exits. On older Linux hosts check wheel availability before attempting an Arrow source build.
@@ -84,7 +96,7 @@ For the formal `1.0.0` release, install `python -m pip install "marine-extremes[
 - **Completion.** Verify exit status and the actual output. Report scope, counts per direction, units, warnings and requested examples. Distinguish zero events from missing data or a failed job. For errors use the log to fix the specific path, environment, time axis, resource limit or configuration issue.
 - **Plan before running (`1.0.0rc2`).** Preview input strategy, tiles, memory/thread quota (R01 cgroup/PBS/Slurm hard-cap precedence), cache reuse and warnings without touching data via `mx.plan(...)` (`ExecutionPlan`) or `marine-extremes-run config.yaml --dry-run [--json]`. Check `plan.summary()` before submitting large jobs.
 - **Resume, provenance, and completion markers (`1.0.0rc2`).** Use `--resume` / `resume=True` only with verified shard completion markers; `provenance="full" | "minimal" | "off"` controls metadata verbosity. Zarr sharded writes maintain `.mx_shards/` markers; `mx.open()` rejects incomplete Zarr stores unless `allow_incomplete=True` is explicitly requested. Legacy unverified sharded Zarr stores open read-only with a warning and are never auto-deleted or mutated.
-- **v1.0 scientific checks.** Results may change for cyclic longitude/antimeridian (`G01`), Feb 29 cross-calendar (`S05`), mixed dtypes (`S06`), temperature unit conflicts (`S08`), `valid_range` (`S02`), external shrink windows (`S01`), curvilinear masks (`S03`), singleton depth (`S04`), and detrended replay (`S09`; legacy detrended climatologies are rejected—recompute them). Inspect `coord_<dim>` when input names collide with reserved event columns (`G02`). Spool caches are bumped to `format > 3` / `decode_policy="cf-packed-validity-v1"` and never reused from v0.2.x. See the Migration Guide in `docs/reference.md` and compare old/new with `benchmarks/verify_parity.py --level count|spot|event|grid`.
+- **v1.0 scientific checks.** Results may change for cyclic longitude/antimeridian (`G01`), Feb 29 cross-calendar (`S05`), mixed dtypes (`S06`), temperature unit conflicts (`S08`), `valid_range` (`S02`), external shrink windows (`S01`), curvilinear masks (`S03`), singleton depth (`S04`), and detrended replay (`S09`; legacy detrended climatologies are rejected; recompute them). Inspect `coord_<dim>` when input names collide with reserved event columns (`G02`). Spool caches are bumped to `format > 3` / `decode_policy="cf-packed-float64-v2"` and never reused from v0.2.x. See the Migration Guide in `docs/reference.md` and compare old/new with `benchmarks/verify_parity.py --level count|spot|event|grid`.
 - **Paired outputs and config safety.** `out`/`clim_out` publish atomically with rollback on failure (`I02`); foreign directories are protected (`I01`). Duplicate YAML/JSON keys are rejected (`I05`); CSV string station coordinates preserve fidelity on direct read and reopen (`G04`), but prefer Parquet/Zarr/NetCDF for lossless round-trips.
 
 ## Query without recomputing

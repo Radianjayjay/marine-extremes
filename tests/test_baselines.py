@@ -397,7 +397,7 @@ def test_external_working_precision(dtype):
         with mx.detect(target, baseline=base, working_dtype=dtype) as r:
             assert r.metadata["working_dtype"] == ("float64" if dtype == "auto" else dtype)
             assert len(r.events) == (0 if dtype == "float32" else 1)
-    with mx.detect(target, baseline=mx.FixedBaseline(clim_data=ref.astype("f4"))) as r:
+    with mx.detect(target, baseline=mx.FixedBaseline(clim_data=ref.astype("f4")), working_dtype="auto") as r:
         assert r.metadata["working_dtype"] == "float32"
 
 # From test_v1_m2_science.py
@@ -456,17 +456,18 @@ def test_incomplete_or_double_detrending():
         mx.MovingBaseline(window_years=1.5)
 
 # From test_v1_m2_science.py
-def test_packed_auto_detrend_replay(tmp_path):
+@pytest.mark.parametrize("opts, expected", [({}, "float64"), ({"working_dtype": "auto"}, "float32")])
+def test_packed_auto_detrend_replay(tmp_path, opts, expected):
     data = _series(np.full(25, 1.00000001))
     data.encoding["dtype"] = "int16"
     base = mx.DetrendedBaseline()
     path = tmp_path / "side.nc"
-    with mx.detect(data, baseline=base, clim_out=path) as direct, xr.open_dataset(path) as side:
+    with mx.detect(data, baseline=base, clim_out=path, **opts) as direct, xr.open_dataset(path) as side:
         assert not len(direct.events)
-        for ds in (mx.compute_climatology(data, baseline=base), side):
-            assert ds.attrs["trend_input_dtype"] == "float32"
-            with mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(ds)) as replay:
-                assert replay.metadata["working_dtype"] == "float32"
+        for ds in (mx.compute_climatology(data, baseline=base, **opts), side):
+            assert ds.attrs["trend_input_dtype"] == expected
+            with mx.detect(data, baseline=mx.ExternalClimatology.from_dataset(ds), **opts) as replay:
+                assert replay.metadata["working_dtype"] == expected
                 assert not len(replay.events)
                 np.testing.assert_array_equal(direct.intensity_ts, replay.intensity_ts)
 

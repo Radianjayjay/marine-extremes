@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" lang="zh-CN" width="880" height="582" viewBox="0 0 880 582" role="img" aria-labelledby="heading">
+<title id="heading">海洋热浪检测性能测试 · 全球 1° OISST · 1982–2025 · 8 核</title>
+<style>text{font-family:Arial,"Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect x=".5" y=".5" width="879" height="581" rx="17" fill="#fff" stroke="#d6e2ee"/>
+<text x="24" y="41" font-size="25" fill="#132d46" font-weight="700">海洋热浪检测性能测试</text>
+<text x="856" y="40" font-size="16" fill="#486078" text-anchor="end">全球 1° OISST · 1982–2025 · 8 核</text>
+<path d="M24 60L856 60" stroke="#d6e2ee" stroke-width="1"/>
+<text x="24" y="86" font-size="15" fill="#486078" font-weight="700">检测工具</text>
+<text x="856" y="86" font-size="15" fill="#486078" font-weight="700" text-anchor="end">热浪数</text>
+<text x="220" y="86" font-size="15" fill="#486078" font-weight="700">总耗时（秒，对数轴）</text>
+<text x="742" y="86" font-size="15" fill="#486078" font-weight="700" text-anchor="end">峰值 PSS (GiB)</text>
+<rect x="15" y="100" width="850" height="52" rx="7" fill="#edf6ff"/>
+<rect x="15" y="152" width="850" height="52" rx="7" fill="#edf6ff"/>
+<path d="M220 100L220 516" stroke="#d6e2ee" stroke-width="1"/>
+<text x="220.00" y="535" font-size="14" fill="#486078" text-anchor="middle">10</text>
+<path d="M274.741 100L274.741 516" stroke="#d6e2ee" stroke-width="1"/>
+<text x="274.74" y="535" font-size="14" fill="#486078" text-anchor="middle">30</text>
+<path d="M334.731 100L334.731 516" stroke="#d6e2ee" stroke-width="1"/>
+<text x="334.73" y="535" font-size="14" fill="#486078" text-anchor="middle">100</text>
+<path d="M389.472 100L389.472 516" stroke="#d6e2ee" stroke-width="1"/>
+<text x="389.47" y="535" font-size="14" fill="#486078" text-anchor="middle">300</text>
+<path d="M449.462 100L449.462 516" stroke="#d6e2ee" stroke-width="1"/>
+<text x="449.46" y="535" font-size="14" fill="#486078" text-anchor="middle">1,000</text>
+<text x="24" y="122" font-size="16" fill="#005dce" font-weight="700">marine-extremes</text>
+<text x="24" y="142" font-size="14" fill="#005dce">单精度</text>
+<text x="856" y="132" font-size="16" fill="#005dce" text-anchor="end">4,344,043</text>
+<path d="M220 126L484 126" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 126L234.906 126" stroke="#8abfff" stroke-width="3"/>
+<path d="M234.758 126L234.964 126" stroke="#005dce" stroke-width="3"/>
+<path d="M234.758 123L234.758 129" stroke="#005dce" stroke-width="1.5"/>
+<path d="M234.964 123L234.964 129" stroke="#005dce" stroke-width="1.5"/>
+<circle cx="234.91" cy="126" r="5" stroke="#fff" stroke-width="1" fill="#005dce"/>
+<text x="576" y="132" font-size="17" fill="#005dce" font-weight="700" text-anchor="end">13.49</text>
+<rect x="602" y="121" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="121" width="18.908" height="10" rx="4" fill="#007c78"/>
+<text x="742" y="132" font-size="16" fill="#007c78" font-weight="700" text-anchor="end">5.07</text>
+<text x="24" y="174" font-size="16" fill="#005dce" font-weight="700">marine-extremes</text>
+<text x="24" y="194" font-size="14" fill="#005dce" font-weight="700">双精度（默认）</text>
+<text x="856" y="184" font-size="16" fill="#005dce" text-anchor="end">4,344,899</text>
+<path d="M220 178L484 178" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 178L239.958 178" stroke="#8abfff" stroke-width="3"/>
+<path d="M239.928 178L240.289 178" stroke="#005dce" stroke-width="3"/>
+<path d="M239.928 175L239.928 181" stroke="#005dce" stroke-width="1.5"/>
+<path d="M240.289 175L240.289 181" stroke="#005dce" stroke-width="1.5"/>
+<circle cx="239.96" cy="178" r="5" stroke="#fff" stroke-width="1" fill="#005dce"/>
+<text x="576" y="184" font-size="17" fill="#005dce" font-weight="700" text-anchor="end">14.93</text>
+<rect x="602" y="173" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="173" width="33.1143" height="10" rx="4" fill="#007c78"/>
+<text x="742" y="184" font-size="16" fill="#007c78" font-weight="700" text-anchor="end">8.88</text>
+<text x="24" y="236" font-size="16" fill="#132d46">m_mhw detectc_cpu</text>
+<text x="856" y="236" font-size="16" fill="#132d46" text-anchor="end">4,344,899</text>
+<path d="M220 230L484 230" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 230L252.153 230" stroke="#adc2d6" stroke-width="3"/>
+<path d="M251.234 230L256.677 230" stroke="#57738f" stroke-width="3"/>
+<path d="M251.234 227L251.234 233" stroke="#57738f" stroke-width="1.5"/>
+<path d="M256.677 227L256.677 233" stroke="#57738f" stroke-width="1.5"/>
+<circle cx="252.15" cy="230" r="5" stroke="#fff" stroke-width="1" fill="#57738f"/>
+<text x="576" y="236" font-size="17" fill="#132d46" font-weight="700" text-anchor="end">19.07</text>
+<rect x="602" y="225" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="225" width="45.4315" height="10" rx="4" fill="#8ba7bc"/>
+<text x="742" y="236" font-size="16" fill="#132d46" text-anchor="end">12.19</text>
+<text x="24" y="288" font-size="16" fill="#132d46">heatwave3</text>
+<text x="856" y="288" font-size="16" fill="#132d46" text-anchor="end">4,382,187</text>
+<path d="M220 282L484 282" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 282L304.696 282" stroke="#adc2d6" stroke-width="3"/>
+<path d="M304.602 282L310.27 282" stroke="#57738f" stroke-width="3"/>
+<path d="M304.602 279L304.602 285" stroke="#57738f" stroke-width="1.5"/>
+<path d="M310.27 279L310.27 285" stroke="#57738f" stroke-width="1.5"/>
+<circle cx="304.70" cy="282" r="5" stroke="#fff" stroke-width="1" fill="#57738f"/>
+<text x="576" y="288" font-size="17" fill="#132d46" font-weight="700" text-anchor="end">54.73</text>
+<rect x="602" y="277" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="277" width="40.3196" height="10" rx="4" fill="#8ba7bc"/>
+<text x="742" y="288" font-size="16" fill="#132d46" text-anchor="end">10.82</text>
+<text x="24" y="340" font-size="16" fill="#132d46">m_mhw detectc</text>
+<text x="856" y="340" font-size="16" fill="#132d46" text-anchor="end">4,344,899</text>
+<path d="M220 334L484 334" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 334L336.73 334" stroke="#adc2d6" stroke-width="3"/>
+<path d="M333.663 334L356.161 334" stroke="#57738f" stroke-width="3"/>
+<path d="M333.663 331L333.663 337" stroke="#57738f" stroke-width="1.5"/>
+<path d="M356.161 331L356.161 337" stroke="#57738f" stroke-width="1.5"/>
+<circle cx="336.73" cy="334" r="5" stroke="#fff" stroke-width="1" fill="#57738f"/>
+<text x="576" y="340" font-size="17" fill="#132d46" font-weight="700" text-anchor="end">104.09</text>
+<rect x="602" y="329" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="329" width="45.4431" height="10" rx="4" fill="#8ba7bc"/>
+<text x="742" y="340" font-size="16" fill="#132d46" text-anchor="end">12.19</text>
+<text x="24" y="392" font-size="16" fill="#132d46">mhw-detect</text>
+<text x="856" y="392" font-size="16" fill="#132d46" text-anchor="end">3,617,560</text>
+<path d="M220 386L484 386" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 386L461.532 386" stroke="#adc2d6" stroke-width="3"/>
+<path d="M460.959 386L465.86 386" stroke="#57738f" stroke-width="3"/>
+<path d="M460.959 383L460.959 389" stroke="#57738f" stroke-width="1.5"/>
+<path d="M465.86 383L465.86 389" stroke="#57738f" stroke-width="1.5"/>
+<circle cx="461.53" cy="386" r="5" stroke="#fff" stroke-width="1" fill="#57738f"/>
+<text x="576" y="392" font-size="17" fill="#132d46" font-weight="700" text-anchor="end">1,274.08</text>
+<rect x="602" y="381" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="381" width="16.1496" height="10" rx="4" fill="#8ba7bc"/>
+<text x="742" y="392" font-size="16" fill="#132d46" text-anchor="end">4.33</text>
+<text x="24" y="444" font-size="16" fill="#132d46">marineHeatWaves.py</text>
+<text x="856" y="444" font-size="16" fill="#132d46" text-anchor="end">4,382,680</text>
+<path d="M220 438L484 438" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 438L463.258 438" stroke="#adc2d6" stroke-width="3"/>
+<path d="M463.104 438L464.5 438" stroke="#57738f" stroke-width="3"/>
+<path d="M463.104 435L463.104 441" stroke="#57738f" stroke-width="1.5"/>
+<path d="M464.5 435L464.5 441" stroke="#57738f" stroke-width="1.5"/>
+<circle cx="463.26" cy="438" r="5" stroke="#fff" stroke-width="1" fill="#57738f"/>
+<text x="576" y="444" font-size="17" fill="#132d46" font-weight="700" text-anchor="end">1,318.98</text>
+<rect x="602" y="433" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="433" width="48.1809" height="10" rx="4" fill="#8ba7bc"/>
+<text x="742" y="444" font-size="16" fill="#132d46" text-anchor="end">12.93</text>
+<text x="24" y="496" font-size="16" fill="#132d46">heatwaveR</text>
+<text x="856" y="496" font-size="16" fill="#132d46" text-anchor="end">4,382,104</text>
+<path d="M220 490L484 490" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 490L466.81 490" stroke="#adc2d6" stroke-width="3"/>
+<path d="M466.337 490L472.867 490" stroke="#57738f" stroke-width="3"/>
+<path d="M466.337 487L466.337 493" stroke="#57738f" stroke-width="1.5"/>
+<path d="M472.867 487L472.867 493" stroke="#57738f" stroke-width="1.5"/>
+<circle cx="466.81" cy="490" r="5" stroke="#fff" stroke-width="1" fill="#57738f"/>
+<text x="576" y="496" font-size="17" fill="#132d46" font-weight="700" text-anchor="end">1,416.46</text>
+<rect x="602" y="485" width="82" height="10" rx="4" fill="#e5edf3"/>
+<rect x="602" y="485" width="78.2478" height="10" rx="4" fill="#8ba7bc"/>
+<text x="742" y="496" font-size="16" fill="#132d46" text-anchor="end">20.99</text>
+<text x="24" y="563" font-size="15" fill="#486078">耗时和内存均取 3 次运行的中位数。圆点表示耗时中位数，短线标出最短和最长耗时。</text>
+</svg>

@@ -154,7 +154,7 @@ def input_identity(
     align_time: str,
     region: Any = None,
     *,
-    working_dtype: str = "auto",
+    working_dtype: str = "float64",
     effective_dtype: np.dtype | str | None = None,
 ) -> str:
     """Fingerprint the unsplit domain. File identity uses metadata, never a full data scan."""

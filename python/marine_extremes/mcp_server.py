@@ -238,7 +238,7 @@ def _detection_response(
     chunk0 = next(res.events.iter_chunks(chunk_rows=k), None) if (res.events is not None and k > 0) else None
     sample_df = chunk0.slice(0, k).to_pandas() if chunk0 is not None else pd.DataFrame()
     return {
-        "out_path": str(res.out_path) if res.out_path is not None else fallback_out,
+        "out_path": str(res.out_path) if res.out_path is not None else (None if "output_paths" in res.metadata else fallback_out),
         "n_events": len(res.events) if res.events is not None else 0,
         "spatial_dims": list(res.events.spatial_dims) if res.events is not None else [],
         "spatial_shape": list(res.events.spatial_shape) if res.events is not None else [],
@@ -282,7 +282,7 @@ def detect_extremes(
     bound_policy: Annotated[Literal["flag", "mask", "floor"], _Field(description="Handling when values reach `lower_bound`: 'flag', 'mask', or 'floor'.")] = "flag",
     compat: Annotated[Literal["standard", "m_mhw", "m_mhw_python", "oliver", "heatwaveR"], _Field(description="Cross-tool numerical convention preset.")] = "standard",
     memory_limit: Annotated[str, _Field(description="Memory budget ('auto' = 80% of available RAM, cgroup/Slurm/PBS-aware; or e.g. '4GB', '8GB'; '10GB' enables single-pass pre-read on ~4 GB inputs).")] = "auto",
-    working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Working tile precision passed to Rust ('auto' uses compact float32 tiles when applicable).")] = "auto",
+    working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Input buffers default to float64. Use float32 to save memory or auto for input-dependent precision.")] = "float64",
     clim_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for clim/thresh grids ('float32' halves 4D MovingBaseline size; prefer .zarr for fastest 4D writes).")] = "float64",
     intensity_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for Hobday intensity anomaly grids (intensity_ts, intensity_high_ts, intensity_low_ts).")] = "float64",
     events_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for floating-point event metric columns (int_max, int_mean, int_cum, rates, p_*).")] = "float64",
@@ -294,6 +294,8 @@ def detect_extremes(
     io_strategy: Annotated[Literal["auto", "tile", "preread", "transpose_spool"], _Field(description="I/O strategy for file-backed inputs: 'auto', 'tile', 'preread', or 'transpose_spool' (Rust background double-buffered time-major spool with fused streaming transpose).")] = "auto",
     spool_dir: Annotated[str | None, _Field(description="Optional directory for temporary uncompressed spool strips under io_strategy='transpose_spool' (or 'auto' fallback). When omitted, prefers HPC node-local scratch ($SLURM_TMPDIR, $PBS_JOBFS, $LOCAL_SCRATCH) then local $TMPDIR or /tmp with >=1.15x free space over network mounts.")] = None,
     cache_dir: Annotated[str | None, _Field(description="Persist uncompressed input strips across runs. Use auto or transpose_spool, omit spool_dir. Each shard caches separately. Check metadata.cache_hit and remove caches only after all readers finish.")] = None,
+    output_layout: Annotated[str, _Field(description="single, or split NetCDF by input time span (input), yearly, monthly or latitude. See metadata.output_paths.")] = "single",
+    lat_chunk_size: Annotated[int | None, _Field(description="Rows per latitude file (default 20).")] = None,
     shard: Annotated[str | None, _Field(description="Optional 0-based spatial shard spec ('auto' for Slurm/PBS/MPI job arrays, or 'index/count' like '0/16'); outputs are auto-suffixed '.shard_XXXX_of_YYYY.ext'. Query or summarize complete Parquet sets directly.")] = None,
     zarr_region: Annotated[bool, _Field(description="Write this shard directly into its exclusive region of a .zarr store pre-initialized by `mx.init_zarr_output` / `marine-extremes-run config.yaml --init-zarr --shards N` (requires `shard`).")] = False,
     region: Annotated[dict[str, list[float]] | None, _Field(description="Optional spatial subset mapping dim -> [min, max] (lon as [west, east]), e.g. {'lat': [-35, -25], 'lon': [145, 160]}. Matches lat/latitude, lon/longitude, and depth/lev aliases, converts 0-360/-180-180 longitudes, and wraps across 180 or 0 degrees. Paired auxiliary coordinates preserve the grid and mask outside cells.")] = None,
@@ -328,6 +330,7 @@ def detect_extremes(
                     memory_limit=memory_limit, out=out, out_format=out_format, mat_layout=mat_layout,
                     return_diagnostics=return_diagnostics, clim_out=clim_out, io_strategy=io_strategy, spool_dir=spool_dir, cache_dir=cache_dir,
                     shard=shard, zarr_region=zarr_region, region=region,
+                    output_layout=output_layout, lat_chunk_size=lat_chunk_size,
                 )
 
             return _detection_response(res, caught, sample_limit, out)
@@ -565,6 +568,8 @@ def create_mcp_server() -> Any:
     server = server_cls(
         "marine-extremes",
         instructions=(
+            "Use the marine-extremes Python package (https://github.com/Radianjayjay/marine-extremes). "
+            "Python: import marine_extremes as mx. CLI: marine-extremes-run. "
             "Detect and analyze marine extremes. High/low correspond to heatwaves/cold spells for temperature. "
             "Use paths accessible on the MCP server. If it cannot reach the data, give the user commands for the target host. "
             "Existing results: use summarize_result or query_events directly. For Parquet shards pass one complete "
@@ -572,10 +577,13 @@ def create_mcp_server() -> Any:
             "Rank low events by ascending signed int_max. Durations are days for daily inputs and months for monthly inputs. "
             "When asked to inspect data, use inspect_dataset on the specified input only. Report candidate variables, "
             "units, date coverage, recommended_freq and notes. Resolve ambiguity with the user before detection. "
-            "For new jobs with missing settings, skip unsolicited file searches and trial runs. Ask once who runs "
-            "the job and where, if unknown. Offer the matching local docs/config-builder.html for development "
-            "or https://radianjayjay.github.io/marine-extremes/docs/config-builder.html for releases. "
-            "Give known values to paste into the form and ask for the downloaded config.yaml. If the user prefers "
+            "For a guided first run, start with a clickable link to the local docs/config-builder.html if available "
+            "or https://radianjayjay.github.io/marine-extremes/docs/config-builder.html otherwise. "
+            "Help fill in paths, variable, event direction and baseline. Ask for the copied AI prompt or downloaded "
+            "config.yaml. Save pasted YAML without overwriting files. Preflight with marine-extremes-run config.yaml "
+            "--dry-run using the actual filename on the data host, or provide that command if you cannot run it. "
+            "Report estimated memory, scope and paths. After approval run the configuration directly unless a trial was requested. "
+            "For an optional trial, confirm its scope, use a separate config and fresh outputs, explain the results and ask before running the original config. Skip unsolicited file searches. If the user prefers "
             "chat, collect only missing settings. Explain the reference period separately from the detection period. "
             "Check paths, units, dates and overwrite risks before execution. For short authorized jobs use run_config "
             "for YAML/JSON or detect_extremes for explicit arguments. Set event explicitly. Return output path, "

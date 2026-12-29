@@ -91,7 +91,7 @@ def init_zarr_output(
     events_dtype: Literal["float64", "float32"] = "float64",
     mask: Any = None,
     align_time: str = "exact",
-    working_dtype: Literal["auto", "float64", "float32"] = "auto",
+    working_dtype: Literal["auto", "float64", "float32"] = "float64",
     resume: bool = False,
     reinitialize: bool = False,
     **detection_options: Any,

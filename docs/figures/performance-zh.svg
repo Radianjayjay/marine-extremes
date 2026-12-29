@@ -4,7 +4,7 @@
   <rect x="1" y="1" width="958" height="228" rx="19" fill="#f8fbff" stroke="#d8e5f3"/>
   <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Arial, sans-serif" fill="#142c48">
     <text x="24" y="34" font-size="19" font-weight="700">全球 1° OISST · 热浪与冷事件</text>
-    <text x="936" y="33" text-anchor="end" font-size="15" fill="#4b637d">历史对比   /   双路 Xeon Gold 6132 · 28 核</text>
+    <text x="936" y="33" text-anchor="end" font-size="15" fill="#4b637d">历史对比   /   28 核</text>
     <path d="M24 51h912" stroke="#d8e5f3"/>
     <text x="24" y="79" font-size="16" fill="#48617b" font-weight="600">工具与版本</text>
     <text x="266" y="79" font-size="16" fill="#48617b" font-weight="600">耗时（秒）</text>

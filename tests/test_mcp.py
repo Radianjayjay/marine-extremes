@@ -292,6 +292,10 @@ def test_mcp_v1_fastmcp_fallback_and_tool_error(monkeypatch: pytest.MonkeyPatch)
 
     assert set(srv.tools) == {"inspect_dataset", "run_config", "detect_extremes", "query_events", "summarize_result"}
     assert "https://radianjayjay.github.io/marine-extremes/docs/config-builder.html" in srv.instructions
+    assert "https://github.com/Radianjayjay/marine-extremes" in srv.instructions
+    assert "import marine_extremes as mx" in srv.instructions
+    assert "copied AI prompt or downloaded config.yaml" in srv.instructions
+    assert "marine-extremes-run config.yaml --dry-run" in srv.instructions
     assert "/blob/main/docs/config-builder.html" not in srv.instructions
     assert "Inspect unknown datasets first" not in srv.instructions
     with pytest.raises(_FakeToolError, match="does not exist"):

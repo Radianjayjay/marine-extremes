@@ -234,7 +234,7 @@ def open_spool(
     data: Any, *, var: str | None = None, time: Any | None = None, time_dim: str | None = "auto",
     squeeze_singleton: bool | str | Sequence[str] = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
     align_time: Literal["exact", "date"] = "exact", region: dict[str, list[float]] | None = None,
-    working_dtype: Literal["auto", "float32", "float64"] = "auto", memory_limit: str | int = "auto",
+    working_dtype: Literal["auto", "float32", "float64"] = "float64", memory_limit: str | int = "auto",
     spool_dir: str | Path | None = None, cache_dir: str | Path | None = None, progress: bool = False,
     shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> SpoolHandle:
@@ -406,7 +406,7 @@ def compute_climatology(
     region: dict[str, list[float]] | None = None,
     return_valid_count: bool = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
     align_time: Literal["exact", "date"] = "exact", compat: str | CompatProfile = "standard",
-    calendar: str | None = None, working_dtype: Literal["auto", "float32", "float64"] = "auto",
+    calendar: str | None = None, working_dtype: Literal["auto", "float32", "float64"] = "float64",
     memory_limit: str | int = "auto", shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> xr.Dataset:
     """Compute seasonal climatology and upper/lower thresholds without running event detection."""
@@ -465,7 +465,7 @@ def compute_climatology(
              "window_half_width": w_half, "smooth_width": sm_w, "min_valid_fraction": float(min_valid_fraction),
              "min_valid_count": int(min_valid_count)}, base, input_hash, cal, tile_dtype,
         )
-        ds_out.attrs.update(science)
+        ds_out.attrs.update(science, decoded_dtype=opened.decoded_dtype, clim_dtype="float64")
         ds_out.attrs["input_period"] = json.dumps(ds_out.attrs.pop("detect_period"))
         ds_out.attrs["variable"] = opened.da.name or var or "value"
         if shard_bounds is not None:
@@ -496,7 +496,7 @@ def detect(
     calendar: str | None = None, return_clim: bool = True, return_valid_count: bool = False,
     return_intensity_ts: bool = True, return_daily_category_ts: bool = True,
     return_event_category_ts: bool = False, return_diagnostics: bool = False,
-    working_dtype: Literal["auto", "float32", "float64"] = "auto",
+    working_dtype: Literal["auto", "float32", "float64"] = "float64",
     clim_dtype: Literal["float64", "float32"] = "float64", intensity_dtype: Literal["float64", "float32"] = "float64",
     events_dtype: Literal["float64", "float32"] = "float64", memory_limit: str | int = "auto",
     out: str | Path | None = None, out_format: OutFormat | str | None = None, mat_layout: MatLayout | str = "v73",
@@ -505,6 +505,7 @@ def detect(
     spool_dir: str | Path | None = None, cache_dir: str | Path | None = None,
     shard: str | tuple[int, int] | ShardSpec | None = None, zarr_region: bool = False,
     provenance: Literal["full", "minimal", "off"] = "full", resume: bool = False,
+    output_layout: str = "single", lat_chunk_size: int | None = None,
 ) -> DetectResult:
     """Detect marine heatwaves, marine cold spells, or general marine extremes across 1D-4D data."""
     t_total_start = time_mod.perf_counter()
@@ -630,6 +631,10 @@ def detect(
             full_spatial_coords=full_spatial_coords, auto_dtype=working_dtype == "auto",
             shard_outer_slice=shard_outer_slice, full_spatial_shape=full_spatial_shape, shard_bounds=shard_bounds,
         )
+        from marine_extremes.io.layout import output_parts
+
+        parts = output_parts(output_layout, lat_chunk_size, out_path, resolved_fmt, shard_spec, ctx,
+                             input_paths + ([clim_out_path] if clim_out_path else []))
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
         # Region manifests fingerprint the target dtype and the reference separately.
@@ -835,10 +840,16 @@ def detect(
             stage = _staging_path(clim_out_path, spec)
             region_resources.callback(_cleanup_path, stage)
             spec = dataclasses.replace(spec, staged_clim=stage)
-        if paired_publish:
+        if paired_publish or parts:
             spec = dataclasses.replace(spec, defer_publish=True)
         sink = create_result_sink(out_path, resolved_fmt, spec, mem_bytes=max(mem_bytes - pre_read_bytes, 0))
-        if paired_publish:
+        if parts:
+            import weakref
+
+            combined = sink._staged_path
+            scratch_guard = region_resources.enter_context(ExitStack())
+            scratch_guard.callback(_cleanup_path, combined)
+        elif paired_publish:
             assert sink._staged_path is not None
             staged_pairs.append((sink._staged_path, out_path))
         if clim_out_path is not None:
@@ -887,7 +898,31 @@ def detect(
         try:
             result = sink.finalize(cal_det)
             write_sec += time_mod.perf_counter() - tw_sink
-            if staged_pairs:
+            if parts:
+                import netCDF4
+
+                from marine_extremes.io.layout import write_part
+
+                export_start = time_mod.perf_counter()
+                schema = sink._resolve_empty_schema(cal_det)
+                with netCDF4.Dataset(combined) as source:
+                    source.set_auto_maskandscale(False)
+                    source.set_auto_chartostring(False)
+                    for part in parts:
+                        stage = _staging_path(part.path, sink)
+                        staged_pairs.append((stage, part.path))
+                        write_part(source, stage, spec, schema, part, output_layout, cal_det)
+                for stage, _ in staged_pairs:
+                    DetectResult.open(stage).close()
+                publish_staged_outputs(staged_pairs, exclusive=(part.path for part in parts))
+                result.out_path = None
+                result.metadata["output_paths"] = [str(part.path) for part in parts]
+                # The returned lazy catalog still reads the complete staging file.
+                scratch = scratch_guard.pop_all()
+                weakref.finalize(result, scratch.close)
+                result._closers.append(scratch)
+                write_sec += time_mod.perf_counter() - export_start
+            elif staged_pairs:
                 # The primary result was opened from its closed staging artifact.
                 # Verify the companion independently before replacing either original.
                 staged_clim = DetectResult.open(staged_pairs[1][0])

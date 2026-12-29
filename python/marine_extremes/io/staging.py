@@ -267,6 +267,7 @@ def publish_staged_outputs(
     items: Iterable[tuple[str | Path, str | Path]],
     *,
     verify: Callable[[], None] | None = None,
+    exclusive: Iterable[Path] = (),
 ) -> None:
     """Publish sibling staging paths as one recoverable transaction.
 
@@ -295,6 +296,8 @@ def publish_staged_outputs(
             by_parent.setdefault(target.parent, set()).add((target.stem, target.suffix))
         for parent, names in by_parent.items():
             _sweep_stale_stages(parent, names, active)
+        for path in exclusive:
+            validate_save_target(path, overwrite=False)
         _publish_locked(pairs, verify)
 
 

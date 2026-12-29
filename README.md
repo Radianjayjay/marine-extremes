@@ -3,108 +3,219 @@
   marine-extremes
 </h1>
 
-<p align="center">Detect marine heatwaves and cold spells in one Python call, from stations to global grids.</p>
+<p align="center">Detect high and low extremes in ocean temperature, salinity, dissolved oxygen, pH, pCO₂ and chlorophyll. Analyze a time series at a single point or data on a global grid.</p>
 
 <p align="center">
-  <a href="https://radianjayjay.github.io/marine-extremes/"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/overview-en.svg" alt="Portal & Interactive Demo" width="136" height="40"></a>
+  <a href="https://radianjayjay.github.io/marine-extremes/"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/overview-en.svg" alt="Project overview" width="136" height="40"></a>
   &nbsp;
   <a href="https://radianjayjay.github.io/marine-extremes/docs/config-builder.html"><img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/builder-en.svg" alt="Config Builder" width="136" height="40"></a>
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/marine-extremes/"><img src="https://img.shields.io/pypi/v/marine-extremes.svg" alt="PyPI"></a>
+  <a href="https://pypi.org/project/marine-extremes/"><img src="https://img.shields.io/badge/PyPI-marine--extremes-3775A9" alt="PyPI"></a>
   <a href="https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml"><img src="https://github.com/Radianjayjay/marine-extremes/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://doi.org/10.5281/zenodo.24579203"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.24579203.svg" alt="DOI"></a>
 </p>
 
 <p align="center">
-  <a href="https://radianjayjay.github.io/marine-extremes/#workbench">Live demo</a> ·
   <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md">API docs</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#prompts">AI prompts</a> ·
   <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md">简体中文</a>
-</p>
-
-<p align="center">
-  <a href="https://radianjayjay.github.io/marine-extremes/#workbench">
-    <img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/hero-overview-en.png" alt="marine-extremes: single-cell detection curve and global 1-degree OISST 2024 heatwave map" width="100%">
-  </a>
 </p>
 
 <a id="benchmarks-and-verification"></a>
 
 ## Global OISST benchmarks
 
-**44 years of daily ocean temperatures in 44.97 seconds, with 1.74 GiB peak memory.** Using 8 threads, version 0.2.3 detected **7,554,464** heatwaves and cold spells across the 1° global grid. Time is the median of three runs including input, detection and output.
+Running on eight physical cores with double precision (the default), marine-extremes detected **4,344,899 heatwaves in 14.93 seconds**. We used `m_mhw` compatibility mode, preloaded 44 years of daily global 1° OISST data and kept the results in memory.
 
-On the **0.25° global grid**, version 0.1.7 streamed **123,147,189** events to Parquet in **18.0 minutes** with **5.13 GiB** peak memory.
+<picture>
+  <source media="(max-width: 680px)" srcset="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/oisst-en-mobile.svg">
+  <img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/oisst-en.svg" alt="marine-extremes, double (default) vs single precision. Wall time 14.93 vs 13.49 s, peak PSS 8.88 vs 5.07 GiB, heatwaves 4,344,899 vs 4,344,043." width="100%">
+</picture>
 
-![On the same server, marine-extremes 0.1.7, heatwave3 and MATLAB m_mhw took 46.99, 227.86 and 889.55 seconds, with peak PSS of 1.44, 16.18 and 40.23 GiB respectively](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/performance-en.svg)
+[Methods, 6 precision runs and 48 archived runs](https://github.com/Radianjayjay/marine-extremes/blob/main/benchmarks/oisst-8core/README.md)
 
-The chart compares three workflows on the same server. `marine-extremes` detected both tails in one pass and wrote Parquet. The other tools ran high and low detection separately. Output formats and event definitions vary by tool.
+## Core capabilities
 
-<details>
-<summary>All three runs, seven-tool comparison, accuracy checks and reproduction command</summary>
+`marine-extremes` uses Rust and Rayon to process scalar records such as SST, salinity, pCO₂, pH and dissolved oxygen. With `event="both"`, the detector uses the same climatology for high and low events.
 
-**Local runs with 0.2.3** · Intel Core i9-10920X, 8 Rayon threads, `memory_limit="4GB"`. The input was NOAA OISST v2.1 for 1982–2025 with a fixed 1982–2011 baseline. Each run built temporary input strips and wrote Parquet events plus NetCDF climatology with valid counts. Daily intensity and category grids were disabled.
-
-| Run | Elapsed time | Input preparation | Peak RSS |
-|---|---:|---:|---:|
-| 1 | 66.25 s | 46.79 s | 1.74 GiB |
-| 2 | 33.43 s | 13.56 s | 1.72 GiB |
-| 3 | 44.97 s | 25.45 s | 1.72 GiB |
-
-Each run returned 7,554,464 events. Event columns, grid offsets, climatology and thresholds matched the archived 0.2.1 output. The OS file cache was left intact between runs. Storage speed and cache state affect elapsed time.
-
-From the repository root, supply a 1° file with `sst` and a singleton `zlev` axis. Use a fresh output directory for each run.
-
-```bash
-RAYON_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 python benchmarks/bench_oisst_shards.py single OISST_1982_2025_r360x180.nc results-1deg --memory 4GB
-```
-
-**Historical comparison** · Version 0.1.7, dual Intel Xeon Gold 6132, 28 physical cores, 220 GiB RAM. Each tool ran in an isolated process. Peak proportional set size (PSS) divides shared memory among processes. The 0.25° Parquet run used the same server with a 16 GB tiling budget.
-
-![Seven tools compared on runtime, memory and scaling](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_perf_en.png)
-
-**Accuracy check** · With `compat="m_mhw"`, all 70,852 events across 619 Tasman Sea ocean cells matched MATLAB `detectc.m`. The largest climatology difference was 2.1 × 10⁻¹⁴ °C.
-
-![Climatology differences and event agreement across tools](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/benchmark_accuracy_en.png)
-
-[Single-run result for 0.2.1 and historical comparisons](https://radianjayjay.github.io/marine-extremes/#bench)
-
-</details>
+- **Time and thresholds** · Use percentiles or the mean ± k·σ as thresholds for daily or monthly data. Supported calendars include `360_day` and `noleap`.
+- **Masks and compound events** · Apply sea ice and QC masks with `mx.build_mask`. Enable `return_diagnostics=True` to study overlap and lags.
+- **Compatibility** · `standard`, `m_mhw`, `m_mhw_python`, `oliver` and `heatwaveR` profiles control quantiles, comparisons and leap days.
+- **Storage and queries** · NetCDF, Zarr, MAT, NPZ, Parquet, Feather and CSV. Query Parquet shards directly with `mx.open_shards()` without merging them first.
 
 <a id="demo"></a>
 
 ## Quick start
 
-| I want to… | Start here |
-|---|---|
-| Explore real sea temperatures without installing anything | [Compare sites, baselines and thresholds](https://radianjayjay.github.io/marine-extremes/#workbench) |
-| Analyze my file with minimal code | [Build a config](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [Run YAML](#run-yaml) |
-| Check my Python installation | [Try 13 days of simulated SST](#python-example) |
-| Get help from an AI assistant | [Copy a prompt](#ai-assistants) |
-| Process a global grid or submit cluster jobs | [Moving baselines, compound events and Slurm](#advanced-examples) |
+<table width="100%" align="center">
+  <thead>
+    <tr><th width="500" align="center">Task</th><th width="500" align="center">Start here</th></tr>
+  </thead>
+  <tbody>
+    <tr><td align="center">Analyze my own data</td><td align="center"><a href="https://radianjayjay.github.io/marine-extremes/docs/config-builder.html">Create a configuration</a> → <a href="#run-yaml">Run detection</a></td></tr>
+    <tr><td align="center">Get help from an AI assistant</td><td align="center"><a href="#ai-assistants">Copy a prompt</a></td></tr>
+    <tr><td align="center">Try Python with sample data</td><td align="center"><a href="#python-example">Try 13 days of simulated SST</a></td></tr>
+    <tr><td align="center">Process a global grid or submit cluster jobs</td><td align="center"><a href="#advanced-examples">Moving baselines, compound events and Slurm</a></td></tr>
+  </tbody>
+</table>
 
-**Recent changes** · `1.0.0rc2` hardens scientific behavior (cyclic longitude, Feb 29 calendars, unit/validation checks, detrend replay), adds data-safety and verified resume (`.mx_shards/` markers, atomic paired rollback, provenance), `mx.plan()` / `--dry-run [--json]`, and reproducible `--locked` builds. Read the [Migration Guide](docs/reference.md#v02x--v100-migration--compatibility-guide) and [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) before upgrading from v0.2.x. [Benchmarks](benchmarks/README.md)
+[Choose a baseline](#choosing-a-baseline) · [Citation](#citation)
+
+<a id="prompts"></a>
+<a id="use-with-ai-agents-skill-and-mcp"></a>
+
+### AI assistants
+
+**For your first run**, send the prompt below to your AI assistant. It will send you a link to the Config Builder and guide you through the form. If you already have a configuration, send the generated prompt or `config.yaml` instead.
+
+```text
+marine-extremes · https://github.com/Radianjayjay/marine-extremes
+Python package: marine-extremes
+Install if needed: python -m pip install "marine-extremes[io]"
+Python import: import marine_extremes as mx
+CLI: marine-extremes-run
+
+Help me analyze ocean extremes with marine-extremes.
+
+Send a clickable link to docs/config-builder.html if a local checkout is available.
+Otherwise, send this link to the Config Builder
+https://radianjayjay.github.io/marine-extremes/docs/config-builder.html
+
+Guide me through the input path, variable, output path and baseline period.
+Ask whether to detect high events, low events or both.
+Ask me to click “Copy AI Prompt” and paste it here or send you config.yaml.
+
+Run marine-extremes-run config.yaml --dry-run and report the estimated memory,
+scope and output path. Wait for my approval before running detection.
+If I request a trial, save it separately and ask again before the full run.
+Explain the results.
+```
+
+For a small trial, enable "Small-scale AI trial" and send the **copied prompt**. The trial setting applies only to the prompt and is not saved in `config.yaml`. Review file paths before sharing.
+
+**Other tasks** · Expand a prompt to copy it. Replace `/data/sst.nc` with your own path.
+
+<details>
+<summary>Try 13 days of simulated data</summary>
+
+```text
+marine-extremes · https://github.com/Radianjayjay/marine-extremes
+Python package: marine-extremes
+Install if needed: python -m pip install "marine-extremes[io]"
+Python import: import marine_extremes as mx
+CLI: marine-extremes-run
+
+Ask me to choose an ocean variable. Simulate 13 daily values without downloading data.
+Use FixedThreshold in the correct units to show one high event and one low event.
+Plot the series and thresholds. Explain each event’s dates, duration and intensity.
+```
+
+</details>
+
+<details>
+<summary>Inspect a NetCDF file</summary>
+
+```text
+marine-extremes · https://github.com/Radianjayjay/marine-extremes
+Python package: marine-extremes
+Install if needed: python -m pip install "marine-extremes[io]"
+Python import: import marine_extremes as mx
+CLI: marine-extremes-run
+
+Read only the metadata of /data/sst.nc first. Check the variables, units, calendar,
+date range and grid dimensions. Suggest a baseline period and prepare config.yaml.
+Run marine-extremes-run config.yaml --dry-run. Report memory, scope and output path.
+Wait for my approval before detection. Run a trial only if I ask for one.
+Write a new file and show me how to verify the events.
+```
+
+</details>
+
+<details>
+<summary>Plan a cluster run without submitting it</summary>
+
+```text
+marine-extremes · https://github.com/Radianjayjay/marine-extremes
+Python package: marine-extremes
+Install if needed: python -m pip install "marine-extremes[io]"
+Python import: import marine_extremes as mx
+CLI: marine-extremes-run
+
+Plan a global marine-extremes run for /data/sst.nc. Check available CPU, RAM,
+storage and the scheduler. Estimate resource needs, suggest caching and sharding
+options, and draft config.yaml. Explain how to test and verify the shards.
+Wait for approval before submitting jobs.
+```
+
+</details>
+
+<a id="agent-setup"></a>
+
+<details>
+<summary>Optional setup · Install the Skill or connect an MCP server</summary>
+
+With Node.js installed, add the global Skill to give your assistant the data and configuration guide.
+
+```bash
+npx skills add Radianjayjay/marine-extremes --skill marine-extremes --global
+```
+
+For MCP, run the install command from the source checkout. If your client uses `mcpServers`, merge the entry below into its settings. Otherwise register `marine-extremes-mcp` as a stdio command.
+
+```bash
+python -m pip install -e ".[io,mcp]"
+```
+
+```json
+{ "mcpServers": { "marine-extremes": { "command": "marine-extremes-mcp" } } }
+```
+
+[Skill and SSH guide](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md) · [MCP reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#mcp-inspection-and-execution)
+
+</details>
+
+<details>
+<summary>Instructions for AI assistants</summary>
+
+Use the [marine-extremes](https://github.com/Radianjayjay/marine-extremes) Python package. Import it with `import marine_extremes as mx` or run configurations with `marine-extremes-run`.
+
+1. **Guide the first run.** Start with a [Config Builder link](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Help the user choose the variable, event direction and baseline. Check units, calendar, date coverage and singleton dimensions such as `zlev` against the specified file’s metadata. Ask for the generated AI prompt or `config.yaml`.
+2. **Check units and timestamps.** Warn the user if the data are in kelvin and `lower_bound=-1.8` is in degrees Celsius. Use `align_time="date"` if the data and mask share the same dates but differ in time of day. The defaults are `min_duration=5` for daily data and `min_duration=1` for `freq="monthly"`.
+3. **Respect the approved scope.** Trials are optional. For a requested trial use a separate configuration and new output path, then ask before running the original configuration. Keep the default `working_dtype="float64"` and use `out="*.parquet"` (with optional `clim_out="*.nc"`), `cache_dir` for repeated baselines, and `--shard auto` on Slurm/PBS.
+4. **Project Skill.** Read [`skills/marine-extremes/SKILL.md`](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/skills/marine-extremes/SKILL.md) for the complete parameter, MCP, and HPC workflow.
+
+</details>
 
 <a id="install"></a>
 
 ### Python example
 
-Install once for both the Python examples and the YAML command line. Requires Python 3.11 or later.
+Use Python 3.11 or later. This command installs both the Python package and the command-line tools.
 
 ```bash
 python -m pip install -U "marine-extremes[io]"
 ```
 
-This installs the latest published release once `1.0.0` is available on PyPI. For the `1.0.0rc2` release candidate (not yet published on PyPI), install the local wheel or editable source instead:
+<details>
+<summary>Install from a local checkout</summary>
+
+The command above installs the published release. To use this checkout, install Rust and maturin and run the following from the repository root.
 
 ```bash
-# Local wheel (built for this checkout/release candidate)
-python -m pip install "dist/marine_extremes-1.0.0rc2-"*.whl
-# Or editable source (Rust toolchain + maturin required)
 maturin develop --release --extras io
 ```
+
+</details>
+
+<details>
+<summary>Upgrading an existing installation</summary>
+
+Use `mx.plan()` or `--dry-run [--json]` to check a run before starting. Recent changes include default `float64` input buffers, leap-day handling across calendars, longitude ranges that cross the dateline, unit and parameter validation, detrended replay checks, `.mx_shards/` shard verification, atomic rollback for paired outputs, and `--locked` builds. Read the [Migration Guide](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#v02x--v100-migration--compatibility-guide) and [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) before upgrading. [Benchmarks](https://github.com/Radianjayjay/marine-extremes/blob/main/benchmarks/README.md)
+
+</details>
 
 No data download needed. These fixed thresholds are illustrative values for this simulated record.
 
@@ -121,7 +232,7 @@ with mx.detect(sst, event="both", baseline=rule) as res:
     print(res.events.to_pandas()[["event_type", "date_start", "date_end", "duration"]])
 ```
 
-Expected output. The heatwave (`high`) and cold spell (`low`) each last five days, counting both endpoints.
+The heatwave (`high`) and cold spell (`low`) each last five days, counting both endpoints.
 
 ```text
   event_type date_start   date_end  duration
@@ -131,92 +242,42 @@ Expected output. The heatwave (`high`) and cold spell (`low`) each last five day
 
 ### Run YAML
 
-In the [config builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html), choose a dataset preset. Check the variable, units, frequency and baseline period. Enter the input path and a fresh output path, then download `config.yaml`. On a machine with the package installed and access to the data, run
+1. Open the [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Choose a variable, event direction and time step. Check units and the baseline period, enter the input and new output paths, and download `config.yaml`.
+2. [Install the package](#install) on a machine that can read your data. Open a terminal in the configuration directory and run the preflight command below. Relative paths start from your working directory.
 
 ```bash
-marine-extremes-run config.yaml
+marine-extremes-run config.yaml --dry-run
 ```
 
-Relative paths start from the directory where you run the command. The builder works locally in your browser. The CLI runs the detection. [Commented YAML template](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml)
+Check the memory estimate, scope and output path. When ready, run `marine-extremes-run config.yaml`.
 
-<a id="prompts"></a>
-<a id="use-with-ai-agents-skill-and-mcp"></a>
-
-### AI assistants
-
-Copy one prompt into Claude Code, Codex or Cursor. Replace `/data/sst.nc` with your file path when using real data.
-
-**Try it without data**
-
-```text
-Help me install marine-extremes. Simulate 13 days of temperatures with one
-heatwave and one cold spell. Plot the temperatures and thresholds, then explain
-the dates, durations and intensities. Skip real data downloads.
-```
-
-**Inspect a NetCDF file**
-
-```text
-Help me analyze /data/sst.nc with marine-extremes. First read only the metadata.
-Check variables, units, calendar, date range and grid dimensions. Suggest a
-baseline and wait for my approval. Then test a small ocean region, write a new
-file and show me how to check the events. Ask before running the full grid.
-```
-
-**Plan a server run**
-
-```text
-Plan a global marine-extremes run for /data/sst.nc. Check available CPU, RAM,
-storage and the scheduler. Estimate resource needs, suggest caching and sharding
-options, and draft config.yaml. Explain how to test and verify the shards.
-Wait for approval before submitting jobs.
-```
-
-<a id="agent-setup"></a>
-
-<details>
-<summary>Optional setup · Agent Skill, SSH workflow and local MCP server</summary>
-
-With Node.js installed, add the global Skill to give your assistant the data and configuration guide.
-
-```bash
-npx skills add Radianjayjay/marine-extremes --skill marine-extremes --global
-```
-
-For MCP, install the server in the same Python environment and add the entry below to your client configuration.
-
-```bash
-python -m pip install "marine-extremes[io,mcp]"
-```
-
-```json
-{ "mcpServers": { "marine-extremes": { "command": "marine-extremes-mcp" } } }
-```
-
-[Skill and SSH guide](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md) · [MCP reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#mcp-inspection-and-execution)
-
-</details>
+NetCDF defaults to a single file. Set `output_layout` to `input`, `yearly`, `monthly` or `latitude` to split the result after detection. [File naming and event dates](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#output-formats) · [YAML template](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml)
 
 ## Choosing a baseline
 
 How many heatwave days occurred at 20°N, 115°E in the South China Sea in 2024? At P90 the answer is **161 days** with the 1982–2011 fixed baseline, **56** with a 31-year moving baseline and **12** after detrending. [Compare these baselines in the demo](https://radianjayjay.github.io/marine-extremes/#workbench)
 
-| Research question | Suggested baseline |
-|---|---|
-| How have extremes changed relative to one historical period? | `FixedBaseline` |
-| Which events stand out relative to the climate of their time? | `MovingBaseline` |
-| Which anomalies remain after removing a long-term trend? | `DetrendedBaseline` |
-| When does temperature or oxygen cross an ecological limit? | `FixedThreshold` |
-| How do I reuse existing climatology and threshold files? | `ExternalClimatology` |
+<table width="100%" align="center">
+  <thead>
+    <tr><th width="500" align="center">Research question</th><th width="500" align="center">Suggested baseline</th></tr>
+  </thead>
+  <tbody>
+    <tr><td align="center">How have extremes changed relative to one historical period?</td><td align="center"><code>FixedBaseline</code></td></tr>
+    <tr><td align="center">Which events stand out relative to the climate of their time?</td><td align="center"><code>MovingBaseline</code></td></tr>
+    <tr><td align="center">Which anomalies remain after removing a long-term trend?</td><td align="center"><code>DetrendedBaseline</code></td></tr>
+    <tr><td align="center">When does temperature or oxygen cross an ecological limit?</td><td align="center"><code>FixedThreshold</code></td></tr>
+    <tr><td align="center">How do I reuse existing climatology and threshold files?</td><td align="center"><code>ExternalClimatology</code></td></tr>
+  </tbody>
+</table>
 
 [Baseline parameters](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#baselines) · [Compatibility profiles](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#cross-tool-compatibility-profiles)
 
 ## Advanced examples
 
 <details>
-<summary>Global OISST · 31-year moving baseline and single-cell lookup</summary>
+<summary>Global OISST · Use a 31-year moving baseline and query one grid cell</summary>
 
-Supply the 1° OISST file at the path below. Check that `sst` is in °C, `zlev` has length one, and the output directory is writable with both filenames available.
+Place the 1° OISST file at the path below. Check that `sst` is in °C and the `zlev` dimension has length 1. Make sure you can write to the output directory and neither output file already exists.
 
 ```python
 from pathlib import Path
@@ -232,9 +293,7 @@ with mx.detect(
     baseline=mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
     lower_bound=-1.8,
     bound_policy="flag",
-    working_dtype="auto",
-    clim_dtype="float32",
-    events_dtype="float32",
+    working_dtype="float64",
     memory_limit="8GB",
     progress=True,
     out="outputs/oisst_mhw.parquet",
@@ -272,7 +331,7 @@ with (
         print(lag, joint.n_overlap.item())
 ```
 
-The output is `0 3` and `2 5`. Three days overlap on the same date. Pair each temperature observation with oxygen two days later and all five days match.
+The output is `0 3` and `2 5`. High temperature and low oxygen coincide on three days. When you compare each temperature reading with the oxygen level two days later, all five hot days match low-oxygen days.
 
 </details>
 
@@ -293,15 +352,6 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 </details>
 
-## Core capabilities
-
-`marine-extremes` uses Rust and Rayon to process scalar records such as SST, salinity, pCO₂, pH and dissolved oxygen. With `event="both"`, high and low detection share a single climatology.
-
-- **Time and thresholds** · Daily or monthly data, percentiles or mean ± k·σ, including `360_day` and `noleap` calendars.
-- **Masks and compound events** · Apply sea ice and QC masks with `mx.build_mask`. Enable `return_diagnostics=True` to study overlap and lags.
-- **Compatibility** · `standard`, `m_mhw`, `m_mhw_python`, `oliver` and `heatwaveR` profiles control quantiles, comparisons and leap days.
-- **Storage and queries** · NetCDF, Zarr, MAT, NPZ, Parquet, Feather and CSV. Query Parquet shards directly with `mx.open_shards()` before merging.
-
 **Documentation**: [Official Portal](https://radianjayjay.github.io/marine-extremes/) · [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [Full Reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md) · [Example YAML](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) · [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) · [Issues](https://github.com/Radianjayjay/marine-extremes/issues) · [Contributing](https://github.com/Radianjayjay/marine-extremes/blob/main/CONTRIBUTING.md)
 
 ---
@@ -310,13 +360,12 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 If you use `marine-extremes` in research or operational workflows, please cite it alongside the underlying methodology papers (e.g., Hobday et al., 2016, 2018; Jacox et al., 2020; Schlegel et al., 2021):
 
-> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* (Version 1.0.0rc2) [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
+> Ren, J. (2026). *marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes* [Computer software]. [Zenodo](https://doi.org/10.5281/zenodo.24579203)
 
 ```bibtex
 @software{marine_extremes,
   author    = {Ren, Jie},
   title     = {marine-extremes: Rust-accelerated detection of marine heatwaves, marine cold spells, and marine extremes},
-  version   = {1.0.0rc2},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24579203},
@@ -344,14 +393,4 @@ If you use `marine-extremes` in research or operational workflows, please cite i
 
 This source tree uses the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/Radianjayjay/marine-extremes/blob/main/LICENSE). Section 2 excludes Anthropic and related parties. Independent users may choose their own tools for their own non-Anthropic purposes.
 
-Release [v0.2.3](https://github.com/Radianjayjay/marine-extremes/blob/v0.2.3/LICENSE) remains available under MIT.
-
-<details>
-<summary>Agent Guide · Compact operational contract for coding &amp; research agents</summary>
-
-1. **Inspect before detecting**: Read NetCDF/Zarr metadata first (variable name, units, calendar, date coverage, singleton dims such as `zlev=1`) before choosing a baseline or writing output.
-2. **Prevent silent errors**: Warn if Kelvin data is paired with Celsius `lower_bound=-1.8`; pass `align_time="date"` if auxiliary masks have time-of-day offsets; keep `min_duration=5` for daily and `min_duration=1` for `freq="monthly"`.
-3. **Trial first on large grids**: Test a small `region` box under `outputs/` before running global grids; use `working_dtype="auto"`, `out="*.parquet"` (with optional `clim_out="*.nc"`), `cache_dir` for repeated baselines, and `--shard auto` on Slurm/PBS.
-4. **Canonical full skill**: Read [`skills/marine-extremes/SKILL.md`](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/skills/marine-extremes/SKILL.md) for the complete parameter, MCP, and HPC workflow.
-
-</details>
+The [earlier release](https://github.com/Radianjayjay/marine-extremes/blob/v0.2.3/LICENSE) remains available under MIT.

@@ -1,0 +1,92 @@
+{
+  "source": "Selected runner fields from individual runs, not raw logs. Case IDs identify the source JSON files.",
+  "input": "OISST_1982_2025_r360x180.nc",
+  "matlab_m_mhw_commit": "370884a2d8",
+  "runs": [
+    {
+      "tool": "marine-extremes",
+      "case": "mx10_mhw_1deg_ram_omp1",
+      "timestamp_utc": "2026-12-28T06:37:25.140453+00:00",
+      "version": "1.0.0rc2",
+      "threads": 28,
+      "seconds": 20.417592437937856,
+      "total_seconds": 20.448052106890827,
+      "wall_seconds": 21.204505073837936,
+      "sampled_peak_tree_pss_gib": 1.6676769256591797,
+      "n_events": 4381832,
+      "n_high": 4381832,
+      "n_low": 0,
+      "output_bytes": 0
+    },
+    {
+      "tool": "MATLAB m_mhw · detectc",
+      "thread_note": "The runner records its threads argument but does not pass NumThreads to pure MATLAB detectc. Actual thread count unknown.",
+      "case": "m_mhw_new_pure_mhw",
+      "timestamp_utc": "2026-12-28T06:32:11.190198+00:00",
+      "threads": 8,
+      "seconds": 112.3068,
+      "load_seconds": 5.3641,
+      "wall_seconds": 124.58752214722335,
+      "sampled_peak_tree_pss_gib": 12.240078926086426,
+      "n_events": 4344899,
+      "n_high": 4344899,
+      "n_low": 0
+    },
+    {
+      "tool": "MATLAB m_mhw · detectc_cpu",
+      "case": "m_mhw_new_cpu8_mhw",
+      "timestamp_utc": "2026-12-28T06:28:16.582744+00:00",
+      "threads": 8,
+      "seconds": 7.8034,
+      "load_seconds": 6.8121,
+      "wall_seconds": 22.535764219239354,
+      "sampled_peak_tree_pss_gib": 12.246789932250977,
+      "n_events": 4344899,
+      "n_high": 4344899,
+      "n_low": 0
+    },
+    {
+      "tool": "heatwave3",
+      "case": "hw3_164_mhw_1deg",
+      "timestamp_utc": "2026-12-28T06:06:54.529759+00:00",
+      "version": "1.6.4",
+      "threads": 28,
+      "seconds": 137.4755828739144,
+      "wall_seconds": 138.43283532187343,
+      "sampled_peak_tree_pss_gib": 10.894933700561523,
+      "n_events": 4382187,
+      "n_high": 4382187,
+      "n_low": 0,
+      "output_bytes": 323271862
+    },
+    {
+      "tool": "heatwaveR",
+      "case": "heatwaver_100_1deg_mhw28",
+      "timestamp_utc": "2026-12-28T06:27:53.979866+00:00",
+      "version": "1.0.0",
+      "threads": 28,
+      "seconds": 516.543,
+      "load_seconds": 59.931,
+      "wall_seconds": 517.9890326932073,
+      "sampled_peak_tree_pss_gib": 20.834813117980957,
+      "n_events": 4382187,
+      "n_high": 4382187,
+      "n_low": 0
+    },
+    {
+      "tool": "marine-extremes",
+      "case": "mx10_both_1deg_ram_omp1",
+      "timestamp_utc": "2026-12-28T06:33:55.108223+00:00",
+      "version": "1.0.0rc2",
+      "threads": 28,
+      "seconds": 30.122526115272194,
+      "total_seconds": 30.179006435908377,
+      "wall_seconds": 31.064174378290772,
+      "sampled_peak_tree_pss_gib": 1.7317466735839844,
+      "n_events": 7554464,
+      "n_high": 4381832,
+      "n_low": 3172632,
+      "output_bytes": 0
+    }
+  ]
+}

@@ -77,7 +77,7 @@ class PageParser(HTMLParser):
             value = attrs_dict.get("value", "") or ""
             self.select_options[self._select].append(value)
             control = self.controls[self._select]
-            if "selected" in attrs_dict or not control["value"]:
+            if "selected" in attrs_dict or len(self.select_options[self._select]) == 1:
                 control["value"] = value
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -108,7 +108,7 @@ def test_html_structure_version_bilingual_and_privacy(path: Path) -> None:
     assert {"html", "head", "body"} <= parser.tags
     assert not parser.errors
     assert not parser.stack
-    assert "1.0.0rc2" in text
+    assert "1.0.0rc2" not in text
     assert not [private for private in PRIVATE_PATHS if private in text]
     assert parser.lang_counts["en"] == parser.lang_counts["zh"]
     if path.name == "marine_extremes_overview.html":
@@ -136,15 +136,29 @@ def test_relative_links_and_anchors_resolve(path: Path) -> None:
             )
 
 # From test_v1_html_and_config_builder.py
-def test_release_and_historical_benchmark_labels() -> None:
+def test_homepage_keeps_benchmark_summary_without_archived_details() -> None:
     text = HTML_PATHS[0].read_text(encoding="utf-8")
     assert 'pip install "marine-extremes[io]==1.0.0' not in text
-    assert "not yet on PyPI" in text
-    assert "尚未发布到 PyPI" in text
-    assert "0.1.7 benchmarks" in text
-    assert "marine-extremes 0.2.3" in text
-    for feature in ("mx.plan()", "--dry-run", "--resume", ".mx_shards", "detrend replay", "cyclic longitude", "strict validation"):
-        assert feature in text
+    assert "--dry-run" in text
+    bench = text.split('id="bench"', 1)[1].split("</section>", 1)[0]
+    assert text.index('id="bench"') < text.index('id="workbench"') < text.index('id="results"')
+    assert text.index('href="#bench"') < text.index('href="#workbench"')
+    assert 'id="bench-h"' in bench and 'class="bench-foot"' not in bench
+    assert "i9-10920X" not in text and "benchmarks/oisst-8core/" not in bench
+    for lang, readme in (("en", "README.md"), ("zh", "README.zh-CN.md")):
+        content = Path(readme).read_text()
+        assert "benchmarks/oisst-8core/README.md" in content
+        for doc in (bench, content):
+            assert all(value in doc for value in ("14.93", "13.49", "8.88", "5.07", "4,344,899", "4,344,043"))
+            assert "oisst-agreement-" not in doc and "51,533" not in doc
+            for layout in ("", "-mobile"):
+                path = f"docs/figures/oisst-{lang}{layout}.svg"
+                assert path in doc and Path(path).is_file()
+    assert "<details" not in bench
+    for removed in ("wb-note", "install-notes", "What’s new in 1.0",
+                    "Use gridded SST and oxygen arrays with lat/lon dimensions"):
+        assert removed not in text
+
 
 BUILDER_PATH = HTML_PATHS[1]
 
@@ -253,6 +267,7 @@ def _valid_builder_config(tmp_path: Path, baseline: str = "fixed") -> dict[str, 
     data = _synthetic_netcdf(tmp_path)
     overrides: dict[str, object] = {
         "data": str(data),
+        "var": "sst",
         "out": str(tmp_path / f"events-{baseline}.nc"),
         "out_format": "netcdf",
         "event": "both",
@@ -307,7 +322,7 @@ def test_generated_baselines_and_cyclic_region_validate_with_backend(
 def test_provenance_resume_and_cli_hints(tmp_path: Path) -> None:
     result = _valid_builder_config(tmp_path)
     updated = _run_builder(
-        data=result["cfg"]["data"], out=result["cfg"]["out"], out_format="netcdf",
+        data=result["cfg"]["data"], var=result["cfg"]["var"], out=result["cfg"]["out"], out_format="netcdf",
         event="both", bkind="fixed", **{"b-start": "2000-01-01", "b-end": "2005-12-31"},
         provenance="minimal", resume=True, shard="0/1",
     )
@@ -346,7 +361,7 @@ def test_noninteger_fields_rejected_by_builder_and_backend(tmp_path: Path, field
     result = _valid_builder_config(tmp_path, baseline)
     cfg = result["cfg"]
     overrides = {
-        "data": cfg["data"], "out": cfg["out"], "out_format": "netcdf", "event": "both",
+        "data": cfg["data"], "var": cfg["var"], "out": cfg["out"], "out_format": "netcdf", "event": "both",
         "bkind": baseline, field: value,
         **{"b-start": "2000-01-01", "b-end": "2005-12-31"},
     }
@@ -363,7 +378,7 @@ def test_inverted_percentiles_rejected_by_builder_and_backend(tmp_path: Path) ->
     result = _valid_builder_config(tmp_path)
     cfg = result["cfg"]
     invalid = _run_builder(
-        data=cfg["data"], out=cfg["out"], out_format="netcdf", event="both",
+        data=cfg["data"], var=cfg["var"], out=cfg["out"], out_format="netcdf", event="both",
         pctile_low="0.95", pctile_high="0.90",
     )
     assert invalid["blocked"]
@@ -378,7 +393,7 @@ def test_unsupported_calendar_rejected_by_builder_and_backend(tmp_path: Path) ->
     result = _valid_builder_config(tmp_path)
     cfg = result["cfg"]
     invalid = _run_builder(
-        data=cfg["data"], out=cfg["out"], out_format="netcdf", calendar="martian",
+        data=cfg["data"], var=cfg["var"], out=cfg["out"], out_format="netcdf", calendar="martian",
     )
     assert invalid["blocked"]
     assert "calendar" in invalid["invalid"]
@@ -416,7 +431,7 @@ console.log(JSON.stringify({{error}}));
 @pytest.mark.skipif(NODE is None, reason="Node.js is required")
 @pytest.mark.parametrize("event,value,unused", [("high", "5", "low"), ("low", "95", "high")])
 def test_one_sided_percentile(tmp_path, event, value, unused):
-    result = _run_builder(data=str(_synthetic_netcdf(tmp_path)), out=str(tmp_path / "events.nc"),
+    result = _run_builder(data=str(_synthetic_netcdf(tmp_path)), var="sst", out=str(tmp_path / "events.nc"),
                           event=event, **{f"pctile_{event}": value})
     assert not result["blocked"], result["warns"]
     assert f"pctile_{unused}: null" in result["yaml"]
@@ -589,9 +604,15 @@ function pythonReader() {{ return "python reader"; }}
 syncVisibility = () => {};
 render = () => {};
 setView = () => {};
+updateExamples = () => {};
 const valid = {data: "in.nc", out: "out.nc",
   baseline: {kind: "fixed", start: "2000", end: "2001", clim_data: "ref.nc"}};
 importYaml(JSON.stringify(valid));
+if (buildConfig().cfg.working_dtype !== "float64") throw Error("Expected double precision by default");
+for (const working_dtype of ["auto", "float32", "float64"]) {
+  importYaml(JSON.stringify({...valid, working_dtype}));
+  if (buildConfig().cfg.working_dtype !== working_dtype) throw Error("Lost explicit precision");
+}
 const expectedPassthrough = JSON.stringify(importedPassthrough);
 let importFailed = false;
 try { importYaml(JSON.stringify({data: "in.nc", out: "out.nc", unknown: 1})); }
@@ -641,7 +662,7 @@ def test_config_builder_fields_are_detect_params(repo_root):
     assert {"data", "var", "event", "out"} <= ids
     params = set(inspect.signature(detect).parameters)
     ui_only = {
-        "preset", "view-mode", "steps", "cells", "yaml-file",
+        "preset", "steps", "cells", "yaml-file", "agent-trial",
         "data", "dp-on", "dp-start", "dp-end", "rg-on", "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on",
         "lb-val", "bkind", "b-start", "b-end", "b-window", "b-center", "b-boundary", "b-method", "b-deseas",
         "b-dstart", "b-dend", "b-thi", "b-tlo", "b-tclim", "b-seas", "b-xhi", "b-xlo", "mask-mode",
@@ -724,6 +745,7 @@ function makeEl(id) {
     type: init.type,
     closest: () => null,
     value: init.value ?? "",
+    defaultValue: init.type === "text" ? init.value : "",
     checked: Boolean(init.checked),
     innerHTML: "",
     textContent: "",
@@ -783,6 +805,10 @@ const assert = require("node:assert/strict");
 const { ctx, getEl } = loadPage();
 ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
 const yaml = () => getEl("yaml").textContent;
+getEl("data").value = "daily.nc";
+getEl("out").value = "events.nc";
+getEl("b-end").value = "2011";
+ctx.render();
 const original = yaml();
 ctx.importYaml("data: model.nc\nout: results.csv\nfreq: monthly\nmax_gap: 0\nthreshold_method: percentile\nprogress: false\n");
 assert.match(yaml(), /min_duration: 1/);
@@ -803,7 +829,7 @@ getEl("pctile_low").value = "95";
 assert.ok(ctx.buildConfig().blocked);
 """)
 
-def test_builder_requires_confirmed_paths_and_marks_invalid_fields(run_page_script):
+def test_builder_requires_entered_paths_and_marks_invalid_fields(run_page_script):
     run_page_script(r"""
 const assert = require("node:assert/strict");
 const {ctx, getEl} = loadPage();
@@ -811,13 +837,16 @@ ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
 const check = blocked => {
   ctx.render();
   for (const id of ["dl-btn", "copy-btn"]) assert.equal(getEl(id).disabled, blocked);
-  assert.equal(getEl("agent-box").classList.contains("hidden"), blocked);
+  assert.equal(getEl("agent-box").disabled, blocked);
 };
 check(true);
 getEl("preset").value = "era5";
 getEl("preset").change();
 check(true);
-getEl("confirm-paths").click();
+assert.equal(getEl("data").value, "");
+assert.equal(getEl("out").value, "");
+getEl("data").value = "observations.nc";
+getEl("out").value = "results.nc";
 check(false);
 getEl("min_duration").value = "0";
 check(true);
@@ -879,7 +908,13 @@ def test_portal_workbench_redirect_and_readme_links(repo_root):
 
     readme_en = (root / "README.md").read_text(encoding="utf-8")
     assert "https://radianjayjay.github.io/marine-extremes/" in readme_en
-    assert "https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/hero-overview-en.png" in readme_en
+    for lang, readme in (("en", readme_en), ("zh", (root / "README.zh-CN.md").read_text(encoding="utf-8"))):
+        assert "hero-overview-" not in readme
+        assert readme.index(f"oisst-{lang}.svg") < readme.index('<a id="demo">')
+        assert f"oisst-{lang}-mobile.svg" in readme
+        first_row = readme.split("<tbody>", 1)[1].split("</tr>", 1)[0]
+        assert "docs/config-builder.html" in first_row
+        assert "#workbench" not in readme.split("</table>", 1)[0]
     assert 'src="docs/' not in readme_en, "PyPI README.md must use absolute raw image URLs"
 
 def test_pages_follow_browser_and_share_manual_language(run_page_script):
@@ -914,7 +949,7 @@ def test_config_builder_yaml_serialization_and_edge_cases(run_page_script):
     scenarios = r"""
 function runScenario(overrides) {
   const { ctx, getEl } = loadPage();
-  for (const [k, v] of Object.entries(overrides)) {
+  for (const [k, v] of Object.entries({data: "input.nc", out: "events.nc", ...overrides})) {
     const el = getEl(k);
     if (typeof v === "boolean") el.checked = v;
     else el.value = String(v);
@@ -936,6 +971,8 @@ function runScenario(overrides) {
 
 function runMonthlyToggleScenario(extraOverrides) {
   const { ctx, getEl } = loadPage();
+  getEl("data").value = "monthly.nc";
+  getEl("out").value = "events.nc";
   getEl("freq").value = "monthly";
   ctx.module.exports.onFreqChange();
   for (const [k, v] of Object.entries(extraOverrides || {})) {
@@ -1012,7 +1049,7 @@ const results = {
   missingBound: runScenario({"lb-on":true,"lb-val":""}),
   badClim: runScenario({clim_out:"clim.csv"}),
   badCount: runScenario({min_valid_count:-1}),
-  tiny: runScenario({pctile_low:1e-7, "rg-on":true, "rg-lat0":-1e-7}),
+  tiny: runScenario({pctile_low:1e-7, "rg-on":true, "rg-lat0":-1e-7, "rg-lat1":1, "rg-lon0":0, "rg-lon1":1}),
   persistent: runScenario({ cache_dir: "scratch/cache" }),
   badPersistent: runScenario({ cache_dir: "scratch/cache", io_strategy: "tile" }),
   cacheConflict: runScenario({ cache_dir: "cache", spool_dir: "tmp" }),
@@ -1051,11 +1088,11 @@ process.stdout.write(JSON.stringify(results));
     parsed_win = yaml.safe_load(res["winPath"]["yamlText"])
     assert parsed_win["out"] == r"C:\v1.0\result.mat"
 
-    # 4. Non-numeric value-mask fields and empty min_duration warn instead of emitting NaN / null.
+    # 4. Reject non-numeric masks and use the daily default when duration is blank.
     assert "NaN" not in res["badMaskNums"]["yamlText"]
     assert len(res["badMaskNums"]["warns"]) >= 2
-    assert "min_duration" not in yaml.safe_load(res["emptyMinDur"]["yamlText"])
-    assert res["emptyMinDur"]["warns"]
+    assert yaml.safe_load(res["emptyMinDur"]["yamlText"])["min_duration"] == 5
+    assert not res["emptyMinDur"]["warns"]
 
     # 5. Monthly toggle hides baseline.kind (shows start/end only), defaults to std (1σ), hides all daily-only controls.
     ms = res["monthlyStd"]
@@ -1065,8 +1102,8 @@ process.stdout.write(JSON.stringify(results));
     assert ms["pctilesHidden"] is True and ms["stdsHidden"] is False
     parsed_ms = yaml.safe_load(ms["yamlText"])
     assert parsed_ms["freq"] == "monthly"
-    assert parsed_ms["baseline"] == {"kind": "fixed", "start": "1982-01-01", "end": "2011-12-31"}
-    assert parsed_ms["data"] == "data/SST_monthly_1982_2025.nc"
+    assert parsed_ms["baseline"] == {"kind": "fixed"}
+    assert parsed_ms["data"] == "monthly.nc"
     assert parsed_ms["threshold_method"] == "std"
     assert parsed_ms["std_high"] == 1.0 and parsed_ms["std_low"] == 1.5
     assert parsed_ms["min_duration"] == 1
@@ -1123,3 +1160,15 @@ process.stdout.write(JSON.stringify(results));
     assert any("zarr_region" in w[1] for w in res["shardBadAndZarrWarn"]["warns"])
     parsed_sbad = yaml.safe_load(res["shardBadAndZarrWarn"]["yamlText"])
     assert "shard" not in parsed_sbad and parsed_sbad["zarr_region"] is True
+
+
+def test_layout_builder(tmp_path):
+    opts = dict(data=str(_synthetic_netcdf(tmp_path)), var="sst", out=str(tmp_path / "e.nc"), output_layout="latitude")
+    built = _run_builder(**opts, lat_chunk_size="1")
+    assert not built["blocked"], built["warns"]
+    assert "e_lat_001.nc" in str(built["hints"])
+    with config_backend.run_from_config(_write_yaml(tmp_path, built)) as result:
+        assert len(result.metadata["output_paths"]) == 2
+    assert _run_builder(**opts, lat_chunk_size="0")["blocked"]
+    assert _run_builder(**opts, shard="0/2")["blocked"]
+    assert _run_builder(**opts, out_format="parquet")["blocked"]

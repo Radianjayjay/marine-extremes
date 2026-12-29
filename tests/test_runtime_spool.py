@@ -1024,6 +1024,8 @@ def test_cache_read_only_hit_and_source_change_during_build(tmp_path, monkeypatc
         with mx.open_spool(data, cache_dir=cache) as sp:
             assert sp.cache_hit
     with mx.open_spool(data, cache_dir=cache, working_dtype="float64") as sp:
+        assert sp.cache_hit and sp.cache_path == first
+    with mx.open_spool(data, cache_dir=cache, working_dtype="float32") as sp:
         assert sp.cache_path != first
     with mx.open_spool(data, cache_dir=cache, region={"lat": [float(data.lat[0]), float(data.lat[1])]}) as sp:
         assert sp.cache_path != first

@@ -2,6 +2,12 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
+## Unreleased
+
+- Default to float64 input buffers across detection, climatology, planning, spooling, sharding and MCP. Apply CF scale and offset in float64 before any optional downcast. Explicit `auto` and `float32` remain available. Rebuild older spool caches and check memory budgets for prereads. Results near thresholds can change.
+
+- Added NetCDF output layouts by input time span, year, month or latitude rows. Detection preserves cross-period events and dry-run previews the output count and filenames.
+
 ## [1.0.0rc2] - 2026-12-27
 
 Second release candidate of `marine-extremes 1.0.0`, closing all 28 Must-Fix, 17 Should-Fix, and 4 Nice-to-Have findings from the full-codebase audit of `1.0.0rc1`.
@@ -316,7 +322,7 @@ MATLAB v7.3-only release: every `.mat` output (struct and `detectc` cell) is v7.
 - Legacy MATLAB v5 files are no longer readable: `mx.open()` on a v5 `.mat` raises instead of loading. The `"v5"` / `"mat5"` aliases were removed; use `"detectc"` / `"mat_detectc"`.
 - `scipy` dropped from the `mat` and `io` extras; `.mat` reading and writing now use `h5py` only.
 - An explicit `out_format` now rewrites a conflicting `out` extension (`out="run.nc", out_format="mat"` writes `run.mat`), in `detect()`, `save()`, and the config builder page, so the file name always matches its content.
-- Benchmarks re-measured on a 28-core / 220 GiB Linux compute node (Xeon Gold 6132): full-global 7-tool 1° comparison plus native 0.25° runs. `heatwaveR` joins the comparison, MATLAB `detectc.m` now runs to completion (`463.93 s` MHW / `40.22 GiB`), and `marine-extremes` detects the full 0.25° grid (`123,147,189` events) in `18.0 min` under a `16GB` stream. Both READMEs, the benchmark figures, `examples/bench_oisst_global.py` reference values, and the overview page carry the new numbers; the Benchmarks section now sits right after the feature list.
+- Benchmarks re-measured on a 28-core / 220 GiB Linux compute node: full-global 7-tool 1° comparison plus native 0.25° runs. `heatwaveR` joins the comparison, MATLAB `detectc.m` now runs to completion (`463.93 s` MHW / `40.22 GiB`), and `marine-extremes` detects the full 0.25° grid (`123,147,189` events) in `18.0 min` under a `16GB` stream. Both READMEs, the benchmark figures, `examples/bench_oisst_global.py` reference values, and the overview page carry the new numbers; the Benchmarks section now sits right after the feature list.
 
 ### Fixed
 - `mat_detectc` reading now honors MATLAB's typed-empty convention (`MATLAB_empty=1` with a dims payload, as written by `d.MHW{i,j}=[]; save(...,'-v7.3')`): cleared cells and emptied grids reopen with the correct dtype instead of crashing. The detectc reader also closes its HDF5 handle on every error path, and the char codec handles empty strings and non-BMP text (UTF-16 surrogate pairs) in both directions.

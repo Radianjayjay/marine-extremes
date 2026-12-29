@@ -1,0 +1,285 @@
+{
+  "data": "OISST sample500.nc",
+  "cells": 500,
+  "daily_steps": 16071,
+  "baseline": [
+    1982,
+    2011
+  ],
+  "agreement_vs_standard": {
+    "marineHeatWaves.py": {
+      "reference_events": 51962,
+      "peer_events": 51963,
+      "exact_events": 51955,
+      "exact_pct_of_reference": 99.98652861706631,
+      "exact_pct_of_peer": 99.98460443007525,
+      "jaccard": 0.9999856808323622,
+      "intersection_cell_days": 907861,
+      "union_cell_days": 907874,
+      "reference_only_cell_days": 0,
+      "peer_only_cell_days": 13
+    },
+    "heatwave3": {
+      "reference_events": 51962,
+      "peer_events": 51978,
+      "exact_events": 51716,
+      "exact_pct_of_reference": 99.52657711404488,
+      "exact_pct_of_peer": 99.49594059024972,
+      "jaccard": 0.9992007028530284,
+      "intersection_cell_days": 907572,
+      "union_cell_days": 908298,
+      "reference_only_cell_days": 289,
+      "peer_only_cell_days": 437
+    },
+    "heatwaveR": {
+      "reference_events": 51962,
+      "peer_events": 51978,
+      "exact_events": 51716,
+      "exact_pct_of_reference": 99.52657711404488,
+      "exact_pct_of_peer": 99.49594059024972,
+      "jaccard": 0.9992007028530284,
+      "intersection_cell_days": 907572,
+      "union_cell_days": 908298,
+      "reference_only_cell_days": 289,
+      "peer_only_cell_days": 437
+    },
+    "MATLAB detectc_cpu": {
+      "reference_events": 51962,
+      "peer_events": 51533,
+      "exact_events": 47922,
+      "exact_pct_of_reference": 92.22508756398906,
+      "exact_pct_of_peer": 92.99283953971242,
+      "jaccard": 0.988524331962803,
+      "intersection_cell_days": 897502,
+      "union_cell_days": 907921,
+      "reference_only_cell_days": 10359,
+      "peer_only_cell_days": 60
+    },
+    "mhw-detect": {
+      "reference_events": 51962,
+      "peer_events": 42735,
+      "exact_events": 41189,
+      "exact_pct_of_reference": 79.26754166506294,
+      "exact_pct_of_peer": 96.38235638235638,
+      "jaccard": 0.7998592295516604,
+      "intersection_cell_days": 726161,
+      "union_cell_days": 907861,
+      "reference_only_cell_days": 181700,
+      "peer_only_cell_days": 0
+    }
+  },
+  "compatibility": {
+    "m_mhw": {
+      "reference_events": 51533,
+      "peer_events": 51533,
+      "exact_events": 51533,
+      "exact_pct_of_reference": 100.0,
+      "exact_pct_of_peer": 100.0,
+      "jaccard": 1.0,
+      "intersection_cell_days": 897562,
+      "union_cell_days": 897562,
+      "reference_only_cell_days": 0,
+      "peer_only_cell_days": 0
+    },
+    "heatwaveR": {
+      "reference_events": 51975,
+      "peer_events": 51978,
+      "exact_events": 51857,
+      "exact_pct_of_reference": 99.77296777296777,
+      "exact_pct_of_peer": 99.76720920389396,
+      "jaccard": 0.9996124035275683,
+      "intersection_cell_days": 907809,
+      "union_cell_days": 908161,
+      "reference_only_cell_days": 152,
+      "peer_only_cell_days": 200
+    },
+    "oliver": {
+      "reference_events": 51962,
+      "peer_events": 51963,
+      "exact_events": 51955,
+      "exact_pct_of_reference": 99.98652861706631,
+      "exact_pct_of_peer": 99.98460443007525,
+      "jaccard": 0.9999856808323622,
+      "intersection_cell_days": 907861,
+      "union_cell_days": 907874,
+      "reference_only_cell_days": 0,
+      "peer_only_cell_days": 13
+    }
+  },
+  "mhw_detect_strata": {
+    "nonnegative_only": {
+      "cells": 335,
+      "reference_events": 37037,
+      "peer_events": 37037,
+      "exact_events": 37037,
+      "exact_pct_of_reference": 100.0,
+      "exact_pct_of_peer": 100.0,
+      "jaccard": 1.0,
+      "intersection_cell_days": 631861,
+      "union_cell_days": 631861,
+      "reference_only_cell_days": 0,
+      "peer_only_cell_days": 0
+    },
+    "contains_negative": {
+      "cells": 165,
+      "reference_events": 14925,
+      "peer_events": 5698,
+      "exact_events": 4152,
+      "exact_pct_of_reference": 27.819095477386934,
+      "exact_pct_of_peer": 72.86767286767287,
+      "jaccard": 0.3416666666666667,
+      "intersection_cell_days": 94300,
+      "union_cell_days": 276000,
+      "reference_only_cell_days": 181700,
+      "peer_only_cell_days": 0
+    }
+  },
+  "matched_fields": {
+    "MATLAB compat=m_mhw": {
+      "matched": 51533,
+      "metrics": {
+        "duration": {
+          "compared": 51533,
+          "different": 0
+        },
+        "peak_intensity": {
+          "compared": 51533,
+          "bias_mx_minus_peer": -1.3770876086010907e-17,
+          "mae": 2.6628973822943073e-15,
+          "p95_abs": 7.549516567451064e-15,
+          "max_abs": 4.796163466380676e-14
+        },
+        "mean_intensity": {
+          "compared": 51533,
+          "bias_mx_minus_peer": -6.09157811375699e-18,
+          "mae": 2.1494429653837212e-15,
+          "p95_abs": 5.773159728050814e-15,
+          "max_abs": 1.5765166949677223e-14
+        },
+        "cumulative_intensity": {
+          "compared": 51533,
+          "bias_mx_minus_peer": -4.184155851696056e-16,
+          "mae": 2.95725042416079e-14,
+          "p95_abs": 8.526512829121202e-14,
+          "max_abs": 3.637978807091713e-12
+        },
+        "category": {
+          "compared": 51533,
+          "different": 0
+        }
+      }
+    },
+    "heatwave3 vs standard": {
+      "matched": 51716,
+      "metrics": {
+        "duration": {
+          "compared": 51716,
+          "different": 0
+        },
+        "peak_intensity": {
+          "compared": 51716,
+          "bias_mx_minus_peer": 3.6527802074517306e-06,
+          "mae": 0.00016916138372762894,
+          "p95_abs": 0.0010601293742065199,
+          "max_abs": 0.005197349674382679
+        },
+        "mean_intensity": {
+          "compared": 51716,
+          "bias_mx_minus_peer": 4.062502171072151e-06,
+          "mae": 0.0001641548010579416,
+          "p95_abs": 0.0009564000351997559,
+          "max_abs": 0.005198759583007195
+        },
+        "cumulative_intensity": {
+          "compared": 51716,
+          "bias_mx_minus_peer": 2.7621748880586404e-05,
+          "mae": 0.0024063280697324448,
+          "p95_abs": 0.014526308167984503,
+          "max_abs": 0.16469819515413064
+        },
+        "category": {
+          "compared": 0,
+          "reason": "The sample run had category=False; archived category is all zero."
+        },
+        "peak_day": {
+          "compared": 51716,
+          "different": 28
+        }
+      }
+    }
+  },
+  "input_sha256": {
+    "sample500.nc": "4514ac989b078579c758ecf02c2026eb12c194d5b1a371c7bbebfcc7c3d318bb",
+    "out/heatwaver_mhw.csv": "2cee882b5c5f1dcaf04e0986a860c3b2f3e86ff0fdce5cfea36467c7cb8ec119",
+    "out/hw3_mhw_events.nc": "ebc78dbf573ad1a1f89d3c00c6d500e18aab51d9d77ecce8879f8b4ca9adf935",
+    "out/m_mhw_new_mhw.csv": "2beaf22dafa1701665c59eda1b7ce0455e698c744c950933d6065c789549c4b7",
+    "out/mhw_detect_mhw.csv": "f558073b4f849abe27449abe270d778e141ccc391b35ad8432993a7a517ff416",
+    "out/mx_compat_heatwaveR.pq": "16e6470bc83a811b7edea5f57bd6e373606001e42b039e66ec121ab56dbbd52b",
+    "out/mx_compat_m_mhw.pq": "5cd163814709e7b78d905e7e6dd8a297e22b42db666f821212fd9a305b3461bf",
+    "out/mx_compat_oliver.pq": "7e4cde2a928170c4fcc76b36f3489fd27eb352abe765afcc6c9c049fe5d3ccc4",
+    "out/mx_mhw.pq": "42fe07d80b1363f9b9a0bf5ee798ba8c9c91a11d7c102f51db94c6b1dd59df41",
+    "out/oliver_mhw.csv": "70980a3b0a5a4f038372b6070ba337cfcf75cd5d8b0a23b5447ecee992aafbbe"
+  },
+  "agreement_vs_m_mhw": {
+    "MATLAB detectc_cpu": {
+      "reference_events": 51533,
+      "peer_events": 51533,
+      "exact_events": 51533,
+      "exact_pct_of_reference": 100.0,
+      "exact_pct_of_peer": 100.0,
+      "jaccard": 1.0,
+      "intersection_cell_days": 897562,
+      "union_cell_days": 897562,
+      "reference_only_cell_days": 0,
+      "peer_only_cell_days": 0
+    },
+    "marineHeatWaves.py": {
+      "reference_events": 51533,
+      "peer_events": 51963,
+      "exact_events": 47926,
+      "exact_pct_of_reference": 93.00060155628432,
+      "exact_pct_of_peer": 92.23101052672094,
+      "jaccard": 0.9885320797776025,
+      "intersection_cell_days": 897512,
+      "union_cell_days": 907924,
+      "reference_only_cell_days": 50,
+      "peer_only_cell_days": 10362
+    },
+    "heatwave3": {
+      "reference_events": 51533,
+      "peer_events": 51978,
+      "exact_events": 47894,
+      "exact_pct_of_reference": 92.93850542370907,
+      "exact_pct_of_peer": 92.14282965870176,
+      "jaccard": 0.9882712575885547,
+      "intersection_cell_days": 897460,
+      "union_cell_days": 908111,
+      "reference_only_cell_days": 102,
+      "peer_only_cell_days": 10549
+    },
+    "heatwaveR": {
+      "reference_events": 51533,
+      "peer_events": 51978,
+      "exact_events": 47894,
+      "exact_pct_of_reference": 92.93850542370907,
+      "exact_pct_of_peer": 92.14282965870176,
+      "jaccard": 0.9882712575885547,
+      "intersection_cell_days": 897460,
+      "union_cell_days": 908111,
+      "reference_only_cell_days": 102,
+      "peer_only_cell_days": 10549
+    },
+    "mhw-detect": {
+      "reference_events": 51533,
+      "peer_events": 42735,
+      "exact_events": 38368,
+      "exact_pct_of_reference": 74.45326295771642,
+      "exact_pct_of_peer": 89.78120978120978,
+      "jaccard": 0.7929427275708659,
+      "intersection_cell_days": 718104,
+      "union_cell_days": 905619,
+      "reference_only_cell_days": 179458,
+      "peer_only_cell_days": 8057
+    }
+  }
+}

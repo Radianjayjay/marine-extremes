@@ -1,16 +1,18 @@
 # marine-extremes config
 # marine-extremes 配置文件
 #
-# Edit this file, then run: marine-extremes-run config.yaml
-# 修改本文件后运行: marine-extremes-run config.yaml
+# Check the plan | 预检配置并估算内存
+# marine-extremes-run config.yaml --dry-run
+# Run after review | 确认后运行检测
+# marine-extremes-run config.yaml
 #
 # Example for daily OISST. Check data, var, out, freq and baseline dates before running.
-# 这是逐日 OISST 示例。请先核对输入、变量名、输出、时间频率和基准期。
+# 本例使用 OISST 逐日海温。换用其他变量时，请核对输入和输出路径、变量名、单位、采样频率及基准期。
 # Relative paths start in the working directory of the CLI or MCP server.
 # 相对路径从启动命令或 MCP 服务的工作目录算起。远程运行建议写服务器上的绝对路径。
 #
-# Commented settings use their defaults; uncomment to change.
-# 注释掉的参数使用默认值，取消注释即生效。
+# Commented examples are inactive. Enable only the options you need.
+# 带 # 的示例不生效。按需取消注释，互斥的选项只保留一种。
 
 
 # ===== 1. Data & output =====
@@ -22,15 +24,22 @@
 data: data/OISST_1982_2025.nc
 
 # Variable name (e.g. sst, thetao, so, spco2, ph, o2); optional when the file has only one
-# 变量名（如 sst、thetao、so、spco2、ph、o2）；文件只有一个科学变量时可省略
+# 填写文件中的变量名，例如海温 sst、盐度 so、溶解氧 o2、叶绿素 chl。只有一个主变量时可省略。
 var: sst
 
 # Output file; the extension picks the format
 # 输出文件；扩展名决定格式
 out: outputs/oisst_mhw_mcs.nc
 
+# single (default) | input | yearly | monthly | latitude. Split NetCDF only, without shard.
+# 单文件（默认）| 按输入时间范围 | 按年 | 按月 | 按纬度行。分文件仅支持 NetCDF，请留空 shard。
+# Keep events in the start period. Allow space for one full temporary result.
+# 跨期事件完整归入开始日期所在文件。请为完整临时结果预留磁盘空间。
+# output_layout: yearly
+# lat_chunk_size: 20  # latitude only | 仅用于 latitude
+
 # Optional lightweight climatology side output (.nc or .zarr) written in the same pass (even when out is .parquet/.csv)
-# 可选：同遍同步写出独立轻量化气候态文件（.nc 或 .zarr），即使主输出 out 为 .parquet/.csv 也可导出
+# 可选：在同一次计算中另存独立的气候态文件（.nc 或 .zarr），主输出为 .parquet/.csv 时同样适用
 # clim_out: outputs/oisst_clim.nc
 
 # Format override, wins over the out extension; a conflicting extension is rewritten to match
@@ -60,12 +69,14 @@ out: outputs/oisst_mhw_mcs.nc
 # ===== 2. Detection =====
 # ===== 2. 检测设置 =====
 
-# Which extremes to detect (low-event intensities and categories are negative)
-# 检测哪类极端事件（低值事件的强度与等级为负值）
+# Detection direction for var. Low events have negative grid categories.
+# In the event table, category_max gives severity and event_type gives direction.
+# 检测方向只针对上面选定的变量。低值事件的格点等级为负。
+# 事件表中，category_max 表示最高等级，event_type 区分高值和低值。
 # Options 可选值:
 #   high  upper-tail extremes (e.g. MHW, high salinity, high pCO2, high pH) | 只检测高值事件（热浪 MHW、高盐、高 pCO2、高 pH）
 #   low   lower-tail extremes (e.g. MCS, low salinity, low pCO2, low pH, hypoxia) | 只检测低值事件（冷事件 MCS、低盐、低 pCO2、低 pH、低氧）
-#   both  high + low in one pass | 一遍同时检测高值与低值事件
+#   both  high + low in one pass | 同时检测高值和低值事件，例如高盐和低盐
 event: both
 
 # Report events only in this span; independent of the climatology period
@@ -113,11 +124,11 @@ freq: daily
 # threshold_method: percentile
 
 # Upper-tail threshold percentile for high events / MHW (0-1 or 1-100)
-# 高值事件（如热浪 MHW）上阈值分位数（0-1 或 1-100）
+# 高值事件的上阈值分位数。例如，0.90 和 90 都表示第 90 百分位。
 pctile_high: 0.90
 
 # Lower-tail threshold percentile for low events / MCS (0-1 or 1-100)
-# 低值事件（如冷事件 MCS）下阈值分位数（0-1 或 1-100）
+# 低值事件的下阈值分位数。例如，0.10 和 10 都表示第 10 百分位。
 pctile_low: 0.10
 
 # Std multipliers used when threshold_method: std (mean + std_high * std, mean - std_low * std)
@@ -238,7 +249,7 @@ compat: standard
 #   clim_var: tos
 
 # Fixed physical thresholds, no climatology computed
-# 固定绝对阈值，不计算气候态
+# 固定阈值，不计算气候态。阈值单位须与输入数据一致。
 # baseline:
 #
 #   kind: threshold
@@ -285,7 +296,7 @@ compat: standard
 #   aux: ice
 #
 #   # Separate aux dataset, optional (single-file unscaled integer files stay compact int and auto-treat CF _FillValue as aux_na_value)
-#   # 独立辅助变量文件，可选（单文件未缩放整型自动保留紧凑整型并将 CF _FillValue 视同 aux_na_value）
+#   # 独立辅助变量文件，可选（单文件未缩放整型保持整型存储，并自动将 CF _FillValue 视为 aux_na_value）
 #   aux_file: sea_ice.nc
 #
 #   # Exclude where aux > aux_max
@@ -305,7 +316,7 @@ compat: standard
 #   aux_exclude_value: null
 #
 #   # Aux no-data sentinel code(s) treated as NaN under aux_nan_as_valid (e.g. 255 in raw uint8 sea-ice files)
-#   # 视同 NaN 的辅助变量缺测码，按 aux_nan_as_valid 决定保留或剔除（如裸 uint8 海冰文件中的 255）
+#   # 视同 NaN 的辅助变量缺测码，按 aux_nan_as_valid 决定保留或剔除（如原始 uint8 海冰文件中的 255）
 #   aux_na_value: null
 #
 #   # aux = NaN meaning:
@@ -367,16 +378,16 @@ compat: standard
 # Memory budget
 # 内存上限
 # Options 可选值:
-#   auto        80% of available RAM on Linux (cgroup-aware); 80% of total RAM on macOS/Windows | Linux 取可用内存的 80%（感知容器限额）；macOS/Windows 取总内存的 80%
+#   auto        80% of available RAM on Linux (cgroup-aware); 80% of total RAM on macOS/Windows | Linux 取可用内存的 80%（自动识别容器限额）；macOS/Windows 取总内存的 80%
 #   "4GB" etc.  fixed budget, set when auto uses too much | 固定上限，auto 占用过多时再设
 #   "10GB"+     enables fast pre-read on ~4 GB inputs | 约 4 GB 输入设 10GB+ 可启用快速预读
 memory_limit: auto
 
-# Compute precision 计算精度:
-#   auto    follow input dtype | 跟随输入数据精度
-#   float32 halve compute memory | 计算内存减半
-#   float64 double precision | 双精度
-# working_dtype: auto
+# Input buffer precision | 输入缓冲精度
+#   float64 default, decode packed values before rounding | 默认双精度解码和分块读取
+#   float32 smaller buffers, may change threshold ties | 减少内存占用，可能改变临界值判定
+#   auto    choose buffer precision from input | 根据输入选择缓冲精度
+# working_dtype: float64
 
 # Climatology storage precision
 # 气候态存储精度
@@ -446,8 +457,8 @@ memory_limit: auto
 # HPC spatial sharding: null (single machine), "auto" (Slurm/PBS/MPI job array), or "index/count" (0-based, e.g. "0/16")
 # HPC 空间分片：null（单机全量）、"auto"（自动识别 Slurm/PBS/MPI 作业数组）或 "index/count"（0 起始，如 "0/16"）
 # Once complete, query Parquet shards with mx.open_shards("events.shard_*_of_0016.parquet").
-# 分片全部完成后可直接查询 Parquet，也可将同一通配符传给 MCP 的 query_events 或 summarize_result。
 # The same glob works as result_path in MCP query_events and summarize_result.
+# 分片全部完成后，可用 mx.open_shards("events.shard_*_of_0016.parquet") 直接查询，也可将同一通配符传给 MCP 的 query_events 或 summarize_result。
 # shard: null
 
 # Zarr zero-merge concurrent region write mode (requires shard + pre-initialized .zarr via --init-zarr --shards N)
@@ -472,7 +483,7 @@ memory_limit: auto
 # 掩膜/辅助变量时间与坐标对齐方式
 # Options 可选值:
 #   exact require identical dim names, timestamps, and coordinates | 严格要求维度名、时间戳与坐标完全一致
-#   date  align time-like dims (e.g. valid_time vs time), 12:00 vs 00:00 by calendar date, and float32/float64 coords | 按日历日期对齐时间（含 valid_time/time 与 12:00/00:00）及 float32/float64 坐标尾差
+#   date  align time-like dims (e.g. valid_time vs time), 12:00 vs 00:00 by calendar date, and float32/float64 coords | 按日历日期对齐时间（含 valid_time/time 与 12:00/00:00）及 float32/float64 坐标精度差异
 # align_time: exact
 
 # Drop length-1 dimensions
@@ -525,7 +536,7 @@ memory_limit: auto
 #   var_ddof: 1
 
 # Provenance hashing mode (attached at detect() time for both out=... and in-memory runs)
-# 来源指纹记录模式（在 detect() 阶段统一生成，兼容直接落盘与内存后保存）
+# 来源指纹记录模式（在 detect() 阶段统一生成，兼容直接写盘与内存计算后再保存）
 # Options 可选值:
 #   full     fingerprint file paths and stat metadata or in-memory data | 使用文件路径与状态信息或内存数据生成指纹
 #   minimal  skip input and baseline hashes unless sharded | 非分片任务跳过输入与基线指纹

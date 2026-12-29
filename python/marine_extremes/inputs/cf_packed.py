@@ -41,7 +41,7 @@ def _promote_masked_dtype(dtype: np.dtype[Any]) -> np.dtype[Any]:
 
 _COMPACT_DTYPES = tuple(map(np.dtype, (np.float32, np.float16, np.int16, np.uint16)))
 
-DECODE_POLICY = "cf-packed-validity-v1"
+DECODE_POLICY = "cf-packed-float64-v2"
 
 def _packed_limits(attrs, dtype):
     """CF validity and missing-value attributes are in the packed numeric domain."""
@@ -87,16 +87,21 @@ def _decode_packed(values, *, attrs, dtype):
     return result
 
 def _decode_netcdf(ds: xr.Dataset) -> xr.Dataset:
-    """Use xarray's CF metadata and dtype choices, masking packed slabs before unpacking."""
+    """Decode scaled numeric slabs in float64, before rounding to any requested tile dtype."""
     decoded = xr.decode_cf(ds)
     for name, var in ds.variables.items():
         attrs = var.attrs
-        if not (_CF_RANGE_ATTR_KEYS.intersection(attrs) or "_Unsigned" in attrs):
+        scaled = "scale_factor" in attrs or "add_offset" in attrs
+        if not (scaled or _CF_RANGE_ATTR_KEYS.intersection(attrs) or "_Unsigned" in attrs):
             continue
         out = decoded.variables[name]
         if out.dtype.kind not in "iuf":
             continue
-        dtype = _promote_masked_dtype(out.dtype) if _CF_RANGE_ATTR_KEYS.intersection(attrs) else out.dtype
+        # Widen the packed values *before* multiplying by a float32 scale.
+        # Casting xarray's decoded array afterwards cannot recover threshold ties.
+        dtype = np.dtype(np.float64) if scaled else out.dtype
+        if _CF_RANGE_ATTR_KEYS.intersection(attrs):
+            dtype = _promote_masked_dtype(dtype)
         func = partial(_decode_packed, attrs=dict(attrs), dtype=dtype)
         data = lazy_elemwise_func(var._data, func=func, dtype=dtype)
         decoded[name] = xr.Variable(out.dims, data, attrs=out.attrs, encoding=out.encoding, fastpath=True)

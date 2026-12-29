@@ -75,7 +75,7 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
             "return_event_category_ts", "return_diagnostics", "working_dtype", "clim_dtype",
             "intensity_dtype", "events_dtype", "memory_limit", "out", "out_format", "mat_layout",
             "clim_out", "progress", "io_strategy", "spool_dir", "cache_dir", "shard", "zarr_region",
-            "provenance", "resume",
+            "provenance", "resume", "output_layout", "lat_chunk_size",
         ),
         {
             "var": None, "time": None, "time_dim": "auto", "squeeze_singleton": False,
@@ -88,11 +88,12 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
             "compat": "standard", "calendar": None, "return_clim": True,
             "return_valid_count": False, "return_intensity_ts": True,
             "return_daily_category_ts": True, "return_event_category_ts": False,
-            "return_diagnostics": False, "working_dtype": "auto", "clim_dtype": "float64",
+            "return_diagnostics": False, "working_dtype": "float64", "clim_dtype": "float64",
             "intensity_dtype": "float64", "events_dtype": "float64", "memory_limit": "auto",
             "out": None, "out_format": None, "mat_layout": "v73", "clim_out": None,
             "progress": False, "io_strategy": "auto", "spool_dir": None, "cache_dir": None,
             "shard": None, "zarr_region": False, "provenance": "full", "resume": False,
+            "output_layout": "single", "lat_chunk_size": None,
         },
         {},
     ),
@@ -111,7 +112,7 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
             "freq": "daily", "window_half_width": None, "smooth_width": None,
             "min_valid_fraction": 0.0, "min_valid_count": 0, "region": None,
             "return_valid_count": False, "mask": None, "align_time": "exact",
-            "compat": "standard", "calendar": None, "working_dtype": "auto",
+            "compat": "standard", "calendar": None, "working_dtype": "float64",
             "memory_limit": "auto", "shard": None,
         },
         {},
@@ -124,7 +125,7 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
         ),
         {
             "var": None, "time": None, "time_dim": "auto", "squeeze_singleton": False,
-            "mask": None, "align_time": "exact", "region": None, "working_dtype": "auto",
+            "mask": None, "align_time": "exact", "region": None, "working_dtype": "float64",
             "memory_limit": "auto", "spool_dir": None, "cache_dir": None, "progress": False,
             "shard": None,
         },
@@ -157,7 +158,7 @@ EXPECTED_SIGNATURES: dict[str, tuple[tuple[str, ...], dict[str, Any], dict[str, 
             "return_intensity_ts": True, "return_daily_category_ts": True,
             "return_event_category_ts": False, "return_diagnostics": False,
             "clim_dtype": "float64", "intensity_dtype": "float64", "events_dtype": "float64",
-            "mask": None, "align_time": "exact", "working_dtype": "auto",
+            "mask": None, "align_time": "exact", "working_dtype": "float64",
             "resume": False, "reinitialize": False,
         },
         {
@@ -402,6 +403,8 @@ def test_mcp_five_tools_schemas_and_payload_structures(tmp_path: Path) -> None:
     for name, (props, required) in expected_schema.items():
         tool = tools[name]
         schema = getattr(tool, "input_schema", None) or tool.inputSchema
+        if name == "detect_extremes":
+            assert schema["properties"]["working_dtype"]["default"] == "float64"
         assert props <= set(schema["properties"]), f"{name} schema missing properties"
         assert required <= set(schema.get("required", [])), f"{name} schema missing required fields"
         assert schema.get("properties")
@@ -434,6 +437,8 @@ def test_mcp_five_tools_schemas_and_payload_structures(tmp_path: Path) -> None:
             "sample_events"} <= set(configured)
     assert Path(configured["out_path"]) == config_out and config_out.is_file()
     assert configured["n_events"] == detected["n_events"]
+    for response in (detected, configured):
+        assert response["metadata"]["working_dtype"] == "float64"
     assert len(configured["sample_events"]) <= 1
 
     queried = _call_mcp_tool(

@@ -1,0 +1,73 @@
+"""Threshold ties must survive CF decoding before the working buffer is selected."""
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import marine_extremes as mx
+from marine_extremes.streaming import open_path_dataset
+
+
+def _packed():
+    return xr.DataArray(
+        np.full((10, 2), 148, dtype=np.int16),
+        dims=("time", "station"),
+        coords={"time": np.arange("2000-01-01", "2000-01-11", dtype="datetime64[D]")},
+        name="oxygen",
+        attrs={"scale_factor": np.float32(0.01), "_FillValue": np.int16(-999)},
+    )
+
+
+@pytest.mark.parametrize("strategy", ["preread", "tile", "transpose_spool"])
+def test_default_precision_preserves_threshold_decision(tmp_path, strategy):
+    path = tmp_path / "oxygen.nc"
+    _packed().to_netcdf(path)
+    exact = float(np.float32(0.01)) * 148
+    rounded = float(np.float32(exact))
+    assert exact < rounded
+    options = dict(
+        var="oxygen", io_strategy=strategy, event="high", compat="m_mhw",
+        baseline=mx.FixedThreshold(threshold_high=(exact + rounded) / 2, climatology=1.0),
+    )
+    plan = mx.plan(path, **options)
+    assert plan.decoded_dtype == plan.working_dtype == "float64"
+    with mx.detect(path, **options) as result:
+        assert len(result.events) == 0
+        for key in ("decoded_dtype", "working_dtype", "compute_dtype", "clim_dtype", "intensity_dtype", "events_dtype"):
+            assert result.metadata[key] == "float64"
+    with mx.detect(path, working_dtype="float32", **options) as result:
+        assert len(result.events) == 2
+        assert result.metadata["working_dtype"] == "float32"
+        assert result.metadata["decoded_dtype"] == result.metadata["compute_dtype"] == "float64"
+
+
+@pytest.mark.parametrize("storage", ["multi", "zarr"])
+def test_double_unpack_with_offset_and_missing_data(tmp_path, storage):
+    values = _packed()
+    values.attrs["add_offset"] = np.float32(0.1)
+    values[0, 0] = -999
+    if storage == "multi":
+        source = [tmp_path / "a.nc", tmp_path / "b.nc"]
+        values[:5].to_netcdf(source[0])
+        values[5:].to_netcdf(source[1])
+    else:
+        pytest.importorskip("zarr")
+        source = tmp_path / "data.zarr"
+        values.to_dataset().to_zarr(source, consolidated=False)
+    ds, _ = open_path_dataset(source)
+    with ds:
+        data = ds.oxygen.values
+        assert data.dtype == np.float64
+        assert np.isnan(data[0, 0])
+        np.testing.assert_array_equal(data.ravel()[1:], float(ds.oxygen.encoding["scale_factor"]) * 148
+                                      + float(ds.oxygen.encoding["add_offset"]))
+
+
+def test_predecoded_float32_has_distinct_source_and_working_precision(tmp_path):
+    data = _packed().astype("float32")
+    data.attrs.clear()
+    with mx.open_spool(data, spool_dir=tmp_path) as spool:
+        assert spool.tile_dtype == np.float64
+        with mx.detect(spool, baseline=mx.FixedThreshold(threshold_high=145, climatology=120)) as result:
+            assert result.metadata["decoded_dtype"] == "float32"
+            assert result.metadata["working_dtype"] == "float64"

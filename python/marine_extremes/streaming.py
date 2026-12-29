@@ -184,6 +184,11 @@ class OpenedInput:
     def decode_policy(self) -> str:
         return self.da.encoding.get("_mx_decode_policy", DECODE_POLICY)
 
+    @property
+    def decoded_dtype(self) -> str:
+        """Precision before tiling, including the original source of a reused spool."""
+        return str(self.da.encoding.get("_mx_decoded_dtype", self.da.dtype))
+
     def selected_coordinates(self) -> dict[str, Any]:
         """Scalar axis labels and units for cache identity and climatology side files."""
         return {

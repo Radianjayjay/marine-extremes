@@ -44,6 +44,7 @@ class ExecutionPlan:
     time_start: str
     time_end: str
     calendar: str
+    decoded_dtype: str
     working_dtype: str
     io_strategy: str
     io_reason: str
@@ -75,6 +76,7 @@ class ExecutionPlan:
             ("Input files", self.source_file_count),
             ("Grid", f"{self.spatial_dims} {self.spatial_shape}  shard {self.shard_spatial_shape}"),
             ("Time", f"{self.time_start} to {self.time_end}  ({self.time_len}, {self.calendar})"),
+            ("Decoded dtype", self.decoded_dtype),
             ("Working dtype", self.working_dtype),
             ("I/O strategy", f"{self.io_strategy}  {self.io_reason}"),
             ("Concurrency", f"{self.io_workers} reader(s), {self.rayon_threads} Rayon thread(s), {self.n_tiles} tile(s)"),
@@ -307,7 +309,7 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
         spatial_shape=ctx.full_spatial_shape,
         shard_spatial_shape=opened.spatial_shape if tiles.regular else (selected,),
         time_len=nt, time_start=str(ctx.cal_full.raw_time[0]), time_end=str(ctx.cal_full.raw_time[-1]),
-        calendar=ctx.cal_full.calendar, working_dtype=str(dtype), io_strategy=strategy, io_reason=reason,
+        calendar=ctx.cal_full.calendar, decoded_dtype=opened.decoded_dtype, working_dtype=str(dtype), io_strategy=strategy, io_reason=reason,
         io_workers=workers, rayon_threads=threads, n_tiles=len(tiles), tile_budget_bytes=budget,
         working_buffer_bytes=work, resident_grid_bytes=resident, baseline_and_mask_bytes=baseline_mask,
         write_queue_bytes=queue, estimated_peak_rss_bytes=peak, estimated_events_bytes_range=None,
@@ -320,12 +322,12 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
 @streaming.metadata_only()
 def plan(
     data, *, var=None, baseline=None, event="high", freq="daily", region=None, mask=None, shard=None,
-    out=None, clim_out=None, out_format=None, memory_limit="auto", io_strategy="auto", working_dtype="auto",
+    out=None, clim_out=None, out_format=None, memory_limit="auto", io_strategy="auto", working_dtype="float64",
     spool_dir=None, cache_dir=None, return_clim=None, return_intensity=None, return_daily_category=None,
     return_event_category=None, return_diagnostics=False, return_valid_count=False, zarr_region=False,
     time=None, time_dim="auto", squeeze_singleton=False, detect_period=None, compat="standard", calendar=None,
     align_time="exact", mat_layout="v73", clim_dtype="float64", intensity_dtype="float64", events_dtype="float64",
-    progress=False, provenance="full", resume=False, **kwargs,
+    progress=False, provenance="full", resume=False, output_layout="single", lat_chunk_size=None, **kwargs,
 ) -> ExecutionPlan:
     """Estimate a detection run from coordinates and metadata, without opening any output.
 
@@ -410,6 +412,12 @@ def plan(
             shard_outer_slice=outer, full_spatial_shape=bounds.full_spatial_shape if bounds else opened.spatial_shape,
             shard_bounds=bounds, planning_warnings=warnings,
         )
+        from marine_extremes.io.layout import output_parts
+
+        parts = output_parts(output_layout, lat_chunk_size, primary, fmt, shard, ctx, [side] if side else [])
+        if parts:
+            warnings.append(f"{len(parts)} NetCDF files: {parts[0].path} ... {parts[-1].path}. "
+                            "Disk estimate excludes the temporary full result and repeated climatologies.")
         # Construct calendar schedules only. Do not inherit/materialize a mask on an external spool.
         aligned_mask, opened.mask = opened.mask, None
         prepared = prepare_baseline(base, ctx)

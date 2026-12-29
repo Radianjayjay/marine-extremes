@@ -237,7 +237,7 @@ For single-file detection with `out` and `clim_out`, both outputs are staged and
 
 Region workers write shared grid chunks in place. These chunks have no rollback. The worker stages and verifies its Parquet companion and optional per-shard `clim_out`, publishes them together and checks the root run ID before committing the marker. A failed write leaves the shard incomplete until a worker rewrites it.
 
-Cache/spool manifests satisfy `format > 3` with `decode_policy="cf-packed-validity-v1"`, so pre-v1.0 strips are never reused.
+Cache/spool manifests satisfy `format > 3` with `decode_policy="cf-packed-float64-v2"`, so pre-v1.0 strips are never reused.
 
 ### INV-V1-CYCLIC — Cyclic longitude circular semantics (PROVEN)
 
@@ -249,7 +249,7 @@ Reserved event-table column names are never overwritten by input coordinates or 
 
 ### INV-V1-VALID-RANGE — NetCDF/Zarr `valid_range` parity (PROVEN)
 
-Packed inputs decode with `decode_policy="cf-packed-validity-v1"`: values rejected by NetCDF/Zarr `valid_range`/`_FillValue`/scale-offset semantics are masked identically regardless of spool cache reuse, tile order, direct vs cached path, or backend. Cache manifests encode this policy so stale decoded values cannot leak across versions (`S02`).
+Packed inputs decode with `decode_policy="cf-packed-float64-v2"`: values rejected by NetCDF/Zarr `valid_range`/`_FillValue`/scale-offset semantics are masked identically regardless of spool cache reuse, tile order, direct vs cached path, or backend. Cache manifests encode this policy so stale decoded values cannot leak across versions (`S02`).
 
 ### INV-V1-MEMORY — Hard memory cap precedence (PROVEN)
 

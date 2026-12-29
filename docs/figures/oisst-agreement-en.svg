@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" lang="en" width="880" height="423" viewBox="0 0 880 423" role="img" aria-labelledby="heading">
+<title id="heading">Agreement in marine heatwave detection · 500 ocean grid cells   ·   51,533 reference events</title>
+<style>text{font-family:Arial,"Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect x=".5" y=".5" width="879" height="422" rx="17" fill="#fff" stroke="#d6e2ee"/>
+<text x="24" y="41" font-size="23" fill="#132d46" font-weight="700">Agreement in marine heatwave detection</text>
+<text x="856" y="40" font-size="16" fill="#486078" text-anchor="end">500 ocean grid cells   ·   51,533 reference events</text>
+<path d="M24 60L856 60" stroke="#d6e2ee" stroke-width="1"/>
+<text x="24" y="86" font-size="15" fill="#486078" font-weight="700">Implementation</text>
+<text x="856" y="86" font-size="15" fill="#486078" font-weight="700" text-anchor="end">Cell-day Jaccard</text>
+<text x="220" y="86" font-size="15" fill="#486078" font-weight="700">Unmatched reference events</text>
+<text x="697" y="86" font-size="15" fill="#486078" font-weight="700" text-anchor="end">Exact match</text>
+<path d="M220 100L220 360" stroke="#d6e2ee" stroke-width="1"/>
+<text x="220.00" y="379" font-size="14" fill="#486078" text-anchor="middle">0</text>
+<path d="M308 100L308 360" stroke="#d6e2ee" stroke-width="1"/>
+<text x="308.00" y="379" font-size="14" fill="#486078" text-anchor="middle">5,000</text>
+<path d="M396 100L396 360" stroke="#d6e2ee" stroke-width="1"/>
+<text x="396.00" y="379" font-size="14" fill="#486078" text-anchor="middle">10,000</text>
+<path d="M484 100L484 360" stroke="#d6e2ee" stroke-width="1"/>
+<text x="484.00" y="379" font-size="14" fill="#486078" text-anchor="middle">15,000</text>
+<text x="24" y="128" font-size="16" fill="#132d46">m_mhw detectc_cpu</text>
+<text x="856" y="128" font-size="16" fill="#132d46" text-anchor="end">100.0000%</text>
+<path d="M220 122L484 122" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 122L220 122" stroke="#70bfb9" stroke-width="4"/>
+<circle cx="220.00" cy="122" r="5" stroke="#fff" stroke-width="1" fill="#007c78"/>
+<text x="576" y="128" font-size="16" fill="#132d46" text-anchor="end">0</text>
+<text x="697" y="128" font-size="17" fill="#007c78" font-weight="700" text-anchor="end">100.00%</text>
+<text x="24" y="180" font-size="16" fill="#132d46">marineHeatWaves.py</text>
+<text x="856" y="180" font-size="16" fill="#132d46" text-anchor="end">98.8532%</text>
+<path d="M220 174L484 174" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 174L283.483 174" stroke="#70bfb9" stroke-width="4"/>
+<circle cx="283.48" cy="174" r="5" stroke="#fff" stroke-width="1" fill="#007c78"/>
+<text x="576" y="180" font-size="16" fill="#132d46" text-anchor="end">3,607</text>
+<text x="697" y="180" font-size="17" fill="#007c78" font-weight="700" text-anchor="end">93.00%</text>
+<text x="24" y="232" font-size="16" fill="#132d46">heatwave3</text>
+<text x="856" y="232" font-size="16" fill="#132d46" text-anchor="end">98.8271%</text>
+<path d="M220 226L484 226" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 226L284.046 226" stroke="#70bfb9" stroke-width="4"/>
+<circle cx="284.05" cy="226" r="5" stroke="#fff" stroke-width="1" fill="#007c78"/>
+<text x="576" y="232" font-size="16" fill="#132d46" text-anchor="end">3,639</text>
+<text x="697" y="232" font-size="17" fill="#007c78" font-weight="700" text-anchor="end">92.94%</text>
+<text x="24" y="284" font-size="16" fill="#132d46">heatwaveR</text>
+<text x="856" y="284" font-size="16" fill="#132d46" text-anchor="end">98.8271%</text>
+<path d="M220 278L484 278" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 278L284.046 278" stroke="#70bfb9" stroke-width="4"/>
+<circle cx="284.05" cy="278" r="5" stroke="#fff" stroke-width="1" fill="#007c78"/>
+<text x="576" y="284" font-size="16" fill="#132d46" text-anchor="end">3,639</text>
+<text x="697" y="284" font-size="17" fill="#007c78" font-weight="700" text-anchor="end">92.94%</text>
+<text x="24" y="336" font-size="16" fill="#132d46">mhw-detect</text>
+<text x="856" y="336" font-size="16" fill="#132d46" text-anchor="end">79.2943%</text>
+<path d="M220 330L484 330" stroke="#dce6ef" stroke-width="2"/>
+<path d="M220 330L451.704 330" stroke="#70bfb9" stroke-width="4"/>
+<circle cx="451.70" cy="330" r="5" stroke="#fff" stroke-width="1" fill="#007c78"/>
+<text x="576" y="336" font-size="16" fill="#132d46" text-anchor="end">13,165</text>
+<text x="697" y="336" font-size="17" fill="#007c78" font-weight="700" text-anchor="end">74.45%</text>
+<text x="24" y="407" font-size="15" fill="#486078">A match requires the same grid cell and start and end dates as the marine-extremes event.</text>
+</svg>
