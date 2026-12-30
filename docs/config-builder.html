@@ -2438,7 +2438,7 @@
               <label class="f-label"><span class="zh">物理下界</span><span class="en">Physical lower bound</span> <span class="f-key">lower_bound</span><button type="button" class="f-q" aria-controls="help-lower_bound" aria-expanded="false"><span aria-hidden="true">?</span><span class="sr-only"><span class="en">Examples by unit</span><span class="zh">不同单位的下界示例</span></span></button></label>
               <p class="f-help"><span class="en">Use the same units as the data.</span><span class="zh">下界单位须与数据一致。</span></p>
               <div class="field-help" id="help-lower_bound" hidden>
-                <p class="f-help"><span class="zh">例如，海温可用 −1.8 °C 或 271.35 K，盐度、pCO₂ 和溶解氧等非负变量可用 0。默认保留事件，并标记接近下界的事件。选择跳过时，气候态或阈值触及下界的时刻按缺测处理。选择取下界值时，观测值、气候态和阈值都适用。</span><span class="en">Use -1.8 for Celsius SST, 271.35 for Kelvin SST, or 0.0 for non-negative fields like salinity, pCO₂, and oxygen. By default, events near the bound are flagged and retained. Skip treats steps where the climatology or threshold reaches the bound as missing. Raising values applies to observations, climatology and thresholds.</span></p>
+                <p class="f-help"><span class="zh">例如，海温可用 −1.8 °C 或 271.35 K，盐度、pCO₂ 和溶解氧等非负变量可用 0。默认保留事件，并标记接近下界的事件。选择跳过时，仅在低值检测中将气候态或下阈值触及或低于下界的时刻按缺测处理。选择取下界值时，观测值、气候态和阈值都适用。</span><span class="en">Use -1.8 for Celsius SST, 271.35 for Kelvin SST, or 0.0 for non-negative fields like salinity, pCO₂, and oxygen. By default, events near the bound are flagged and retained. For the low tail only, Skip treats steps as missing when the climatology or lower threshold is at or below the bound. Raising values applies to observations, climatology and thresholds.</span></p>
                 <button type="button" class="help-reference" data-open-ref="sec-2" data-ref-item="lower_bound"><span class="zh">查看参数参考</span><span class="en">Parameter reference</span></button>
               </div>
               <label class="switch"><input type="checkbox" id="lb-on" /><span class="zh">启用物理下界保护</span><span class="en">Enable physical lower bound</span></label>
@@ -2449,7 +2449,7 @@
                     <span class="mini-label"><span class="en">Policy</span><span class="zh">处理策略</span> <span class="f-key">bound_policy</span></span>
                     <select id="bound_policy">
                       <option value="flag" data-en="Keep and flag events" data-zh="保留并标记事件">Keep and flag events</option>
-                      <option value="mask" data-en="Skip steps at the lower bound" data-zh="跳过触及下界的时刻">Skip steps at the lower bound</option>
+                      <option value="mask" data-en="Skip low-tail steps at the bound" data-zh="低值检测时跳过触及下界的时刻">Skip low-tail steps at the bound</option>
                       <option value="floor" data-en="Raise values to the lower bound" data-zh="低于下界时取下界值">Raise values to the lower bound</option>
                     </select>
                   </div>
@@ -2508,16 +2508,6 @@
                   <div><span class="mini-label"><span class="en">No-data code (as NaN)</span><span class="zh">缺测码（视同 NaN）</span> <span class="f-key">aux_na_value</span></span><input type="text" id="m-aux-naval" placeholder="255" /></div>
                   <div><span class="mini-label"><span class="en">Force-exclude bad value</span><span class="zh">强制剔除坏值码</span> <span class="f-key">aux_exclude_value</span></span><input type="text" id="m-aux-exval" placeholder="-999" /></div>
                 </div>
-                <div class="row2" style="margin-top:8px">
-                  <div>
-                    <span class="mini-label"><span class="en">Granularity</span><span class="zh">屏蔽范围</span> <span class="f-key">scope</span></span>
-                    <select id="m-scope">
-                      <option value="step" data-en="Mask individual observations" data-zh="逐时刻屏蔽">Mask individual observations</option>
-                      <option value="pixel" data-en="Mask whole grid cells" data-zh="整格点屏蔽">Mask whole grid cells</option>
-                    </select>
-                  </div>
-                  <div><span class="mini-label"><span class="en">Allowed fraction (pixel)</span><span class="zh">整格点屏蔽时允许的剔除比例</span> <span class="f-key">max_excluded_fraction</span></span><input type="number" id="m-maxex" value="0.0" step="any" min="0" max="1" /></div>
-                </div>
               </div>
               <div class="sub hidden" id="m-values">
                 <div class="row2">
@@ -2540,6 +2530,18 @@
                 </div>
                 <div style="margin-top:8px">
                   <label class="switch"><input type="checkbox" id="m-invert" /><span class="zh">反转掩膜含义（当文件中 True 表示剔除时开启）</span><span class="en">Invert mask polarity (enable when True means exclude)</span></label>
+                </div>
+              </div>
+              <div class="sub hidden" id="m-options">
+                <div class="row2">
+                  <div>
+                    <span class="mini-label"><span class="en">Granularity</span><span class="zh">屏蔽范围</span> <span class="f-key">scope</span></span>
+                    <select id="m-scope">
+                      <option value="step" data-en="Mask individual observations" data-zh="逐时刻屏蔽">Mask individual observations</option>
+                      <option value="pixel" data-en="Mask whole grid cells" data-zh="整格点屏蔽">Mask whole grid cells</option>
+                    </select>
+                  </div>
+                  <div><span class="mini-label"><span class="en">Allowed fraction (pixel)</span><span class="zh">整格点屏蔽时允许的剔除比例</span> <span class="f-key">max_excluded_fraction</span></span><input type="number" id="m-maxex" value="0.0" step="any" min="0" max="1" /></div>
                 </div>
               </div>
             </div>
@@ -2664,7 +2666,7 @@
             </div>
             <div class="field">
               <label class="f-label" for="resume"><span class="zh">校验并续跑分片</span><span class="en">Resume verified shards</span> <span class="f-key">resume</span></label>
-              <label class="switch"><input type="checkbox" id="resume" /><span class="switch-text"><span><span class="zh">需要 shard；通过完整性标记与配置哈希校验后跳过已完成分片</span><span class="en">Requires shard; skips completed shards after marker and config-hash verification</span></span></span></label>
+              <label class="switch"><input type="checkbox" id="resume" /><span class="switch-text"><span><span class="zh">需设置 shard。Parquet、NetCDF 和 Zarr 分片通过完成标记和配置哈希校验后可跳过，其他格式会重新计算。</span><span class="en">Requires shard. Parquet, NetCDF and Zarr shards are skipped after marker and config-hash verification. Other formats are recomputed.</span></span></span></label>
               <p class="f-help"><span class="zh">生成命令会附加 --resume。</span><span class="en">Adds --resume to the generated run command.</span></p>
             </div>
           </div>
@@ -2928,7 +2930,7 @@
                   <tbody data-ref-param="event">
                     <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">event</span></div><div class="param-meta"><span class="param-name"><span class="en">Event direction</span><span class="zh">检测方向</span></span><button type="button" class="ref-jump" data-focus-field="event"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">both</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Both directions share a climatology. The builder starts with both. Python mx.detect() defaults to high.</span><span class="zh">同时检测高值和低值事件，共用同一套气候态。配置页默认选 both，Python 的 mx.detect() 默认选 high。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">high</span></td><td><span class="en">Upper-tail events only (alias: mhw), such as heatwaves, high salinity, high pCO₂, or high pH.</span><span class="zh">仅检测高值事件（别名 mhw），例如高盐、高 pCO₂ 或海洋热浪。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">low</span></td><td><span class="en">Lower-tail events only (alias: mcs), such as cold spells, low pH or low dissolved oxygen. Grid categories are negative. Catalog category_max stays positive.</span><span class="zh">仅检测低值事件（别名 mcs），例如低盐、低 pH、低溶解氧或海洋冷事件。格点等级为负，事件表中的 category_max 不带方向。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">low</span></td><td><span class="en">Lower-tail events only (alias: mcs), such as cold spells, low pH or low dissolved oxygen. On categorized days, grid categories are negative. Catalog category_max is non-negative.</span><span class="zh">仅检测低值事件（别名 mcs），例如低盐、低 pH、低溶解氧或海洋冷事件。达到 1 级及以上时，格点等级为负，事件表中的 category_max 不带方向。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="detect_period">
                     <tr><td class="col-param" rowspan="2"><div class="param-head"><span class="param-key">detect_period</span></div><div class="param-meta"><span class="param-name"><span class="en">Event span</span><span class="zh">输出时段</span></span><button type="button" class="ref-jump" data-focus-field="dp-on"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-plain"><span class="en">off</span><span class="zh">关闭</span></span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Writes events across the entire time range of the input.</span><span class="zh">输出整个输入时段内的事件和格点时间序列。</span></td></tr>
@@ -2985,13 +2987,13 @@
                   </tbody>
                   <tbody data-ref-param="bound_policy">
                     <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">bound_policy</span></div><div class="param-meta"><span class="param-name"><span class="en">Bound policy</span><span class="zh">下界处理</span></span><button type="button" class="ref-jump" data-focus-field="bound_policy"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">flag</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Keeps events unchanged and flags low events near the lower bound.</span><span class="zh">保留全部事件，标记接近下界的低值事件。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">mask</span></td><td><span class="en">Skips steps where the climatology or threshold reaches lower_bound.</span><span class="zh">气候态或阈值触及下界的时间步直接跳过。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">mask</span></td><td><span class="en">For the low tail only, skips steps when the climatology or lower threshold is at or below lower_bound within tolerance.</span><span class="zh">仅在低值检测中跳过气候态或下阈值触及或低于下界的时间步（计入容差）。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">floor</span></td><td><span class="en">Raises values below lower_bound up to the bound before detection.</span><span class="zh">把低于下界的值都抬到下界再算。</span></td></tr>
                   </tbody>
                 </table>
               </div>
             <div class="ref-note">
-              <span class="en"><b>Low-event sign convention:</b> intensity columns (<code>int_max</code>, <code>int_mean</code>, <code>int_cum</code>, <code>int_*_rel_thresh</code>) and gridded intensity or category fields are negative. Spread, rate, and peak category (<code>int_std</code>, <code>int_var</code>, <code>rate_onset</code>, <code>rate_decline</code>, <code>category_max</code>) stay positive.</span><span class="zh"><b>低值事件符号约定：</b>强度列（<code>int_max</code>、<code>int_mean</code>、<code>int_cum</code>、<code>int_*_rel_thresh</code>）以及格点强度场、等级场都带负号；标准差、方差、速率和最高等级（<code>int_std</code>、<code>int_var</code>、<code>rate_onset</code>、<code>rate_decline</code>、<code>category_max</code>）保持正值。</span>
+              <span class="en"><b>Event direction and sign</b> Use <code>event_type</code> to identify high and low events. Finite anomalies on gap-merged days can reverse the sign of <code>int_mean</code> or <code>int_cum</code>. Low events have negative grid categories on categorized days. <code>int_std</code>, <code>int_var</code>, <code>rate_onset</code>, <code>rate_decline</code> and <code>category_max</code> are non-negative. Rates can be zero.</span><span class="zh"><b>事件方向与符号</b> 用 <code>event_type</code> 区分高值和低值事件。合并间隔内的有效距平可能使 <code>int_mean</code> 或 <code>int_cum</code> 的符号反转。低值事件达到 1 级及以上时，格点等级用负数表示。<code>int_std</code>、<code>int_var</code>、<code>rate_onset</code>、<code>rate_decline</code> 和 <code>category_max</code> 均为非负值，速率可以为零。</span>
             </div>
           </section>
 
@@ -3023,7 +3025,7 @@
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_file</span></div><div class="param-meta"><span class="param-name"><span class="en">Separate file</span><span class="zh">独立辅助文件</span></span></div></td><td class="col-val"><span class="opt-plain"><span class="en">same file</span><span class="zh">同主文件</span></span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Path to another NetCDF or Zarr file when the auxiliary variable is stored separately.</span><span class="zh">辅助变量不在主数据文件里时，填它的文件路径。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="mask-aux-max">
-                    <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_max</span></div><div class="param-meta"><span class="param-name"><span class="en">Upper cutoff</span><span class="zh">屏蔽阈值</span></span></div></td><td class="col-val"><span class="opt-val">0.15</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Excludes steps where aux exceeds this value (0.15 means 15% sea ice).</span><span class="zh">高于这个值就屏蔽掉（海冰密集度常用 0.15）。</span></td></tr>
+                    <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_max</span></div><div class="param-meta"><span class="param-name"><span class="en">Upper cutoff</span><span class="zh">屏蔽阈值</span></span></div></td><td class="col-val"><span class="opt-val">0.15</span><span class="ref-tag"><span class="en">example</span><span class="zh">示例</span></span></td><td><span class="en">Excludes values above the cutoff. Python defaults to <code>None</code>. For 15% sea ice, use <code>0.15</code> for fractions or <code>15</code> for percentages.</span><span class="zh">屏蔽高于上限的值。Python 默认值为 <code>None</code>。海冰密集度上限为 15% 时，数据用小数表示就填 <code>0.15</code>，用百分数表示就填 <code>15</code>。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="mask-aux-inc">
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">aux_inclusive</span></div><div class="param-meta"><span class="param-name"><span class="en">Cutoff boundary</span><span class="zh">是否包含边界值</span></span></div></td><td class="col-val"><span class="opt-val">true</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">true keeps values at aux_min/aux_max; false uses strict &gt; and &lt; (for example SIC &lt; 0.15). Also accepts "left" or "right".</span><span class="zh">true 包含两个边界值，false 不包含边界值（如 SIC &lt; 0.15）。若只包含一侧边界，可选 "left" 或 "right"。</span></td></tr>
@@ -3475,6 +3477,22 @@ function yScalar(s) {
 }
 function pathBase(p) { return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1); }
 
+// Match date_to_ymd_key, including partial years/months and signed years.
+function dateKey(value, end, calendar) {
+  if (!value) return end ? Infinity : -Infinity;
+  const date = value.replace(/^([+-]?\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+  const match = /^([+-]?\d{1,6})(?:[-/](\d{1,2})(?:[-/](\d{1,2}))?)?(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?$/.exec(date);
+  if (!match) return NaN;
+  const year = Number(match[1]), month = Number(match[2] ?? (end ? 12 : 1));
+  if (month < 1 || month > 12) return NaN;
+  const leap = ["all_leap", "366_day"].includes(calendar) ||
+    (!["noleap", "365_day"].includes(calendar) && year % 4 === 0 &&
+      (calendar === "julian" || year % 100 !== 0 || year % 400 === 0));
+  const last = calendar === "360_day" ? 30 : [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  const day = Number(match[3] ?? (end ? last : 1));
+  return day < 1 || day > last ? NaN : year * 10000 + month * 100 + day;
+}
+
 let importedPassthrough = null;
 function buildConfig({ quietPaths = false } = {}) {
   const cfg = {};
@@ -3545,7 +3563,8 @@ function buildConfig({ quietPaths = false } = {}) {
     const thi = num("b-thi"), tlo = num("b-tlo"), tclim = num("b-tclim");
     if (wantHigh && thi !== null && Number.isFinite(thi)) b.threshold_high = thi;
     if (wantLow && tlo !== null && Number.isFinite(tlo)) b.threshold_low = tlo;
-    if (tclim !== null && Number.isFinite(tclim) && tclim !== 0) b.climatology = tclim;
+    if (Number.isNaN(tclim)) stop("b-tclim", "强度计算基准值必须是有效数字。", "Enter a valid number for the intensity reference (climatology).");
+    else if (tclim) b.climatology = tclim;
     if ((wantHigh && b.threshold_high === undefined) || (wantLow && b.threshold_low === undefined)) {
       stop("bkind", "固定阈值基线需要填写所选方向的阈值。", "Fixed threshold baseline requires threshold values for the selected event direction(s).");
     }
@@ -3559,7 +3578,11 @@ function buildConfig({ quietPaths = false } = {}) {
     if (wantLow && !b.thresh_low)
       stop("b-xlo", "低值检测需要下阈值文件 thresh_low。", "Low events require a thresh_low file.");
   }
-  if (importedPassthrough?.baseline) Object.assign(b, importedPassthrough.baseline);
+  if (kind === "fixed" || kind === "moving") Object.assign(b, importedPassthrough?.baseline);
+  else if (Object.keys(importedPassthrough?.baseline ?? {}).length) {
+    warns.push(["仅 fixed 和 moving 基线支持 clim_data、clim_time 和 clim_var。当前导出将忽略这些导入项。",
+      "Imported clim_data, clim_time and clim_var are omitted. Only fixed and moving baselines support them."]);
+  }
   cfg.baseline = b;
 
   cfg.freq = val("freq");
@@ -3613,9 +3636,9 @@ function buildConfig({ quietPaths = false } = {}) {
 
   const parseNumList = (raw, keyLabel) => {
     if (!raw) return null;
-    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    const parts = raw.split(",").map((s) => s.trim());
     const nums = parts.map(Number);
-    if (nums.length && nums.every(Number.isFinite)) return nums;
+    if (parts.every(Boolean) && nums.every(Number.isFinite)) return nums;
     stop("mask-mode",
       keyLabel + " 必须是有效数字（多个值请用英文逗号分隔）。",
       keyLabel + " must be a valid number (or comma-separated numbers).",
@@ -3624,32 +3647,35 @@ function buildConfig({ quietPaths = false } = {}) {
   };
 
   const mm = val("mask-mode");
+  const {aux_min, ...maskExtras} = importedPassthrough?.mask ?? {};
   if (mm === "aux") {
     const auxVar = val("m-aux-var");
     if (!auxVar) {
       stop("m-aux-var", "已选择辅助变量掩膜，请填写 aux 变量名。", "Enter the aux variable name for auxiliary masking.");
     } else {
-      const m = { aux: auxVar, aux_nan_as_valid: val("m-aux-nan") === "true" };
+      const m = { aux: auxVar, aux_nan_as_valid: val("m-aux-nan") === "true", ...maskExtras };
+      if (aux_min !== undefined) m.aux_min = aux_min;
       if (val("m-aux-file")) m.aux_file = val("m-aux-file");
       const auxMax = num("m-aux-max");
       if (auxMax !== null && Number.isFinite(auxMax)) m.aux_max = auxMax;
       else if (auxMax !== null) stop("m-aux-max", "mask.aux_max 需要填写有效数字。", "Enter a valid number for mask.aux_max.");
       const auxInc = val("m-aux-inc");
       if (auxInc && auxInc !== "true") m.aux_inclusive = auxInc === "false" ? false : auxInc;
+      if (aux_min != null && m.aux_max !== undefined && (aux_min > m.aux_max || (aux_min === m.aux_max && auxInc !== "true")))
+        stop("m-aux-max", "请检查 aux_min、aux_max 和边界设置，保留范围不能为空。", "Check aux_min, aux_max and inclusivity. The interval must not be empty.");
       const naNums = parseNumList(val("m-aux-naval"), "mask.aux_na_value");
       if (naNums) m.aux_na_value = naNums.length === 1 ? naNums[0] : naNums;
       const exNums = parseNumList(val("m-aux-exval"), "mask.aux_exclude_value");
       if (exNums) m.aux_exclude_value = exNums.length === 1 ? exNums[0] : exNums;
-      if (naNums && exNums && naNums.some((a) => exNums.some((b) => Math.abs(a - b) <= 2e-6))) {
+      if (naNums && exNums && naNums.some((a) => exNums.some((b) => Math.abs(a - b) <= 2 * (m.atol ?? 1e-6)))) {
         stop("mask-mode",
           "mask.aux_na_value 与 mask.aux_exclude_value 不能重叠（2*atol 容差内冲突）。",
           "mask.aux_na_value and mask.aux_exclude_value must not overlap (within 2*atol).",
         );
       }
-      if (importedPassthrough?.mask) Object.assign(m, importedPassthrough.mask);
       const hasAuxRule =
         m.aux_max !== undefined ||
-        m.aux_min !== undefined ||
+        m.aux_min != null ||
         m.aux_exclude_value !== undefined ||
         (m.aux_na_value !== undefined && !m.aux_nan_as_valid);
       if (!hasAuxRule) {
@@ -3658,49 +3684,38 @@ function buildConfig({ quietPaths = false } = {}) {
           "Auxiliary mask requires aux_max, aux_exclude_value, or aux_na_value with aux_nan_as_valid=false.",
         );
       }
-      if (val("m-scope") !== "step") m.scope = val("m-scope");
-      const maxEx = num("m-maxex");
-      if (val("m-scope") === "pixel" && maxEx !== null) {
-        if (!(maxEx >= 0 && maxEx <= 1)) stop("m-maxex", "允许剔除比例须在 0 到 1 之间。", "max_excluded_fraction must be in [0, 1].");
-        else if (maxEx) m.max_excluded_fraction = maxEx;
-      }
       cfg.mask = m;
     }
   } else if (mm === "values") {
-    const m = {};
-    const parseBound = (raw, label) => {
-      if (raw === "") return { ok: true, value: null };
-      const n = Number(raw);
-      if (!Number.isFinite(n)) {
-        stop("mask-mode", label + " 必须是有效数字（当前填写了 " + raw + "）。", label + " must be a valid number (got " + raw + ").");
-        return { ok: false, value: null };
-      }
-      return { ok: true, value: n };
-    };
+    const m = { ...maskExtras };
     const exValNums = parseNumList(val("m-exval"), "mask.exclude_value");
     if (exValNums) m.exclude_value = exValNums.length === 1 ? exValNums[0] : exValNums;
-    const ex0 = val("m-exr0"), ex1 = val("m-exr1");
-    if (ex0 || ex1) {
-      const p0 = parseBound(ex0, "mask.exclude_range[0]");
-      const p1 = parseBound(ex1, "mask.exclude_range[1]");
-      if (p0.ok && p1.ok) m.exclude_range = [p0.value, p1.value];
-    }
-    const v0 = val("m-vr0"), v1 = val("m-vr1");
-    if (v0 || v1) {
-      const p0 = parseBound(v0, "mask.valid_range[0]");
-      const p1 = parseBound(v1, "mask.valid_range[1]");
-      if (p0.ok && p1.ok) m.valid_range = [p0.value, p1.value];
+    for (const [key, prefix] of [["exclude_range", "m-exr"], ["valid_range", "m-vr"]]) {
+      const lo = num(prefix + "0"), hi = num(prefix + "1");
+      if (lo === null && hi === null) continue;
+      if (Number.isNaN(lo) || Number.isNaN(hi))
+        stop("mask-mode", key + " 的边界必须是有效数字。", "Enter numeric bounds for " + key + ".");
+      else if (lo !== null && hi !== null && lo > hi)
+        stop("mask-mode", key + " 下限不能大于上限。", key + " lower bound exceeds its upper bound.");
+      else m[key] = [lo, hi];
     }
     if (val("m-datavar")) m.data_var = val("m-datavar");
     if (m.exclude_value !== undefined || m.exclude_range || m.valid_range) cfg.mask = m;
     else stop("mask-mode", "数值规则掩膜至少要填一条有效的过滤条件。", "Value-rule masking needs at least one valid numeric rule.");
   } else if (mm === "file") {
     if (val("m-file-path")) {
-      const m = { file: val("m-file-path") };
+      const m = { file: val("m-file-path"), ...maskExtras };
       if (val("m-file-var")) m.var = val("m-file-var");
       if (checked("m-invert")) m.invert_mask = true;
       cfg.mask = m;
     } else stop("m-file-path", "请填写外部掩膜文件的路径。", "External mask mode needs the path to your mask file.");
+  }
+
+  if (cfg.mask && val("m-scope") === "pixel") {
+    cfg.mask.scope = "pixel";
+    const maxEx = num("m-maxex");
+    if (maxEx !== null && !(maxEx >= 0 && maxEx <= 1)) stop("m-maxex", "允许剔除比例须在 0 到 1 之间。", "max_excluded_fraction must be in [0, 1].");
+    else if (maxEx) cfg.mask.max_excluded_fraction = maxEx;
   }
 
   cfg.memory_limit = val("memory_limit") || "auto";
@@ -3795,7 +3810,8 @@ function buildConfig({ quietPaths = false } = {}) {
   if (!monthly) {
     for (const k of ["window_half_width", "smooth_width", "max_pad_length"]) {
       const v = num(k);
-      if (v !== null && Number.isFinite(v)) cfg[k] = v;
+      if (Number.isNaN(v)) stop(k, k + " 必须是有效数字。", "Enter a valid number for " + k + ".");
+      else if (v !== null) cfg[k] = v;
     }
   }
   const mvf = num("min_valid_fraction");
@@ -3822,8 +3838,12 @@ function buildConfig({ quietPaths = false } = {}) {
   if (cfg.clim_out && !/\.(nc|nc4|cdf|zarr)$/i.test(cfg.clim_out)) stop("clim_out", "clim_out 必须以 .nc、.nc4、.cdf 或 .zarr 结尾。", "clim_out must end with .nc, .nc4, .cdf, or .zarr.");
   if ((kind === "threshold" || kind === "external") && (cfg.clim_out || cfg.return_valid_count)) stop("bkind", "threshold / external 基线不生成气候态，不能同时启用 clim_out 或 return_valid_count。", "clim_out and return_valid_count require fixed, detrended, or moving baseline (not threshold/external).");
   for (const [key,a,z] of [["baseline",b.start,b.end],["detect_period",cfg.detect_period?.[0],cfg.detect_period?.[1]]]) {
-    if (a && z && isDateish(a) && isDateish(z) && a.slice(0,Math.min(a.length,z.length)) > z.slice(0,Math.min(a.length,z.length)))
-      stop(key === "baseline" ? "bkind" : "dp-on", key+" 起始不能晚于结束。", key+" starts after its end.");
+    const id = key === "baseline" ? "bkind" : "dp-on";
+    const start = dateKey(a, false, cfg.calendar), end = dateKey(z, true, cfg.calendar);
+    if (Number.isNaN(start) || Number.isNaN(end))
+      stop(id, key + " 日期无效，请核对年月日和日历类型。", "Invalid " + key + " date. Check the year, month, day and calendar.");
+    else if (start > end)
+      stop(id, key+" 起始不能晚于结束。", key+" starts after its end.");
   }
   const fraction = v => v > 1 ? v / 100 : v;
   if (usesClimRule && tm === "percentile") {
@@ -3861,7 +3881,8 @@ function emitYaml(cfg, zh = false) {
   const order = ["data", "var", "out", "out_format", "output_layout", "lat_chunk_size", "mat_layout", "clim_out", "freq", "event", "detect_period", "region", "baseline", "threshold_method", "pctile_high", "pctile_low", "std_high", "std_low", "min_duration", "max_gap", "lower_bound", "bound_policy", "compat", "mask", "memory_limit", "io_strategy", "spool_dir", "cache_dir", "shard", "zarr_region", "provenance", "resume", "working_dtype", "clim_dtype", "intensity_dtype", "events_dtype", "return_clim", "return_valid_count", "return_intensity_ts", "return_daily_category_ts", "return_event_category_ts", "return_diagnostics", "progress", "squeeze_singleton", "time_dim", "align_time", "calendar", "window_half_width", "smooth_width", "max_pad_length", "min_valid_fraction", "min_valid_count"];
   L.push(zh ? "# 由 marine-extremes 配置生成器生成" : "# Generated by marine-extremes config builder");
   if (cfg.zarr_region && cfg.shard) L.push((zh ? "# 启动分片任务前，先初始化一次 Zarr 存储：" : "# Initialize once before running workers: ") + initCommand(cfg));
-  L.push((zh ? "# 预检：" : "# Check: ") + "marine-extremes-run config.yaml --dry-run");
+  if (cfg.shard === "auto") L.push(zh ? "# 本地预检示例，请将 16 换成分片总数。" : "# Local preflight example. Replace 16 with the shard count.");
+  L.push((zh ? "# 预检：" : "# Check: ") + preflightCommand(cfg));
   L.push((zh ? "# 运行：" : "# Run: ") + "marine-extremes-run config.yaml" + (cfg.resume ? " --resume" : ""));
   for (const k of order) {
     if (!(k in cfg)) continue;
@@ -3875,6 +3896,10 @@ function emitYaml(cfg, zh = false) {
     L.push(k + ": " + scalar(v));
   }
   return L.join("\n") + "\n";
+}
+
+function preflightCommand(cfg) {
+  return "marine-extremes-run config.yaml --dry-run" + (cfg.shard === "auto" ? " --shard 0/16" : "");
 }
 
 function initCommand(cfg) {
@@ -3903,7 +3928,9 @@ function runHints(cfg, zh) {
     const n = zh ? "，把 N 替换为分片总数" : " (replace N with the shard count)";
     rows.push([once + (auto ? n : ""), initCommand(cfg)]);
   }
-  rows.push([zh ? "先检查资源与分片计划，不运行检测" : "Check resources and the tile plan without running detection", "marine-extremes-run config.yaml --dry-run"]);
+  const check = auto ? (zh ? "本地预检时覆盖 auto，请将 16 换成分片总数" : "Override auto for local preflight. Replace 16 with the shard count")
+    : (zh ? "先检查资源与分片计划，不运行检测" : "Check resources and the tile plan without running detection");
+  rows.push([check, preflightCommand(cfg)]);
   const label = auto ? (zh ? "在每个作业数组任务或 MPI 进程中运行" : "Run in each array task or MPI rank")
     : cfg.shard ? (zh ? "仅运行分片 " : "Run only shard ") + cfg.shard
     : (zh ? "单机运行" : "Run locally");
@@ -4016,8 +4043,8 @@ function updateGuide(cfg, zh, blocked, text) {
   // This preference affects only the handoff text, never the scientific configuration.
   const trial = $("agent-trial").checked;
   const prepare = zh
-    ? "请用 marine-extremes 分析下面这份配置指定的数据。将 YAML 保存为 config.yaml。若文件已存在，请换用新文件名，并同步调整命令。\n\n请核对工作目录和路径，用 MCP 的 inspect_dataset 或本地工具检查变量、单位、采样频率、日历和基准期。运行 marine-extremes-run config.yaml --dry-run，告诉我预计需要多少内存、计算范围和输出路径。"
-    : "Use marine-extremes to analyze the data in the configuration below. Save the YAML as config.yaml. If it already exists, choose a new filename and adjust the command.\n\nCheck the working directory and paths. Use MCP inspect_dataset or local tools to verify the variable, units, sampling frequency, calendar and baseline coverage. Run marine-extremes-run config.yaml --dry-run. Report the estimated memory, analysis scope and output path.";
+    ? "请用 marine-extremes 分析下面这份配置指定的数据。将 YAML 保存为 config.yaml。若文件已存在，请换用新文件名，并同步调整命令。\n\n请核对工作目录和路径，用 MCP 的 inspect_dataset 或本地工具检查变量、单位、采样频率、日历和基准期。运行 " + preflightCommand(cfg) + "，告诉我预计需要多少内存、计算范围和输出路径。"
+    : "Use marine-extremes to analyze the data in the configuration below. Save the YAML as config.yaml. If it already exists, choose a new filename and adjust the command.\n\nCheck the working directory and paths. Use MCP inspect_dataset or local tools to verify the variable, units, sampling frequency, calendar and baseline coverage. Run " + preflightCommand(cfg) + ". Report the estimated memory, analysis scope and output path.";
   const execute = trial
     ? (zh
       ? "请先建议一个小范围试算方案。等我确认后，用单独的配置和新的输出路径试算，保留原配置的基准期。解释试算结果，等我再次确认后再按原配置运行。"
@@ -4220,10 +4247,13 @@ function importYaml(text) {
       if (!Array.isArray(values) || values.length !== 2) throw Error(ids[0]);
       ids.forEach((id,i) => put(id,values[i] ?? ""));
     }
+    if (Array.isArray(cfg.baseline)) {
+      if (cfg.baseline.length !== 2) throw Error("baseline");
+      cfg.baseline = {kind:"fixed",start:cfg.baseline[0],end:cfg.baseline[1]};
+    }
     const b = cfg.baseline ?? {};
-    if (Array.isArray(b)) {
-      pair(["b-start","b-end"],b);
-      cfg.baseline = {kind:"fixed",start:b[0],end:b[1]};
+    for (const key of ["start", "end"]) {
+      if (Number.isInteger(b[key])) b[key] = String(b[key]);
     }
     const monthly = cfg.freq === "monthly";
     put("event","high");
@@ -4276,18 +4306,18 @@ function importYaml(text) {
         for (const [k,v] of Object.entries(input)) check(v,output?.[k],path+"."+k,depth+1);
       } else if (JSON.stringify(input) !== JSON.stringify(output)) throw Error(path);
     }
+    const emitted = jsyaml.load(emitYaml(result.cfg), { schema: jsyaml.JSON_SCHEMA });
     // The emitter omits these API defaults. Only accept them when the setting applies.
     const effective = {output_layout:"single",progress:false, return_clim:true, return_intensity_ts:true, return_daily_category_ts:true,
       return_event_category_ts:false, return_diagnostics:false, return_valid_count:false, zarr_region:false,
       min_valid_fraction:0, min_valid_count:0, squeeze_singleton:false, align_time:"exact", time_dim:"auto",
-      io_strategy:"auto", working_dtype:"float32", clim_dtype:"float64", intensity_dtype:"float64", events_dtype:"float64", ...result.cfg};
-    const eb = { ...result.cfg.baseline, ...passthrough.baseline };
+      io_strategy:"auto", working_dtype:"float32", clim_dtype:"float64", intensity_dtype:"float64", events_dtype:"float64", ...emitted};
+    const eb = effective.baseline;
     if (eb.kind === "moving") { eb.center ??= true; eb.boundary ??= "clamp"; }
     if (eb.kind === "detrended") { eb.deseasonalize ??= true; }
     if (eb.kind === "threshold") { eb.climatology ??= 0; }
-    effective.baseline = eb;
-    if (result.cfg.mask || Object.keys(passthrough.mask).length) {
-      effective.mask = { invert_mask: false, ...(result.cfg.mask || {}), ...passthrough.mask };
+    if (emitted.mask) {
+      effective.mask = { invert_mask: false, aux_inclusive: true, scope: "step", max_excluded_fraction: 0, ...emitted.mask };
     }
     if (monthly) effective.max_gap = 0;
     if (!["threshold","external"].includes(effective.baseline.kind)) effective.threshold_method ??= "percentile";
@@ -4433,6 +4463,8 @@ function syncVisibility() {
   $("bkind").classList.toggle("hidden", monthly);
   for (const k of ["fixed", "moving", "detrended", "threshold", "external"]) $("b-" + k).classList.toggle("hidden", bkind !== k);
   for (const m of ["aux", "values", "file"]) $("m-" + m).classList.toggle("hidden", val("mask-mode") !== m);
+  $("m-options").classList.toggle("hidden", !val("mask-mode"));
+  $("m-maxex").disabled = val("m-scope") !== "pixel";
   document.body.classList.toggle("freq-monthly", monthly);
   document.querySelectorAll("[data-freq-btn]").forEach((btn) => {
     const on = btn.dataset.freqBtn === (monthly ? "monthly" : "daily");

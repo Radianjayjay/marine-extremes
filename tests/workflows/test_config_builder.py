@@ -213,19 +213,19 @@ def test_unsupported_calendar_rejected_by_builder_and_backend(tmp_path: Path) ->
         config_backend.plan_from_config(_planner_copy(path))
 
 
+def _builder_yaml_parser(html: str) -> str:
+    start = html.index("/*! js-yaml")
+    vendor = html[start:html.index("</script>", start)]
+    return f'const jsyaml = require("vm").runInNewContext({json.dumps(vendor)} + ";this.jsyaml", {{}});'
+
+
 @pytest.mark.skipif(NODE is None, reason="Node.js is required")
 def test_duplicate_yaml_keys_rejected_by_builder_and_backend(tmp_path: Path) -> None:
-    text = BUILDER_PATH.read_text(encoding="utf-8")
-    vendor_start = text.index("/*! js-yaml")
-    vendor_end = text.index("</script>", vendor_start)
-    vendor = text[vendor_start:vendor_end]
     duplicate = 'data: "first.nc"\ndata: "second.nc"\nout: "events.nc"\n'
     script = f"""
-const vm = require("vm");
-const context = {{}};
-context.jsyaml = vm.runInNewContext({json.dumps(vendor)} + ";this.jsyaml", {{}});
+{_builder_yaml_parser(BUILDER_PATH.read_text(encoding="utf-8"))}
 let error = null;
-try {{ context.jsyaml.load({json.dumps(duplicate)}, {{schema: context.jsyaml.JSON_SCHEMA}}); }}
+try {{ jsyaml.load({json.dumps(duplicate)}, {{schema: jsyaml.JSON_SCHEMA}}); }}
 catch (caught) {{ error = caught.message; }}
 console.log(JSON.stringify({{error}}));
 """
@@ -302,8 +302,7 @@ const document = {
 };
 const window = { addEventListener() {}, location: { search: "" } };
 const localStorage = { getItem() { return null; }, setItem() {} };
-const jsyaml = { JSON_SCHEMA: 0, load: (s) => JSON.parse(s) };
-""" + js_slice + r"""
+""" + _builder_yaml_parser(html) + js_slice + r"""
 // 1. Single-direction high threshold (pH=8.2) must NOT be blocked by default b-tlo=15.0
 document.getElementById("data").value = "ph.nc";
 document.getElementById("out").value = "ph_out.nc";
@@ -375,7 +374,7 @@ const document = {{
   }},
 }};
 const window = {{}};
-const jsyaml = {{load: JSON.parse, JSON_SCHEMA: null}};
+{_builder_yaml_parser(text)}
 const userTouched = new Set();
 function pythonReader() {{ return "python reader"; }}
 """

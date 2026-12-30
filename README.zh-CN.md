@@ -185,7 +185,7 @@ python -m pip install -e ".[io,mcp]"
 
 1. **引导填写配置。** 初次使用时，先发给用户[配置页链接](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)，再带用户选择变量、检测方向和基线。根据指定文件的元数据核对单位、日历、时间范围和长度为 1 的维度（如 `zlev`）。请用户发回页面生成的 AI 提示词或 `config.yaml`。
 2. **核对单位和时间。** 海温单位为 K 时，不能直接使用摄氏温标下的 `lower_bound=-1.8`。主数据和掩膜日期一致、仅时刻不同时，可用 `align_time="date"`。默认最短持续时间为 5 天（逐日数据）或 1 个月（逐月数据）。
-3. **按确认的范围运行。** 试算可选。若用户选择试算，用独立配置和新输出路径，试算后再确认是否执行原配置。大网格默认使用 `working_dtype="float32"` 可将缓冲和临时盘占用减半（需要无损双精度临界值对齐时再改 `"float64"`）；将事件表保存为 Parquet，另用 `clim_out` 保存气候态。比较多种基线时可启用 `cache_dir`，集群作业数组可用 `--shard auto`。
+3. **按确认的范围运行。** 试算可选。若用户选择试算，用独立配置和新输出路径，试算后再确认是否执行原配置。大网格默认使用 `working_dtype="float32"` 可将缓冲和临时盘占用减半（需要保留解码后的双精度数值时，设置 `working_dtype="float64"`）；将事件表保存为 Parquet，另用 `clim_out` 保存气候态。比较多种基线时可启用 `cache_dir`，集群作业数组可用 `--shard auto`。
 4. **项目 Skill 手册。** 完整的参数、MCP 与集群流程见 [`skills/marine-extremes/SKILL.md`](skills/marine-extremes/SKILL.md)。
 
 </details>

@@ -2,10 +2,13 @@
 
 All notable changes to `marine-extremes` are documented in this file.
 
-## Unreleased
+## [1.0.0] - 2026-12-30
 
-- NetCDF and Zarr globs and path lists now concatenate only non-overlapping time ranges on one grid. Assemble spatial and depth tiles first. Small coordinate rounding differences still trigger a warning and use the earliest available coordinates.
-- Repeated static fields must agree in both values and missing cells. Resolve conflicts before loading. The reader no longer fills missing cells from another file.
+Stable `1.0.0` release consolidating all scientific hardening, data-safety, sharding/resumability, execution planning, and documentation improvements from `1.0.0rc1`–`1.0.0rc3`, plus final pre-release hardening:
+
+- **Time-only multi-file concatenation and static-field checks**: NetCDF and Zarr globs and path lists concatenate only non-overlapping time ranges on a single grid (assemble spatial/depth tiles first). Small coordinate rounding differences trigger a warning and use the earliest available coordinates through a shared eligibility predicate across fast and fallback readers; static coordinate units are checked before loading and conflicting repeated static fields fail clearly instead of filling missing cells across files.
+- **Parquet chunk-invariant digest v3, bounded-memory verification & safe merge**: Upgraded Parquet content digest to v3 (chunk-boundary independent, separating seconds and fractional nanoseconds), switched CSR verification to bounded-memory streaming monotonic-run checking (verified on 25.92M-pixel global OSTIA shards at ~290 MiB PSS), required digests on modern shards (`provenance_schema=3`), enforced streaming integrity verification and merged-file digest emission in `merge_shards()` prior to publication or `delete_shards=True`, scoped exclusive output lock ownership to `(pid, tid, target)`, and recorded relative shard companion `clim_out` paths relative to the shard parent directory.
+- **Masking, precision, subsecond timestamps & Rust safety**: Fixed `np.ma.MaskedArray` boolean inversion and numeric pixel-fraction denominators in `build_mask()`, aligned custom time-dimension inference between `align_time="exact"` and `"date"`, preserved signed-year and microsecond `cftime` timestamps across multi-file inputs and all five output formats, switched Rust standard-deviation climatology to shifted-origin accumulation (verified to `2.19e-16` relative error on `1.14e11 J/m2` ORAS5 OHC), added empty-plan rejection and checked fallible allocations in Rust baseline plans, added configurable read-worker timeouts (`MX_MCP_READ_TIMEOUT`) and pool recovery in the MCP server, and fixed `docs/config-builder.html` validation and bilingual documentation.
 
 ## [1.0.0rc3] - 2026-12-29
 

@@ -2239,8 +2239,8 @@ print(events.isel(lat=0, lon=0))</code></pre>
       </div>
 
       <p class="sec-note">
-        <span class="en">Setting out_format rewrites any conflicting out suffix automatically so the filename always matches its contents; pass <code>align_time="date"</code> when data and auxiliary masks differ in time dimension name (<code>valid_time</code> vs <code>time</code>), time of day (12:00 vs 00:00), or coordinate precision (float32 vs float64).<br>Files in .nc, .mat, .zarr, .npz, and .parquet include a CSR index: res.events.sel() locates a grid cell in O(1) time, and mx.open() reopens any saved output.</span>
-        <span class="zh" aria-hidden="true">指定 out_format 后，程序会自动修正与格式不符的 out 文件后缀。如果主数据与辅助掩膜的时间维度名称不同（<code>valid_time</code> 与 <code>time</code>）、记录时刻不同（如 12:00 和 00:00）或 float32/float64 坐标精度差异，可传 <code>align_time="date"</code> 按日历日对齐。<br>.nc、.mat、.zarr、.npz 和 .parquet 均带 CSR 索引，res.events.sel() 无需扫描整表即可直接从磁盘读取单个格点，mx.open() 可重新打开任意已保存结果。</span>
+        <span class="en">Setting out_format rewrites any conflicting out suffix automatically so the filename always matches its contents; pass <code>align_time="date"</code> when data and auxiliary masks differ in time dimension name (<code>valid_time</code> vs <code>time</code>), time of day (12:00 vs 00:00), or coordinate precision (float32 vs float64).<br>Files in .nc, .mat (v73), .zarr, .npz, and .parquet include a CSR index: once a grid cell is located, its event slice is looked up in O(1) time without scanning the full table, and mx.open() reopens any saved output.</span>
+        <span class="zh" aria-hidden="true">指定 out_format 后，程序会自动修正与格式不符的 out 文件后缀。如果主数据与辅助掩膜的时间维度名称不同（<code>valid_time</code> 与 <code>time</code>）、记录时刻不同（如 12:00 和 00:00）或 float32/float64 坐标精度差异，可传 <code>align_time="date"</code> 按日历日对齐。<br>.nc、.mat（v73）、.zarr、.npz 和 .parquet 均带 CSR 索引，确定格点后即可按偏移 O(1) 读取该格点事件切片，无需扫描整表，mx.open() 可重新打开任意已保存结果。</span>
       </p>
     </div>
   </section>
@@ -2486,7 +2486,7 @@ marine-extremes-run config.yaml --dry-run</pre>
     </div>
     <div class="footer__legal">
       <span>© 2026 marine-extremes · <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/LICENSE" target="_blank" rel="noopener">MITNC-1.0</a> · <a href="https://doi.org/10.5281/zenodo.24579203" target="_blank" rel="noopener">10.5281/zenodo.24579203</a></span>
-      <span><span class="en">Self-contained HTML · Works online or offline</span><span class="zh" aria-hidden="true">单文件独立页面 · 在线离线都能打开</span></span>
+      <span><span class="en">Works offline with the repository files</span><span class="zh" aria-hidden="true">下载完整仓库后可离线使用</span></span>
     </div>
   </div>
 </footer>

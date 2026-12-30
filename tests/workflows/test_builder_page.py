@@ -56,6 +56,19 @@ def test_config_builder_language_toggle(repo_root):
     assert "querySelectorAll(\"option[data-en]\")" in html, "setLang must swap option texts"
 
 
+def test_builder_bilingual_science_and_resume_guidance(repo_root):
+    html = (repo_root / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    assert "gap-merged days can reverse the sign" in html and "合并间隔内的有效距平" in html
+    assert "Rates can be zero" in html and "速率可以为零" in html
+    assert html.count("For the low tail only") >= 2 and html.count("仅在低值检测中") >= 2
+    cutoff = next(line for line in html.splitlines() if 'class="param-key">aux_max<' in line)
+    assert "is-def" not in cutoff and "example" in cutoff and "示例" in cutoff
+    for value in ("<code>None</code>", "15%", "<code>0.15</code>", "<code>15</code>"):
+        assert cutoff.count(value) == 2
+    assert "Parquet, NetCDF and Zarr" in html and "Parquet、NetCDF 和 Zarr" in html
+    assert "Other formats are recomputed" in html and "其他格式会重新计算" in html
+
+
 def test_builder_import_and_preview(run_page_script):
     run_page_script(r"""
 const assert = require("node:assert/strict");
@@ -84,6 +97,117 @@ assert.ok(ctx.buildConfig().blocked);
 getEl("b-start").value = "1982";
 getEl("pctile_low").value = "95";
 assert.ok(ctx.buildConfig().blocked);
+""")
+
+
+def test_mask_round_trip_and_explicit_defaults(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const {ctx, getEl} = loadPage();
+ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
+const load = mask => ctx.importYaml(JSON.stringify({data: "in.nc", out: "out.nc", baseline: [1982, 2011], mask}));
+const exported = () => JSON.parse(JSON.stringify(ctx.jsyaml.load(getEl("yaml").textContent)));
+for (const mask of [
+  {exclude_value: -999, atol: 0.01, valid_range: [null, 5]},
+  {file: "ocean.nc", align_time: "date", time_dim: "time_counter", scope: "pixel", max_excluded_fraction: 0.1},
+  {aux: "ice", aux_min: 0, aux_max: 0.15, aux_nan_as_valid: false, atol: 0},
+]) {
+  load({scope: "step", max_excluded_fraction: 0, aux_inclusive: true, ...mask});
+  assert.deepEqual(exported().mask, mask);
+  assert.deepEqual(exported().baseline, {kind: "fixed", start: "1982", end: "2011"});
+}
+getEl("mask-mode").value = "values";
+getEl("m-exval").value = "99";
+ctx.render();
+assert.deepEqual(exported().mask, {exclude_value: 99, atol: 0});
+const before = exported();
+assert.throws(() => load({exclude_value: 0, aux_min: 1}), /mask.aux_min/);
+assert.throws(() => load({aux: "ice", aux_min: 5, aux_max: 2, aux_nan_as_valid: true}), /aux_min/);
+// Simulate a serializer regression. Saved passthrough values must not conceal it.
+const emit = ctx.emitYaml;
+ctx.emitYaml = cfg => emit(cfg).replace(/^  time_dim: .*$/m, "");
+assert.throws(() => load({file: "mask.nc", time_dim: "t"}), /mask.time_dim/);
+assert.deepEqual(exported(), before);
+""")
+
+
+def test_imported_climatology_only_applies_to_fixed_and_moving(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const {ctx, getEl} = loadPage();
+ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
+const extra = {clim_data: "ref.nc", clim_var: "sst", clim_time: "t"};
+const load = kind => ctx.importYaml(JSON.stringify({data: "in.nc", out: "out.nc",
+  baseline: {kind, start: 1982, end: 2011, ...extra}}));
+load("fixed");
+getEl("b-thi").value = "30";
+getEl("b-seas").value = getEl("b-xhi").value = "external.nc";
+for (const kind of ["detrended", "threshold", "external", "moving", "fixed"]) {
+  getEl("bkind").value = kind;
+  const {cfg, warns, blocked} = ctx.buildConfig();
+  assert.equal(blocked, false, kind);
+  const supported = ["fixed", "moving"].includes(kind);
+  for (const [key, value] of Object.entries(extra)) assert.equal(cfg.baseline[key], supported ? value : undefined);
+  assert.equal(warns.some(pair => pair.every(s => s.includes("clim_data"))), !supported);
+}
+assert.throws(() => load("detrended"), /baseline.clim_data/);
+assert.equal(ctx.buildConfig().cfg.baseline.clim_data, "ref.nc");
+""")
+
+
+def test_builder_invalid_optional_numbers_block_export_only_when_active(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const {ctx, getEl} = loadPage();
+getEl("data").value = "in.nc";
+getEl("out").value = "out.nc";
+getEl("b-thi").value = "30";
+getEl("b-tlo").value = "10";
+for (const id of ["b-tclim", "window_half_width", "smooth_width", "max_pad_length"]) {
+  getEl("bkind").value = id === "b-tclim" ? "threshold" : "fixed";
+  getEl("freq").value = "daily";
+  const field = getEl(id);
+  field.validity = {badInput: true}; // Chromium exposes an incomplete exponent as an empty value.
+  ctx.render();
+  assert.ok(ctx.buildConfig().invalid.has(id), id);
+  for (const button of ["dl-btn", "copy-btn", "copy-agent-btn"]) assert.ok(getEl(button).disabled);
+  assert.equal(getEl("agent").textContent, "");
+  getEl("freq").value = "monthly";
+  assert.equal(ctx.buildConfig().blocked, false);
+  field.validity.badInput = false;
+  getEl("freq").value = "daily";
+  assert.equal(ctx.buildConfig().blocked, false);
+}
+""")
+
+
+def test_builder_calendar_bounds_and_mask_ranges(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const {ctx, getEl} = loadPage();
+getEl("data").value = "in.nc";
+getEl("out").value = "out.nc";
+for (const prefix of ["b-", "dp-"]) {
+  getEl("dp-on").checked = prefix === "dp-";
+  for (const [start, end, calendar, blocked] of [
+    ["2000-13-01", "2001", "", true], ["2000-02-29", "2000-02", "noleap", true],
+    ["2000-02-29", "2000-02", "standard", false], ["2000-02-30", "2000", "360_day", false],
+    ["-0040-01-01", "-0050-12-31", "", true], ["-0050", "-0040-01", "", false],
+  ]) {
+    getEl(prefix + "start").value = start;
+    getEl(prefix + "end").value = end;
+    getEl("calendar").value = calendar;
+    assert.equal(ctx.buildConfig().blocked, blocked, prefix + start);
+  }
+}
+getEl("mask-mode").value = "values";
+for (const prefix of ["m-exr", "m-vr"]) {
+  getEl(prefix + "0").value = "5";
+  getEl(prefix + "1").value = "2";
+  assert.ok(ctx.buildConfig().invalid.has("mask-mode"));
+  getEl(prefix + "1").value = "";
+  assert.equal(ctx.buildConfig().blocked, false);
+}
 """)
 
 
@@ -374,6 +498,8 @@ process.stdout.write(JSON.stringify(results));
     assert res["shardManualZarr"]["hints"][0][1].endswith("--init-zarr --shards 4")
     assert "res.shard_*_of_0004.parquet" in res["shardManualZarr"]["hints"][-1][1]
     assert res["shardAutoZarr"]["hints"][0][1].endswith("--init-zarr --shards N")
+    assert res["shardAutoZarr"]["hints"][1][1].endswith("--dry-run --shard 0/16")
+    assert "--dry-run --shard 0/16" in res["shardAutoZarr"]["yamlText"]
     assert res["shardExplicit"]["hints"][0][1] == "marine-extremes-run config.yaml --dry-run"
     assert res["shardExplicit"]["hints"][1][1] == "marine-extremes-run config.yaml"
     assert "res.shard_*_of_0016.parquet" in res["shardExplicit"]["hints"][-1][1]

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "marine-extremes"
-version = "1.0.0rc3"
+version = "1.0.0"
 description = "High-performance, Rust-accelerated detection of marine heatwaves, marine cold spells, and general marine extremes across 1D-4D gridded and multi-calendar datasets."
 readme = "README.md"
 license = { file = "LICENSE" }
