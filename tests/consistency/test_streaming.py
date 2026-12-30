@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import shutil
+from collections import namedtuple
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+import marine_extremes as mx
+from tests.support.multifile import _write_custom_mf_file
+from tests.support.synthetic import make_sst_sic_grid
+
+
+def test_multifile_glob_streaming_matches_inmemory_bit_for_bit(tmp_path: Path):
+    """Write yearly NetCDF files, stream with tiny memory_limit forcing many tiles, verify exact parity."""
+    rng = np.random.default_rng(123)
+    lats = np.linspace(-20.0, -15.0, 6)
+    lons = np.linspace(140.0, 146.0, 7)
+    depths = np.array([0.0, 100.0])
+
+    nc_dir = tmp_path / "yearly_nc"
+    nc_dir.mkdir()
+    full_parts = []
+
+    for year in range(2000, 2010):
+        dates = pd.date_range(f"{year}-01-01", f"{year}-12-31", freq="D")
+        nt = dates.size
+        doy = dates.dayofyear.to_numpy()
+        seas = 22.0 + 3.0 * np.sin(2.0 * np.pi * doy / 365.25)[:, None, None, None]
+        noise = rng.normal(0.0, 0.7, size=(nt, depths.size, lats.size, lons.size))
+        # Simple temporal smoothing to generate multi-day events
+        for t in range(1, nt):
+            noise[t] = 0.8 * noise[t - 1] + 0.5 * noise[t]
+        arr = seas + noise
+        # Add land pixels & a pure-land slice
+        arr[:, :, 0, :] = np.nan
+        arr[:, 1, 2, 3] = np.nan
+
+        ds = xr.Dataset(
+            {"sst": (("time", "depth", "lat", "lon"), arr)},
+            coords={"time": dates, "depth": depths, "lat": lats, "lon": lons},
+        )
+        ds.to_netcdf(nc_dir / f"sst_{year}.nc")
+        full_parts.append(ds["sst"])
+
+    full_da = xr.concat(full_parts, dim="time")
+
+    res_mem = mx.detect(
+        full_da,
+        event="both",
+        baseline=mx.FixedBaseline("2000-01-01", "2009-12-31"),
+        return_event_category_ts=True,
+        memory_limit="2GB",
+    )
+
+    out_file = tmp_path / "stream_out.nc"
+    # Tiny memory_limit forces multiple spatial/depth tiles!
+    res_disk = mx.detect(
+        str(nc_dir / "sst_*.nc"),
+        var="sst",
+        event="both",
+        baseline=mx.FixedBaseline("2000-01-01", "2009-12-31"),
+        return_event_category_ts=True,
+        memory_limit="1MB",
+        out=out_file,
+    )
+
+    assert out_file.is_file()
+    assert res_disk.events.is_disk_backed
+    assert len(res_disk.events) == len(res_mem.events)
+    assert len(res_disk.events) > 20
+
+    pd.testing.assert_frame_equal(res_disk.events.to_pandas(), res_mem.events.to_pandas())
+    np.testing.assert_array_equal(res_disk.events.count_map().values, res_mem.events.count_map().values)
+
+    # Verify O(1) disk-backed sel/isel matches in-memory
+    pd.testing.assert_frame_equal(
+        res_disk.events.isel(depth=0, lat=3, lon=4).reset_index(drop=True),
+        res_mem.events.isel(depth=0, lat=3, lon=4).reset_index(drop=True),
+    )
+    assert len(res_disk.events.isel(depth=0, lat=0, lon=0)) == 0
+
+    # Verify single-file NetCDF gridded outputs match bit-for-bit
+    np.testing.assert_allclose(res_disk.clim.values, res_mem.clim.values, equal_nan=True)
+    np.testing.assert_allclose(res_disk.thresh_high.values, res_mem.thresh_high.values, equal_nan=True)
+    np.testing.assert_allclose(res_disk.thresh_low.values, res_mem.thresh_low.values, equal_nan=True)
+    np.testing.assert_allclose(res_disk.intensity_ts.values, res_mem.intensity_ts.values, equal_nan=True)
+    np.testing.assert_array_equal(res_disk.daily_category_ts.values, res_mem.daily_category_ts.values)
+    np.testing.assert_array_equal(res_disk.event_category_ts.values, res_mem.event_category_ts.values)
+
+    # Verify mx.open() / DetectResult.open() reloads cleanly
+    reopened = mx.open(out_file)
+    assert len(reopened.events) == len(res_mem.events)
+    pd.testing.assert_frame_equal(
+        reopened.events.sel(depth=0.0, lat=-17.0, lon=143.0).reset_index(drop=True),
+        res_mem.events.sel(depth=0.0, lat=-17.0, lon=143.0).reset_index(drop=True),
+    )
+
+
+def test_time_masked_preread_and_transpose_spool_parity_and_auto_trigger(tmp_path: Path, monkeypatch) -> None:
+    """P0-2 Level 1 (time-masked preread) and Level 2 (transpose_spool) match tile mode bit-for-bit."""
+    sst_da, sic_da = make_sst_sic_grid(start="2001-01-01", end="2005-12-31", n_lat=8, n_lon=6)
+    sst_path = tmp_path / "sst_fullframe.nc"
+    sic_path = tmp_path / "sic_uint8.nc"
+
+    # Write compressed [1, lat, lon] NetCDF4 (classic OISST full-frame layout)
+    ds_sst = xr.Dataset({"sst": sst_da})
+    ds_sst.to_netcdf(
+        sst_path,
+        encoding={"sst": {"zlib": True, "complevel": 1, "chunksizes": (1, 8, 6)}},
+    )
+    ds_sic = xr.Dataset({"sic": sic_da})
+    ds_sic["sic"].encoding = {"dtype": "uint8", "_FillValue": 255}
+    ds_sic.to_netcdf(
+        sic_path,
+        encoding={"sic": {"dtype": "uint8", "_FillValue": 255, "zlib": True, "complevel": 1, "chunksizes": (1, 8, 6)}},
+    )
+
+    # Force 4 tiles (2 lat rows = 12 pixels per tile)
+    monkeypatch.setattr("marine_extremes.api.estimate_max_tile_pixels", lambda *a, **k: 12)
+
+    with xr.open_dataset(sst_path) as d_sst, xr.open_dataset(sic_path, mask_and_scale=False) as d_sic:
+        sst_file = d_sst["sst"]
+        sic_file = d_sic["sic"]
+        lazy_mask = mx.build_mask(
+            data=sst_file,
+            valid_range=(-9.0, 60.0),
+            aux=sic_file,
+            aux_max=15,
+            aux_inclusive="left",
+            aux_na_value=255,
+            aux_nan_as_valid=True,
+        )
+        assert isinstance(lazy_mask, mx.LazyMask)
+
+        # Reference: io_strategy="tile"
+        with mx.detect(
+            sst_file,
+            event="both",
+            baseline=("2001-01-01", "2004-12-31"),
+            mask=lazy_mask,
+            return_valid_count=True,
+            io_strategy="tile",
+        ) as r_tile:
+            df_tile = r_tile.events.to_pandas()
+            clim_tile = r_tile.clim.values.copy()
+            hi_tile = r_tile.thresh_high.values.copy()
+            lo_tile = r_tile.thresh_low.values.copy()
+            nv_tile = r_tile.n_valid.values.copy()
+            assert r_tile.metadata["timing_breakdown"]["io_strategy"] == "tile"
+
+        # Level 1: explicit & auto time-masked sequential preread on user-opened xr.open_dataset(path)["sst"]
+        with mx.detect(
+            sst_file,
+            event="both",
+            baseline=("2001-01-01", "2004-12-31"),
+            mask=lazy_mask,
+            return_valid_count=True,
+            io_strategy="auto",
+            memory_limit="256MB",
+        ) as r_auto_pre:
+            assert r_auto_pre.metadata["timing_breakdown"]["io_strategy"] == "preread"
+            pd.testing.assert_frame_equal(r_auto_pre.events.to_pandas(), df_tile)
+            np.testing.assert_array_equal(r_auto_pre.clim.values, clim_tile)
+            np.testing.assert_array_equal(r_auto_pre.thresh_high.values, hi_tile)
+            np.testing.assert_array_equal(r_auto_pre.thresh_low.values, lo_tile)
+            np.testing.assert_array_equal(r_auto_pre.n_valid.values, nv_tile)
+
+        # Level 2: explicit transpose_spool with custom spool_dir
+        custom_spool = tmp_path / "spool_here"
+        with mx.detect(
+            sst_file,
+            event="both",
+            baseline=("2001-01-01", "2004-12-31"),
+            mask=lazy_mask,
+            return_valid_count=True,
+            io_strategy="transpose_spool",
+            spool_dir=custom_spool,
+        ) as r_spool:
+            assert r_spool.metadata["timing_breakdown"]["io_strategy"] == "transpose_spool"
+            pd.testing.assert_frame_equal(r_spool.events.to_pandas(), df_tile)
+            np.testing.assert_array_equal(r_spool.clim.values, clim_tile)
+            np.testing.assert_array_equal(r_spool.thresh_high.values, hi_tile)
+            np.testing.assert_array_equal(r_spool.thresh_low.values, lo_tile)
+            np.testing.assert_array_equal(r_spool.n_valid.values, nv_tile)
+        # Temp .mx_spool_* directory must be completely cleaned up!
+        assert list(custom_spool.glob(".mx_spool_*")) == []
+
+        # Level 2 auto-trigger: memory_limit smaller than 2x arr_mem_bytes so Level 1 doesn't fit -> auto selects transpose_spool!
+        arr_bytes = int(sst_file.size) * 4
+        with mx.detect(
+            sst_file,
+            event="both",
+            baseline=("2001-01-01", "2004-12-31"),
+            mask=lazy_mask,
+            return_valid_count=True,
+            io_strategy="auto",
+            memory_limit=int(arr_bytes * 1.5),
+            spool_dir=custom_spool,
+        ) as r_auto_spool:
+            assert r_auto_spool.metadata["timing_breakdown"]["io_strategy"] == "transpose_spool"
+            pd.testing.assert_frame_equal(r_auto_spool.events.to_pandas(), df_tile)
+            np.testing.assert_array_equal(r_auto_spool.n_valid.values, nv_tile)
+        assert list(custom_spool.glob(".mx_spool_*")) == []
+
+        # Disk-space pre-flight: auto warns & falls back to tile; explicit transpose_spool raises OSError
+        Usage = namedtuple("usage", ["total", "used", "free"])
+        monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(1000, 999, 1))
+        with pytest.warns(UserWarning, match="falling back to io_strategy='tile'"):
+            with mx.detect(
+                sst_file,
+                event="both",
+                baseline=("2001-01-01", "2004-12-31"),
+                mask=lazy_mask,
+                io_strategy="auto",
+                memory_limit=int(arr_bytes * 1.5),
+                spool_dir=custom_spool,
+            ) as r_fb:
+                assert r_fb.metadata["timing_breakdown"]["io_strategy"] == "tile"
+                pd.testing.assert_frame_equal(r_fb.events.to_pandas(), df_tile)
+
+        with pytest.raises(OSError, match="Insufficient free disk space"):
+            mx.detect(
+                sst_file,
+                event="high",
+                mask=lazy_mask,
+                io_strategy="transpose_spool",
+                spool_dir=custom_spool,
+            )
+
+        # Explicit preread exceeding 85% of memory_limit raises MemoryError
+        with pytest.raises(MemoryError, match="io_strategy='preread'"):
+            mx.detect(
+                sst_file,
+                event="high",
+                io_strategy="preread",
+                memory_limit=int(arr_bytes * 0.5),
+            )
+
+
+def test_mixed_precision_auto_events_are_order_independent(tmp_path):
+    a = _write_custom_mf_file(tmp_path / "a.nc", [0], np.ones(4), var_dtype="f4")
+    b = _write_custom_mf_file(tmp_path / "b.nc", range(1, 7), np.full(24, 1.00000001))
+    for paths in ([a, b], [b, a]):
+        with mx.detect(paths, working_dtype="auto", baseline=mx.FixedThreshold(1.0)) as result:
+            assert len(result.events) == 4

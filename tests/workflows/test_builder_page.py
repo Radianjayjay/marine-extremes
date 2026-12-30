@@ -1,0 +1,363 @@
+import json
+
+import pytest
+import yaml
+
+from marine_extremes import config as config_backend
+from tests.workflows.builder import (
+    _run_builder,
+    _synthetic_netcdf,
+    _write_yaml,
+)
+
+pytestmark = pytest.mark.usefixtures("_builder_repo_cwd")
+
+
+def test_config_builder_fields_are_detect_params(repo_root):
+    """Every field id in docs/config-builder.html must map to a real detect() parameter."""
+    import inspect
+    import re
+
+    from marine_extremes.api import detect
+
+    html = (repo_root / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    ids = set(re.findall(r'<(?:input|select|textarea)\b[^>]*\bid="([^"]+)"', html))
+    assert {"data", "var", "event", "out"} <= ids
+    params = set(inspect.signature(detect).parameters)
+    ui_only = {
+        "preset", "steps", "cells", "yaml-file", "agent-trial",
+        "data", "dp-on", "dp-start", "dp-end", "rg-on", "rg-lat0", "rg-lat1", "rg-lon0", "rg-lon1", "lb-on",
+        "lb-val", "bkind", "b-start", "b-end", "b-window", "b-center", "b-boundary", "b-method", "b-deseas",
+        "b-dstart", "b-dend", "b-thi", "b-tlo", "b-tclim", "b-seas", "b-xhi", "b-xlo", "mask-mode",
+        "m-aux-var", "m-aux-file", "m-aux-max", "m-aux-inc", "m-aux-naval", "m-aux-exval", "m-aux-nan",
+        "m-scope", "m-maxex", "m-exval", "m-datavar", "m-exr0", "m-exr1", "m-vr0", "m-vr1", "m-file-path",
+        "m-file-var", "m-invert",
+    }
+    unknown = ids - params - ui_only
+    assert not unknown, f"config-builder.html ids not in detect(): {sorted(unknown)}"
+
+
+def test_config_builder_language_toggle(repo_root):
+    """EN mode must leave no Chinese in dropdown options; bilingual options carry both texts."""
+    import re
+
+    html = (repo_root / "docs" / "config-builder.html").read_text(encoding="utf-8")
+    cjk = re.compile(r"[\u4e00-\u9fff]")
+    for option in re.findall(r"<option\b[^>]*>[^<]*</option>", html):
+        text = re.sub(r"<[^>]+>", "", option.split(">", 1)[1].rsplit("<", 1)[0])
+        attrs = option.split(">", 1)[0]
+        if cjk.search(text):
+            assert "data-en=" in attrs and "data-zh=" in attrs, f"option mixes languages without data-en/data-zh: {option}"
+        if "data-en=" in attrs:
+            en = re.search(r'data-en="([^"]*)"', attrs).group(1)
+            zh = re.search(r'data-zh="([^"]*)"', attrs).group(1)
+            assert not cjk.search(en), f"data-en contains Chinese: {en}"
+            assert cjk.search(zh), f"data-zh has no Chinese: {zh}"
+    assert "querySelectorAll(\"option[data-en]\")" in html, "setLang must swap option texts"
+
+
+def test_builder_import_and_preview(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const { ctx, getEl } = loadPage();
+ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
+const yaml = () => getEl("yaml").textContent;
+getEl("data").value = "daily.nc";
+getEl("out").value = "events.nc";
+getEl("b-end").value = "2011";
+ctx.render();
+const original = yaml();
+ctx.importYaml("data: model.nc\nout: results.csv\nfreq: monthly\nmax_gap: 0\nthreshold_method: percentile\nprogress: false\n");
+assert.match(yaml(), /min_duration: 1/);
+assert.doesNotMatch(yaml(), /1982|sst|threshold_method: std/);
+assert.match(ctx.pythonReader(ctx.buildConfig().cfg), /read_csv/);
+assert.ok(getEl("agent").textContent.includes(yaml()));
+const monthly = yaml();
+for (const extra of ["unknown: 1", "baseline: {kind: fixed, typo: 2}", "out: bad.nc", "mask: ["]) {
+  assert.throws(() => ctx.importYaml(monthly + extra));
+  assert.equal(yaml(), monthly);
+}
+ctx.importYaml(original);
+assert.equal(yaml(), original);
+getEl("b-start").value = "2025";
+assert.ok(ctx.buildConfig().blocked);
+getEl("b-start").value = "1982";
+getEl("pctile_low").value = "95";
+assert.ok(ctx.buildConfig().blocked);
+""")
+
+
+def test_builder_requires_entered_paths_and_marks_invalid_fields(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const {ctx, getEl} = loadPage();
+ctx.jsyaml = vm.runInNewContext(parserSrc + "\njsyaml", {});
+const check = blocked => {
+  ctx.render();
+  for (const id of ["dl-btn", "copy-btn"]) assert.equal(getEl(id).disabled, blocked);
+  assert.equal(getEl("agent-box").disabled, blocked);
+};
+check(true);
+getEl("preset").value = "era5";
+getEl("preset").change();
+check(true);
+assert.equal(getEl("data").value, "");
+assert.equal(getEl("out").value, "");
+getEl("data").value = "observations.nc";
+getEl("out").value = "results.nc";
+check(false);
+getEl("min_duration").value = "0";
+check(true);
+assert.ok(ctx.buildConfig().invalid.has("min_duration"));
+getEl("min_duration").value = "5";
+getEl("out").value = getEl("data").value;
+check(true);
+assert.ok(ctx.buildConfig().invalid.has("out"));
+getEl("out").value = "events.nc";
+getEl("bkind").value = "external";
+getEl("b-seas").value = "clim.nc";
+check(true);
+assert.ok(ctx.buildConfig().invalid.has("b-xhi"));
+assert.ok(ctx.buildConfig().invalid.has("b-xlo"));
+getEl("b-xhi").value = "clim.nc";
+check(true);
+getEl("event").value = "high";
+check(false);
+getEl("event").value = "low";
+check(true);
+getEl("b-xlo").value = "clim.nc";
+getEl("event").value = "both";
+check(false);
+ctx.importYaml("data: ocean.nc\nout: events.nc\n");
+check(false);
+""")
+
+
+def test_config_builder_yaml_serialization_and_edge_cases(run_page_script):
+    """Generated YAML must survive PyYAML on globs, Windows paths, and bad inputs."""
+    scenarios = r"""
+function runScenario(overrides) {
+  const { ctx, getEl } = loadPage();
+  for (const [k, v] of Object.entries({data: "input.nc", out: "events.nc", ...overrides})) {
+    const el = getEl(k);
+    if (typeof v === "boolean") el.checked = v;
+    else el.value = String(v);
+  }
+  const { cfg, warns, blocked } = ctx.module.exports.buildConfig();
+  ctx.module.exports.syncVisibility();
+  const yamlText = ctx.module.exports.emitYaml(cfg);
+  return {
+    yamlText,
+    warns, blocked,
+    hints: blocked ? [] : ctx.module.exports.runHints(cfg, false),
+    matLayoutHidden: getEl("fld-mat_layout").classList.contains("hidden"),
+    compatHidden: getEl("fld-compat").classList.contains("hidden"),
+    climWinHidden: getEl("fld-clim-windows").classList.contains("hidden"),
+    pctilesHidden: getEl("fld-pctiles").classList.contains("hidden"),
+    stdsHidden: getEl("fld-stds").classList.contains("hidden"),
+  };
+}
+
+function runMonthlyToggleScenario(extraOverrides) {
+  const { ctx, getEl } = loadPage();
+  getEl("data").value = "monthly.nc";
+  getEl("out").value = "events.nc";
+  getEl("freq").value = "monthly";
+  ctx.module.exports.onFreqChange();
+  for (const [k, v] of Object.entries(extraOverrides || {})) {
+    const el = getEl(k);
+    if (typeof v === "boolean") el.checked = v;
+    else el.value = String(v);
+  }
+  ctx.module.exports.syncVisibility();
+  const { cfg, warns } = ctx.module.exports.buildConfig();
+  return {
+    yamlText: ctx.module.exports.emitYaml(cfg),
+    warns,
+    bkindHidden: getEl("bkind").classList.contains("hidden"),
+    bFixedHidden: getEl("b-fixed").classList.contains("hidden"),
+    bMovingHidden: getEl("b-moving").classList.contains("hidden"),
+    compatHidden: getEl("fld-compat").classList.contains("hidden"),
+    maxGapHidden: getEl("fld-max-gap").classList.contains("hidden"),
+    calendarHidden: getEl("fld-calendar").classList.contains("hidden"),
+    climWinHidden: getEl("fld-clim-windows").classList.contains("hidden"),
+    maxPadHidden: getEl("fld-max-pad").classList.contains("hidden"),
+    pctilesHidden: getEl("fld-pctiles").classList.contains("hidden"),
+    stdsHidden: getEl("fld-stds").classList.contains("hidden"),
+    stdLowHidden: getEl("fld-std-low").classList.contains("hidden"),
+  };
+}
+
+const results = {
+  globStar: runScenario({ data: "*.nc" }),
+  globBracket: runScenario({ data: "[12]*.nc" }),
+  yamlDotNan: runScenario({ data: ".nan" }),
+  matDetectc: runScenario({ out: "outputs/res.nc", out_format: "mat_detectc", mat_layout: "detectc" }),
+  matV73Detectc: runScenario({ out: "outputs/res.nc", out_format: "mat", mat_layout: "detectc" }),
+  winPath: runScenario({ out: "C:\\v1.0\\result", out_format: "mat" }),
+  badMaskNums: runScenario({ "mask-mode": "values", "m-exval": "-2.0 C", "m-exr0": "abc", "m-exr1": "-2" }),
+  emptyMinDur: runScenario({ min_duration: "" }),
+  monthlyStd: runMonthlyToggleScenario({ bkind: "moving", calendar: "noleap", out_format: "mat_detectc", std_low: "1.5" }),
+  monthlyHighOnly: runMonthlyToggleScenario({ event: "high", std_low: "" }),
+  csvEntries: runScenario({ out: "outputs/res.nc", out_format: "csv_entries" }),
+  auxMask: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "15",
+    "m-aux-inc": "left",
+    "m-aux-naval": "255",
+    "m-aux-exval": "253, 254",
+    "m-aux-nan": "true",
+  }),
+  auxMaskOverlap: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "15",
+    "m-aux-naval": "254, 255",
+    "m-aux-exval": "255",
+    "m-aux-nan": "true",
+  }),
+  auxMaskNoRule: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "",
+    "m-aux-naval": "255",
+    "m-aux-exval": "",
+    "m-aux-nan": "true",
+  }),
+  auxMaskBad: runScenario({
+    "mask-mode": "aux",
+    "m-aux-var": "sic",
+    "m-aux-max": "15",
+    "m-aux-naval": "notnum",
+    "m-aux-exval": "Infinity",
+    "m-aux-nan": "true",
+  }),
+  missingMask: runScenario({"mask-mode":"file"}),
+  partialMask: runScenario({"mask-mode":"values", "m-exval":"99,abc", "m-vr0":"2"}),
+  missingBound: runScenario({"lb-on":true,"lb-val":""}),
+  badClim: runScenario({clim_out:"clim.csv"}),
+  badCount: runScenario({min_valid_count:-1}),
+  tiny: runScenario({pctile_low:1e-7, "rg-on":true, "rg-lat0":-1e-7, "rg-lat1":1, "rg-lon0":0, "rg-lon1":1}),
+  persistent: runScenario({ cache_dir: "scratch/cache" }),
+  badPersistent: runScenario({ cache_dir: "scratch/cache", io_strategy: "tile" }),
+  cacheConflict: runScenario({ cache_dir: "cache", spool_dir: "tmp" }),
+  shardManualZarr: runScenario({ out: "outputs/res.zarr", shard: "1/4", zarr_region: true }),
+  shardAutoZarr: runScenario({ out: "outputs/res.zarr", shard: "auto", zarr_region: true }),
+  shardExplicit: runScenario({ out: "outputs/res.parquet", shard: "0/16" }),
+  shardBadAndZarrWarn: runScenario({ out: "outputs/res.nc", shard: "16/16", zarr_region: true }),
+};
+process.stdout.write(JSON.stringify(results));
+"""
+    res = json.loads(run_page_script(scenarios))
+
+    for case in ("missingMask", "partialMask", "missingBound", "badClim", "badCount",
+                 "auxMaskOverlap", "auxMaskNoRule", "auxMaskBad"):
+        assert res[case]["blocked"] and not res[case]["hints"], case
+    tiny = yaml.safe_load(res["tiny"]["yamlText"])
+    assert tiny["pctile_low"] == 1e-7 and tiny["region"]["lat"][0] == -1e-7
+
+    # 1. Globs starting with '*' / '[' and YAML special float '.nan' stay quoted strings under PyYAML.
+    assert yaml.safe_load(res["globStar"]["yamlText"])["data"] == "*.nc"
+    assert yaml.safe_load(res["globBracket"]["yamlText"])["data"] == "[12]*.nc"
+    assert yaml.safe_load(res["yamlDotNan"]["yamlText"])["data"] == ".nan"
+
+    # 2. mat_detectc hides #fld-mat_layout and omits mat_layout; mat exposes it and emits detectc.
+    assert res["matDetectc"]["matLayoutHidden"] is True
+    parsed_dc = yaml.safe_load(res["matDetectc"]["yamlText"])
+    assert parsed_dc["out_format"] == "mat_detectc"
+    assert "mat_layout" not in parsed_dc
+
+    assert res["matV73Detectc"]["matLayoutHidden"] is False
+    parsed_mat = yaml.safe_load(res["matV73Detectc"]["yamlText"])
+    assert parsed_mat["out_format"] == "mat"
+    assert parsed_mat["mat_layout"] == "detectc"
+
+    # 3. Windows path with dot in parent folder appends .mat cleanly and round-trips through PyYAML.
+    parsed_win = yaml.safe_load(res["winPath"]["yamlText"])
+    assert parsed_win["out"] == r"C:\v1.0\result.mat"
+
+    # 4. Reject non-numeric masks and use the daily default when duration is blank.
+    assert "NaN" not in res["badMaskNums"]["yamlText"]
+    assert len(res["badMaskNums"]["warns"]) >= 2
+    assert yaml.safe_load(res["emptyMinDur"]["yamlText"])["min_duration"] == 5
+    assert not res["emptyMinDur"]["warns"]
+
+    # 5. Monthly toggle hides baseline.kind (shows start/end only), defaults to std (1σ), hides all daily-only controls.
+    ms = res["monthlyStd"]
+    assert ms["bkindHidden"] is True and ms["bFixedHidden"] is False and ms["bMovingHidden"] is True
+    assert ms["compatHidden"] is True and ms["maxGapHidden"] is True
+    assert ms["calendarHidden"] is True and ms["climWinHidden"] is True and ms["maxPadHidden"] is True
+    assert ms["pctilesHidden"] is True and ms["stdsHidden"] is False
+    parsed_ms = yaml.safe_load(ms["yamlText"])
+    assert parsed_ms["freq"] == "monthly"
+    assert parsed_ms["baseline"] == {"kind": "fixed"}
+    assert parsed_ms["data"] == "monthly.nc"
+    assert parsed_ms["threshold_method"] == "std"
+    assert parsed_ms["std_high"] == 1.0 and parsed_ms["std_low"] == 1.5
+    assert parsed_ms["min_duration"] == 1
+    for daily_key in ("pctile_high", "pctile_low", "max_gap", "compat", "calendar", "out_format"):
+        assert daily_key not in parsed_ms
+
+    # 5b. High-only event hides & omits std_low without warning even if std_low is blank.
+    mh = res["monthlyHighOnly"]
+    assert mh["stdLowHidden"] is True and not mh["warns"]
+    parsed_mh = yaml.safe_load(mh["yamlText"])
+    assert parsed_mh["std_high"] == 1.0 and "std_low" not in parsed_mh
+
+    # 6. csv_entries rewrites .nc -> .csv and emits out_format: csv_entries.
+    parsed_ce = yaml.safe_load(res["csvEntries"]["yamlText"])
+    assert parsed_ce["out"] == "outputs/res.csv"
+    assert parsed_ce["out_format"] == "csv_entries"
+
+    # 7. Auxiliary mask builder serializes aux_na_value / aux_exclude_value and catches overlap / no-op / bad numbers.
+    parsed_aux = yaml.safe_load(res["auxMask"]["yamlText"])["mask"]
+    assert not res["auxMask"]["warns"]
+    assert parsed_aux["aux"] == "sic"
+    assert parsed_aux["aux_max"] == 15
+    assert parsed_aux["aux_inclusive"] == "left"
+    assert parsed_aux["aux_na_value"] == 255
+    assert parsed_aux["aux_exclude_value"] == [253, 254]
+    assert parsed_aux["aux_nan_as_valid"] is True
+
+    assert any("overlap" in w[1].lower() for w in res["auxMaskOverlap"]["warns"])
+    assert any("aux_na_value" in w[1] for w in res["auxMaskNoRule"]["warns"])
+    assert len(res["auxMaskBad"]["warns"]) >= 2
+    assert "NaN" not in res["auxMaskBad"]["yamlText"] and "Infinity" not in res["auxMaskBad"]["yamlText"]
+
+    # 8. HPC shard and zarr_region controls serialize cleanly and warn on invalid shard / non-zarr output.
+    assert yaml.safe_load(res["persistent"]["yamlText"])["cache_dir"] == "scratch/cache"
+    assert any("cache_dir" in w[1] for w in res["badPersistent"]["warns"])
+    assert res["badPersistent"]["blocked"] and res["cacheConflict"]["blocked"]
+    assert res["shardBadAndZarrWarn"]["blocked"]
+    assert not res["persistent"]["blocked"]
+    assert res["shardManualZarr"]["hints"][0][1].endswith("--init-zarr --shards 4")
+    assert "res.shard_*_of_0004.parquet" in res["shardManualZarr"]["hints"][-1][1]
+    assert res["shardAutoZarr"]["hints"][0][1].endswith("--init-zarr --shards N")
+    assert res["shardExplicit"]["hints"][0][1] == "marine-extremes-run config.yaml --dry-run"
+    assert res["shardExplicit"]["hints"][1][1] == "marine-extremes-run config.yaml"
+    assert "res.shard_*_of_0016.parquet" in res["shardExplicit"]["hints"][-1][1]
+    parsed_sz = yaml.safe_load(res["shardAutoZarr"]["yamlText"])
+    assert not res["shardAutoZarr"]["warns"]
+    assert parsed_sz["shard"] == "auto" and parsed_sz["zarr_region"] is True
+
+    parsed_se = yaml.safe_load(res["shardExplicit"]["yamlText"])
+    assert not res["shardExplicit"]["warns"]
+    assert parsed_se["shard"] == "0/16" and "zarr_region" not in parsed_se
+
+    assert any("shard" in w[1].lower() for w in res["shardBadAndZarrWarn"]["warns"])
+    assert any("zarr_region" in w[1] for w in res["shardBadAndZarrWarn"]["warns"])
+    parsed_sbad = yaml.safe_load(res["shardBadAndZarrWarn"]["yamlText"])
+    assert "shard" not in parsed_sbad and parsed_sbad["zarr_region"] is True
+
+
+def test_layout_builder(tmp_path):
+    opts = dict(data=str(_synthetic_netcdf(tmp_path)), var="sst", out=str(tmp_path / "e.nc"), output_layout="latitude")
+    built = _run_builder(**opts, lat_chunk_size="1")
+    assert not built["blocked"], built["warns"]
+    assert "e_lat_001.nc" in str(built["hints"])
+    with config_backend.run_from_config(_write_yaml(tmp_path, built)) as result:
+        assert len(result.metadata["output_paths"]) == 2
+    assert _run_builder(**opts, lat_chunk_size="0")["blocked"]
+    assert _run_builder(**opts, shard="0/2")["blocked"]
+    assert _run_builder(**opts, out_format="parquet")["blocked"]
