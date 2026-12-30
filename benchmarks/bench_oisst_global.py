@@ -1,14 +1,13 @@
-"""Reproduce the marine-extremes rows of the full-global OISST benchmark in the README.
+"""Run the historical global OISST disk-output workloads and measure peak RSS.
 
 Usage:
     python benchmarks/bench_oisst_global.py OISST_1982_2025_r360x180.nc
 
 Download NOAA OISST v2.1 daily sst (1982-2025, 0.25 deg, lon 0-360) and merge
-into one NetCDF first, or pass any global SST NetCDF/Zarr path. Each workload
-runs in its own subprocess (matching the README methodology), executing the
-same mx.detect(...) call used for the README table, and prints wall time,
-event counts, and that workload's peak RSS next to the reference values
-measured with marine-extremes 0.1.7 on the reference server (Dual Xeon Gold 6132, 28C @ 2.60 GHz, 220 GiB RAM).
+into one NetCDF first, or pass any global SST NetCDF/Zarr path. Each subprocess
+reports wall time, event count and peak RSS alongside the 0.1.7 measurements
+(dual Xeon Gold 6132, 28 cores at 2.60 GHz, 220 GiB RAM). For the current
+README's in-memory precision runs and peak PSS, see benchmarks/oisst-8core/.
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 WORKLOADS = [
-    # (name, kwargs, README reference)
+    # (name, kwargs, historical reference)
     (
         "MHW events-only .nc (10GB)",
         dict(event="high", out_suffix=".nc", memory_limit="10GB",
@@ -91,7 +90,7 @@ def run_workloads(data: str) -> None:
             stats = json.loads(proc.stdout.strip().splitlines()[-1])
             print(
                 f"{name}\n  {stats['seconds']:.2f} s, {stats['n_events']:,} events, "
-                f"peak RSS {stats['peak_rss_gb']:.2f} GB (README, 0.1.7: {reference})"
+                f"peak RSS {stats['peak_rss_gb']:.2f} GB (historical, 0.1.7: {reference})"
             )
             if out.is_dir():
                 import shutil

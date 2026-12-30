@@ -15,6 +15,8 @@ try:
 except ImportError:  # pragma: no cover - cftime is a standard xarray dependency
     _cftime = None
 
+_CF_US_UNITS = "microseconds since 1970-01-01 00:00:00"
+_CF_US_RE = re.compile(r"^\s*microseconds?\s+since\s+", re.IGNORECASE)
 _CALENDAR_ALIASES: dict[str, str] = {
     "": "standard",
     "gregorian": "standard",
@@ -52,17 +54,22 @@ def _unmasked_array(raw: Any) -> np.ndarray:
         arr = np.ma.getdata(arr)
     return np.asarray(arr)
 
+def _cftime_ticks(dates, calendar):
+    """Keep cftime axes as signed microseconds; float days lose adjacent ticks away from 1970."""
+    return np.asarray(_cftime.date2num(dates, units=_CF_US_UNITS, calendar=calendar), dtype=np.int64)
+
+
 def _decode_time_days(raw: Any, units: Any, calendar: Any) -> tuple[np.ndarray, str, bool]:
     arr = _unmasked_array(raw)
     if arr.ndim != 1:
         raise _TimeValidationError(f"Time coordinate must be 1-D, got shape {arr.shape}.")
     unit_s = _attr_str(units).strip() if units is not None else ""
-    if unit_s and _CF_TIME_UNITS_RE.match(unit_s):
+    if _CF_TIME_UNITS_RE.match(unit_s) or _CF_US_RE.match(unit_s):
         if _cftime is None:  # pragma: no cover
             raise _TimeValidationError("CF time decoding requires cftime.")
         cal = _norm_calendar(calendar)
         try:
-            arr_f = np.asarray(arr, dtype=np.float64)
+            arr_f = arr if arr.dtype.kind in "iu" else np.asarray(arr, dtype=np.float64)
         except (TypeError, ValueError) as exc:
             raise _TimeValidationError(f"CF time coordinate is not numeric: {exc}") from exc
         if arr_f.size == 0:
@@ -71,10 +78,9 @@ def _decode_time_days(raw: Any, units: Any, calendar: Any) -> tuple[np.ndarray, 
             raise _TimeValidationError("Time coordinate contains non-finite values.")
         try:
             dates = _cftime.num2date(arr_f, units=unit_s, calendar=cal)
-            days = _cftime.date2num(dates, units=CF_TIME_UNITS, calendar=cal)
+            days_arr = _cftime_ticks(dates, cal)
         except Exception as exc:
             raise _TimeValidationError(f"Failed to decode CF time units={unit_s!r} calendar={cal!r}: {exc}") from exc
-        days_arr = np.asarray(days, dtype=np.float64)
         is_cf = True
     else:
         try:
@@ -87,7 +93,7 @@ def _decode_time_days(raw: Any, units: Any, calendar: Any) -> tuple[np.ndarray, 
             raise _TimeValidationError("Time coordinate contains non-finite values.")
         cal = "numeric"
         is_cf = False
-    if days_arr.size > 1 and not bool(np.all(np.diff(days_arr) > 0)):
+    if np.any(days_arr[1:] <= days_arr[:-1]):
         raise _TimeValidationError("Time coordinate must be strictly increasing within each file.")
     return days_arr, cal, is_cf
 _FAST_CF_UNITS_RE = re.compile(
@@ -126,15 +132,14 @@ def _decode_nc_time_days_fast(
         raise _TimeValidationError("Time coordinate is empty.")
     unit_s = _attr_str(units).strip() if units is not None else ""
     if unit_s and "since" in unit_s.lower():
-        if not _CF_TIME_UNITS_RE.match(unit_s):
-            # Delegate sub-second (e.g. milliseconds/microseconds/nanoseconds since ...) or
-            # exotic CF time units to xarray rather than misclassifying as numeric.
+        cal = _norm_calendar(calendar)
+        cftime_us = _CF_US_RE.match(unit_s) and cal not in ("standard", "proleptic_gregorian")
+        if not cftime_us and not _CF_TIME_UNITS_RE.match(unit_s):
+            # Delegate other sub-second or exotic CF units to xarray.
             return None
         if arr.dtype.kind not in "iuf":
             return None
-        cal = _norm_calendar(calendar)
-        arr_f = np.asarray(arr, dtype=np.float64)
-        if not np.all(np.isfinite(arr_f)):
+        if not np.all(np.isfinite(arr)):
             raise _TimeValidationError("Time coordinate contains non-finite values.")
         m = _FAST_CF_UNITS_RE.match(unit_s)
         if m is not None and cal in ("standard", "gregorian", "proleptic_gregorian"):
@@ -159,8 +164,8 @@ def _decode_nc_time_days_fast(
                     if days_ld.size > 1 and not bool(np.all(np.diff(days_ld) > 0)):
                         raise _TimeValidationError("Time coordinate must be strictly increasing within each file.")
                     return days_ld, cal, True, np.dtype("datetime64[ns]")
-        days_f64, cal, is_cf = _decode_time_days(arr, unit_s, calendar)
-        return np.asarray(days_f64, dtype=np.longdouble), cal, is_cf, np.dtype("datetime64[ns]")
+        ticks, cal, is_cf = _decode_time_days(arr, unit_s, calendar)
+        return ticks, cal, is_cf, np.dtype("datetime64[us]")
     if arr.dtype.kind not in "iuf":
         return None
     days_f64, cal, is_cf = _decode_time_days(arr, None, None)
@@ -183,6 +188,8 @@ def _datetime64_to_cf_days(vals: np.ndarray) -> np.ndarray:
     return np.asarray(time_to_cf_days(arr)[0], dtype=np.float64)
 
 def _cf_days_to_time_precise(t_days: np.ndarray, t_units: str, t_cal: str) -> np.ndarray:
+    if np.asarray(t_days).dtype.kind == "i":
+        return cf_days_to_time(t_days, _CF_US_UNITS, t_cal)
     days = np.asarray(t_days, dtype=np.longdouble).reshape(-1)
     if days.size == 0:
         return np.array([], dtype="datetime64[ns]")

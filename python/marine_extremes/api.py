@@ -702,6 +702,11 @@ def detect(
             metadata["out_format"] = resolved_fmt
         if clim_out_path is not None:
             metadata["clim_out"] = str(clim_out_path)
+            # Region writers use clim_out as the publication target until their Parquet footer is written.
+            if shard_bounds is not None and out_path is not None and not zarr_region:
+                from marine_extremes.sharding.validation import _record_clim_path
+
+                _record_clim_path(metadata, out_path, clim_out_path)
 
         if shard_bounds is not None:
             cfg_hash = _shard_config_hash(
@@ -873,7 +878,10 @@ def detect(
             clim_write_path = _staging_path(clim_out_path, sink) if paired_publish else (spec.staged_clim or clim_out_path)
             if paired_publish:
                 staged_pairs.append((clim_write_path, clim_out_path))
-            clim_attrs = {k: v for k, v in metadata.items() if k not in ("clim_out", "out_format", "zarr_region_events_path")}
+            clim_attrs = {
+                k: v for k, v in metadata.items()
+                if k not in ("clim_out", "clim_out_base", "out_format", "zarr_region_events_path")
+            }
             clim_writer = ClimSideWriter(
                 clim_write_path,
                 spatial_dims=opened.spatial_dims,

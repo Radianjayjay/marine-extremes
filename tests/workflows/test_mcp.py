@@ -692,6 +692,28 @@ def test_mcp_recreates_broken_pool(monkeypatch):
     assert mcp_server._READ_POOL is replacement
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_mcp_worker_failures_dispose_pool_and_report_tool_error(monkeypatch, timeout):
+    from unittest.mock import Mock
+
+    pool = Mock()
+    pool.submit.return_value.result.side_effect = TimeoutError if timeout else mcp_server.BrokenProcessPool
+    monkeypatch.setenv("MX_MCP_READ_TIMEOUT", "2")
+    monkeypatch.setattr(mcp_server, "_READ_POOL", pool)
+    monkeypatch.setattr(mcp_server, "ProcessPoolExecutor", Mock(return_value=pool))
+    monkeypatch.setattr(mcp_server, "_MCP_IO_LOCK", Mock(acquire=Mock(return_value=False)))
+    inspect = mcp_server._wrap_tool(mcp_server.inspect_dataset, ValueError)
+    with pytest.raises(ValueError, match="timed out" if timeout else "failed after one retry"):
+        inspect("sample.nc")
+    assert mcp_server._READ_POOL is None
+    assert 0 < pool.submit.return_value.result.call_args.kwargs["timeout"] <= 2
+    if timeout:
+        pool.kill_workers.assert_called_once()
+        pool.submit.assert_called_once()
+    else:
+        assert pool.shutdown.call_count == 2
+
+
 def test_allow_root_cli_combines_with_environment(tmp_path, monkeypatch):
     import os
     from unittest.mock import Mock

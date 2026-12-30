@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
@@ -156,7 +157,11 @@ def _remove_published(path: Path) -> None:
         path.unlink()
 
 
-_HELD_EXCLUSIVE_LOCKS: set[Path] = set()
+_HELD_EXCLUSIVE_LOCKS: set[tuple[int, threading.Thread, Path]] = set()
+
+
+def _lock_owner(path: Path) -> tuple[int, threading.Thread, Path]:
+    return os.getpid(), threading.current_thread(), path.parent.resolve() / path.name
 
 
 def _lock_path(path: Path) -> Path:
@@ -261,7 +266,7 @@ def _publication_locks(by_parent, *, shared=False, transient=True):
 @contextmanager
 def _file_lock(path: Path, *, shared: bool = False, transient: bool = False, track: bool = True):
     lock = _lock_path(path)
-    lock_key = lock.parent.resolve(strict=False) / lock.name
+    lock_key = _lock_owner(path)
     try:
         handle = lock.open("x+b")
         created = True
@@ -428,8 +433,7 @@ def _publish_locked(pairs: list[tuple[Path, Path]], verify: Callable[[], None] |
             if dst.exists() or dst.is_symlink():
                 original = dst.lstat()
                 region = dst.with_suffix(".region")
-                region_lock_key = region.parent.resolve() / f".{region.name}.mx.lock"
-                is_region_locked = region_lock_key in _HELD_EXCLUSIVE_LOCKS
+                is_region_locked = _lock_owner(region) in _HELD_EXCLUSIVE_LOCKS
                 # Surface an active worker lock before refusing ordinary region replacement.
                 check_workers = dst.is_dir() and not is_region_locked and _zarr_store_is_region(dst)
                 with _file_lock(region, transient=True) if check_workers else nullcontext():

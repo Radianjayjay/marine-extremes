@@ -1,5 +1,33 @@
 use super::super::execution::{export_replay, ReplayRow};
 use super::super::*;
+use pyo3::exceptions::PyMemoryError;
+
+fn output_buffer<T: Copy>(rows: usize, stride: usize, fill: T) -> PyResult<Vec<T>> {
+    let len = rows
+        .checked_mul(stride)
+        .filter(|&n| n <= isize::MAX as usize / size_of::<T>().max(1))
+        .ok_or_else(|| PyValueError::new_err("climatology output exceeds buffer capacity"))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| PyMemoryError::new_err("could not allocate climatology output"))?;
+    buf.resize(len, fill);
+    Ok(buf)
+}
+
+pub(super) fn climatology_buffers(
+    rows: usize,
+    stride: usize,
+    return_valid_count: bool,
+) -> PyResult<([Vec<f64>; 3], Vec<i32>)> {
+    let curve = || output_buffer(rows, stride, f64::NAN);
+    let curves = [curve()?, curve()?, curve()?];
+    let counts = if return_valid_count {
+        output_buffer(rows, stride, 0)?
+    } else {
+        Vec::new()
+    };
+    Ok((curves, counts))
+}
 
 /// Compiled fixed/detrended execution plan caching `WindowPlan` across all spatial tiles.
 #[pyclass(frozen)]
@@ -151,6 +179,9 @@ impl FixedPlan {
             .as_slice()
             .map_err(|_| PyValueError::new_err("clim_in_period must be contiguous"))?;
         let n_clim = c_years.len();
+        if n_clim == 0 {
+            return Err(PyValueError::new_err("clim_years must not be empty"));
+        }
         if c_doys.len() != n_clim || c_in.len() != n_clim {
             return Err(PyValueError::new_err(
                 "clim_years, clim_doys, and clim_in_period must have equal length",
@@ -275,15 +306,9 @@ impl FixedPlan {
         }
         let n_pixels = mat.nrows();
         let yl = self.year_len;
-        let (s, h, l, nv) = py.detach(|| {
-            let mut s = vec![f64::NAN; n_pixels * yl];
-            let mut h = vec![f64::NAN; n_pixels * yl];
-            let mut l = vec![f64::NAN; n_pixels * yl];
-            let mut nv = if return_valid_count {
-                vec![0i32; n_pixels * yl]
-            } else {
-                Vec::new()
-            };
+        let (s, h, l, nv) = py.detach(|| -> PyResult<_> {
+            let ([mut s, mut h, mut l], mut nv) =
+                climatology_buffers(n_pixels, yl, return_valid_count)?;
             if n_pixels > 0 {
                 let nv_slots = opt_chunks_mut(&mut nv, yl, n_pixels);
                 s.par_chunks_mut(yl)
@@ -320,8 +345,8 @@ impl FixedPlan {
                         },
                     );
             }
-            (s, h, l, nv)
-        });
+            Ok((s, h, l, nv))
+        })?;
         Ok((
             Array2::from_shape_vec((n_pixels, yl), s)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
@@ -357,20 +382,14 @@ impl FixedPlan {
         let (c0, c1) = self.clim_slice;
         let det_doys_opt = self.detrend_doys();
         let mut replay = if replay_out.is_some() {
-            vec![ReplayRow::default(); n_pixels]
+            output_buffer(n_pixels, 1, ReplayRow::default())?
         } else {
             Vec::new()
         };
-        let (s, h, l, tr, nv) = py.detach(|| {
-            let mut s = vec![f64::NAN; n_pixels * yl];
-            let mut h = vec![f64::NAN; n_pixels * yl];
-            let mut l = vec![f64::NAN; n_pixels * yl];
-            let mut tr = vec![f64::NAN; n_pixels * 3];
-            let mut nv = if return_valid_count {
-                vec![0i32; n_pixels * yl]
-            } else {
-                Vec::new()
-            };
+        let (s, h, l, tr, nv) = py.detach(|| -> PyResult<_> {
+            let ([mut s, mut h, mut l], mut nv) =
+                climatology_buffers(n_pixels, yl, return_valid_count)?;
+            let mut tr = output_buffer(n_pixels, 3, f64::NAN)?;
             if n_pixels > 0 {
                 (
                     s.par_chunks_mut(yl),
@@ -425,8 +444,8 @@ impl FixedPlan {
                         },
                     );
             }
-            (s, h, l, tr, nv)
-        });
+            Ok((s, h, l, tr, nv))
+        })?;
         if let Some(out) = replay_out {
             export_replay(&out, &replay)?;
         }
@@ -709,6 +728,32 @@ impl FixedPlan {
     }
 }
 
-// ============================================================================
-// Compiled Plan 2: MovingPlan (cached MovingSchedule across all tiles)
-// ============================================================================
+#[test]
+fn climatology_checks_element_and_byte_capacity() {
+    assert!(output_buffer(usize::MAX, 2, 0u8).is_err());
+    assert!(output_buffer(isize::MAX as usize / 8 + 1, 1, f64::NAN).is_err());
+    assert!(output_buffer(0, 365, f64::NAN).unwrap().is_empty());
+}
+
+#[test]
+fn rejects_empty_climatology_calendar() {
+    use numpy::ToPyArray;
+    crate::proptests::initialize_python_with_numpy();
+    Python::attach(|py| {
+        let result = py.get_type::<FixedPlan>().call1((
+            Vec::<i32>::new().to_pyarray(py),
+            Vec::<u16>::new().to_pyarray(py),
+            Vec::<u8>::new().to_pyarray(py),
+            365,
+            0.9,
+            0.1,
+            0,
+            1,
+            0.0,
+            "type7",
+            "window_direct",
+            "omit",
+        ));
+        assert!(result.is_err_and(|err| err.is_instance_of::<PyValueError>(py)));
+    });
+}

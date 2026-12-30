@@ -133,6 +133,46 @@ check(false);
 """)
 
 
+def test_monthly_zarr_uses_fixed_baseline_after_daily_selection(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+for (const daily of ["detrended", "threshold", "external"]) {
+  const {ctx, getEl} = loadPage();
+  getEl("data").value = "monthly.nc";
+  getEl("out").value = "events.zarr";
+  getEl("shard").value = "0/2";
+  getEl("zarr_region").checked = true;
+  getEl("bkind").value = daily;
+  getEl("freq").value = "monthly";
+  ctx.onFreqChange();
+  getEl("return_intensity_ts").checked = getEl("return_daily_category_ts").checked = false;
+  getEl("return_clim").checked = false;
+  assert.ok(ctx.buildConfig().invalid.has("zarr_region"), daily);
+  getEl("return_clim").checked = true;
+  const {cfg, blocked} = ctx.buildConfig();
+  assert.equal(cfg.baseline.kind, "fixed");
+  assert.equal(blocked, false, daily);
+}
+""")
+
+
+def test_builder_memory_limit(run_page_script):
+    run_page_script(r"""
+const assert = require("node:assert/strict");
+const {ctx, getEl} = loadPage();
+getEl("data").value = "input.nc";
+getEl("out").value = "events.nc";
+for (const value of ["-1GB", "0GB", "0.9B", "1Gi", "2PB", "NaN", "9".repeat(308) + "TB"]) {
+  getEl("memory_limit").value = value;
+  assert.ok(ctx.buildConfig().invalid.has("memory_limit"), value);
+}
+for (const value of ["auto", "AUTO", "1024", "1.5 GB", "512MiB", "4k"]) {
+  getEl("memory_limit").value = value;
+  assert.equal(ctx.buildConfig().blocked, false, value);
+}
+""")
+
+
 def test_config_builder_yaml_serialization_and_edge_cases(run_page_script):
     """Generated YAML must survive PyYAML on globs, Windows paths, and bad inputs."""
     scenarios = r"""

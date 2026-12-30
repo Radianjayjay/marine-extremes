@@ -20,8 +20,8 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
-from marine_extremes import runtime
-from marine_extremes.calendar import _CF_TIME_UNITS_RE, time_to_cf_days
+from marine_extremes import geography, runtime
+from marine_extremes.calendar import _CF_TIME_UNITS_RE
 from marine_extremes.cf import _is_time_bounds_dim, normalized_units
 from marine_extremes.inputs.cf_packed import (
     _CF_MASK_ENCODING_KEYS,
@@ -33,9 +33,12 @@ from marine_extremes.inputs.cf_packed import (
     _promote_masked_dtype,
 )
 from marine_extremes.inputs.cf_time import (
+    _CF_US_RE,
     _attr_str,
+    _cftime_ticks,
     _datetime64_to_cf_days,
     _decode_nc_time_days_fast,
+    _decode_time_days,
     _norm_calendar,
     _TimeValidationError,
 )
@@ -94,10 +97,12 @@ class _VarMeta:
     read_mode: str = "netcdf"
     compact: bool = False
     units: str = ""
+    rounding_key: tuple[str | None, str] | None = None
 
 @dataclass(frozen=True)
 class _FileProbe:
     path: str
+    # CF axes use int64 epoch microseconds for cftime, fractional days for datetime64.
     time_days: np.ndarray | None = None
     calendar: str | None = None
     is_cf: bool = False
@@ -122,6 +127,9 @@ _CF_SIG_EXACT_KEYS = frozenset(
         "valid_range",
         "units",
         "calendar",
+        "standard_name",
+        "axis",
+        "coordinates",
     }
 )
 _OPTIONAL_CF_TIME_1D_AUX_NAMES = frozenset({"average_t1", "average_t2", "average_dt"})
@@ -161,7 +169,7 @@ def _nc_var_signature(ncvar: Any) -> tuple[str, tuple[tuple[str, str], ...]]:
             val = ncvar.getncattr(k)
             if val is None:
                 continue
-            if ks in ("units", "calendar"):
+            if ks in ("units", "calendar", "standard_name", "axis", "coordinates"):
                 attrs[ks] = _attr_str(val).strip()
             else:
                 # Preserve exact attribute key case so case-variants never alias CF keys.
@@ -177,7 +185,7 @@ def _xr_var_nc_signature(var: xr.Variable) -> tuple[str, tuple[tuple[str, str], 
             ks = str(k)
             kl = ks.lower()
             if (ks in _CF_SIG_EXACT_KEYS or kl in _CF_MASK_ENCODING_KEYS or kl in _CF_RANGE_ATTR_KEYS) and val is not None:
-                if ks in ("units", "calendar"):
+                if ks in ("units", "calendar", "standard_name", "axis", "coordinates"):
                     attrs[ks] = _attr_str(val).strip()
                 else:
                     attrs[ks] = str(np.asarray(val).dtype)
@@ -229,7 +237,19 @@ def _hash_nc_variable(ncvar: Any, decoded_dtype: np.dtype[Any], *, max_chunk_byt
         _hash_values_chunk(h, _normalize_chunk(ncvar[sl]))
     return h.hexdigest()
 
-def _var_meta_for_xarray(var: xr.Variable, mask_and_scale: bool) -> _VarMeta:
+def _coord_rounding_key(name, var):
+    """Allow float auxiliary, geographic and CF depth coordinates. Units must match, even if absent."""
+    if name is None or var.dtype.kind != "f":
+        return None
+    role = geography.coord_role(name, var.attrs).get("role")
+    if role is None and var.attrs.get("standard_name") == "depth":
+        role = "depth"
+    if var.dims == (name,) and role is None:
+        return None
+    return role, normalized_units(var.attrs.get("units"))
+
+
+def _var_meta_for_xarray(var: xr.Variable, mask_and_scale: bool, coord_name: str | None = None) -> _VarMeta:
     attrs_l = {str(k).lower() for k in var.attrs}
     enc_l = {str(k).lower() for k in var.encoding}
     has_range = bool(attrs_l & _CF_RANGE_ATTR_KEYS)
@@ -250,7 +270,7 @@ def _var_meta_for_xarray(var: xr.Variable, mask_and_scale: bool) -> _VarMeta:
     else:
         read_mode = "netcdf"
     compact = dtype in _COMPACT_DTYPES or np.dtype(var.encoding.get("dtype", dtype)) in _COMPACT_DTYPES
-    return _VarMeta(dtype, read_mode, compact, normalized_units(var.attrs.get("units")))
+    return _VarMeta(dtype, read_mode, compact, normalized_units(var.attrs.get("units")), _coord_rounding_key(coord_name, var))
 
 def _hash_one_string_elem(hasher: Any, elem: Any) -> None:
     if elem is None or (isinstance(elem, (float, np.floating)) and np.isnan(elem)):
@@ -433,7 +453,7 @@ def _probe_file_xarray(
                 if not allowed_grid_dims or d in allowed_grid_dims
             )
             var_meta = {
-                str(vname): _var_meta_for_xarray(var, mask_and_scale)
+                str(vname): _var_meta_for_xarray(var, mask_and_scale, str(vname) if vname in ds.coords else None)
                 for vname, var in ds.variables.items()
             }
             time_days = None
@@ -443,7 +463,7 @@ def _probe_file_xarray(
             if time_dim in ds.variables:
                 tc = ds.variables[time_dim]
                 if tc.ndim == 1 and tc.dims == (time_dim,):
-                    tinfo = _template_time_days(tc)
+                    tinfo = _template_time_days(tc, path_str, mask_and_scale)
                     if tinfo is None:
                         if schema_ok:
                             return _FileProbe(path=path_str, error="Unable to decode time coordinate", error_kind="time")
@@ -451,11 +471,9 @@ def _probe_file_xarray(
                         days, cal, is_cf_value = tinfo
                         if not np.all(np.isfinite(days)):
                             raise _TimeValidationError("Time coordinate contains non-finite values.")
-                        if days.size > 1 and not bool(np.all(np.diff(days) > 0)):
+                        if np.any(days[1:] <= days[:-1]):
                             raise _TimeValidationError("Time coordinate must be strictly increasing within each file.")
-                        time_days = np.asarray(
-                            days, dtype=np.longdouble if is_cf_value else np.float64
-                        )
+                        time_days = days
                         calendar = cal
                         is_cf = is_cf_value
                         time_dtype = np.dtype(tc.dtype)
@@ -602,7 +620,7 @@ def _probe_file_worker(
 
     return streaming._probe_file_xarray(path_str, time_dim, mask_and_scale, expected_schema, hash_specs)
 
-def _template_time_days(tc: xr.Variable) -> tuple[np.ndarray, str, bool] | None:
+def _template_time_days(tc: xr.Variable, path=None, mask_and_scale=True) -> tuple[np.ndarray, str, bool] | None:
     vals = np.asarray(tc.values)
     if vals.ndim != 1 or vals.size == 0:
         return None
@@ -617,11 +635,17 @@ def _template_time_days(tc: xr.Variable) -> tuple[np.ndarray, str, bool] | None:
             if not (hasattr(first, "calendar") or hasattr(first, "year")):
                 return None
             obj_cal = getattr(first, "calendar", None)
-            days = np.asarray(time_to_cf_days(vals)[0], dtype=np.float64)
             cal = _norm_calendar(enc_cal if enc_cal is not None else (obj_cal if obj_cal is not None else "standard"))
-            return days, cal, True
+            units = tc.encoding.get("units", "")
+            # xarray's cftime decoder casts int64 microseconds to float64 first.
+            if path and _CF_US_RE.match(units) and np.dtype(tc.encoding.get("dtype")).kind in "iu":
+                with xr.open_dataset(path, decode_times=False, mask_and_scale=mask_and_scale) as raw:
+                    return _decode_time_days(raw[tc.dims[0]].values, units, cal)
+            return _cftime_ticks(vals, cal), cal, True
         days = np.asarray(vals, dtype=np.float64)
         return days, "numeric", False
+    except _TimeValidationError:
+        raise
     except (TypeError, ValueError):
         return None
 

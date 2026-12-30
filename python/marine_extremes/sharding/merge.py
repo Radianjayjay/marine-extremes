@@ -46,7 +46,7 @@ from marine_extremes.sharding.merge_formats import (  # noqa: F401
     _validate_grid_shard_schemas,
     _verify_shard_identities,
 )
-from marine_extremes.sharding.validation import _resolve_shard_inputs, _ShardInfo
+from marine_extremes.sharding.validation import _resolve_recorded_clim_path, _resolve_shard_inputs, _ShardInfo
 from marine_extremes.streaming import _paths_overlap, validate_output_path
 
 _MERGE_SLAB_BYTES = 64 * 1024 * 1024
@@ -89,22 +89,6 @@ def _select_netcdf_staging_path(out_path: Path, paths: list[Path]) -> Path:
     except OSError:
         return default
     return _staging_path(tmpdir / out_path.name, object())
-
-def _resolve_clim_shard_path(inf: _ShardInfo) -> Path | None:
-    """Resolve companion clim_out path, preferring explicit relative subpaths and otherwise the shard's own directory."""
-    if not inf.clim_out:
-        return None
-    p = Path(inf.clim_out)
-    if p.is_absolute():
-        return p
-    if p.parent != Path(".") and p.exists():
-        return p
-    sibling = inf.path.parent / p.name
-    if sibling.exists():
-        return sibling
-    if p.exists():
-        return p
-    return sibling
 
 def _stage_merge(
     paths: list[Path],
@@ -210,7 +194,7 @@ def merge_shards(
         nonlocal clim_shard_paths, clim_fmt
         if clim_out_path is None:
             return
-        resolved_clim = [_resolve_clim_shard_path(inf) for inf in ordered]
+        resolved_clim = [_resolve_recorded_clim_path(inf.metadata, inf.path) for inf in ordered]
         if any(cp is None for cp in resolved_clim):
             raise ValueError(
                 "clim_out was requested in merge_shards, but not all input shards recorded a companion clim_out path."

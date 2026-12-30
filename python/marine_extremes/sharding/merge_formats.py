@@ -36,7 +36,12 @@ from marine_extremes.io.common import (
     _str_to_s1_2d,
 )
 from marine_extremes.io.netcdf import _nc_events_group, _set_nc_attrs, _write_nc_spatial_coords
-from marine_extremes.io.tabular import _PARQUET_ROW_GROUP_ROWS, _parquet_writer_kwargs
+from marine_extremes.io.tabular import (
+    _PARQUET_ROW_GROUP_ROWS,
+    _parquet_writer_kwargs,
+    _ParquetContentHasher,
+    _verified_parquet_batches,
+)
 from marine_extremes.io.zarr import (
     _create_zarr_grid_shell,
     _store_grid_chunks,
@@ -44,7 +49,7 @@ from marine_extremes.io.zarr import (
     _zarr_events_group,
 )
 from marine_extremes.sharding import merge as _merge
-from marine_extremes.sharding.catalog import _merge_parquet_summaries, parquet_index
+from marine_extremes.sharding.catalog import _index_shard, _merge_parquet_summaries, _prepare_parquet_index
 from marine_extremes.sharding.partition import _SHARD_FILENAME_RE, SHARD_META_KEYS, ShardSpec
 from marine_extremes.sharding.validation import (
     _coords_equal,
@@ -303,6 +308,7 @@ def _merge_metadata_dicts(ordered: list[_ShardInfo], *, clim_out_path: Path | No
     merged = {k: v for k, v in ordered[0].metadata.items() if k not in SHARD_META_KEYS}
     merged.update(geography.pack(geography.merged_coords(ordered), ordered[0].spatial_dims))
     merged.pop("timing_breakdown", None)
+    merged.pop("clim_out_base", None)
     crossed = sum(int(inf.metadata.get("crossed_threshold_steps", 0) or 0) for inf in ordered)
     degen = sum(int(inf.metadata.get("degenerate_threshold_steps", 0) or 0) for inf in ordered)
     if crossed > 0:
@@ -327,7 +333,7 @@ def _merge_parquet_shards(
     on_ordered: Callable[[list[_ShardInfo]], None] | None = None,
     identities: dict[Path, tuple[tuple[int, ...], ...]] | None = None,
 ) -> tuple[list[_ShardInfo], Path]:
-    ordered, full_coords, ref_schema, merged_offsets = parquet_index(paths)
+    ordered, full_coords, ref_schema, merged_offsets = _prepare_parquet_index(paths)
     ref = ordered[0]
     if on_ordered is not None:
         on_ordered(ordered)
@@ -338,7 +344,8 @@ def _merge_parquet_shards(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = _staging_path(out_path, object())
     writer: pq.ParquetWriter | None = None
-    buf: list[pa.Table] = []
+    hasher = _ParquetContentHasher(target_schema)
+    buf: list[pa.RecordBatch] = []
     buf_rows = 0
     try:
         writer = pq.ParquetWriter(tmp_path, target_schema, **_parquet_writer_kwargs(target_schema))
@@ -348,24 +355,23 @@ def _merge_parquet_shards(
             if not buf:
                 return
             assert writer is not None
-            comb = buf[0] if len(buf) == 1 else pa.concat_tables(buf)
+            comb = pa.Table.from_batches(buf, schema=target_schema)
             buf.clear()
             buf_rows = 0
-            writer.write_table(
-                comb.replace_schema_metadata(target_schema.metadata), row_group_size=_PARQUET_ROW_GROUP_ROWS
-            )
+            hasher.update(comb)
+            writer.write_table(comb, row_group_size=_PARQUET_ROW_GROUP_ROWS)
 
         for inf in ordered:
             _verify_shard_identities(identities, [inf.path])
             with pq.ParquetFile(inf.path, buffer_size=1 << 20) as pf:
-                for rg_i in range(pf.num_row_groups):
-                    rg_tbl = pf.read_row_group(rg_i)
-                    if rg_tbl.num_rows == 0:
-                        continue
-                    buf.append(rg_tbl.replace_schema_metadata(target_schema.metadata))
-                    buf_rows += rg_tbl.num_rows
+                offsets = _index_shard(pf, inf, merged_offsets)
+                start = 0 if len(offsets) == inf.total_pixels + 1 else inf.flat_start
+                for batch in _verified_parquet_batches(pf, inf.path, inf.metadata.get("experiment_hash"), offsets, start):
+                    buf.append(batch)
+                    buf_rows += batch.num_rows
                     if buf_rows >= _PARQUET_ROW_GROUP_ROWS:
                         _flush()
+                del offsets
             _verify_shard_identities(identities, [inf.path])
 
         _flush()
@@ -373,6 +379,7 @@ def _merge_parquet_shards(
         kv_meta: dict[bytes, bytes] = {
             b"marine_extremes_meta": meta_bytes,
             b"marine_extremes_csr": _encode_csr_counts(merged_offsets).encode("ascii"),
+            **hasher.footer(merged_meta.get("experiment_hash"), merged_offsets),
         }
         if merged_summary is not None:
             kv_meta[b"marine_extremes_summary"] = json.dumps(merged_summary).encode("utf-8")

@@ -29,7 +29,9 @@
 
 ## Global OISST benchmarks
 
-Running on eight physical cores with single-precision input buffers (the default, `working_dtype="float32"`), marine-extremes detected **4,344,043 heatwaves in 13.49 seconds** using **5.07 GiB** peak PSS. With optional double precision (`working_dtype="float64"`), it detected **4,344,899 heatwaves in 14.93 seconds** (8.88 GiB peak PSS), matching MATLAB `m_mhw`. Both runs used `m_mhw` compatibility mode, preloaded 44 years of daily global 1° OISST data and kept the results in memory.
+Running on eight physical cores with single-precision input buffers (the default, `working_dtype="float32"`), marine-extremes detected **4,344,043 heatwaves in 13.49 seconds** using **5.07 GiB** peak PSS. With optional double precision (`working_dtype="float64"`), it detected **4,344,899 heatwaves in 14.93 seconds** (8.88 GiB peak PSS). Both runs used `compat="m_mhw"`, preloaded 44 years of daily global 1° OISST data and kept the results in memory.
+
+The global float64 count matched MATLAB `m_mhw detectc_cpu`. Of the 4,344,899 events, 4,344,897 matched by grid cell and both dates. One start date and one end date differed by a day. In a separate 500-cell sample with predecoded float32 data, 100% of events matched.
 
 <picture>
   <source media="(max-width: 680px)" srcset="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/oisst-en-mobile.svg">

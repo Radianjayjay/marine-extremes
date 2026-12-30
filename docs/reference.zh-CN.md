@@ -83,7 +83,7 @@
 | `max_gap` | `None` | 两段同方向的事件各自达到最短持续时间后，若中间间隔不超过此步数，就合并为一次事件。相邻多段可依次合并。`None` 在 `"daily"` 下取 `2`，在 `"monthly"` 下取 `0`（不合并）；须 `>= 0`。 |
 | `compat` | `"standard"` | 数值兼容性预设名（`"standard"`、`"m_mhw"`、`"m_mhw_python"`、`"oliver"`、`"heatwaveR"`）或自定义 `mx.CompatProfile(...)` 实例。 |
 
-对于 `"low"`（`"mcs"`、低 pH、低氧、低盐等）事件，事件表强度列（`int_max`、`int_mean`、`int_cum`、`int_max_rel_thresh`、`int_mean_rel_thresh`、`int_cum_rel_thresh`）以及格点 `intensity_ts`、`intensity_low_ts`、`daily_category_ts`、`event_category_ts` 均为负值；`int_std`、`int_var`、`rate_onset`、`rate_decline` 与 `category_max` 为非负幅值。
+用 `event_type` 区分高值和低值事件。`int_mean` 和 `int_cum` 计入合并间隔内的有效距平，均值或累积值的符号可能因此反转。低值事件达到 1 级及以上时，格点等级用负数表示；`int_std`、`int_var`、`rate_onset`、`rate_decline` 与 `category_max` 均为非负值。
 
 ### 缺测与物理下界保护参数
 
@@ -93,7 +93,7 @@
 | `min_valid_fraction` | `0.0` | 某日序取样窗内要求的最少有效像元比例（`0.0` 至 `1.0`，海冰边缘常用如 `0.5`）。低于阈值时该日气候态与阈值记为 `NaN`，且循环平滑阶段不会向邻日扩散 `NaN`。 |
 | `min_valid_count` | `0` | 某日序取样窗内要求的最少有效样本个数（非负整数，`0` 表示不限），与 `min_valid_fraction` 同时生效。调用 `detect(..., return_valid_count=True)` 或 `compute_climatology(..., return_valid_count=True)` 可返回过滤前每 DOY 的 `n_valid` 供质控。 |
 | `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、`pCO2`、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位像开尔文、下界填得像摄氏度，会自动发 `UserWarning` 提醒。 |
-| `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 在气候态或低阈值不高于 `lb + tol` 时跳过该步的低值检测。float64 取 `tol = 1e-9`，float32 取 `tol = max(1e-9, 4 * eps32 * abs(lb))`；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
+| `bound_policy` | `"flag"` | 设定 `lower_bound` 后，`"flag"` 正常检测，只标记接近下界的低值事件（见 `near_lower_bound`）；`"mask"` 在气候态或低阈值不高于 `lb + tol` 时跳过该步的低值检测。float64 取 `tol = 1e-9`，float32 取 `tol = max(1e-9, 4 * eps32 * abs(lb))`；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
 | `mask` | `None` | 可选布尔掩膜（`numpy.ndarray`、`xr.DataArray` 或 `mx.LazyMask`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外剔除，只自动跳过全 `NaN` 陆地像元；静态空间掩膜会在 `0 ms` 内跳过 `False` 格点，时变 `LazyMask` 或 Dask 分块掩膜严格按 `memory_limit` 惰性计算。 |
 | `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`（经度按 `[西界, 东界]`，如 `{"lat": [-35, -25], "lon": [145, 160]}`）；自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev`，支持 `0–360°`/`-180–180°` 自动换算及跨 `180°`/`0°` 经线（如 `lon: [170, -170]`）。一维坐标轴和配套掩膜在分块前同步裁剪。非结构网格和曲线网格有成对辅助经纬度时，保留网格形状，屏蔽坐标无效或区域外的格点。事件目录按相同边界筛选。若维度索引已命名为 `lat` 或 `lon`，地理查询优先使用物理经纬度，输出中重名的物理坐标使用 `aux_lat` 或 `aux_lon`，保留原维度索引。 |
 
@@ -126,10 +126,10 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `return_clim` | `True` | 是否输出/写入 `clim`、`thresh_high` 与 `thresh_low` 格点场（需所用基线生成且输出格式支持格点）。 |
 | `return_valid_count` | `False` | 是否输出每个 DOY 的有效样本数 `n_valid`（`int32`，陆地/无效像元为 `0`），同时写入格点输出与 `clim_out`；需使用生成气候态的基线。 |
 | `return_intensity_ts` | `True` | 是否输出逐时间步 Hobday 强度（`value - clim`，事件外为 `0.0`，陆地或缺失为 `NaN`）：输出合并的 `intensity_ts`，并在启用相应方向时分别输出高值事件强度 `intensity_high_ts`（`event` 为 `"high"`/`"both"`）与低值事件强度 `intensity_low_ts`（`event` 为 `"low"`/`"both"`）。设 `False` 可节省体积。 |
-| `return_daily_category_ts` | `True` | 是否输出/写入 `int8` 逐日 Hobday (2018) 等级格点 `daily_category_ts`（高值 `+1` 至 `+4`，低值 `-1` 至 `-4`，非事件 `0`，陆地/缺失 `-128`）。 |
+| `return_daily_category_ts` | `True` | 是否输出 `int8` 逐日 Hobday (2018) 等级格点 `daily_category_ts`（高值 `+1` 至 `+4`，低值 `-1` 至 `-4`，事件外或合并间隔内未达到 1 级的有效时步为 `0`，陆地或缺测为 `-128`）。 |
 | `return_event_category_ts` | `False` | 是否输出/写入 `int8` 格点 `event_category_ts`，事件期间每个时间步都记录该事件的最高等级，正负号表示方向。 |
 | `return_diagnostics` | `False` | 在结果中加入观测距平、标准化距平、有效性、超阈值和合并事件数组。标准化距平使用检测时段内的有限观测值及总体标准差（`ddof=0`），计算先于检测补值和下界处理。要求内存或格点输出（`.nc`、`.zarr`、`.npz` 或 MATLAB v7.3）；不支持表格和 MATLAB `detectc` 输出。 |
-| `working_dtype` | `"float32"` | 默认使用单精度输入缓冲，可将工作内存与 `transpose_spool` 临时盘占用减半，而 Rust 计算核与落盘输出仍默认 `float64`。`marine-extremes` 始终先以 `float64` 应用 CF 缩放因子与偏移量（`cf-packed-float64-v2`）；需要无损双精度输入缓冲（如与 MATLAB `m_mhw` 逐事件对齐）时显式传 `"float64"`，传 `"auto"` 则按输入类型自动选择。若传入的数组已按单精度舍入，转为双精度也无法恢复原值。 |
+| `working_dtype` | `"float32"` | 默认使用单精度输入缓冲，可将缓冲区与 `transpose_spool` 临时条带的大小减半。CF 解码和 Rust 内核计算使用 `float64`。传 `"float64"` 可保留解码后的双精度，传 `"auto"` 则根据数组类型和原始存储编码选择精度。已经舍入为单精度的数组转回双精度也无法恢复原值。 |
 | `clim_dtype` | `"float64"` | `clim`、`thresh_high` 与 `thresh_low` 的存储精度：`"float64"` 或 `"float32"`（设为 `"float32"` 可将气候态体积与写入耗时减半，搭配 4D `MovingBaseline` 尤为明显）。 |
 | `intensity_dtype` | `"float64"` | `intensity_ts`、`intensity_high_ts` 与 `intensity_low_ts` 的输出与存储精度：`"float64"` 或 `"float32"`（可将强度时间序列内存与文件体积减半）。 |
 | `events_dtype` | `"float64"` | 事件表浮点指标列（`int_max`、`int_mean`、`int_cum`、变化率、等级占比）的存储精度：`"float64"` 或 `"float32"`（Parquet 体积约降 40–50% 且加速下游扫表）。 |
@@ -138,7 +138,11 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `io_strategy` | `"auto"` | `"auto"` 在分块与文件空间块对齐时直接读取。其他情况下，内存占用 `<= 50% memory_limit` 时采用单遍分批内存预读（含时变掩膜）；若内存装不下且检测到压缩全帧 NetCDF（`>= 4` 个分块）且磁盘剩余空间 `>= 1.15x` 则自动切换 `"transpose_spool"` 临时落盘转置，否则退回 `"tile"`。也可显式指定 `"tile"`、`"preread"` 或 `"transpose_spool"`。 |
 | `spool_dir` | `None` | `io_strategy="transpose_spool"`（或 `"auto"` 自动触发时）临时未压缩条带文件的存放目录；采用 Rust 后台双缓冲写入器配合本地文件预分配、融合流式读转置（`read_spool_strip_into`）与顺序条带缓存。在支持的 Linux 本地文件系统上，仅当暂存量超过自动探测内存预算的三分之二时，写入器才会请求释放页缓存。为 `None` 时优先使用节点本地高速盘（`$SLURM_TMPDIR`、`$PBS_JOBFS`、`$JOBFS`、`$LOCAL_SCRATCH`、`$LSCRATCH`，需本地文件系统且剩余空间 `>= 1.15x`），其次 `$TMPDIR`/`/tmp`，不足时回退到 `out` 所在目录（若落在 NFS/Lustre/GPFS 等网络盘会发出告警），运行结束或出错时自动清理。若同一数据源需跑多个基线方案（如 `FixedBaseline` + `MovingBaseline`），可用 `with mx.open_spool(data, mask=..., spool_dir=..., progress=True) as sp:` 一次性解压落盘并共享给多次 `mx.detect()` / `mx.compute_climatology()` 调用。 |
 | `cache_dir` | `None` | 跨进程保留未压缩条带。仅用于原始输入，要求 `auto` 或 `transpose_spool`，不能同时传 `spool_dir`。 |
-| `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 返回纯内存 `DetectResult`；传入路径后按空间分块流式写出，不产生伴随副文件。 |
+| `out` | `None` | 单目标输出路径（`.nc`、`.mat`、`.zarr`、`.npz`、`.parquet`、`.feather`、`.csv`）。`None` 将结果保存在内存中，返回 `DetectResult`。 |
+| `output_layout` | `"single"` | 未分片的 NetCDF 输出可按输入文件（`"input"`）、年（`"yearly"`）、月（`"monthly"`）或纬度（`"latitude"`）拆分。 |
+| `lat_chunk_size` | `None` | `output_layout="latitude"` 时每个文件的纬度行数，须为正整数，省略时取 20。 |
+| `provenance` | `"full"` | 记录完整元数据、仅保留必要标识（`"minimal"`）或省略可选溯源信息（`"off"`）。分片或续跑时只能选 `"full"` 或 `"minimal"`。 |
+| `resume` | `False` | 复用通过验证的输出分片，重算缺失或未通过验证的分片。须同时指定 `shard` 和 `out`。 |
 | `out_format` | `None` | 强制指定输出格式，优先级高于 `out` 扩展名（若后缀对不上会自动改写成所选格式的后缀）：`"netcdf"`（`"nc"`、`"nc4"`、`"netcdf4"`）、`"mat"`（`"mat73"`、`"matlab"`）、`"mat_detectc"`（`"mat_cell"`、`"detectc"`）、`"zarr"`、`"npz"`（`"numpy"`）、`"parquet"`（`"pq"`）、`"feather"`（`"ipc"`、`"arrow"`）、`"csv"`、`"csv_entries"`（`"entries"`）。 |
 | `mat_layout` | `"v73"` | `.mat` 写入布局，两档都是无 2 GB 上限的 v7.3 HDF5：`"v73"` 流式写入格点场、事件结构体与 CSR `grid_offsets`（支持 O(1) 懒查表）；`"detectc"` 缓冲组装并写入兼容 MATLAB `m_mhw1.0` 的 `MHW` 元胞结构。 |
 | `clim_out` | `None` | 可选独立气候态副输出路径（`.nc`/`.zarr`），在同一次计算中流式写出 `seas`、`thresh_high`、`thresh_low`（及可选 `n_valid`、`trend_*`），即使主输出 `out` 为表格格式（`.parquet`/`.csv`/`.feather`）或纯内存也可用；格式与 `mx.compute_climatology()` 及 `ExternalClimatology.from_dataset()` 完全一致。 |
@@ -217,9 +221,9 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `thresh_low` | 与 `clim` 相同 | `float64` 或 `float32` | 下阈值曲线（分位数、标准差或固定绝对阈值，`event` 为 `"low"` 或 `"both"` 时生成）。 |
 | `n_valid` | 与 `clim` 相同 | `int32` | 每个 DOY 取样窗内参与计算的有效观测样本数（陆地/无效像元为 `0`；由 `return_valid_count=True` 开启，写入格点输出与 `clim_out`）。 |
 | `intensity_ts` | `(*spatial, time)` | `float64` 或 `float32` | 合并 Hobday 强度（事件内 `value - clim`，非事件有效步 `0.0`，陆地/缺失 `NaN`；有效超阈值步覆盖对向事件间隙，纯间隙重叠时高事件优先；相对阈值超额在事件表 `int_*_rel_thresh` 列）。 |
-| `intensity_high_ts` | `(*spatial, time)` | `float64` 或 `float32` | 高值方向 Hobday 强度（`value - clim`，正值；如热浪 MHW、高盐、高 `pCO2`；仅高值事件内非零，`event` 为 `"high"` 或 `"both"` 时输出）。 |
-| `intensity_low_ts` | `(*spatial, time)` | `float64` 或 `float32` | 低值方向 Hobday 强度（`value - clim`，负值；如冷事件 MCS、低 pH、低氧；仅低值事件内非零，被下界掩膜时记 `NaN`，`event` 为 `"low"` 或 `"both"` 时输出）。 |
-| `daily_category_ts` | `(*spatial, time)` | `int8` | 逐时间步 Hobday (2018) 等级：高值 `+1..+4`，低值 `-1..-4`，非事件 `0`，陆地或缺失记 `-128`（`mx.CATEGORY_MISSING`，用 `missing_value_code` 属性声明；省略 NetCDF `_FillValue`，避免 `xarray` 打开时将 `int8` 升格为浮点）。 |
+| `intensity_high_ts` | `(*spatial, time)` | `float64` 或 `float32` | 高值事件内的距平（`value - clim`），包括合并间隔。事件外为 `0.0`，陆地或缺测为 `NaN`。`event` 为 `"high"` 或 `"both"` 时输出。 |
+| `intensity_low_ts` | `(*spatial, time)` | `float64` 或 `float32` | 低值事件内的距平（`value - clim`），包括合并间隔。事件外为 `0.0`，陆地、缺测或被掩膜的时步为 `NaN`。`event` 为 `"low"` 或 `"both"` 时输出。 |
+| `daily_category_ts` | `(*spatial, time)` | `int8` | 逐时步 Hobday (2018) 等级：高值 `+1..+4`，低值 `-1..-4`，事件外或合并间隔内未达到 1 级的有效时步为 `0`，陆地或缺测为 `-128`（`mx.CATEGORY_MISSING`，用 `missing_value_code` 属性声明；省略 NetCDF `_FillValue`，避免 `xarray` 打开时将 `int8` 升格为浮点）。 |
 | `event_category_ts` | `(*spatial, time)` | `int8` | 与 `daily_category_ts` 编码一致，但将每次事件的峰值等级填满该事件持续期间的所有时间步（由 `return_event_category_ts=True` 开启）。 |
 | `trend_intercept`、`trend_slope_per_step`、`trend_quadratic_per_step2` | `(*spatial)` | `float64` | `DetrendedBaseline` 输出的逐像元 OLS 趋势系数（内存中汇集在 `res.trend` 的 `intercept`、`slope_per_step`、`quadratic_per_step2`）。 |
 | `grid_offsets` | `(n_pixels + 1,)` | `int64` | `.nc`、`.mat` v7.3、`.zarr`、`.npz` 与 `.parquet` 内置的 CSR 行偏移数组，用于 O(1) `res.events.isel(...)` 切片及免扫表 `count_map()`。 |
@@ -230,6 +234,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 
 - `anomaly_ts` 为检测输入减季节气候态，去趋势基线使用去趋势后的输入。`standardized_anomaly_ts` 对每个格点在检测期内的有限距平减均值、除以总体标准差。标准差为零时返回 NaN。两者均在补值和物理下界处理之前计算。
 - `valid_ts` 标记有有效距平的观测。`exceedance_high_ts` 和 `exceedance_low_ts` 标记补值和下界处理后的越阈步。`event_high_ts` 和 `event_low_ts` 标记满足持续时间要求并合并间隔后的事件。五种标记均为 0 或 1。缺测日可能在补值后越阈，或处于合并间隔内，此时 `valid_ts` 仍为 0。
+- 合并间隔内，若当天观测有效且未达到 1 级，`daily_category_ts` 为 `0`，对应的 `event_high_ts` 或 `event_low_ts` 仍为 `1`。
 - `mx.fit_seasonal(data, period=..., harmonics=2, pool_radius=0)` 逐格点拟合截距与年、半年周期，默认将全年残差的 10% 和 90% 线性插值分位数加回季节曲线。半径大于零时，按二维格点索引汇集方形邻域内的残差，边界截断，不跨边环绕。`n_samples` 记录参与分位数计算的样本数。局地拟合秩不足或未达到 `min_valid_count` 时，该格点曲线为 NaN。Dask 输入请按空间分块，时间轴保留单块。将返回值传给 `mx.ExternalClimatology.from_dataset(fit)` 即可复用。两侧共有的空间坐标和成对辅助经纬度必须数值、顺序一致。无标签的轴按位置读取。
 - `mx.compound_events(left, right, lag=2)` 要求两个结果均开启诊断，网格、时间和日历完全一致。默认将左侧高值事件的第 t 步与右侧低值事件的第 t+2 步配对。可用 `left_event` 和 `right_event` 改方向，或设 `basis="exceedance"` 改用越阈步。只统计两侧有效的配对。每个格点的 `n_overlap` 和 `n_joint_valid` 分别为重叠步数和共同有效步数。`left_id`、`right_id` 和 `compound_id` 分别标识两侧的连续区间和连续重叠区间，从 1 开始，非重叠步为 0。NetCDF 和 Zarr 诊断量按块延迟计算。大网格只需统计时，在关闭输入文件前执行 `joint[["n_overlap", "n_joint_valid"]].compute()`，可省去逐时步序列和编号的完整计算。
 - `events.sel(lat=..., lon=...)` 在一维非结构网格或二维曲线网格的成对辅助经纬度上按球面距离选最近点，跳过无效坐标。多层数据还须指定其余维度，例如 `events.sel(lat=35, lon=145, depth=10)`。区域筛选会对每个选中深度应用相同的水平边界。查询扫描一次格点坐标，再用 CSR 取事件行。用 `mx.open()` 恢复辅助坐标。CSV 不保存完整网格。
@@ -237,7 +242,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 
 ### 事件表字段说明
 
-所有输出格式的 `res.events` 使用统一列结构（1D 时间序列不含空间索引与坐标列）：
+下表列出 `res.events` 的逻辑结构与默认数据类型。一维时间序列不含空间索引与坐标列。各格式的实际存储方式见[事件表跨格式编码对照表](data-types.zh-CN.md#4-事件表跨格式编码对照表)。
 
 | 列名 | 数据类型 | 含义 |
 | --- | --- | --- |
@@ -247,14 +252,14 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `date_start`、`date_peak`、`date_end` | 日期 / 字符串 | 统一对齐到当日零点（`YYYY-MM-DD 00:00:00`），直接返回与 `mx.open()` 读回的格式一致：1678 至 2261 年公历为 `datetime64[ns]`（用 `.dt.year` 提取年份，勿用 `.str[:4]`），超出该区间的公历为 `datetime64[s]`，非公历 `cftime` 为 `"YYYY-MM-DD"` 字符串。 |
 | `index_start`、`index_peak`、`index_end` | `int32` | 对应 `detect_period` 内的 0 起始时间步下标。 |
 | `duration` | `int32` | 事件持续步数（`index_end - index_start + 1`）。 |
-| `int_max`、`int_mean`、`int_cum` | `float64` | 事件期间 `value - clim` 的峰值异常（绝对幅值最大的那一步）、均值与累积值；`"high"` 事件为正，`"low"` 事件为负。 |
+| `int_max`、`int_mean`、`int_cum` | `float64` | 事件期间距平（`value - clim`）的峰值、均值与累积值，包括合并间隔内的有效观测。峰值对高值事件取最大值，对低值事件取最小值。 |
 | `int_std`、`int_var` | `float64` | 事件有效步 `value - clim` 的非负标准差与方差（自由度 `ddof` 随 `compat` 设定）。 |
-| `int_max_rel_thresh`、`int_mean_rel_thresh`、`int_cum_rel_thresh` | `float64` | 相对超阈值异常（`value - thresh`）的峰值、均值与累积值；`"high"` 事件为正，`"low"` 事件为负。 |
+| `int_max_rel_thresh`、`int_mean_rel_thresh`、`int_cum_rel_thresh` | `float64` | 观测值与阈值之差（`value - thresh`）的峰值、均值与累积值，同样计入合并间隔内的有效观测。 |
 | `rate_onset`、`rate_decline` | `float64` | `"high"` 与 `"low"` 事件均取正幅值（单位/步），分别表示起始到峰值、峰值到结束的强度变化速率（有相邻有效步时按 Hobday 半步外插边界计算）。 |
 | `category_max` | `int8` | 事件最高 Hobday (2018) 严重程度等级（无符号 `1` 中度、`2` 强、`3` 严重、`4` 极端；格点 `daily_category_ts` 与 `event_category_ts` 对 `"high"` 记 `+1` 至 `+4`、对 `"low"` 记 `-1` 至 `-4`）。 |
 | `p_moderate`、`p_strong`、`p_severe`、`p_extreme` | `float64` | 1 至 4 级强度各自占该事件总步数的比例（`0.0` 到 `1.0`）。 |
 | `truncated_start`、`truncated_end` | `bool` | 事件是否触及 `detect_period` 的首步或末步。 |
-| `near_lower_bound` | `bool` | 当设置 `lower_bound` 时，事件内是否存在观测或阈值落在 `lower_bound + 0.05` 以内，或 `abs(thresh - clim) <= 1e-6`。 |
+| `near_lower_bound` | `bool` | 只对设置了 `lower_bound` 的低值事件标记。若任一时步的观测值或阈值不高于 `lower_bound + 0.05`，或 `abs(thresh - clim) <= 1e-6`，则为 `True`。 |
 
 ## 单机与 HPC 集群分片
 
@@ -449,7 +454,7 @@ marine-extremes-run config.yaml --dry-run --json
 
 ### 续跑、provenance 与 Zarr 完成标记
 
-- **可验证分片续跑**：`marine-extremes-run config.yaml --shard auto --resume` 或 Python `resume=True` 只跳过 `.mx_shards/` 完成标记与 provenance 均通过验证的分片；未验证或不完整分片会重算。
+- **分片续跑**：`marine-extremes-run config.yaml --shard auto --resume` 或 Python `resume=True` 会逐一核对独立 Parquet、NetCDF 或 Zarr 分片的运行标识与内容。只有向共享 Zarr 存储分区写入时，才核对 `.mx_shards/` 完成标记和配套的事件文件。缺失或未通过验证的分片会重算。
 - **Provenance 级别**：`provenance="full"`（默认为完整元数据）、`"minimal"`（精简身份字段）或 `"off"`（省略可选溯源信息）。检测时的元数据在直接、分片与重开路径上保持一致（`I04`）。
 - **Zarr `.mx_shards/` 标记**：Zarr 区域写入会在存储内 `.mx_shards/` 维护完成标记。打开时还会核对共享坐标块清单。若旧候选版生成的存储已有标记但没有坐标清单，请保留原存储，在新路径初始化输出。`allow_incomplete=True` 无法恢复缺失的坐标。`mx.open(...)` 默认拒绝不完整的分片 Zarr 存储；仅在确需检查部分存储时传 `allow_incomplete=True`。没有标记的旧版分片 Zarr 以只读方式打开并给出告警，绝不会被自动修改或删除。
 
@@ -484,7 +489,7 @@ CSV 输出在直接读取与重新打开时保留站点坐标字符串（`G04`�
 - 复用 v0.2.x 的 `cache_dir`：spool 缓存身份升级为 `format > 3` 与 `decode_policy="cf-packed-float64-v2"`；旧条带不会复用，新运行会重建缓存。
 - 使用旧版去趋势气候态：将旧版/不完整去趋势气候态用于原始数据（或无效的 `trend_time_origin`/`trend_scale`）现在会报错；请用 `1.0.0rc2` 重算（`S09` 回放元数据带版本）。
 - 输入命中下列任一修复项（循环经度/跨日界线、曲线网格掩膜、单层深度、2 月 29 日、混合 dtype、温度单位、`valid_range`、收缩窗口、参数校验、保留列、CSV 字符串坐标、Zarr 标记、成对输出、内存上限）。
-- 用 v0.2.x 写过 Zarr 分片：这些存储被视为旧版/未验证并以只读方式打开并告警。请用 `--init-zarr` 初始化新的输出路径并重跑 worker，以获得 `.mx_shards/` 完成标记与续跑支持。
+- 用 v0.2.x 向共享 Zarr 存储分区写入过数据：旧存储无法验证，打开时会提示警告并设为只读。请用 `--init-zarr` 初始化新的输出路径并重新运行各分片，以获得 `.mx_shards/` 完成标记与续跑支持。
 
 请先只读检查旧文件。旧版成对 NetCDF/Zarr 输出与旧版 Zarr 分片存储绝不会被自动删除或修改：使用 `xr.open_dataset(...)` / `xr.open_zarr(..., consolidated=False)` 检查，保留原件，并将新结果写入新的输出路径。`mx.open()` 默认拒绝不完整的分片 Zarr 存储；`allow_incomplete=True` 是显式的只读应急选项。
 
@@ -510,7 +515,7 @@ python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level
 | `S03` | 曲线 `(y, x)` 网格配合 2D 掩膜时静默错掩或跳过校验。 | 曲线 2D 掩膜会校验形状与坐标。 | 重跑曲线网格掩膜任务；修复报告的掩膜维度/顺序错误。 |
 | `S04` | 长度为 1 的深度维在 `squeeze_singleton=True` 时丢失或错序。 | 保留单层深度维及其坐标信息。 | 检查 `squeeze_singleton=True` 时输出维度名与坐标。 |
 | `S05` | 跨日历参考（如 `all_leap` 与格里高利）在直接计算和预计算复用间 2 月 29 日不一致，或混用不兼容日历。 | `all_leap` → 格里高利保持 2 月 29 日一致；不兼容组合（如 `360_day` 与格里高利）提前拒绝。 | 重跑跨日历输入；核对闰日气候态/事件。 |
-| `S06` | 混合 float32/float64 或整型 dtype 截断或报错。 | 混合 dtype 自动提升且不丢精度。 | 重跑混合 dtype 输入；核对元数据中的 `working_dtype`。 |
+| `S06` | 混用 float32、float64 或整数类型时，数据被截断或程序报错。 | 不同源数据类型先提升为共同类型，工作缓冲区默认用 `float32`。即使解码后为 `float64`，`"auto"` 仍可能根据原始存储编码选用 `float32`。 | 需要保留双精度时设 `working_dtype="float64"`，并核对元数据。 |
 | `S07` | 不支持的日历被静默转换或接受。 | 仅接受明确支持的日历，其他清晰报错。 | 将 `calendar=...` 设为受支持日历或规范输入日历。 |
 | `S08` | 变量/辅助输入混用 `K`、`°C`、`°F` 而无提示。 | 温度单位冲突会明确报错。 | 统一输入/阈值/气候态单位；检查元数据单位。 |
 | `S09` | 旧版去趋势气候态以不同中心化方式回放。 | 去趋势回放带版本；旧版/不完整模型被拒绝。 | 用 1.0.0rc2 重算去趋势气候态；勿复用 v0.2.x 去趋势文件。 |
@@ -522,7 +527,7 @@ python benchmarks/verify_parity.py old/events.parquet new/events.parquet --level
 | `G04` | 写入或重新打开 CSV 时，字符串形式的站点坐标被转换为数值或 NaN。 | 直接读取或重新打开 CSV 时，站点坐标保留原始字符串。 | 重新生成站点数据的 CSV 文件。如需无损读写，请用 Parquet 或 Zarr。 |
 | `I01` | `detect()` 失败会留下部分文件或触碰外来输出目录。 | 保护外来输出目录，失败写入安全回滚。 | 将失败任务重跑到全新/专用输出路径；查看回滚告警。 |
 | `I02` | 写 `out` 或 `clim_out` 失败留下不匹配的成对文件。 | 成对 `out`/`clim_out` 发布原子化并支持回滚。 | 重跑成对输出；确认两者存在且元数据/实验哈希一致。 |
-| `I03` | worker 崩溃后分片 Zarr 看似完整；续跑会重算已完成分片。 | 写入 `.mx_shards/` 完成标记；不完整存储默认拒绝，除非 `allow_incomplete=True`。 | 用新的输出路径搭配 `--init-zarr`/`--zarr-region`；仅在标记已验证时用 `--resume`。 |
+| `I03` | 写入进程崩溃后，共享 Zarr 存储看似完整。 | 分区写入时在 `.mx_shards/` 记录完成标记。打开不完整的存储须指定 `allow_incomplete=True`。 | 用 `--init-zarr` 初始化新存储，再用 `--zarr-region` 分区写入。`--resume` 会跳过已验证的分区。 |
 | `I04` | 直接 `out=` 与内存 `detect()` + `.save()` 流程的 provenance 元数据不一致。 | 检测时统一写入 `input_hash`、`baseline_hash`、`experiment_hash` 与 `provenance_mode`（`"full"`/`"minimal"`/`"off"`）。 | 核对 `metadata["experiment_hash"]` 与 `metadata["provenance_mode"]`；按需显式指定记录级别。 |
 | `I05` | YAML/JSON 重复键静默取后值。 | 重复键（含嵌套）被拒绝。 | 删除配置中的重复键；用 `marine-extremes-run --dry-run` 校验。 |
 | `R01` | `memory_limit="auto"` 忽略或被 cgroup/PBS/Slurm 硬限额覆盖。 | 优先遵循硬内存上限，再应用 80% 可用内存比例与 512 MiB 下限。 | 在受限节点重跑；用 `mx.plan()` / `--dry-run --json` 确认计划配额。 |

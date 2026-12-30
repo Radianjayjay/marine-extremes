@@ -58,7 +58,7 @@ _DATE_RE = re.compile(
 )
 _ISO_FALLBACK_RE = re.compile(
     r"^\s*([+-]?\d{1,6})[-/](\d{1,2})[-/](\d{1,2})"
-    r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?\s*$"
+    r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?\s*$"
 )
 _ISO_OFFSET_SUFFIX = re.compile(r"([+-]\d{2}(?::?\d{2})?)\s*$")
 _CF_ISO_TIME_RE = re.compile(
@@ -320,19 +320,33 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
             idx = pd.to_datetime(strs, format="mixed", utc=True)
     except (OverflowError, pd.errors.OutOfBoundsDatetime, ValueError):
         parsed = []
+        fractions = []
         for s in strs:
             m_iso = _ISO_FALLBACK_RE.match(str(s))
             if m_iso:
-                yy, mo, dd, hh, mm, ss, tz = m_iso.groups()
+                yy, mo, dd, hh, mm, ss, fraction, tz = m_iso.groups()
+                fractions.append(int(((fraction or "") + "000000000")[:9]))
                 dt_s = np.datetime64(f"{format_year(int(yy))}-{int(mo):02d}-{int(dd):02d}T{int(hh or 0):02d}:{int(mm or 0):02d}:{int(ss or 0):02d}", "s")
                 if tz and tz != "Z":
                     dt_s -= np.timedelta64(_offset_minutes(tz), "m")
                 parsed.append(dt_s)
             else:
+                fractions.append(0)
                 key = date_to_ymd_key(s)
                 y, m, d = key // 10000, (key % 10000) // 100, key % 100
                 parsed.append(np.datetime64(f"{format_year(y)}-{m:02d}-{d:02d}T00:00:00", "s"))
-        return np.array(parsed, dtype="datetime64[s]")
+        seconds = np.array(parsed, dtype="datetime64[s]")
+        if not any(fractions):
+            return seconds
+        # A common resolution must accommodate the full date range without wrapping.
+        nanos = np.asarray(fractions)
+        for unit, scale in (("ms", 1_000_000), ("us", 1_000), ("ns", 1)):
+            if not np.any(nanos % scale):
+                result = seconds + (nanos // scale).astype(f"timedelta64[{unit}]")
+                if np.array_equal(result.astype("datetime64[s]"), seconds):
+                    return result
+                break
+        raise ValueError("Fractional time precision exceeds the datetime64 range for these dates.") from None
     if idx.isna().any():
         raise ValueError("time axis contains NaT values")
     if idx.tz is not None:

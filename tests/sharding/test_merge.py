@@ -343,6 +343,22 @@ def test_merged_trend_sample_count_preserves_int64(tmp_path):
         np.testing.assert_array_equal(ds['trend_n_fit'][:], da.sizes['time'])
 
 
+def test_relative_companions_resume_and_merge_from_another_cwd(tmp_path, monkeypatch):
+    data = _make_test_grid(n_lat=2, n_lon=2)
+    monkeypatch.chdir(tmp_path)
+    out, clim = Path("events/run.parquet"), Path("climatology/run.nc")
+    with mx.detect(data, out=out, clim_out=clim, shard=(0, 1)) as first:
+        shard = first.out_path.resolve()
+        recorded = Path(first.metadata["clim_out"])
+        assert recorded.parent == Path("../climatology")
+        assert (shard.parent / recorded).is_file()
+    monkeypatch.chdir(tmp_path / "events")
+    with mx.detect(data, out=tmp_path / out, clim_out=tmp_path / clim, shard=(0, 1), resume=True) as resumed:
+        assert resumed.metadata["resumed"]
+    merge_shards([shard], "merged.parquet", clim_out="merged.nc")
+    assert Path("merged.nc").is_file()
+
+
 def test_relative_companions_cannot_cross_experiment_roots(tmp_path, monkeypatch):
     da = _make_test_grid(n_lat=4, n_lon=4, seed=1201)
     # Cross-directory relative clim_out resolves shard's own dir first & rejects mismatched clim hash
@@ -373,7 +389,7 @@ def test_relative_companions_cannot_cross_experiment_roots(tmp_path, monkeypatch
     with xr.open_dataset(exp1 / "merged_clim.nc") as ds_c1:
         np.testing.assert_array_equal(ds_c1["seas"].values, ref_b1_clim)
 
-    # Mismatched clim_out hash (if sibling missing and CWD has unrelated experiment's clim) must be rejected
+    # A missing marked companion must never fall back to another experiment in the CWD.
     exp3 = tmp_path / "exp3"
     exp3.mkdir()
     monkeypatch.chdir(exp3)
@@ -383,7 +399,7 @@ def test_relative_companions_cannot_cross_experiment_roots(tmp_path, monkeypatch
     for cp in exp3.glob("clim.shard_*_of_0002.nc"):
         cp.unlink()
     monkeypatch.chdir(exp2)
-    with pytest.raises(ValueError, match="Companion clim_out shards do not match primary shards"):
+    with pytest.raises(FileNotFoundError, match="Companion clim_out shard path"):
         merge_shards(
             str(exp3 / "ev.shard_*_of_0002.parquet"),
             exp3 / "bad_merged.parquet",

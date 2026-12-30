@@ -11,6 +11,7 @@ import math
 import multiprocessing as mp
 import os
 import threading
+import time
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -44,25 +45,45 @@ _READ_POOL: ProcessPoolExecutor | None = None
 
 
 @atexit.register
-def _close_read_pool() -> None:
+def _close_read_pool(*, kill: bool = False) -> None:
     global _READ_POOL
-    if _READ_POOL is not None:
-        _READ_POOL.shutdown(wait=False, cancel_futures=True)
-        _READ_POOL = None
+    pool, _READ_POOL = _READ_POOL, None
+    if pool is None:
+        return
+    if kill:
+        if hasattr(pool, "kill_workers"):
+            pool.kill_workers()
+            return
+        # Python 3.11–3.13: shutdown alone leaves a running read alive.
+        for worker in list(pool._processes.values()):
+            worker.kill()
+    pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _read_in_worker(fn, *args, **kwargs):
     global _READ_POOL
-    with _MCP_READ_WORKER:
+    timeout = float(os.getenv("MX_MCP_READ_TIMEOUT", "60"))
+    if not 0 < timeout <= threading.TIMEOUT_MAX:
+        raise ValueError("MX_MCP_READ_TIMEOUT must be a positive timeout in seconds.")
+    deadline = time.monotonic() + timeout
+    if not _MCP_READ_WORKER.acquire(timeout=timeout):
+        raise TimeoutError("Timed out waiting for the MCP read worker.")
+    try:
         for attempt in range(2):
             if _READ_POOL is None:
                 _READ_POOL = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
             try:
-                return _READ_POOL.submit(fn, *args, **kwargs).result()
-            except BrokenProcessPool:
+                future = _READ_POOL.submit(fn, *args, **kwargs)
+                return future.result(timeout=deadline - time.monotonic())
+            except TimeoutError as exc:
+                _close_read_pool(kill=True)
+                raise TimeoutError(f"MCP read worker timed out after {timeout:g} seconds.") from exc
+            except BrokenProcessPool as exc:
                 _close_read_pool()
                 if attempt:
-                    raise
+                    raise OSError("MCP read worker failed after one retry.") from exc
+    finally:
+        _MCP_READ_WORKER.release()
 
 
 def _check_paths(*values) -> tuple:

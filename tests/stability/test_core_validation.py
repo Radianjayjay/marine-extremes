@@ -33,6 +33,20 @@ def test_b4_rust_ffi_rejects_bad_inputs_with_value_error():
         plan.run_curves(data, np.zeros((1, 10), dtype=np.float64), th, tl, np.array([0, 1], dtype=np.int64), 2)
 
 
+def test_empty_climatology_cannot_overflow_output_capacity():
+    years = np.empty(0, dtype=np.int32)
+    doys = np.empty(0, dtype=np.uint16)
+    target = np.array([2000], dtype=np.int32)
+    data = np.empty((2**52, 0), dtype=np.float64)
+    args = (0.9, 0.1, 0, 1, 0.0, "type7", "window_direct", "omit")
+    with pytest.raises((ValueError, MemoryError)):
+        _core.FixedPlan(years, doys, np.empty(0, dtype=np.uint8), 365, *args).compute_climatology(data)
+    with pytest.raises((ValueError, MemoryError)):
+        _core.MovingPlan(years, doys, target, 365, 1, True, "clamp", *args).compute_climatology(data)
+    with pytest.raises(ValueError, match="det_years"):
+        _core.MovingPlan(target, np.ones(1, dtype=np.uint16), years, 365, 1, True, "clamp", *args)
+
+
 def test_find_active_rows_f32_f64_and_or() -> None:
     for dtype in (np.float32, np.float64):
         # Include >64 columns to exercise the 64-element SIMD chunk loop on all-NaN land rows

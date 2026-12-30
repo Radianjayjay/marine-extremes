@@ -12,7 +12,7 @@ Requirements:
 Install in editable release mode with all optional I/O, MCP, and dev extras:
 
 ```bash
-maturin develop --release --extras io,mcp,dev
+maturin develop --locked --release --extras io,mcp,dev
 ```
 
 ## Code Style & Linting
@@ -22,8 +22,8 @@ Run all Rust and Python quality gates locally before opening a pull request:
 ```bash
 # Rust formatting, lints, and unit tests
 cargo fmt --check
-cargo clippy --lib -- -D warnings
-cargo test --lib
+cargo clippy --locked --lib -- -D warnings
+cargo test --locked --lib
 
 # Python lints (configured in pyproject.toml)
 ruff check python tests examples benchmarks

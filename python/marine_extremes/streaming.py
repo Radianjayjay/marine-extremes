@@ -94,6 +94,7 @@ from marine_extremes.inputs.probe import (  # noqa: F401
     _TIMEDELTA_UNITS_RE,
     _check_schema_with_optional_aux,
     _collect_template_nc_sigs,
+    _coord_rounding_key,
     _FileProbe,
     _hash_nc_variable,
     _hash_values_chunk,
@@ -375,13 +376,9 @@ def _verify_fallback_coord_tolerance(
                 if not static or (_METADATA_ONLY.get() and name not in ds.indexes):
                     continue
                 _record_coord(groups.setdefault(name, {}), _hash_variable(var), times[0], path)
-                role = geography.coord_role(name, var.attrs).get("role") if coord else None
                 # Only apply tolerance if every copy has compatible coordinate metadata.
-                if coord and var.dtype.kind == "f" and (var.dims != (name,) or role is not None):
-                    attrs = (role, normalized_units(var.attrs.get("units")))
-                    if rounding.setdefault(name, attrs) != attrs:
-                        rounding[name] = None
-                else:
+                key = _coord_rounding_key(name if coord else None, var)
+                if rounding.setdefault(name, key) != key:
                     rounding[name] = None
 
     # Report overlapping dates even if the files also differ spatially.

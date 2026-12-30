@@ -11,6 +11,24 @@ from marine_extremes import streaming as streaming_mod
 from tests.support.multifile import _write_custom_mf_file, _write_mf_grid
 
 
+@pytest.mark.parametrize("year", [-50, 1, 2000, 2500])
+def test_multifile_cftime_microseconds(tmp_path, year):
+    import cftime
+
+    expected = [cftime.DatetimeNoLeap(year, 1, 1, 12, 34, 56, us) for us in (123456, 123457)]
+    paths = [tmp_path / "later.nc", tmp_path / "earlier.nc"]
+    for i, (path, date) in enumerate(zip(paths, reversed(expected), strict=True)):
+        units = "microseconds since 1970-01-01" if i == 0 else f"seconds since {year:05d}-01-01"
+        values = cftime.date2num([date], units=units, calendar="noleap")
+        xr.Dataset({"sst": ("time", [i])}, coords={
+            "time": ("time", values, {"units": units, "calendar": "noleap"})
+        }).to_netcdf(path)
+    for order in (paths, paths[::-1]):
+        with streaming_mod._open_time_concatenated(order, mask_and_scale=True) as ds:
+            np.testing.assert_array_equal(ds.time.values, expected)
+            np.testing.assert_array_equal(ds.sst.values, [1, 0])
+
+
 def test_multifile_out_of_order_names_mixed_epochs_packed_time_and_calendars(tmp_path: Path) -> None:
     import cftime
 
@@ -264,6 +282,21 @@ def test_spatial_cf_axis_cannot_be_dropped_as_optional_bounds(tmp_path):
         assert streaming_mod._open_time_concatenated(order, mask_and_scale=True) is None
 
 
+@pytest.mark.parametrize("roles", [(None, None), ("longitude", "latitude")])
+def test_dimension_drift_requires_consistent_geographic_role(tmp_path, roles):
+    paths = [tmp_path / "a.nc", tmp_path / "b.nc"]
+    for i, path in enumerate(paths):
+        ds = xr.Dataset({"sst": (("time", "station"), [[1., 2.]])},
+                        coords={"time": [i], "station": [0., 1. + i * 1e-5]})
+        if roles[i]:
+            ds.station.attrs["standard_name"] = roles[i]
+        ds.to_netcdf(path)
+    with pytest.raises(xr.MergeError, match="station"):
+        streaming_mod._open_time_concatenated(paths, mask_and_scale=True)
+    with pytest.raises(xr.MergeError, match="station"):
+        streaming_mod._verify_fallback_coord_tolerance(paths, mask_and_scale=True, zarr=False)
+
+
 def test_equal_sized_longitude_mosaic_rejected(tmp_path):
     paths = [_write_mf_grid(tmp_path / f"{i}.nc", [0], lon=np.arange(i, i + 4),
                             static_vars={"bathy": (("lon",), np.arange(i, i + 4))}) for i in (0, 4)]
@@ -329,8 +362,9 @@ def test_string_station_coordinates_preserve_element_boundaries_across_chunks(tm
         assert h_xr_full == h_xr_tiny == h_nc_full == h_nc_tiny
 
     # Distinct raw bytes and missing string entries vs literal 'nan' must never collide.
-    from marine_extremes.inputs.probe import _hash_values_chunk
     import hashlib
+
+    from marine_extremes.inputs.probe import _hash_values_chunk
 
     def _digest_vals(v):
         h = hashlib.blake2b(digest_size=16)

@@ -29,7 +29,9 @@
 
 ## 全球 OISST 性能实测
 
-使用 8 个物理核和默认的单精度输入缓冲（`working_dtype="float32"`），marine-extremes **用 13.49 秒检出 4,344,043 次海洋热浪**，峰值 PSS 为 **5.07 GiB**；切换为可选的双精度（`working_dtype="float64"`）后，**用 14.93 秒检出 4,344,899 次热浪**（峰值 PSS 8.88 GiB），与 MATLAB `m_mhw` 保持一致。测试均采用 `m_mhw` 兼容模式，预先将 44 年的全球 1° OISST 逐日海温数据读入内存，结果也保存在内存中。
+使用 8 个物理核和默认的单精度输入缓冲（`working_dtype="float32"`），marine-extremes **用 13.49 秒检出 4,344,043 次海洋热浪**，峰值 PSS 为 **5.07 GiB**；切换为双精度（`working_dtype="float64"`）后，**用 14.93 秒检出 4,344,899 次热浪**（峰值 PSS 8.88 GiB）。两组测试均设为 `compat="m_mhw"`，预先将 44 年的全球 1° OISST 逐日海温数据读入内存，结果也保存在内存中。
+
+双精度检测的全球事件总数与 MATLAB `m_mhw detectc_cpu` 一致。4,344,899 次事件中，4,344,897 次的格点和起止日期完全吻合，另有一次开始日期相差一天、一次结束日期相差一天。另一项核对将 500 个格点的数据预先解码为单精度，事件匹配率为 100%。
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/figures/oisst-zh-mobile.svg">

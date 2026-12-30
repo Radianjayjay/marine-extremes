@@ -228,6 +228,27 @@ def test_f01_merge_shards_respects_destination_lock_and_restores_on_failure(tmp_
     assert not out_base.exists()
 
 
+def test_region_replacement_requires_owning_thread(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = mx.init_zarr_output(_grid(), tmp_path / "region.zarr", shard_count=2, **_options())
+    stage = tmp_path / "other.zarr"
+    stage.mkdir()
+    barrier = Barrier(2, timeout=10)
+
+    def publish():
+        barrier.wait()
+        publish_staged_outputs([(stage, store)])
+
+    with ThreadPoolExecutor(max_workers=1) as pool, _output_lock(store.with_suffix(".region")):
+        other = pool.submit(publish)
+        barrier.wait()
+        with pytest.raises(ValueError, match="locked by another writer"):
+            other.result(timeout=10)
+    assert stage.exists() and (store / "zarr.json").exists()
+
+
 def test_f02_ordinary_zarr_cannot_replace_region_store(tmp_path: Path) -> None:
     da = _daily_sst()
     base = mx.FixedBaseline("2000", "2002")

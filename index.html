@@ -1788,7 +1788,7 @@
       <div class="sec-head">
         <h2 id="bench-h"><span class="en">Global OISST benchmarks</span><span class="zh" aria-hidden="true">全球 OISST 性能实测</span></h2>
         <p class="bench-stat"><strong>13.49</strong> <span class="en">s</span><span class="zh">秒</span></p>
-        <p class="bench-summary"><span class="en">At default single precision (5.07 GiB), marine-extremes detected 4,344,043 heatwaves in 44 years of daily data. Optional double precision runs in 14.93 s (8.88 GiB) with 4,344,899 events.</span><span class="zh">默认单精度（5.07 GiB）下，从 44 年逐日海温中检出 <span class="keep-together">4,344,043 次海洋热浪</span>；可选双精度耗时 14.93 秒（8.88 GiB），检出 <span class="keep-together">4,344,899 次</span>。</span></p>
+        <p class="bench-summary"><span class="en">At default single precision (5.07 GiB), marine-extremes detected 4,344,043 heatwaves in 44 years of daily data. Optional double precision took 14.93 s (8.88 GiB) and detected 4,344,899 events. Both runs used <code>compat="m_mhw"</code> with preloaded data and in-memory output. The archived runs for the other tools used different cluster hardware.</span><span class="zh">默认单精度（5.07 GiB）下，从 44 年逐日海温中检出 <span class="keep-together">4,344,043 次海洋热浪</span>；可选双精度耗时 14.93 秒（8.88 GiB），检出 <span class="keep-together">4,344,899 次</span>。两组测试均设为 <code>compat="m_mhw"</code>，预读数据并将结果保存在内存中。图中其他工具的成绩取自集群测试记录，硬件配置与本次测试不同。</span></p>
       </div>
       <figure class="bench-time">
         <picture class="en">
@@ -2038,7 +2038,7 @@ with mx.detect(sst, event="both", baseline=rule) as result:
       </figure>
 
       <div class="route"><span class="en"><b>Monthly defaults</b> · If January and March exceed the threshold but February does not, they count as two events. Each calendar month has its own threshold. An event can last just one month. Python uses percentiles by default. The builder offers mean ± 1σ as its monthly preset.</span><span class="zh" aria-hidden="true"><b>月尺度默认规则</b> · 每个日历月单独计算阈值。超过阈值 1 个月就算一次事件。如果 1 月和 3 月超过阈值，2 月正常，就分别计为两次事件。Python 默认使用分位数，配置页的月尺度预设为均值 ± 1σ。</span></div>
-      <p class="sec-note"><span class="en">Cold spells have negative intensity anomalies and grid categories. In the catalog, <code>category_max</code> is positive and <code>event_type</code> gives the direction.</span><span class="zh" aria-hidden="true">冷事件的强度异常与格点等级带负号。事件表用正数 <code>category_max</code> 表示等级，用 <code>event_type</code> 区分高低值。</span></p>
+      <p class="sec-note"><span class="en">Cold spells have negative grid categories. In the catalog, <code>category_max</code> is positive and <code>event_type</code> gives the direction.</span><span class="zh" aria-hidden="true">冷事件的格点等级带负号。事件表用正数 <code>category_max</code> 表示等级，用 <code>event_type</code> 区分高低值。</span></p>
       <h3><span class="en">Five baseline choices for daily data</span><span class="zh" aria-hidden="true">逐日数据的五种基线</span></h3>
       <div class="baselines-grid">
         <div class="base-card">
@@ -2263,7 +2263,7 @@ print(events.isel(lat=0, lon=0))</code></pre>
   <section class="sec sec--white" id="compat" aria-labelledby="compat-h">
     <div class="wrap">
       <div class="sec-head">
-        <h2 id="compat-h"><span class="en">Compatibility presets</span><span class="zh">与其他工具对比结果</span></h2>
+        <h2 id="compat-h"><span class="en">Compatibility presets</span><span class="zh">算法兼容预设</span></h2>
         <p><span class="en">For new analyses, use standard. To reproduce earlier results, choose the preset for the original tool.</span><span class="zh">新分析可用 standard。复现已有研究时，选择与原工具对应的预设。</span></p>
       </div>
       <details class="reading-note">
@@ -2277,7 +2277,7 @@ print(events.isel(lat=0, lon=0))</code></pre>
         <div class="compat-row">
           <span class="compat-row__name">m_mhw</span>
           <span class="compat-row__spec">Type-5 · ≥/≤ · ddof 1</span>
-          <p class="compat-row__desc"><span class="en">Matches MATLAB m_mhw1.0 detectc.m, reproducing all 70,852 Tasman Sea events identically.</span><span class="zh" aria-hidden="true">对齐 MATLAB m_mhw1.0（detectc.m）的口径，塔斯曼海 70,852 条事件完全一致。</span></p>
+          <p class="compat-row__desc"><span class="en">Uses MATLAB m_mhw quantiles and counts values equal to the threshold.</span><span class="zh" aria-hidden="true">采用 MATLAB m_mhw 的分位数算法，观测值等于阈值时也计入。</span></p>
         </div>
         <div class="compat-row">
           <span class="compat-row__name">m_mhw_python</span>
@@ -2287,19 +2287,15 @@ print(events.isel(lat=0, lon=0))</code></pre>
         <div class="compat-row">
           <span class="compat-row__name">oliver</span>
           <span class="compat-row__spec">Type-7 · &gt;/&lt; · ddof 0</span>
-          <p class="compat-row__desc"><span class="en">Matches ecjoliver/marineHeatWaves.py to within ~1e-14 °C on shared ocean cells.</span><span class="zh" aria-hidden="true">对齐 ecjoliver/marineHeatWaves.py，共享海洋格点差异约 1e-14 °C。</span></p>
+          <p class="compat-row__desc"><span class="en">Uses the population standard deviation, as in ecjoliver/marineHeatWaves.py.</span><span class="zh" aria-hidden="true">与 ecjoliver/marineHeatWaves.py 一样，使用总体标准差。</span></p>
         </div>
         <div class="compat-row">
           <span class="compat-row__name">heatwaveR</span>
           <span class="compat-row__spec">Type-7 · &gt;/&lt; · heatwaver_series</span>
-          <p class="compat-row__desc"><span class="en">Matches R heatwaveR leap-day alignment event for event.</span><span class="zh" aria-hidden="true">对齐 R heatwaveR 的闰日序列规则，事件起止完全一致。</span></p>
+          <p class="compat-row__desc"><span class="en">Uses the heatwaveR rule for aligning leap days.</span><span class="zh" aria-hidden="true">沿用 R 包 heatwaveR 的闰日对齐规则。</span></p>
         </div>
       </div>
 
-      <p class="sec-note">
-        <span class="en">Compared with heatwave3 and xmhw, climatologies agree to 0.0 °C on 290–300 days of the year.<br>Differences ≤0.008 °C appear only within ±15 days of Jan 1 and Feb 29 at the circular smoothing boundary.</span>
-        <span class="zh" aria-hidden="true">与 heatwave3、xmhw 相比，全年有 290–300 天的气候态差异为 0.0 °C。<br>仅在 1 月 1 日和 2 月 29 日前后 ±15 天的跨年平滑边界处存在 ≤0.008 °C 的微小差异。</span>
-      </p>
       </details>
     </div>
   </section>

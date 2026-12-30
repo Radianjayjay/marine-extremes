@@ -12,6 +12,23 @@ from tests.baselines.samples import _synthetic_grid
 from tests.support.synthetic import make_grid, make_grid_da, make_series
 
 
+@pytest.mark.parametrize("baseline", [mx.FixedBaseline(), mx.MovingBaseline(window_years=8)])
+@pytest.mark.parametrize("compat,ddof", [("standard", 1), ("oliver", 0)])
+def test_std_climatology_preserves_large_offset(baseline, compat, ddof):
+    v = 1e16
+    delta = np.array([2.] * 7 + [3.]) * np.spacing(v)
+    dates = pd.date_range("2000", periods=96, freq="MS")
+    data = make_series(np.repeat(v + delta, 12), dates)
+    ds = mx.compute_climatology(
+        data, baseline=baseline, compat=compat, freq="monthly", working_dtype="float64",
+        threshold_method="std", std_high=1.25, std_low=1., window_half_width=0, smooth_width=1,
+    )
+    mean, sd = delta.mean(), delta.std(ddof=ddof)
+    np.testing.assert_array_equal(ds.seas, v + mean)
+    np.testing.assert_array_equal(ds.thresh_high, v + (mean + 1.25 * sd))
+    np.testing.assert_array_equal(ds.thresh_low, v + (mean - sd))
+
+
 def test_external_clim_data_cross_scenario_and_external_climatology_reuse():
     # Historical (1985-2004) -> detect on SSP future (2050-2069), fixing detectc.m:141-142 bug!
     hist = _synthetic_grid(n_years=20, start_year=1985, shape=(2, 2), slope_per_year=0.0, seed=31)

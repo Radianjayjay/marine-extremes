@@ -23,6 +23,7 @@ from marine_extremes.streaming import (
     SpatialTile,
     _active_box,
     _matches_region_axis,
+    _materialize_masked_array,
     _squeeze_singleton_dims,
     broadcast_tile_bool,
     detect_compressed_fullframe_netcdf,
@@ -41,7 +42,7 @@ def _as_numpy_or_da(obj: Any, name: str) -> xr.DataArray | np.ndarray:
         return obj
     raise TypeError(f"{name} must be an xarray.DataArray or numpy.ndarray, got {type(obj).__name__}.")
 
-def _check_bool_array(obj: Any, name: str) -> xr.DataArray | np.ndarray:
+def _check_bool_array(obj: Any, name: str, *, invert_mask: bool = False) -> xr.DataArray | np.ndarray:
     arr = _as_numpy_or_da(obj, name)
     if np.dtype(arr.dtype) != np.dtype(bool):
         raise TypeError(
@@ -49,7 +50,8 @@ def _check_bool_array(obj: Any, name: str) -> xr.DataArray | np.ndarray:
             "Use mx.build_mask(...) to convert numeric values or auxiliary variables into a boolean mask."
         )
     if np.ma.isMaskedArray(arr):
-        return np.asarray(np.ma.getdata(arr), dtype=bool) & ~np.asarray(np.ma.getmaskarray(arr), dtype=bool)
+        values = np.ma.getdata(arr)
+        return (~values if invert_mask else values) & ~np.ma.getmaskarray(arr)
     return arr
 
 def _unwrap_0d_ndarray(val: Any) -> Any:
@@ -327,7 +329,7 @@ def _normalize_mask_rules(
     time_dim: str | int | None = "auto",
     align_time: Literal["exact", "date"] = "exact",
 ) -> _MaskRules:
-    """Validate and normalize ``build_mask`` arguments; touches array types only, never array data."""
+    """Validate and normalize ``build_mask`` arguments without loading lazy arrays."""
     if scope not in ("step", "pixel"):
         raise ValueError(f"scope must be 'step' or 'pixel', got {scope!r}.")
     eff_align = _validate_align_time(align_time)
@@ -362,10 +364,14 @@ def _normalize_mask_rules(
 
     if data is not None:
         data = _as_numpy_or_da(data, "data")
+        if need_data and np.ma.isMaskedArray(data):
+            data = _materialize_masked_array(data)
 
     m_arr: xr.DataArray | np.ndarray | None = None
     if mask is not None:
-        m_arr = _check_bool_array(mask, "mask")
+        m_arr = _check_bool_array(mask, "mask", invert_mask=invert_mask)
+        if np.ma.isMaskedArray(mask):
+            invert_mask = False  # Already inverted before excluding missing entries.
 
     lo_a: float | None = None
     hi_a: float | None = None
@@ -374,6 +380,8 @@ def _normalize_mask_rules(
     aux_nan_valid_bool: bool | None = None
     if aux is not None:
         aux = _as_numpy_or_da(aux, "aux")
+        if np.ma.isMaskedArray(aux):
+            aux = _materialize_masked_array(aux)
         if aux_max is None and aux_min is None and aux_exclude_value is None and aux_na_value is None:
             raise ValueError("aux requires at least one of aux_max, aux_min, aux_exclude_value, or aux_na_value.")
         if aux_nan_as_valid is None or not isinstance(aux_nan_as_valid, (bool, np.bool_)):
@@ -545,12 +553,11 @@ def _is_time_axis_dim(da: xr.DataArray, dim: str) -> bool:
     return False
 
 
-def _maybe_rename_time_dim(da: xr.DataArray, allowed: Sequence[str], align_time: Literal["exact", "date"]) -> xr.DataArray:
+def _maybe_rename_time_dim(da: xr.DataArray, ref: xr.DataArray, align_time: Literal["exact", "date"]) -> xr.DataArray:
     if align_time != "date":
         return da
-    allowed_set = set(allowed)
-    unknown_time = [str(d) for d in da.dims if d not in allowed_set and str(d).lower() in _COMMON_TIME_DIM_NAMES]
-    target_time = [str(d) for d in allowed if str(d).lower() in _COMMON_TIME_DIM_NAMES and d not in da.dims]
+    unknown_time = [str(d) for d in da.dims if d not in ref.dims and _is_time_axis_dim(da, str(d))]
+    target_time = [str(d) for d in ref.dims if d not in da.dims and _is_time_axis_dim(ref, str(d))]
     if len(unknown_time) == 1 and len(target_time) == 1:
         return da.rename({unknown_time[0]: target_time[0]})
     return da
@@ -615,7 +622,7 @@ def _align_da(
     align_time: Literal["exact", "date"] = "exact",
 ) -> xr.DataArray:
     """Validate dim sizes and lazily align ``da`` coordinates to ``ref`` without evaluating data."""
-    da = _maybe_rename_time_dim(da, [str(d) for d in ref.dims], align_time)
+    da = _maybe_rename_time_dim(da, ref, align_time)
     for d in da.dims:
         if d in ref.dims and da.sizes[d] != ref.sizes[d]:
             raise ValueError(f"{name} dim '{d}' has length {da.sizes[d]}, expected {ref.sizes[d]}.")
@@ -1518,7 +1525,7 @@ class LazyMask:
             if arr is None:
                 return None
             sq = _squeeze_mask(arr, opened, opened.time_dim, squeeze_singleton)
-            sq = _maybe_rename_time_dim(sq, allowed, eff_align)
+            sq = _maybe_rename_time_dim(sq, opened.da, eff_align)
             unknown = [str(d) for d in sq.dims if d not in allowed_set]
             if unknown:
                 hint = _dim_mismatch_hint(unknown, allowed)
@@ -1719,7 +1726,7 @@ def _align_condition(
         if op is ref_da:
             return op
         ref_dims_str = [str(d) for d in ref_da.dims]
-        op = _maybe_rename_time_dim(op, ref_dims_str, align_time)
+        op = _maybe_rename_time_dim(op, ref_da, align_time)
         unknown = [str(d) for d in op.dims if d not in ref_da.dims]
         if unknown:
             hint = _dim_mismatch_hint(unknown, ref_dims_str)
@@ -1805,7 +1812,7 @@ def normalize_mask(
     if isinstance(checked, xr.DataArray):
         da = _squeeze_mask(checked, opened, opened.time_dim, squeeze_singleton)
         allowed = (opened.time_dim, *sp_dims)
-        da = _maybe_rename_time_dim(da, allowed, eff_align)
+        da = _maybe_rename_time_dim(da, opened.da, eff_align)
         unknown = [str(d) for d in da.dims if d not in set(allowed)]
         if unknown:
             hint = _dim_mismatch_hint(unknown, allowed)
@@ -1911,7 +1918,7 @@ def build_mask(
         if isinstance(m_arr, xr.DataArray) and isinstance(aux, xr.DataArray):
             assert ref_da is not None
             other = aux if ref_da is m_arr else m_arr
-            other = _maybe_rename_time_dim(other, list(ref_da.dims), eff_align)
+            other = _maybe_rename_time_dim(other, ref_da, eff_align)
             extra = [d for d in other.dims if d not in ref_da.dims]
             if extra:
                 ref_time_dims = [str(d) for d in ref_da.dims if _is_time_axis_dim(ref_da, str(d))]
@@ -1919,7 +1926,7 @@ def build_mask(
                 if ref_time_dims and extra_time_dims:
                     raise ValueError(
                         f"Mask conditions use different time dimension names ({ref_time_dims} vs {extra_time_dims}) "
-                        "under align_time='exact'; rename the time dimension to match or pass align_time='date'."
+                        f"under align_time={eff_align!r}; rename the time dimension to match."
                     )
                 # Use a zero-stride scalar view: expanding a backend array here
                 # would load the observations before the lazy path is selected.

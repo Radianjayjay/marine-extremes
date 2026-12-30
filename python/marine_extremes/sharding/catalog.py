@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 
 from marine_extremes import geography
 from marine_extremes.catalog import EventCatalog, _parquet_chunks_for_runs
-from marine_extremes.io.common import _decode_csr_counts
+from marine_extremes.io.common import _decode_csr_counts, _offsets_from_pixel_idx
 from marine_extremes.io.tabular import _parquet_summary, _ParquetAdapter
 
 from .validation import (
@@ -29,28 +29,25 @@ from .validation import (
 _COUNT_BLOCK_PIXELS = 1_048_576
 
 
-def _local_offsets(pf: pq.ParquetFile, info: _ShardInfo, raw: bytes | None) -> np.ndarray:
-    n = info.flat_end - info.flat_start
+def _index_shard(pf: pq.ParquetFile, info: _ShardInfo, merged: np.ndarray) -> np.ndarray:
+    """Append local counts to the merged index; retain the original CSR for digest verification."""
+    size = math.prod(info.shard_spatial_shape)
+    raw = (pf.metadata.metadata or {}).get(b"marine_extremes_csr")
     if raw is not None:
-        size = math.prod(info.shard_spatial_shape)
-        offsets = _decode_csr_counts(raw.decode("ascii"), max_bytes=(size + 1) * 16)
-        if offsets[-1] != pf.metadata.num_rows or np.any(offsets[1:] < offsets[:-1]):
+        offsets = _decode_csr_counts(raw, max_bytes=size * 8)
+        if offsets[-1] != pf.metadata.num_rows:
             raise ValueError(f"Invalid CSR in {info.path}")
-        return _extract_shard_csr_slice(offsets, info, info.total_pixels, pf.metadata.num_rows, "Parquet").copy()
-    # Old files without a footer index need only the pixel column, in bounded batches.
-    counts = np.zeros(n + 1, dtype=np.int64)
-    previous = 0
-    for batch in pf.iter_batches(columns=["pixel_idx"]):
-        pix = batch.column(0).to_numpy() - info.flat_start
-        if len(pix):
-            if pix[0] < previous or pix[-1] >= n or np.any(pix[1:] < pix[:-1]):
-                raise ValueError(f"Invalid pixel order or range in {info.path}")
-            previous = int(pix[-1])
-            np.add.at(counts, pix + 1, 1)
-    return counts.cumsum()
+    else:
+        if "pixel_idx" not in pf.schema_arrow.names:
+            raise ValueError(f"Missing CSR and pixel_idx in {info.path}")
+        batches = (b["pixel_idx"].to_numpy(zero_copy_only=False) for b in pf.iter_batches(columns=["pixel_idx"]))
+        offsets = _offsets_from_pixel_idx(batches, size, info.flat_start if info.outer_start is not None else 0)
+    local = _extract_shard_csr_slice(offsets, info, info.total_pixels, pf.metadata.num_rows, "Parquet")
+    np.add(local, merged[info.flat_start], out=merged[info.flat_start : info.flat_end + 1])
+    return offsets
 
 
-def parquet_index(paths: list[Path]) -> tuple[list[_ShardInfo], dict[str, np.ndarray], pa.Schema, np.ndarray]:
+def _prepare_parquet_index(paths: list[Path]) -> tuple[list[_ShardInfo], dict[str, np.ndarray], pa.Schema, np.ndarray]:
     infos = []
     schema = None
     # Pass 1 validates every header before any (shard-sized) offset array is materialized.
@@ -97,14 +94,15 @@ def parquet_index(paths: list[Path]) -> tuple[list[_ShardInfo], dict[str, np.nda
 
     ordered, coords = _validate_and_order_shards(infos)
     assert schema is not None
-    # Pass 2 fills the merged CSR one shard at a time so only one local offset array is alive at once.
-    merged = np.zeros(ordered[0].total_pixels + 1, dtype=np.int64)
+    return ordered, coords, schema, np.zeros(ordered[0].total_pixels + 1, dtype=np.int64)
+
+
+def parquet_index(paths: list[Path]) -> tuple[list[_ShardInfo], dict[str, np.ndarray], pa.Schema, np.ndarray]:
+    ordered, coords, schema, offsets = _prepare_parquet_index(paths)
     for info in ordered:
         with pq.ParquetFile(info.path) as pf:
-            local = _local_offsets(pf, info, (pf.metadata.metadata or {}).get(b"marine_extremes_csr"))
-        merged[info.flat_start : info.flat_end + 1] = local + merged[info.flat_start]
-        del local
-    return ordered, coords, schema, merged
+            _index_shard(pf, info, offsets)
+    return ordered, coords, schema, offsets
 
 
 def _merge_parquet_summaries(

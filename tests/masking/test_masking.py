@@ -286,6 +286,41 @@ def test_mask_validation_and_alignment_errors() -> None:
         mx.build_mask(arr, valid_range=(5.0, 1.0))
 
 
+@pytest.mark.parametrize("nan_valid", [False, True])
+def test_masked_numeric_rules_count_missing_steps(nan_valid):
+    aux = np.ma.array([[0, 2], [2, 0]], mask=[[0, 0], [1, 1]])
+    opts = dict(aux=aux, aux_max=1, aux_nan_as_valid=nan_valid)
+    keep = mx.build_mask(**opts)
+    assert not np.ma.isMaskedArray(keep)
+    np.testing.assert_array_equal(keep, [[True, False], [nan_valid, nan_valid]])
+    np.testing.assert_array_equal(mx.build_mask(**opts, scope="pixel", max_excluded_fraction=.5), [True, nan_valid])
+
+    data = np.ma.array([2., 2.], mask=[0, 1])
+    np.testing.assert_array_equal(mx.build_mask(data, exclude_value=2), [False, True])
+    assert mx.build_mask(data, exclude_value=2, scope="pixel", max_excluded_fraction=.5)
+
+
+def test_masked_boolean_inversion_and_lazy_operands(tmp_path):
+    mask = np.ma.array([True, False, False, False], mask=[0, 0, 1, 0])
+    np.testing.assert_array_equal(mx.build_mask(mask=mask, invert_mask=True), [False, True, False, True])
+    aux = np.ma.array([0, 0, 0, 0], mask=[0, 0, 0, 1])
+    data = xr.DataArray(np.zeros(4), dims="time")
+    data.to_netcdf(tmp_path / "data.nc")
+    with xr.open_dataarray(tmp_path / "data.nc") as lazy:
+        for source in (data, data.chunk(time=2), lazy):
+            keep = mx.build_mask(source, valid_range=(0, 1), mask=mask, invert_mask=True,
+                                 aux=aux, aux_max=1, aux_nan_as_valid=False)
+            np.testing.assert_array_equal(keep.compute().values, [False, True, False, False])
+
+
+def test_date_alignment_custom_time_names():
+    dates = pd.date_range("2001", periods=2)
+    mask = xr.DataArray([True, True], coords={"obs_a": dates})
+    aux = xr.DataArray([0, 1], coords={"obs_b": dates + pd.Timedelta(hours=12)})
+    keep = mx.build_mask(mask=mask, aux=aux, aux_max=0, aux_nan_as_valid=False, align_time="date")
+    xr.testing.assert_equal(keep, xr.DataArray([True, False], coords={"obs_a": dates}))
+
+
 def test_build_mask_rejects_mismatched_time_dim_names_without_data_in_exact_mode() -> None:
     t = pd.date_range("2001-01-01", periods=8)
     mask = xr.DataArray(np.ones(8, dtype=bool), dims=("time",), coords={"time": t})

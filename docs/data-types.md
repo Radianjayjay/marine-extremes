@@ -13,11 +13,13 @@ Every detection run separates input decoding, working buffers, kernel arithmetic
 | Stage | Metadata / parameter | Default | Options | Role |
 | --- | --- | --- | --- | --- |
 | CF decoding | `decoded_dtype`, `decode_policy` (`"cf-packed-float64-v2"`) | `float64` (packed) / native dtype (unpacked) | Internal policy | Applies NetCDF/Zarr `valid_range`, `_FillValue`, `scale_factor` and `add_offset` in `float64` before any downcast. |
-| Input working buffer | `working_dtype` | `"float32"` | `"float32"`, `"float64"`, `"auto"` | Controls tile buffers, RAM pre-reads and `transpose_spool` strips. `"float32"` halves buffer and spool footprint. Pass `"float64"` for lossless double-precision input (matching MATLAB `m_mhw` on packed datasets). `"auto"` keeps compact `int16`/`float32` inputs in `float32` and `float64` inputs in `float64`. |
+| Input working buffer | `working_dtype` | `"float32"` | `"float32"`, `"float64"`, `"auto"` | Controls tile buffers, RAM pre-reads and `transpose_spool` strips. `"float32"` halves buffer and spool size. `"float64"` preserves double precision after decoding. `"auto"` uses `float32` if the array or its storage encoding is `int16`, `uint16`, `float16` or `float32`, and `float64` otherwise. |
 | Detection kernel | `compute_dtype` | `"float64"` | Always `float64` | Quantiles, smoothing, OLS detrending, Hobday intensities, variances and onset/decline rates always accumulate in 64-bit floating point inside Rust. |
 | Output storage | `clim_dtype`, `intensity_dtype`, `events_dtype` | `"float64"` | `"float64"`, `"float32"` | Controls on-disk precision of climatology/threshold grids, intensity grids and floating-point event columns. Setting `"float32"` halves storage size after `float64` computation completes. |
 
 Rounding an already rounded `float32` array back up to `float64` cannot recover lost threshold ties. If you need exact `float64` threshold parity on packed NetCDF/Zarr files, pass `working_dtype="float64"` directly on the raw files (or when creating a reusable `open_spool` / `cache_dir`).
+
+In the [global OISST check](../benchmarks/oisst-8core/README.md), `float64` with `compat="m_mhw"` and MATLAB `m_mhw detectc_cpu` each found 4,344,899 heatwaves. Grid cells and both dates matched for 4,344,897 events. One start and one end differed by a day. The separate 500-cell check used predecoded `float32` data and matched 100% of events.
 
 ---
 
@@ -28,12 +30,12 @@ Grid-capable outputs (`.nc`, `.zarr`, `.mat` v7.3, `.npz`) and `clim_out` write 
 | Variable | Where written | Dimensions | Dtype | Missing / inactive value | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `clim` | Primary gridded output | `(*spatial, doy)` or `(*spatial, year, doy)` | `clim_dtype` (`float64` default) | `NaN` | Seasonal climatology (`doy` = `1..366`/`365`/`360` daily or `1..12` monthly; `year` added for `MovingBaseline`). |
-| `seas` | `clim_out`, `compute_climatology()` | Same as `clim` | `clim_dtype` (`float64` default) | `NaN` | Same seasonal climatology under the standalone / `ExternalClimatology` naming convention. |
+| `seas` | `clim_out`, `compute_climatology()` | Same as `clim` | `clim_out`: `clim_dtype` (default `float64`) | `NaN` | Seasonal climatology. `compute_climatology()` always returns `float64` and takes no `clim_dtype` argument. |
 | `thresh_high`, `thresh_low` | Primary grid & `clim_out` | Same as `clim` | `clim_dtype` (`float64` default) | `NaN` | Upper and lower threshold curves for enabled directions. |
 | `n_valid` | Primary grid & `clim_out` (`return_valid_count=True`) | Same as `clim` | `int32` | `0` | Finite sample count contributing to each DOY window (`0` on land or masked cells). |
 | `intensity_ts` | Primary grid (`return_intensity_ts=True`) | `(*spatial, time)` | `intensity_dtype` (`float64` default) | `NaN` (land/missing), `0.0` (non-event active step) | Combined Hobday intensity (`value - clim`) inside active high or low events. |
-| `intensity_high_ts`, `intensity_low_ts` | Primary grid (`return_intensity_ts=True`) | `(*spatial, time)` | `intensity_dtype` (`float64` default) | `NaN` (land/missing), `0.0` (non-event active step) | Direction-specific Hobday intensity (positive for `"high"`, negative for `"low"`). |
-| `daily_category_ts` | Primary grid (`return_daily_category_ts=True`) | `(*spatial, time)` | `int8` | `-128` (`mx.CATEGORY_MISSING`) | Hobday (2018) step category: `+1..+4` high, `-1..-4` low, `0` non-event ocean step, `-128` land/missing. |
+| `intensity_high_ts`, `intensity_low_ts` | Primary grid (`return_intensity_ts=True`) | `(*spatial, time)` | `intensity_dtype` (`float64` default) | `NaN` (land/missing), `0.0` (non-event active step) | `value - clim` for each direction, including finite observations in merged gaps. |
+| `daily_category_ts` | Primary grid (`return_daily_category_ts=True`) | `(*spatial, time)` | `int8` | `-128` (`mx.CATEGORY_MISSING`) | Hobday (2018) step category: `+1..+4` high, `-1..-4` low, `0` outside events or on uncategorized gap days, `-128` land/missing. |
 | `event_category_ts` | Primary grid (`return_event_category_ts=True`) | `(*spatial, time)` | `int8` | `-128` (`mx.CATEGORY_MISSING`) | Peak signed category repeated across all steps of each event (`0` non-event, `-128` land/missing). |
 | `anomaly_ts`, `standardized_anomaly_ts` | Primary grid (`return_diagnostics=True`) | `(*spatial, time)` | `intensity_dtype` (`float64` default) | `NaN` | Observed anomaly and standardized anomaly (`ddof=0`) prior to gap padding and lower-bound handling. |
 | `valid_ts`, `exceedance_high_ts`, `exceedance_low_ts`, `event_high_ts`, `event_low_ts` | Primary grid (`return_diagnostics=True`) | `(*spatial, time)` | `int8` | `0` | Binary step flags (`0` or `1`) for validity, threshold exceedance and merged event membership. |
@@ -47,7 +49,7 @@ Grid-capable outputs (`.nc`, `.zarr`, `.mat` v7.3, `.npz`) and `clim_out` write 
 Three distinct missing/inactive encodings are used intentionally across gridded variables:
 
 1. **`NaN` (floating-point grids)**: Used for land, masked steps and insufficient climatology pools in `clim`/`seas`, `thresh_*`, `intensity_*`, `anomaly_*` and `trend_*`. Active non-event steps in `intensity_*` are `0.0`, not `NaN`.
-2. **`-128` (`mx.CATEGORY_MISSING`, `int8` category grids)**: Used for land and missing steps in `daily_category_ts` and `event_category_ts`, while `0` marks an active ocean step outside any event. Both variables carry the attribute `missing_value_code = -128`.
+2. **`-128` (`mx.CATEGORY_MISSING`, `int8` category grids)**: Both `daily_category_ts` and `event_category_ts` use `-128` for land and missing steps and carry the attribute `missing_value_code = -128`. On a valid merged-gap day below category 1, `daily_category_ts` is `0`, the corresponding `event_high_ts` or `event_low_ts` is `1`, and `event_category_ts` retains the signed peak category.
    - **NetCDF4**: `_FillValue` is intentionally omitted on `int8` and `int32` variables so `xarray.open_dataset()` preserves compact `int8`/`int32` arrays instead of auto-upcasting them to `float32`/`float64` on read.
    - **Zarr**: `int8` category arrays keep `fill_value = 0` for the same `xarray.open_zarr()` dtype preservation, and empty/land tiles explicitly write `-128` during detection.
 3. **`0` (`int32` counts and `int8` diagnostic flags)**: Used for inactive/land cells in `n_valid` and for false/inactive steps in `valid_ts`, `exceedance_*_ts` and `event_*_ts`.
@@ -62,6 +64,8 @@ Pre-initialized Zarr region stores (`--init-zarr` / `init_zarr_output`) record s
 ---
 
 ## 4. Event catalog cross-format encoding
+
+`int_mean` and `int_cum` include finite anomalies in merged gaps. These can reverse the sign of the mean or sum. Use `event_type` to identify high and low events.
 
 For negative years the sign applies to the entire `YYYYMMDD` value: `-0050-01-02` is stored as `-500102`. To sort chronologically, use the decoded dates from `mx.open()`; numeric order reverses days within a negative year. The reader also recognizes older files that used `year * 10000 + month * 100 + day` (e.g. `-499898` for the same date). Nonnegative dates keep their existing encoding.
 

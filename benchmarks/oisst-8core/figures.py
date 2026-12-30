@@ -107,7 +107,7 @@ def performance(zh, small):
     base = start + step * len(rows)
     chart = Chart(
         small,
-        base + (80 if small else 66),
+        base + (120 if small else 88),
         "海洋热浪检测性能测试" if zh else "Marine heatwave detection benchmark",
         "全球 1° OISST · 1982–2025 · 8 核" if zh else "1° OISST · 1982–2025 · 8 cores",
         zh,
@@ -168,6 +168,13 @@ def performance(zh, small):
     if small:
         note = "每组 3 次，圆点为中位数，短线为最小值至最大值。" if zh else "Three runs  ·  Median and min–max range"
     chart.text(left, base + (63 if small else 47), note, 14 if small else 15, SUB)
+    precision = '两种精度均用 compat="m_mhw"。' if zh else 'Both precision runs used compat="m_mhw".'
+    archive = "其他工具的归档测试使用了不同的集群硬件。" if zh else "Archived cluster runs used different hardware."
+    if small:
+        chart.text(left, base + 83, precision, 14, SUB)
+        chart.text(left, base + 103, archive, 14, SUB)
+    else:
+        chart.text(left, base + 69, f"{precision} {archive}", 15, SUB)
     chart.save("oisst", zh)
 
 

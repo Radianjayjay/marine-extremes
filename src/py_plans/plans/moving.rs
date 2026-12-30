@@ -1,4 +1,5 @@
 use super::super::*;
+use super::fixed::climatology_buffers;
 
 /// Compiled moving-baseline plan caching deduplicated `MovingSchedule` windows across tiles.
 #[pyclass(frozen)]
@@ -6,6 +7,7 @@ pub(crate) struct MovingPlan {
     sched: MovingSchedule,
     n_clim: usize,
     year_len: usize,
+    clim_stride: usize,
     pctile_high: f64,
     pctile_low: f64,
     threshold_method: ThresholdMethod,
@@ -72,6 +74,11 @@ impl MovingPlan {
             .as_slice()
             .map_err(|_| PyValueError::new_err("det_years must be contiguous"))?;
         let n_clim = c_years.len();
+        if n_clim == 0 || d_years.is_empty() {
+            return Err(PyValueError::new_err(
+                "clim_years and det_years must not be empty",
+            ));
+        }
         if c_doys.len() != n_clim {
             return Err(PyValueError::new_err(
                 "clim_years and clim_doys must have equal length",
@@ -138,6 +145,11 @@ impl MovingPlan {
             })?;
         Ok(Self {
             schedule_bytes: sched.schedule_bytes + calendar_bytes,
+            clim_stride: sched
+                .det_unique_years
+                .len()
+                .checked_mul(year_len)
+                .ok_or_else(|| PyValueError::new_err("moving climatology stride overflow"))?,
             sched,
             n_clim,
             year_len,
@@ -177,17 +189,11 @@ impl MovingPlan {
             self.sched.det_unique_years.len(),
             self.year_len,
         );
-        let stride = n_uy * yl;
-        let (s, h, l, nv) = py.detach(|| {
-            let mut s = vec![f64::NAN; n_pixels * stride];
-            let mut h = vec![f64::NAN; n_pixels * stride];
-            let mut l = vec![f64::NAN; n_pixels * stride];
-            let mut nv = if return_valid_count {
-                vec![0i32; n_pixels * stride]
-            } else {
-                Vec::new()
-            };
-            if n_pixels > 0 && stride > 0 {
+        let stride = self.clim_stride;
+        let (s, h, l, nv) = py.detach(|| -> PyResult<_> {
+            let ([mut s, mut h, mut l], mut nv) =
+                climatology_buffers(n_pixels, stride, return_valid_count)?;
+            if n_pixels > 0 {
                 let nv_slots = opt_chunks_mut(&mut nv, stride, n_pixels);
                 s.par_chunks_mut(stride)
                     .zip(h.par_chunks_mut(stride))
@@ -232,8 +238,8 @@ impl MovingPlan {
                         },
                     );
             }
-            (s, h, l, nv)
-        });
+            Ok((s, h, l, nv))
+        })?;
         Ok((
             self.unique_years(py),
             Array3::from_shape_vec((n_pixels, n_uy, yl), s)
@@ -268,7 +274,7 @@ impl MovingPlan {
         det_slice_stop: Option<usize>,
         indexed_rows: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if self.det_doys.is_empty() && !self.sched.det_unique_years.is_empty() {
+        if self.det_doys.is_empty() {
             return Err(PyValueError::new_err(
                 "MovingPlan was constructed without det_doys",
             ));
@@ -334,7 +340,7 @@ impl MovingPlan {
         let (n_uy, yl) = (self.sched.det_unique_years.len(), self.year_len);
         let flags = TileFlags::with_clim(
             self.detect_params.event_mode,
-            n_uy * yl,
+            self.clim_stride,
             return_clim,
             return_valid_count,
             false,

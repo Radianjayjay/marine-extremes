@@ -51,6 +51,7 @@ from marine_extremes.io.common import (
 from marine_extremes.streaming import SpatialTile
 
 _PARQUET_ROW_GROUP_ROWS = 262144
+_DIGEST_VERSION = 3
 _PARQUET_FLOAT_METRIC_COLS: frozenset[str] = frozenset(
     name for name, dt in EVENT_FIXED_COLS if dt is np.float64
 )
@@ -78,7 +79,10 @@ def _parquet_writer_kwargs(schema: pa.Schema) -> dict[str, Any]:
 class _ParquetContentHasher:
     """Chunk-boundary-invariant streaming SHA-256 digest over Arrow event tables."""
 
-    def __init__(self, schema: pa.Schema) -> None:
+    def __init__(self, schema: pa.Schema, *, version: int = _DIGEST_VERSION) -> None:
+        if version not in (2, _DIGEST_VERSION):
+            raise ValueError(f"Unsupported Parquet content digest version {version}.")
+        self.version = version
         self.names: tuple[str, ...] = tuple(schema.names)
         self.num_rows: int = 0
         self._cols: dict[str, tuple[Any, Any, Any]] = {
@@ -98,7 +102,7 @@ class _ParquetContentHasher:
                     continue
                 if pa.types.is_dictionary(arr.type):
                     arr = arr.dictionary_decode()
-                null_h.update(arr.is_null().to_numpy(zero_copy_only=False).astype(np.uint8).tobytes())
+                null_h.update(arr.is_null().to_numpy(zero_copy_only=False).view(np.uint8))
                 t = arr.type
                 if pa.types.is_string(t) or pa.types.is_large_string(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t):
                     fill = "" if (pa.types.is_string(t) or pa.types.is_large_string(t)) else b""
@@ -110,41 +114,30 @@ class _ParquetContentHasher:
                         filled.buffers()[1], dtype=off_dtype, offset=filled.offset * off_item, count=len(filled) + 1
                     )
                     lengths = np.diff(offsets).astype(np.uint64, copy=False)
-                    len_h.update(lengths.tobytes())
+                    len_h.update(lengths)
                     data_buf = filled.buffers()[2]
                     if data_buf is not None and offsets[-1] > offsets[0]:
                         val_h.update(memoryview(data_buf)[int(offsets[0]) : int(offsets[-1])])
                 elif pa.types.is_boolean(t):
                     vals = pc.fill_null(arr, False).to_numpy(zero_copy_only=False).astype(np.uint8, copy=False)
-                    val_h.update(np.ascontiguousarray(vals).tobytes())
-                elif pa.types.is_date32(t):
-                    vals = pc.fill_null(arr.cast(pa.int32()), 0).to_numpy(zero_copy_only=False)
-                    val_h.update(np.ascontiguousarray(vals).view(np.uint8).tobytes())
-                elif pa.types.is_date64(t):
-                    raw_ms = pc.fill_null(arr.cast(pa.int64()), 0).to_numpy(zero_copy_only=False)
-                    sec, rem = np.divmod(raw_ms, 1_000)
-                    sub_ns = (rem * 1_000_000).astype(np.int32)
-                    val_h.update(np.ascontiguousarray(sec, dtype=np.int64).view(np.uint8).tobytes())
-                    val_h.update(np.ascontiguousarray(sub_ns, dtype=np.int32).view(np.uint8).tobytes())
-                elif pa.types.is_timestamp(t):
-                    raw_i64 = pc.fill_null(arr.cast(pa.int64()), 0).to_numpy(zero_copy_only=False)
-                    if t.unit == "s":
-                        sec = raw_i64
-                        sub_ns = np.zeros(len(raw_i64), dtype=np.int32)
-                    elif t.unit == "ms":
-                        sec, rem = np.divmod(raw_i64, 1_000)
-                        sub_ns = (rem * 1_000_000).astype(np.int32)
-                    elif t.unit == "us":
-                        sec, rem = np.divmod(raw_i64, 1_000_000)
-                        sub_ns = (rem * 1_000).astype(np.int32)
-                    else:
-                        sec, rem = np.divmod(raw_i64, 1_000_000_000)
-                        sub_ns = rem.astype(np.int32)
-                    val_h.update(np.ascontiguousarray(sec, dtype=np.int64).view(np.uint8).tobytes())
-                    val_h.update(np.ascontiguousarray(sub_ns, dtype=np.int32).view(np.uint8).tobytes())
+                    val_h.update(np.ascontiguousarray(vals))
+                elif pa.types.is_date32(t) and self.version == 2:
+                    val_h.update(pc.fill_null(arr.cast(pa.int32()), 0).to_numpy())
+                elif pa.types.is_timestamp(t) or pa.types.is_date(t):
+                    # Parquet widens timestamp[s] to ms and stores date64 as date32.
+                    if pa.types.is_date32(t):
+                        arr = arr.cast(pa.date64())
+                    unit = t.unit if pa.types.is_timestamp(t) else "ms"
+                    ticks = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}[unit]
+                    raw = pc.fill_null(arr.cast(pa.int64()), 0).to_numpy()
+                    sec, rem = np.divmod(raw, ticks)
+                    val_h.update(sec.astype("<i8", copy=False))
+                    # Unversioned v2 interleaved the two streams at each chunk boundary.
+                    fractions = val_h if self.version == 2 else len_h
+                    fractions.update((rem * (1_000_000_000 // ticks)).astype("<i4"))
                 elif pa.types.is_integer(t) or pa.types.is_floating(t):
                     vals = pc.fill_null(arr, 0).to_numpy(zero_copy_only=False)
-                    val_h.update(np.ascontiguousarray(vals).view(np.uint8).tobytes())
+                    val_h.update(np.ascontiguousarray(vals))
                 else:
                     for item in arr.to_pylist():
                         enc = repr(item).encode("utf-8")
@@ -152,13 +145,14 @@ class _ParquetContentHasher:
                         val_h.update(enc)
 
     def hexdigest(self, experiment_hash: str | None, grid_offsets: np.ndarray | None = None) -> str:
-        csr_hex = (
-            hashlib.sha256(np.ascontiguousarray(grid_offsets, dtype=np.int64).tobytes()).hexdigest()
-            if grid_offsets is not None
-            else None
-        )
+        csr_hex = None
+        if grid_offsets is not None:
+            csr = hashlib.sha256()
+            for start in range(0, len(grid_offsets), 65_536):
+                csr.update(memoryview(np.ascontiguousarray(grid_offsets[start : start + 65_536], dtype="<i8")))
+            csr_hex = csr.hexdigest()
         payload = {
-            "v": 2,
+            "v": self.version,
             "experiment_hash": experiment_hash,
             "num_rows": self.num_rows,
             "csr_sha256": csr_hex,
@@ -168,6 +162,12 @@ class _ParquetContentHasher:
             ],
         }
         return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def footer(self, experiment_hash: str | None, grid_offsets: np.ndarray | None) -> dict[bytes, bytes]:
+        return {
+            b"marine_extremes_data_sha256_version": str(self.version).encode("ascii"),
+            b"marine_extremes_data_sha256": self.hexdigest(experiment_hash, grid_offsets).encode("ascii"),
+        }
 
 
 def verify_parquet_shard(
@@ -180,33 +180,51 @@ def verify_parquet_shard(
 ) -> None:
     """Stream-verify every Parquet data page, row count, pixel_idx-to-CSR alignment, and content digest."""
     with pq.ParquetFile(path, buffer_size=1 << 20) as pf:
-        num_rows = int(pf.metadata.num_rows)
-        validate_csr_offsets(grid_offsets, n_pixels, num_rows)
-        hasher = _ParquetContentHasher(pf.schema_arrow)
-        has_pixel_idx = "pixel_idx" in pf.schema_arrow.names
-        counts = np.zeros(n_pixels, dtype=np.int64)
-        prev_px = -1
-        for batch in pf.iter_batches(batch_size=65_536):
-            hasher.update(batch)
-            if has_pixel_idx and batch.num_rows > 0:
-                px = batch["pixel_idx"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False) - int(pixel_start)
-                if int(px[0]) < prev_px or (px.size > 1 and bool(np.any(px[1:] < px[:-1]))):
-                    raise ValueError(f"Parquet pixel_idx is not monotonic in '{path}'.")
-                if int(px[0]) < 0 or int(px[-1]) >= n_pixels:
-                    raise ValueError(f"Parquet pixel_idx out of shard bounds [0, {n_pixels}) in '{path}'.")
-                prev_px = int(px[-1])
-                np.add.at(counts, px, 1)
-        if hasher.num_rows != num_rows:
-            raise ValueError(f"Parquet decoded row count {hasher.num_rows} != metadata {num_rows}.")
-        if has_pixel_idx and not np.array_equal(counts, np.diff(grid_offsets)):
-            raise ValueError(f"Parquet CSR grid_offsets do not match decoded pixel_idx counts in '{path}'.")
-        file_meta = pf.metadata.metadata or {}
-        raw_digest = file_meta.get(b"marine_extremes_data_sha256")
-        if raw_digest is not None:
-            expected_digest = raw_digest.decode("ascii")
-            actual_digest = hasher.hexdigest(expected_experiment_hash, grid_offsets=grid_offsets)
-            if actual_digest != expected_digest:
-                raise ValueError(f"Parquet content digest mismatch in '{path}'.")
+        offsets = validate_csr_offsets(grid_offsets, n_pixels, pf.metadata.num_rows)
+        for _ in _verified_parquet_batches(pf, path, expected_experiment_hash, offsets, pixel_start):
+            pass
+
+
+def _verified_parquet_batches(
+    pf: pq.ParquetFile, path: Path, experiment_hash: str | None, offsets: np.ndarray, pixel_start: int,
+) -> Iterator[pa.RecordBatch]:
+    """Consume to exhaustion before publishing; offsets must already be structurally validated."""
+    footer = pf.metadata.metadata or {}
+    raw = footer.get(b"marine_extremes_meta") or (pf.schema_arrow.metadata or {}).get(b"marine_extremes_meta")
+    metadata = json.loads(raw).get("metadata", {}) if raw else {}
+    digest = footer.get(b"marine_extremes_data_sha256")
+    has_pixels = "pixel_idx" in pf.schema_arrow.names
+    if int(metadata.get("provenance_schema", 0)) >= 3:
+        if not has_pixels:
+            raise ValueError(f"Missing Parquet pixel_idx in '{path}'.")
+        if not digest:
+            raise ValueError(f"Missing Parquet content digest in '{path}'.")
+    version = int(footer.get(b"marine_extremes_data_sha256_version", b"2"))
+    del footer, raw, metadata
+    hasher = _ParquetContentHasher(pf.schema_arrow, version=version)
+    previous = pixel_start
+    for batch in pf.iter_batches(batch_size=65_536):
+        if has_pixels and batch.num_rows:
+            pixels = batch["pixel_idx"].to_numpy(zero_copy_only=False)
+            if pixels.dtype.kind not in "iu" or int(pixels[0]) < previous or np.any(pixels[1:] < pixels[:-1]):
+                raise ValueError(f"Invalid or non-monotonic Parquet pixel_idx in '{path}'.")
+            previous = int(pixels[-1])
+            if previous >= pixel_start + len(offsets) - 1:
+                raise ValueError(f"Parquet pixel_idx out of shard bounds in '{path}'.")
+            px = pixels.astype(np.int64, copy=False) - pixel_start
+            # Interior run boundaries must match exactly. The first/last run may span batches.
+            changes = np.flatnonzero(px[1:] != px[:-1]) + 1
+            rows = hasher.num_rows + changes
+            if (offsets[px[0]] > hasher.num_rows or offsets[px[-1] + 1] < hasher.num_rows + len(px)
+                    or not np.array_equal(offsets[px[changes]], rows)
+                    or not np.array_equal(offsets[px[changes - 1] + 1], rows)):
+                raise ValueError(f"Parquet CSR grid_offsets do not match decoded pixel_idx counts in '{path}'.")
+        hasher.update(batch)
+        yield batch
+    if hasher.num_rows != pf.metadata.num_rows:
+        raise ValueError(f"Parquet decoded row count {hasher.num_rows} != metadata {pf.metadata.num_rows}.")
+    if digest is not None and hasher.hexdigest(experiment_hash, offsets) != digest.decode("ascii"):
+        raise ValueError(f"Parquet content digest mismatch in '{path}'.")
 
 
 class _TabularWriter:
@@ -293,6 +311,12 @@ class _TabularWriter:
         schema = self._schema or empty_schema
         assert schema is not None
         if self.fmt == "parquet":
+            if self.spec.zarr_region_events_path is not None and self.spec.attrs.get("clim_out"):
+                from marine_extremes.sharding.validation import _record_clim_path
+
+                _record_clim_path(
+                    self._base_meta["metadata"], self.spec.zarr_region_events_path, Path(self.spec.attrs["clim_out"])
+                )
             self._flush_parquet_buffer()
             if self._writer is None:
                 t_empty = self._attach_schema_meta(schema.empty_table())
@@ -305,10 +329,7 @@ class _TabularWriter:
                 self._pq_hasher = _ParquetContentHasher(schema)
             kv_meta: dict[bytes, bytes] = {
                 b"marine_extremes_meta": json.dumps(self._base_meta, default=str).encode("utf-8"),
-                b"marine_extremes_data_sha256": self._pq_hasher.hexdigest(
-                    self.spec.attrs.get("experiment_hash"),
-                    grid_offsets=grid_offsets,
-                ).encode("ascii"),
+                **self._pq_hasher.footer(self.spec.attrs.get("experiment_hash"), grid_offsets),
             }
             if grid_offsets is not None:
                 kv_meta[b"marine_extremes_csr"] = _encode_csr_counts(grid_offsets).encode("ascii")

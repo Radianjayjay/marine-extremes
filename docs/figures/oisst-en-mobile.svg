@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" lang="en" width="384" height="732" viewBox="0 0 384 732" role="img" aria-labelledby="heading">
+<svg xmlns="http://www.w3.org/2000/svg" lang="en" width="384" height="772" viewBox="0 0 384 772" role="img" aria-labelledby="heading">
 <title id="heading">Marine heatwave detection benchmark · 1° OISST · 1982–2025 · 8 cores</title>
 <style>text{font-family:Arial,"Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
-<rect x=".5" y=".5" width="383" height="731" rx="17" fill="#fff" stroke="#d6e2ee"/>
+<rect x=".5" y=".5" width="383" height="771" rx="17" fill="#fff" stroke="#d6e2ee"/>
 <text x="16" y="35" font-size="18" fill="#132d46" font-weight="700">Marine heatwave detection benchmark</text>
 <text x="16" y="61" font-size="15" fill="#486078">1° OISST · 1982–2025 · 8 cores</text>
 <path d="M16 76L368 76" stroke="#d6e2ee" stroke-width="1"/>
@@ -104,4 +104,6 @@
 <text x="368" y="635" font-size="16" fill="#132d46" text-anchor="end">20.99 GiB</text>
 <text x="16" y="695" font-size="14" fill="#486078">Log time axis (s)  ·  Peak memory (PSS)</text>
 <text x="16" y="715" font-size="14" fill="#486078">Three runs  ·  Median and min–max range</text>
+<text x="16" y="735" font-size="14" fill="#486078">Both precision runs used compat=&quot;m_mhw&quot;.</text>
+<text x="16" y="755" font-size="14" fill="#486078">Archived cluster runs used different hardware.</text>
 </svg>

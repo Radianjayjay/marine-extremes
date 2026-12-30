@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -90,6 +92,14 @@ def test_subsecond_time_coordinates_roundtrip_and_compound_across_formats(
                 assert int(comp["overlap"].sum()) == 4 * 8
 
 
+def test_signed_iso_preserves_fraction_and_offset():
+    from marine_extremes.calendar import _parse_iso_strings_to_dt64
+
+    parsed = _parse_iso_strings_to_dt64(["-0050-01-01T12:34:56.123456", "-0050-01-01T14:34:56.123457+02:00"])
+    expected = np.array(["-0050-01-01T12:34:56.123456", "-0050-01-01T12:34:56.123457"], dtype="datetime64[us]")
+    np.testing.assert_array_equal(parsed, expected)
+
+
 def test_subsecond_cftime_roundtrip_across_formats(tmp_path: Path) -> None:
     import cftime
     import xarray as xr
@@ -108,8 +118,8 @@ def test_subsecond_cftime_roundtrip_across_formats(tmp_path: Path) -> None:
         with mx.open(p) as reopened:
             assert reopened.intensity_ts.time.values[0].microsecond == 250000
 
-    # Non-midnight whole-second cftime at negative year -50 must not acquire microsecond drift.
-    neg_times = np.array([cftime.DatetimeNoLeap(-50, 1, d, 10, 1, 0, 0) for d in range(1, 9)], dtype=object)
+    # Preserve both whole and fractional seconds in a negative year.
+    neg_times = np.array([cftime.DatetimeNoLeap(-50, 1, d, 10, 1, 0, 0 if d == 1 else 123456) for d in range(1, 9)])
     da_neg = xr.DataArray(
         np.full((8, 2), 2.0, dtype=np.float64),
         dims=("time", "x"),
@@ -121,8 +131,7 @@ def test_subsecond_cftime_roundtrip_across_formats(tmp_path: Path) -> None:
         with mx.detect(da_neg, baseline=mx.FixedThreshold(1.0), return_diagnostics=True, out=p):
             pass
         with mx.open(p) as reopened:
-            t0 = reopened.intensity_ts.time.values[0]
-            assert (t0.year, t0.month, t0.day, t0.hour, t0.minute, t0.second, t0.microsecond) == (-50, 1, 1, 10, 1, 0, 0)
+            np.testing.assert_array_equal(reopened.intensity_ts.time.values, neg_times)
 
     # Numeric CF time with subsecond offset and Zarr region subsecond equality check.
     from marine_extremes.calendar import coerce_time_for_zarr

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,7 @@ from xarray.core import indexing as xr_indexing
 from marine_extremes.calendar import CF_TIME_UNITS
 from marine_extremes.cf import resolve_time_dim
 from marine_extremes.inputs.cf_packed import _COMPACT_DTYPES, _open_netcdf
-from marine_extremes.inputs.cf_time import _cf_days_to_time_precise
+from marine_extremes.inputs.cf_time import _CF_US_UNITS, _cf_days_to_time_precise
 from marine_extremes.inputs.lazy_multifile import _LazyMultiFileArray
 from marine_extremes.inputs.probe import (
     _METADATA_ONLY,
@@ -177,13 +177,13 @@ def _open_time_concatenated(
         tc = template_ds.variables[time_dim]
         if tc.ndim != 1 or tc.dims != (time_dim,):
             return None
-        tinfo = _template_time_days(tc)
+        tinfo = _template_time_days(tc, template_path, mask_and_scale)
         if tinfo is None:
             return None
         days0, cal0, is_cf0 = tinfo
         if not np.all(np.isfinite(days0)):
             raise ValueError(f"Time coordinate in '{template_path}' contains non-finite values.")
-        if days0.size > 1 and not bool(np.all(np.diff(days0) > 0)):
+        if np.any(days0[1:] <= days0[:-1]):
             raise ValueError(f"Time coordinate in '{template_path}' is not strictly increasing.")
         expected_schema = {
             str(name): tuple(str(d) for d in var.dims) for name, var in template_ds.variables.items()
@@ -213,7 +213,7 @@ def _open_time_concatenated(
             return None
         time_dtype = np.dtype(tc.dtype)
         template_var_meta = {
-            str(name): _var_meta_for_xarray(var, mask_and_scale)
+            str(name): _var_meta_for_xarray(var, mask_and_scale, str(name) if name in coord_names else None)
             for name, var in template_ds.variables.items()
         }
         template_probe = _FileProbe(
@@ -291,6 +291,12 @@ def _open_time_concatenated(
                     _check_units(known_units, name, probe.var_meta[name].units)
         if any(not p.schema_ok or p.grid_sig != template_grid for p in probes):
             return None
+        # A Gregorian collection can span both datetime64 (fractional days) and cftime (µs).
+        if is_cf0 and any(p.time_days.dtype.kind == "i" for p in probes):
+            for i, probe in enumerate(probes):
+                if probe.time_days.dtype.kind != "i":
+                    ticks = np.rint(probe.time_days * 86_400_000_000).astype(np.int64)
+                    probes[i] = replace(probe, time_days=ticks)
         ordered = sorted(probes, key=lambda p: (p.time_days[0], p.time_days[-1]))
         _check_time_overlap(ordered, time_dim)
 
@@ -302,10 +308,8 @@ def _open_time_concatenated(
             if all(p.static_hashes[name] == expected_hash for p in ordered):
                 continue
             coord = name in coord_names
-            tolerant = coord and all(
-                p.var_meta[name].dtype.kind == "f" and p.var_meta[name].units == template_var_meta[name].units
-                for p in ordered
-            )
+            key = template_var_meta[name].rounding_key
+            tolerant = key is not None and all(p.var_meta[name].rounding_key == key for p in ordered)
             groups = {}
             for probe in ordered:
                 _record_coord(groups, probe.static_hashes[name], probe.time_days[0], Path(probe.path))
@@ -314,7 +318,7 @@ def _open_time_concatenated(
                 tolerated_coords[name] = drift[:3]
         lengths = [int(p.time_days.size) for p in ordered]
         cum = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64))).astype(np.int64)
-        all_days = np.concatenate([np.asarray(p.time_days, dtype=np.longdouble) for p in ordered])
+        all_days = np.concatenate([p.time_days for p in ordered])
         ordered_paths = tuple(Path(p.path) for p in ordered)
         dropped_optional = {v for p in probes for v in p.missing_optional_vars}
         if any(not _is_optional_cf_time_aux(name, expected_schema[name], time_dim, template_ds) for name in dropped_optional):
@@ -379,7 +383,7 @@ def _open_time_concatenated(
                 combined_time = np.asarray(all_days, dtype=combined_dtype)
         else:
             combined_time = _cf_days_to_time_precise(all_days, CF_TIME_UNITS, cal0)
-            time_enc["units"] = CF_TIME_UNITS
+            time_enc["units"] = _CF_US_UNITS if all_days.dtype.kind == "i" else CF_TIME_UNITS
             time_enc["calendar"] = cal0
             time_enc.pop("scale_factor", None)
             time_enc.pop("add_offset", None)

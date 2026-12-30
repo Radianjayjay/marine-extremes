@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" lang="en" width="880" height="582" viewBox="0 0 880 582" role="img" aria-labelledby="heading">
+<svg xmlns="http://www.w3.org/2000/svg" lang="en" width="880" height="604" viewBox="0 0 880 604" role="img" aria-labelledby="heading">
 <title id="heading">Marine heatwave detection benchmark · 1° OISST · 1982–2025 · 8 cores</title>
 <style>text{font-family:Arial,"Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
-<rect x=".5" y=".5" width="879" height="581" rx="17" fill="#fff" stroke="#d6e2ee"/>
+<rect x=".5" y=".5" width="879" height="603" rx="17" fill="#fff" stroke="#d6e2ee"/>
 <text x="24" y="41" font-size="23" fill="#132d46" font-weight="700">Marine heatwave detection benchmark</text>
 <text x="856" y="40" font-size="16" fill="#486078" text-anchor="end">1° OISST · 1982–2025 · 8 cores</text>
 <path d="M24 60L856 60" stroke="#d6e2ee" stroke-width="1"/>
@@ -120,4 +120,5 @@
 <rect x="602" y="485" width="78.2478" height="10" rx="4" fill="#8ba7bc"/>
 <text x="742" y="496" font-size="16" fill="#132d46" text-anchor="end">20.99</text>
 <text x="24" y="563" font-size="15" fill="#486078">Median of three runs. Dots mark median time and whiskers show the minimum and maximum.</text>
+<text x="24" y="585" font-size="15" fill="#486078">Both precision runs used compat=&quot;m_mhw&quot;. Archived cluster runs used different hardware.</text>
 </svg>

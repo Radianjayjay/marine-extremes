@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -38,7 +39,6 @@ class _ShardInfo:
     config_hash: str
     metadata: dict[str, Any]
     summary: dict[str, Any] | None = None
-    clim_out: str | None = None
 
 
 def _resolve_shard_inputs(inputs: str | Path | Sequence[str | Path]) -> list[Path]:
@@ -79,7 +79,6 @@ def _extract_shard_info_from_meta(
         raw_dims = json.loads(raw_dims)
     dims = tuple(str(x) for x in raw_dims) if raw_dims is not None else shard_spatial_dims
     cfg_hash = str(meta.get("shard_config_hash", ""))
-    clim_out = meta.get("clim_out")
     return _ShardInfo(
         path=path,
         index=idx,
@@ -96,7 +95,6 @@ def _extract_shard_info_from_meta(
         config_hash=cfg_hash,
         metadata=dict(meta),
         summary=summary,
-        clim_out=str(clim_out) if clim_out is not None else None,
     )
 
 
@@ -320,20 +318,28 @@ def verify_clim(
             ds.close()
 
 
-def _resolve_recorded_clim_path(recorded: Any, shard_path: Path) -> Path | None:
+def _record_clim_path(metadata: dict[str, Any], shard_path: Path, clim_out: Path) -> None:
+    if not clim_out.is_absolute():
+        metadata["clim_out"] = os.path.relpath(clim_out.resolve(), shard_path.parent.resolve())
+        metadata["clim_out_base"] = "shard_parent"
+
+
+def _resolve_recorded_clim_path(metadata: dict[str, Any], shard_path: Path) -> Path | None:
+    recorded = metadata.get("clim_out")
     if not recorded:
         return None
     p = Path(str(recorded))
     if p.is_absolute():
-        return p.resolve()
+        return p
+    if "clim_out_base" in metadata:
+        if metadata["clim_out_base"] != "shard_parent":
+            raise ValueError("Unknown clim_out path base.")
+        return shard_path.parent / p
+    # Legacy relative subpaths were recorded against the writer's working directory.
     if p.parent != Path(".") and p.exists():
-        return p.resolve()
+        return p
     sibling = shard_path.parent / p.name
-    if sibling.exists():
-        return sibling.resolve()
-    if p.exists():
-        return p.resolve()
-    return sibling.resolve()
+    return sibling if sibling.exists() or not p.exists() else p
 
 
 def open_verified_shard(
@@ -377,32 +383,22 @@ def open_verified_shard(
                 _verify_arrays(out_path, {n: (sh, dt) for n, _, sh, dt, _ in spec.grid_var_specs()}, opens_result=True)
             result = DetectResult.open(out_path)
             verify_shard_identity(result.metadata, spec.attrs)
-            if fmt == "parquet":
-                import math
-
-                from marine_extremes.io.tabular import verify_parquet_shard
-
-                if result.events is None:
-                    raise ValueError("Shard events are missing.")
-                n_pixels = int(math.prod(result.events.spatial_shape)) if result.events.spatial_shape else 1
-                pixel_start = (
-                    int(result.metadata.get("shard_flat_start", 0))
-                    if result.metadata.get("shard_outer_start") is not None
-                    else 0
-                )
-                verify_parquet_shard(
-                    out_path,
-                    spec.attrs.get("experiment_hash"),
-                    result.events.grid_offsets,
-                    n_pixels,
-                    pixel_start=pixel_start,
-                )
-        if clim_out is not None:
-            recorded_clim = _resolve_recorded_clim_path(result.metadata.get("clim_out"), out_path)
-            if recorded_clim is None or recorded_clim != clim_out.resolve():
-                raise ValueError("Shard companion clim_out path mismatch.")
         if result.events is None:
             raise ValueError("Shard events are missing.")
+        if fmt == "parquet" or zarr_region:
+            from marine_extremes.io.tabular import verify_parquet_shard
+
+            verify_parquet_shard(
+                spec.zarr_region_events_path if zarr_region else out_path,
+                spec.attrs.get("experiment_hash"),
+                result.events.grid_offsets,
+                spec.total_pixels,
+                pixel_start=spec.event_pixel_base,
+            )
+        if clim_out is not None:
+            recorded_clim = _resolve_recorded_clim_path(result.metadata, out_path)
+            if recorded_clim is None or recorded_clim.resolve() != clim_out.resolve():
+                raise ValueError("Shard companion clim_out path mismatch.")
         result.metadata["resumed"] = True
         result.out_path = out_path
         return result
