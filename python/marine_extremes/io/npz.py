@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow as pa
 import xarray as xr
 
-from marine_extremes.calendar import CF_TIME_UNITS, cf_days_to_time, time_to_cf_days
+from marine_extremes.calendar import CF_TIME_UNITS, cf_days_to_time, encode_cf_time_for_storage
 from marine_extremes.catalog import EventCatalog, decode_event_column, is_str_dtype, to_str_list
 from marine_extremes.io.common import (
     CLIM_VAR_NAMES,
@@ -42,8 +42,8 @@ class _NpzWriter(_BufferedGridWriter):
         t_units = CF_TIME_UNITS
         t_cal = str(spec.attrs.get("calendar", "proleptic_gregorian"))
         if spec.det_time.size > 0 and any(k in self._grids for k in TS_VAR_NAMES):
-            t_days, t_units, t_cal = time_to_cf_days(spec.det_time)
-            payload[f"coord__{spec.time_dim}"] = t_days
+            t_vals, t_units, t_cal = encode_cf_time_for_storage(spec.det_time)
+            payload[f"coord__{spec.time_dim}"] = t_vals
 
         event_cols_order: list[str] = []
         if spec.write_events and grid_offsets is not None:

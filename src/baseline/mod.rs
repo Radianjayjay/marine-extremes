@@ -8,7 +8,9 @@ mod window;
 
 pub use detrend::{detrend_pixel_into, DetrendScratch};
 pub use fixed::compute_pixel_climatology_into;
-pub use moving::{build_moving_schedule, compute_moving_pixel_climatologies, MovingSchedule};
+#[cfg(test)]
+pub use moving::build_moving_schedule;
+pub use moving::{compute_moving_pixel_climatologies, try_build_moving_schedule, MovingSchedule};
 pub use window::build_window_plan;
 
 /// A precomputed sample reference into a 1D pixel time series.
@@ -30,11 +32,11 @@ pub enum WindowSamples {
         expected: Vec<usize>,
     },
     /// General per-sample refs supporting synthetic Feb 29 `Avg(a, b)`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     General(Vec<Vec<SampleRef>>),
     /// One expanded heatwaveR series plus merged per-DOY ranges into that series.
     HeatwaveRSeries {
-        refs: Vec<SampleRef>,
+        refs: std::sync::Arc<Vec<SampleRef>>,
         runs: Vec<Vec<(u32, u32)>>,
         expected: Vec<usize>,
     },

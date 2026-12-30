@@ -214,15 +214,42 @@ def choose_io_strategy(
     return "tile", "spatial chunks or few tiles"
 
 
+def _is_severe_spool_fallback(size: int, n_tiles: int, source_file_count: int) -> bool:
+    return n_tiles > 1 and (
+        (n_tiles >= 16 and size >= 256 * 1024**2)
+        or source_file_count * n_tiles >= 1024
+    )
+
+
+def float32_spool_hint(opened: OpenedInput, dtype: np.dtype) -> str:
+    if dtype != np.float64:
+        return ""
+    if opened.decoded_dtype == "float32":
+        tradeoff = "without losing input precision"
+    elif opened.da.encoding.get("dtype") in streaming._COMPACT_DTYPES:
+        tradeoff = "with possible rounding near thresholds"
+    else:
+        return ""
+    return f"Use working_dtype='float32' to halve spool size {tradeoff}."
+
+
 def available_spool_root(
-    spool_dir: str | Path | None, out_path: Path | None, size: int, automatic: bool, n_tiles: int
+    spool_dir: str | Path | None,
+    out_path: Path | None,
+    size: int,
+    automatic: bool,
+    n_tiles: int,
+    *,
+    source_file_count: int = 1,
+    f32_hint: str = "",
 ) -> Path | None:
     root = None
+    strict = not automatic or _is_severe_spool_fallback(size, n_tiles, source_file_count)
     try:
         root, is_net, fs_type = resolve_spool_root(spool_dir, out_path, size)
         ok, required, free = check_spool_disk_space(root, size)
     except OSError as exc:
-        if not automatic:
+        if strict:
             raise
         location = f"'{root}'" if root is not None else "spool directory"
         reason = f"checking {location} failed ({exc})"
@@ -230,11 +257,12 @@ def available_spool_root(
         if ok:
             warn_if_network_spool(root, is_net, fs_type)
             return root
-        if not automatic:
+        if strict:
             raise OSError(
                 f"Insufficient free disk space in '{root}' for io_strategy='transpose_spool': "
-                f"need ~{required / 2**20:.1f} MiB, available {free / 2**20:.1f} MiB. "
-                "Pass spool_dir=... on a larger filesystem or use io_strategy='tile'."
+                f"need ~{required / 2**20:.1f} MiB, available {free / 2**20:.1f} MiB "
+                f"({n_tiles} tiles, {source_file_count} source file(s)). "
+                f"Pass spool_dir=... on a larger filesystem, use io_strategy='tile'. {f32_hint}".rstrip()
             )
         reason = (
             f"free disk space in '{root}' ({free / 2**20:.1f} MiB) is below "

@@ -163,8 +163,8 @@ def iter_shard_tiles(
         )
         cur += n_pix
 
-def resolve_working_dtype(da: xr.DataArray, working_dtype: str = "float64") -> np.dtype:
-    """Use double precision by default. Explicit auto retains input-dependent buffering."""
+def resolve_working_dtype(da: xr.DataArray, working_dtype: str = "float32") -> np.dtype:
+    """Use single precision by default. Pass float64 for lossless double precision or auto for input-dependent buffering."""
     if working_dtype == "float32":
         return np.dtype(np.float32)
     if working_dtype == "float64":

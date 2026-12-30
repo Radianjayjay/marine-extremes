@@ -20,10 +20,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
 
-use crate::array_ops::{as_c_slice_2d, FloatArray2};
+use crate::array_ops::{as_c_slice_2d, FloatArray2, FloatMatrix};
 use crate::baseline::{
-    build_moving_schedule, build_window_plan, compute_moving_pixel_climatologies,
-    compute_pixel_climatology_into, detrend_pixel_into, ClimatologyScratch, DetrendScratch,
+    build_window_plan, compute_moving_pixel_climatologies, compute_pixel_climatology_into,
+    detrend_pixel_into, try_build_moving_schedule, ClimatologyScratch, DetrendScratch,
     MovingSchedule, WindowPlan,
 };
 use crate::compat::{
@@ -32,6 +32,13 @@ use crate::compat::{
 };
 use crate::detect::{detect_pixel_with_curves, DetectDiagnostics, DetectParams, EventRecord};
 use crate::quantile::QuantileMethod;
+
+impl DetectParams {
+    fn for_tile(mut self, tile: &FloatMatrix<'_>) -> Self {
+        self.input_f32 |= matches!(tile, FloatMatrix::F32(..));
+        self
+    }
+}
 
 type ClimResult2D<'py> = (
     Bound<'py, PyArray2<f64>>,

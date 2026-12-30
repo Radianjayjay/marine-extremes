@@ -5,7 +5,9 @@ from __future__ import annotations
 import concurrent.futures  # noqa: F401  # kept importable as ``streaming.concurrent.futures`` by callers
 import importlib.util
 import math
+import warnings
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -18,7 +20,7 @@ from xarray.coding.variables import lazy_elemwise_func
 from xarray.core import indexing as xr_indexing
 
 from marine_extremes import geography
-from marine_extremes.cf import resolve_time_dim, select_dataset_var
+from marine_extremes.cf import normalized_units, resolve_time_dim, select_dataset_var
 
 try:
     import netCDF4 as _netCDF4
@@ -71,6 +73,7 @@ from marine_extremes.inputs.lazy_multifile import (  # noqa: F401
 )
 from marine_extremes.inputs.manifest import (  # noqa: F401
     MultiFileManifest,
+    _check_units,
     _ensure_strictly_increasing_time,
     _LazyMultiFileDataset,
     _open_time_concatenated,
@@ -165,6 +168,7 @@ class OpenedInput:
     spool: TileSpoolStore | None = None
     owns_spool: bool = True
     region_mask: np.ndarray | None = None
+    original_grid: dict[str, xr.Variable] | None = None
     region_axes: dict[str, list[float]] | None = None
     region_squeeze: bool | str | Sequence[str] = False
     squeezed_coords: dict[str, np.ndarray] = dataclass_field(default_factory=dict)
@@ -281,32 +285,178 @@ def _mask_decoded_range(da: xr.DataArray) -> xr.DataArray:
     result.encoding["_mx_decode_policy"] = DECODE_POLICY
     return result
 
-def _open_mfdataset_fallback(paths: list[Path], mask_and_scale: bool, *, zarr: bool = False) -> xr.Dataset:
+def _materialize_masked_array(data: Any) -> np.ndarray:
+    """Convert a NumPy MaskedArray into a plain float array with masked values set to NaN."""
+    if not np.ma.isMaskedArray(data):
+        return np.asarray(data)
+    raw = np.ma.getdata(data)
+    mask = np.ma.getmaskarray(data)
+    if raw.dtype.kind not in "biufc":
+        if np.any(mask):
+            raise ValueError(f"Masked array with non-numeric dtype '{raw.dtype}' cannot represent missing values.")
+        return np.asarray(raw)
+    dtype = _promote_masked_dtype(np.dtype(raw.dtype))
+    out = np.array(raw, dtype=dtype, copy=True)
+    if np.any(mask):
+        out[mask] = np.nan
+    return out
+
+
+def _check_time_units(ds, axis, known):
+    for name, var in ds.variables.items():
+        if name != axis:
+            _check_units(known, name, normalized_units(var.attrs.get("units")))
+
+
+def _verify_fallback_coord_tolerance(
+    paths: list[Path], *, mask_and_scale: bool, zarr: bool,
+    time_dim: str | None = "auto", concat: dict | None = None,
+) -> dict[str, tuple[float, float, int, str]]:
+    """Validate a time-only concatenation before letting xarray reuse static variables."""
+    from marine_extremes.inputs.manifest import (
+        _compare_static_versions,
+        _grid_conflict,
+        _record_coord,
+        _time_overlap,
+    )
+
+    @contextmanager
+    def open_source(path):
+        source = (xr.open_zarr(path, consolidated=False, decode_cf=not mask_and_scale, mask_and_scale=False)
+                  if zarr else _open_netcdf(path, mask_and_scale))
+        with source as raw:
+            yield _decode_netcdf(raw) if zarr and mask_and_scale else raw
+
+    intervals = []
+    dimensions = {}
+    signatures = {}
+    groups = {}
+    rounding = {}
+    known_units = {}
+    resolved = None
+    calendar = None
+    conflict = None
+    for path in paths:
+        with open_source(path) as ds:
+            try:
+                axis = resolve_time_dim(ds, time_dim)
+            except ValueError as exc:
+                raise ValueError(f"Cannot resolve the time dimension in '{path}': {exc}") from exc
+            if axis not in ds.indexes or (resolved is not None and resolved != axis):
+                raise ValueError(f"Provide the same indexed time dimension in all files; found {axis!r} in '{path}'.")
+            resolved = axis
+            _check_time_units(ds, axis, known_units)
+            times = ds.indexes[axis]
+            if not len(times) or not times.is_monotonic_increasing or not times.is_unique:
+                raise ValueError(f"Time coordinate {axis!r} in '{path}' must be nonempty and strictly increasing.")
+            tc = ds.variables[axis]
+            cal = _norm_calendar(tc.encoding.get("calendar", tc.attrs.get("calendar", getattr(times, "calendar", None))))
+            if calendar is not None and calendar != cal:
+                raise ValueError(f"Incompatible CF calendars across files '{paths[0]}' and '{path}': {calendar}, {cal}.")
+            calendar = cal
+            intervals.append((times[0], times[-1], path))
+
+            # Missing entire auxiliary variables are allowed. A shared dimension
+            # must have the same length and either always or never carry labels.
+            for dim, size in ds.sizes.items():
+                if dim == axis:
+                    continue
+                layout = (size, dim in ds.indexes)
+                first, ref = dimensions.setdefault(dim, (layout, path))
+                if first != layout and conflict is None:
+                    conflict = _grid_conflict(dim, ref, path)
+            for name, var in ds.variables.items():
+                coord = name in ds.coords
+                static = axis not in var.dims
+                dims = var.dims if static else tuple(sorted(var.dims))
+                is_coord, ref_dims, ref = signatures.setdefault(name, (coord, dims, path))
+                if (coord != is_coord or dims != ref_dims) and conflict is None:
+                    conflict = _grid_conflict(name, ref, path)
+                if not static or (_METADATA_ONLY.get() and name not in ds.indexes):
+                    continue
+                _record_coord(groups.setdefault(name, {}), _hash_variable(var), times[0], path)
+                role = geography.coord_role(name, var.attrs).get("role") if coord else None
+                # Only apply tolerance if every copy has compatible coordinate metadata.
+                if coord and var.dtype.kind == "f" and (var.dims != (name,) or role is not None):
+                    attrs = (role, normalized_units(var.attrs.get("units")))
+                    if rounding.setdefault(name, attrs) != attrs:
+                        rounding[name] = None
+                else:
+                    rounding[name] = None
+
+    # Report overlapping dates even if the files also differ spatially.
+    intervals.sort()
+    for prev, curr in zip(intervals, intervals[1:], strict=False):
+        if prev[1] >= curr[0]:
+            raise _time_overlap(resolved, prev[2], curr[2], curr[0])
+    if conflict is not None:
+        raise conflict
+    tolerated = {}
+    for name, by_hash in groups.items():
+        if len(by_hash) < 2:
+            continue
+        max_diff, atol, affected, ref_path = _compare_static_versions(
+            name, by_hash, open_source, coord=signatures[name][0], tolerate_rounding=rounding[name] is not None,
+        )
+        if max_diff:
+            tolerated[name] = (max_diff, atol, affected, ref_path.name)
+    if concat is not None:
+        concat.update(paths=[p for _, _, p in intervals], concat_dim=resolved)
+    return tolerated
+
+
+def _open_mfdataset_fallback(
+    paths: list[Path], mask_and_scale: bool, *, zarr: bool = False, time_dim: str | None = "auto"
+) -> xr.Dataset:
+    concat = {}
+    tolerated = _verify_fallback_coord_tolerance(
+        paths, mask_and_scale=mask_and_scale, zarr=zarr, time_dim=time_dim, concat=concat,
+    )
+    indexes = {}
+
+    def preprocess(ds):
+        if mask_and_scale:
+            ds = _decode_netcdf(ds)
+        # Files arrive in time order. Normalize only verified rounding differences.
+        for name in tolerated:
+            if name in ds.indexes:
+                ds.coords[name] = indexes.setdefault(name, ds.variables[name])
+        return ds
+
     kw: dict[str, Any] = {
-        "combine": "by_coords",
-        "join": "outer",
+        **concat,
+        "combine": "nested",
+        "join": "exact",
         "data_vars": "minimal",
         "coords": "minimal",
-        "compat": "no_conflicts",
-        "mask_and_scale": mask_and_scale,
+        "compat": "override",  # Static fields verified in blocks above, or deferred by plan().
+        "preprocess": preprocess,
+        "mask_and_scale": False,
+        "decode_cf": not mask_and_scale,
     }
-    if _METADATA_ONLY.get():
-        # Combining static fields with no_conflicts can materialize every value.
-        kw.update(compat="override")
     if zarr:
         kw.update(engine="zarr", consolidated=False)
-    if mask_and_scale:
-        kw.update(decode_cf=False, mask_and_scale=False, preprocess=_decode_netcdf)
-    if not zarr and importlib.util.find_spec("dask") is not None:
-        # Keep large heterogeneous fallback arrays lazy so open_mfdataset does not
-        # eagerly materialize multi-hundred-GiB variables into RAM during combine.
+    elif importlib.util.find_spec("dask") is not None:
         kw["chunks"] = {}
-    return xr.open_mfdataset([str(q) for q in paths], **kw)
+    ds = xr.open_mfdataset(**kw)
+    try:
+        for cname, (max_diff, eff_atol, n_affected, ref_name) in tolerated.items():
+            warnings.warn(
+                f"Coordinate '{cname}' differs across {n_affected} of {len(paths)} files "
+                f"(max abs diff {max_diff:.3e} <= {eff_atol:.1e}); using values from '{ref_name}'.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return ds
+    except BaseException:
+        ds.close()
+        raise
 
 def open_path_dataset(
     data: str | Path | Sequence[str | Path],
     *,
     mask_and_scale: bool = True,
+    time_dim: str | None = "auto",
 ) -> tuple[xr.Dataset, list[Path]]:
     """Open a file, Zarr dir, glob, or path sequence lazily without loading arrays."""
     if isinstance(data, (str, Path)):
@@ -318,11 +468,9 @@ def open_path_dataset(
         zarr = all(q.is_dir() or q.suffix == ".zarr" for q in paths)
         ds = None
         if not zarr and all(q.is_file() for q in paths):
-            ds = _open_time_concatenated(paths, mask_and_scale=mask_and_scale)
+            ds = _open_time_concatenated(paths, mask_and_scale=mask_and_scale, time_dim=time_dim)
         if ds is None:
-            if _METADATA_ONLY.get() and not zarr:
-                raise ValueError("Cannot safely plan a heterogeneous multi-file input without reading fields.")
-            ds = _open_mfdataset_fallback(paths, mask_and_scale, zarr=zarr)
+            ds = _open_mfdataset_fallback(paths, mask_and_scale, zarr=zarr, time_dim=time_dim)
         sources = tuple(p.resolve() for p in paths)
         for var in ds.variables.values():
             var.encoding["_mx_source_paths"] = sources
@@ -380,14 +528,19 @@ def open_data_input(
             and not isinstance(data, (bytes, bytearray))
             and isinstance(data[0], (str, Path))
         ):
-            ds, _ = open_path_dataset(data)
+            ds, _ = open_path_dataset(data, time_dim=time_dim)
             closers.append(ds)
             da = select_dataset_var(ds, var, time_dim=time_dim)
         else:
             if _METADATA_ONLY.get() and hasattr(data, "shape") and hasattr(data, "dtype"):
-                arr = np.broadcast_to(np.zeros((), dtype=data.dtype), data.shape)
+                dt = (
+                    _promote_masked_dtype(np.dtype(data.dtype))
+                    if np.ma.isMaskedArray(data) and np.dtype(data.dtype).kind in "biufc"
+                    else data.dtype
+                )
+                arr = np.broadcast_to(np.zeros((), dtype=dt), data.shape)
             else:
-                arr = np.asarray(data)
+                arr = _materialize_masked_array(data)
             if arr.ndim == 0:
                 raise ValueError("Input array must be at least 1D (got 0D scalar).")
             if time is None:
@@ -616,6 +769,7 @@ def _apply_region(
     opened.region_axes = axes
     opened.region_squeeze = squeeze_singleton
     if axes:
+        opened.original_grid = {d: opened.da[d].variable for d in opened.spatial_dims}
         mask = label_numpy_mask(mask, opened)
         opened.da = slice_region(opened.da, axes, time_dim=opened.time_dim)
         if mask is not None:

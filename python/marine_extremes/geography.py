@@ -169,7 +169,7 @@ def cyclic_lon_selection(values: Any, lo: float, hi: float) -> tuple[np.ndarray,
 
     Endpoints are inclusive and periodic, so ``[170, 180]`` also selects ``-180`` and
     ``[350, 360]`` also selects ``0``. A full circle keeps every point in source order;
-    a wrapping interval (``hi < lo``) is returned east-first from ``lo``.
+    selections crossing a seam are returned east-first from ``lo``.
     """
     vals = np.asarray(values, dtype=np.float64)
     span = cyclic_lon_span(float(lo), float(hi))
@@ -181,7 +181,8 @@ def cyclic_lon_selection(values: Any, lo: float, hi: float) -> tuple[np.ndarray,
         if span <= _EPS:
             mask |= np.isfinite(delta) & (delta >= 360.0 - _EPS)
     idx = np.flatnonzero(mask)
-    wrap = bool(float(hi) < float(lo))
+    # A descending contiguous interval keeps positional thresholds in source order.
+    wrap = bool(hi < lo or np.any(np.diff(idx) > 1) or np.any(np.abs(np.diff(vals[idx])) > 180.0))
     if wrap and idx.size > 1:
         idx = idx[np.argsort(delta[idx], kind="stable")]
     return idx.astype(np.int64, copy=False), wrap

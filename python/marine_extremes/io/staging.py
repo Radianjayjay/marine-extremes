@@ -16,7 +16,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from marine_extremes.inputs.paths import _paths_overlap
+from marine_extremes import runtime
+from marine_extremes.inputs.paths import _paths_overlap, check_output_scope
 from marine_extremes.io.formats import _EXT_TO_FORMAT
 
 _HOST_ID = hashlib.blake2s(socket.gethostname().encode(), digest_size=8).hexdigest()
@@ -81,11 +82,24 @@ def _zarr_store_is_region(path: Path) -> bool:
     )
 
 
+class _ProtectedPaths:
+    def __init__(self, paths):
+        self.paths = {Path(p).expanduser().resolve(strict=False) for p in paths}
+        self.ancestors = {parent: p for p in self.paths for parent in p.parents}
+
+    def check(self, target):
+        conflict = self.ancestors.get(target) or next(
+            (p for p in (target, *target.parents) if p in self.paths), None
+        )
+        if conflict is not None:
+            raise ValueError(f"Output target '{target}' overlaps protected input/companion path '{conflict}'.")
+
+
 def validate_save_target(
     path: str | Path,
     *,
     fmt: str | None = None,
-    protected_paths: Iterable[str | Path] = (),
+    protected_paths: Iterable[str | Path] | _ProtectedPaths = (),
     companion_paths: Iterable[str | Path] = (),
     overwrite: bool = True,
     allow_region_store: bool = False,
@@ -98,21 +112,18 @@ def validate_save_target(
     helper immediately after converting their destination to ``Path``.
     """
     raw = Path(path).expanduser()
-    if raw.is_symlink():
-        raise ValueError(f"Output target '{raw}' is a symlink; refusing to replace it.")
     resolved = raw.resolve(strict=False)
     effective_fmt = fmt or _EXT_TO_FORMAT.get(raw.suffix.lower())
     companions = tuple(Path(p).expanduser() for p in companion_paths)
-    protected = tuple(Path(p).expanduser().resolve(strict=False) for p in protected_paths)
+    protected = protected_paths if isinstance(protected_paths, _ProtectedPaths) else _ProtectedPaths(protected_paths)
     targets = [resolved, *(p.resolve(strict=False) for p in companions)]
     for i, target in enumerate(targets):
         original = raw if i == 0 else companions[i - 1]
         target_fmt = effective_fmt if i == 0 else _EXT_TO_FORMAT.get(original.suffix.lower())
+        check_output_scope(original)
         if original.is_symlink():
             raise ValueError(f"Output target '{original}' is a symlink; refusing to replace it.")
-        for pp in protected:
-            if _paths_overlap(target, pp):
-                raise ValueError(f"Output target '{target}' overlaps protected input/companion path '{pp}'.")
+        protected.check(target)
         for previous in targets[:i]:
             if _paths_overlap(target, previous):
                 raise ValueError(f"Output targets '{previous}' and '{target}' must not overlap.")
@@ -148,9 +159,108 @@ def _remove_published(path: Path) -> None:
 _HELD_EXCLUSIVE_LOCKS: set[Path] = set()
 
 
-@contextmanager
+def _lock_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.mx.lock")
+
+
 def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
-    lock = path.with_name(f".{path.name}.mx.lock")
+    return _publication_locks({path.parent: [path]}, shared=shared, transient=transient)
+
+
+def _gate_entry(target):
+    return json.dumps(os.path.normcase(target.name)).encode() + b"\n"
+
+
+_GATE_TIMEOUT = 30.0
+
+
+def _gate_conflict(gate, group):
+    # A ready lock belongs to the exact manifest read below. Probes take a
+    # shared lock so simultaneous readers cannot mistake each other for a writer.
+    path = _lock_path(gate)
+    try:
+        with path.open("rb") as busy:
+            before = os.fstat(busy.fileno())
+            busy.seek(1)  # Windows locks the first byte.
+            wanted = {_gate_entry(p) for p in group}
+            digest = hashlib.blake2s(digest_size=16)
+            overlap = False
+            for line in busy:
+                digest.update(line)
+                overlap |= line in wanted
+            ready = gate.with_name(f"mx-publish-{digest.hexdigest()}")
+            if not overlap or not _lock_path(ready).exists():
+                return False
+            try:
+                with _file_lock(ready, shared=True, transient=True):
+                    return False
+            except ValueError as exc:
+                if not isinstance(exc.__cause__, (BlockingIOError, PermissionError)):
+                    return False
+                # The owner may have left and another batch reused the gate.
+                current = path.lstat()
+                return (os.path.samestat(before, current) and before.st_mtime_ns == current.st_mtime_ns
+                        and before.st_size == current.st_size)
+    except FileNotFoundError:
+        return False
+
+
+@contextmanager
+def _publication_locks(by_parent, *, shared=False, transient=True):
+    deadline = time.monotonic() + _GATE_TIMEOUT
+    delay = 0.01
+    with ExitStack() as locks:
+        while True:
+            for parent, group in by_parent.items():
+                batch = len(group) > 2
+                gate = parent / "mx-publish"
+                if not batch:
+                    # Claim real targets first. A competing writer must fail immediately.
+                    for target in group:
+                        locks.enter_context(_file_lock(target, shared=shared, transient=transient))
+                    if not _lock_path(gate).exists():
+                        continue
+                try:
+                    if batch:
+                        handle = locks.enter_context(_file_lock(gate, transient=True))
+                    else:
+                        with _file_lock(gate, shared=True, transient=True):
+                            pass
+                except (ValueError, FileNotFoundError):
+                    locks.close()
+                    if _gate_conflict(gate, group):
+                        raise ValueError(f"Output is locked by another writer in '{parent}'.") from None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError(f"Publication timed out waiting for locked directory '{parent}'.") from None
+                    time.sleep(min(delay, remaining))
+                    delay = min(delay * 2, 0.25)
+                    break
+                if batch:
+                    handle.seek(1)
+                    handle.truncate()
+                    digest = hashlib.blake2s(digest_size=16)
+                    for target in group:
+                        line = _gate_entry(target)
+                        handle.write(line)
+                        digest.update(line)
+                    handle.flush()
+                    ready = parent / f"mx-publish-{digest.hexdigest()}"
+                    # This descriptor certifies the manifest; only the directory
+                    # gate represents an output reservation in _HELD_EXCLUSIVE_LOCKS.
+                    locks.enter_context(_file_lock(ready, transient=True, track=False))
+                    for target in group:
+                        if _lock_path(target).exists():
+                            with _file_lock(target, transient=True):
+                                pass
+            else:
+                yield
+                return
+
+
+@contextmanager
+def _file_lock(path: Path, *, shared: bool = False, transient: bool = False, track: bool = True):
+    lock = _lock_path(path)
     lock_key = lock.parent.resolve(strict=False) / lock.name
     try:
         handle = lock.open("x+b")
@@ -175,12 +285,12 @@ def _output_lock(path: Path, *, shared: bool = False, transient: bool = False):
                 raise OSError("lock replaced")
         except OSError as exc:
             raise ValueError(f"Output is locked by another writer: '{path}'.") from exc
-        if not shared:
+        if not shared and track:
             _HELD_EXCLUSIVE_LOCKS.add(lock_key)
         try:
-            yield
+            yield handle
         finally:
-            if not shared:
+            if not shared and track:
                 _HELD_EXCLUSIVE_LOCKS.discard(lock_key)
             if transient and created and lock.exists() and os.path.samestat(identity, lock.lstat()):
                 if os.name == "nt":
@@ -192,7 +302,7 @@ class _StageLock:
     """Exclusive lock held for a staging path's whole lifetime so stale-stage sweeps skip live writers."""
 
     def __init__(self, stage: Path) -> None:
-        self._lock: Any = _output_lock(stage, transient=True)
+        self._lock: Any = _file_lock(stage, transient=True)
         self._lock.__enter__()
 
     def release(self) -> None:
@@ -232,7 +342,13 @@ def _sweep_stale_stages(parent: Path, targets: set[tuple[str, str]], active: set
         try:
             if stage.is_symlink() or stage.lstat().st_mtime >= cutoff or _stage_owner_alive_elsewhere(int(pid), host):
                 continue
-            with _output_lock(stage, transient=True), ExitStack() as locks:
+            if host is not None and host != _HOST_ID and runtime.is_network_filesystem(stage)[0]:
+                # A remote PID cannot be checked and the mount may only enforce local locks.
+                if stage.with_name(f".{stage.name}.mx.lock").exists():
+                    continue
+            with _file_lock(stage, transient=True), ExitStack() as locks:
+                if stage.is_dir() and not runtime._tree_is_stale(stage, cutoff):
+                    continue
                 if os.name != "nt" and stage.is_file():
                     # HDF5 writers can lock the staging file itself.
                     import fcntl
@@ -285,17 +401,19 @@ def publish_staged_outputs(
             raise ValueError(f"Staged output '{src}' and destination '{dst}' must be on the same filesystem.")
         if not src.exists():
             raise FileNotFoundError(f"Staged output is missing or was not completely written: '{src}'.")
-    with ExitStack() as locks:
-        targets = sorted({dst.parent.resolve() / dst.name for _, dst in pairs})
-        if len(targets) != len(pairs):
-            raise ValueError("Duplicate publication destination.")
-        active = {src.parent.resolve() / src.name for src, _ in pairs}
-        by_parent: dict[Path, set[tuple[str, str]]] = {}
-        for target in targets:
-            locks.enter_context(_output_lock(target, transient=True))
-            by_parent.setdefault(target.parent, set()).add((target.stem, target.suffix))
-        for parent, names in by_parent.items():
-            _sweep_stale_stages(parent, names, active)
+    targets = sorted({dst.parent.resolve() / dst.name for _, dst in pairs})
+    if len(targets) != len(pairs):
+        raise ValueError("Duplicate publication destination.")
+    active = {src.parent.resolve() / src.name for src, _ in pairs}
+    by_parent: dict[Path, list[Path]] = {}
+    for target in targets:
+        by_parent.setdefault(target.parent, []).append(target)
+    with _publication_locks(by_parent):
+        for parent, group in by_parent.items():
+            # Split exports publish to unique staging names before the final batch.
+            final = {(p.stem, p.suffix) for p in group if not _STAGE_NAME.fullmatch(p.name)}
+            if final:
+                _sweep_stale_stages(parent, final, active)
         for path in exclusive:
             validate_save_target(path, overwrite=False)
         _publish_locked(pairs, verify)
@@ -314,7 +432,7 @@ def _publish_locked(pairs: list[tuple[Path, Path]], verify: Callable[[], None] |
                 is_region_locked = region_lock_key in _HELD_EXCLUSIVE_LOCKS
                 # Surface an active worker lock before refusing ordinary region replacement.
                 check_workers = dst.is_dir() and not is_region_locked and _zarr_store_is_region(dst)
-                with _output_lock(region, transient=True) if check_workers else nullcontext():
+                with _file_lock(region, transient=True) if check_workers else nullcontext():
                     validate_save_target(dst, fmt="zarr" if src.is_dir() else "file", allow_region_store=is_region_locked)
                 backup = dst.parent / f".{dst.name}.old.{os.getpid()}.{uuid.uuid4().hex}"
                 os.replace(dst, backup)

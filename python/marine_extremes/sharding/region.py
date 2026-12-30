@@ -13,6 +13,7 @@ import numpy as np
 import xarray as xr
 
 from marine_extremes import geography
+from marine_extremes.calendar import format_year
 from marine_extremes.catalog import is_str_dtype, to_str_list
 from marine_extremes.compat import _normalize_event_mode, _resolve_float_dtype
 from marine_extremes.io.common import (
@@ -91,7 +92,7 @@ def init_zarr_output(
     events_dtype: Literal["float64", "float32"] = "float64",
     mask: Any = None,
     align_time: str = "exact",
-    working_dtype: Literal["auto", "float64", "float32"] = "float64",
+    working_dtype: Literal["auto", "float64", "float32"] = "float32",
     resume: bool = False,
     reinitialize: bool = False,
     **detection_options: Any,
@@ -129,6 +130,9 @@ def init_zarr_output(
     from marine_extremes.sharding.zarr_init import publish_region
 
     out_path = validate_save_target(out_path, fmt="zarr", overwrite=resume or reinitialize, allow_region_store=True)
+    provenance = detection_options.pop("provenance", "full")
+    if provenance not in ("full", "minimal"):
+        raise ValueError("Sharded detection requires provenance='full' or 'minimal'.")
     params = _detection_params(freq, ev_mode, **detection_options)
     if return_valid_count and isinstance(base, (FixedThreshold, ExternalClimatology)):
         raise ValueError(
@@ -145,7 +149,8 @@ def init_zarr_output(
     )
     tmp_path = _staging_path(out_path, object())
     try:
-        input_hash = input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
+        input_hash = input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype,
+                                    include_zarr_chunks=provenance == "full")
         if region is not None:
             from marine_extremes.api import _region_squeeze
 
@@ -171,7 +176,8 @@ def init_zarr_output(
         eff_return_int = bool(return_intensity_ts)
         target_dtype = resolve_working_dtype(opened.da, working_dtype)
         metadata: dict[str, Any] = {
-            **_experiment_metadata(params, base, input_hash, cal_det, target_dtype),
+            **_experiment_metadata(params, base, input_hash, cal_det, target_dtype,
+                                   var=var, time_dim=time_dim, include_zarr_chunks=provenance == "full"),
             **geography.pack_coord_roles(geography.coord_roles_from_da(opened.da, opened.spatial_dims)),
             **_output_metadata(
                 opened, var, base, cal_det, clim_out_dtype, int_out_dtype, ev_out_dtype, return_diagnostics,
@@ -180,6 +186,8 @@ def init_zarr_output(
             "zarr_region_init": True,
             "zarr_shard_count": shard_count,
         }
+        if provenance == "minimal":
+            metadata.update(input_hash=None, baseline_hash=None, provenance_mode=provenance)
         if working_dtype == "auto":
             metadata["working_dtype"] = str(
                 resolve_baseline_working_dtype(
@@ -287,14 +295,35 @@ def init_zarr_output(
 
 def _format_time_iso_seconds(arr: np.ndarray) -> list[str]:
     if np.issubdtype(arr.dtype, np.datetime64):
-        return arr.astype("datetime64[s]").astype(str).tolist()
+        unit_code = np.datetime_data(arr.dtype)[0]
+        dt_s = arr.astype("datetime64[s]")
+        has_subsec = unit_code not in ("Y", "M", "W", "D", "h", "m", "s") and not bool(np.array_equal(arr, dt_s))
+        if has_subsec:
+            str_unit = unit_code if unit_code in ("ms", "us", "ns") else "ns"
+            raw = np.datetime_as_string(arr, unit=str_unit).tolist()
+        else:
+            raw = np.datetime_as_string(dt_s, unit="s").tolist()
+        out_dt: list[str] = []
+        for s in raw:
+            if "." in s:
+                s = s.rstrip("0").rstrip(".")
+            if s.startswith("-"):
+                y_str, rest = s[1:].split("-", 1)
+                out_dt.append(f"{format_year(-int(y_str))}-{rest}")
+            else:
+                out_dt.append(s)
+        return out_dt
     out: list[str] = []
     for item in arr.tolist():
         if hasattr(item, "year") and hasattr(item, "month") and hasattr(item, "day"):
             h = int(getattr(item, "hour", 0))
             mi = int(getattr(item, "minute", 0))
             s = int(getattr(item, "second", 0))
-            out.append(f"{int(item.year):04d}-{int(item.month):02d}-{int(item.day):02d}T{h:02d}:{mi:02d}:{s:02d}")
+            us = int(getattr(item, "microsecond", 0))
+            base = f"{format_year(int(item.year))}-{int(item.month):02d}-{int(item.day):02d}T{h:02d}:{mi:02d}:{s:02d}"
+            if us:
+                base += f".{us:06d}".rstrip("0")
+            out.append(base)
         else:
             out.append(str(item))
     return out
@@ -306,8 +335,7 @@ def _time_coords_equal(a: np.ndarray, b: np.ndarray) -> bool:
     if np.issubdtype(a.dtype, np.datetime64) and np.issubdtype(b.dtype, np.datetime64):
         if a.dtype == b.dtype:
             return bool(np.array_equal(a, b))
-        # Compare at second resolution (safe across +/-292B years; avoids NumPy 1.x datetime64[ns] wrap outside 1677-2262).
-        return bool(np.array_equal(a.astype("datetime64[s]"), b.astype("datetime64[s]")))
+        return _format_time_iso_seconds(a) == _format_time_iso_seconds(b)
     if (
         np.issubdtype(a.dtype, np.datetime64)
         or np.issubdtype(b.dtype, np.datetime64)

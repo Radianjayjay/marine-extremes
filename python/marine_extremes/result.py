@@ -129,6 +129,19 @@ class DetectResult:
         from marine_extremes.runtime import parse_memory_limit
         from marine_extremes.streaming import estimate_max_tile_pixels, iter_spatial_tiles
 
+        completion = self.metadata.get("shard_completion")
+        if (
+            isinstance(completion, dict)
+            and completion.get("status") == "incomplete"
+            and (completion.get("missing_shards") or completion.get("mismatched_shards"))
+        ):
+            raise ValueError(
+                "Cannot export an incomplete sharded result as a standalone file "
+                f"(missing shards={completion.get('missing_shards', [])}, "
+                f"mismatched shards={completion.get('mismatched_shards', [])}). "
+                "Finish or resume the remaining shards first."
+            )
+
         out_file = Path(path)
         fmt = resolve_out_format(out_file, out_format=out_format, mat_layout=mat_layout)
         out_file = align_out_suffix(out_file, fmt, out_format)

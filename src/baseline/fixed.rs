@@ -3,7 +3,7 @@
 use crate::compat::{CompatConfig, ThresholdMethod};
 use crate::quantile::quantiles_unsorted;
 
-use super::smooth::circular_smooth_into;
+use super::smooth::{circular_smooth_into, scaled_mean};
 use super::{ClimatologyScratch, SampleRef, WindowPlan, WindowSamples};
 
 #[inline]
@@ -14,7 +14,7 @@ fn eval_sample_ref(clim_values: &[f64], sref: SampleRef) -> f64 {
             let va = clim_values[a as usize];
             let vb = clim_values[b as usize];
             if va.is_finite() && vb.is_finite() {
-                0.5 * (va + vb)
+                va.midpoint(vb)
             } else if va.is_finite() {
                 va
             } else if vb.is_finite() {
@@ -79,6 +79,7 @@ pub fn compute_pixel_climatology_into(
                 }
                 exp
             }
+            #[cfg(test)]
             WindowSamples::General(doy_samples) => {
                 let refs = &doy_samples[d];
                 let exp = refs.len();
@@ -160,6 +161,8 @@ pub fn compute_pixel_climatology_into(
         let all_equal = sc.samples.iter().all(|&v| v == first);
         let mean = if all_equal {
             first
+        } else if !sum.is_finite() {
+            scaled_mean(&sc.samples, valid)
         } else {
             sum / (valid as f64)
         };
@@ -182,24 +185,32 @@ pub fn compute_pixel_climatology_into(
                 }
                 ThresholdMethod::Std => {
                     if valid > compat.var_ddof {
-                        let sd = if all_equal {
-                            0.0
+                        let denom = (valid - compat.var_ddof) as f64;
+                        let (center, sd, scale) = if all_equal {
+                            (mean, 0.0, 1.0)
                         } else {
-                            let sum_sq: f64 = sc
-                                .samples
-                                .iter()
-                                .map(|&v| {
-                                    let dv = v - mean;
-                                    dv * dv
-                                })
-                                .sum();
-                            (sum_sq / ((valid - compat.var_ddof) as f64)).sqrt()
+                            let sum_sq: f64 = sc.samples.iter().map(|&v| (v - mean).powi(2)).sum();
+                            let var = sum_sq / denom;
+                            if var.is_normal() {
+                                (mean, var.sqrt(), 1.0)
+                            } else {
+                                // The threshold can fit even when the unscaled deviation cannot.
+                                let scale = sc.samples.iter().map(|v| v.abs()).fold(0.0, f64::max);
+                                let center = sc.samples.iter().map(|&v| v / scale).sum::<f64>()
+                                    / valid as f64;
+                                let ss: f64 = sc
+                                    .samples
+                                    .iter()
+                                    .map(|&v| (v / scale - center).powi(2))
+                                    .sum();
+                                (center, (ss / denom).sqrt(), scale)
+                            }
                         };
                         if need_high {
-                            sc.raw_high[d] = mean + param_high * sd;
+                            sc.raw_high[d] = (center + param_high * sd) * scale;
                         }
                         if need_low {
-                            sc.raw_low[d] = mean - param_low * sd;
+                            sc.raw_low[d] = (center - param_low * sd) * scale;
                         }
                     }
                 }
@@ -300,9 +311,39 @@ fn finalize_climatology_from_raw(
 #[inline]
 fn mean_pair_omitnan(a: f64, b: f64) -> f64 {
     match (a.is_finite(), b.is_finite()) {
-        (true, true) => 0.5 * (a + b),
+        (true, true) => a.midpoint(b),
         (true, false) => a,
         (false, true) => b,
         (false, false) => f64::NAN,
+    }
+}
+
+#[test]
+fn std_threshold_recovers_units_after_scaling() {
+    let plan = WindowPlan {
+        year_len: 1,
+        samples: WindowSamples::DirectRuns {
+            runs: vec![vec![(0, 2)]],
+            expected: vec![2],
+        },
+        interp_feb29_after: false,
+    };
+    let mut sc = ClimatologyScratch::new(1);
+    for (amp, k) in [(1.4e308, 0.5), (1e-200, 1.)] {
+        compute_pixel_climatology_into(
+            &[-amp, amp],
+            &plan,
+            k,
+            k,
+            ThresholdMethod::Std,
+            1,
+            0.,
+            0,
+            &CompatConfig::default(),
+            &mut sc,
+        );
+        let expected = (k * 2f64.sqrt()) * amp;
+        assert_eq!(sc.thresh_high[0], expected);
+        assert_eq!(sc.thresh_low[0], -expected);
     }
 }

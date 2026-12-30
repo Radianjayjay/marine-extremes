@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -12,6 +13,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.csv as pa_csv
 import pyarrow.feather as pa_feather
 import pyarrow.ipc as pa_ipc
@@ -73,6 +75,140 @@ def _parquet_writer_kwargs(schema: pa.Schema) -> dict[str, Any]:
     }
 
 
+class _ParquetContentHasher:
+    """Chunk-boundary-invariant streaming SHA-256 digest over Arrow event tables."""
+
+    def __init__(self, schema: pa.Schema) -> None:
+        self.names: tuple[str, ...] = tuple(schema.names)
+        self.num_rows: int = 0
+        self._cols: dict[str, tuple[Any, Any, Any]] = {
+            name: (hashlib.sha256(), hashlib.sha256(), hashlib.sha256()) for name in self.names
+        }
+
+    def update(self, batch: pa.Table | pa.RecordBatch) -> None:
+        if batch.num_rows == 0:
+            return
+        self.num_rows += int(batch.num_rows)
+        for name in self.names:
+            col = batch[name]
+            null_h, len_h, val_h = self._cols[name]
+            chunks = col.chunks if isinstance(col, pa.ChunkedArray) else (col,)
+            for arr in chunks:
+                if len(arr) == 0:
+                    continue
+                if pa.types.is_dictionary(arr.type):
+                    arr = arr.dictionary_decode()
+                null_h.update(arr.is_null().to_numpy(zero_copy_only=False).astype(np.uint8).tobytes())
+                t = arr.type
+                if pa.types.is_string(t) or pa.types.is_large_string(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t):
+                    fill = "" if (pa.types.is_string(t) or pa.types.is_large_string(t)) else b""
+                    filled = pc.fill_null(arr, fill)
+                    large = pa.types.is_large_string(t) or pa.types.is_large_binary(t)
+                    off_dtype = np.int64 if large else np.int32
+                    off_item = 8 if large else 4
+                    offsets = np.frombuffer(
+                        filled.buffers()[1], dtype=off_dtype, offset=filled.offset * off_item, count=len(filled) + 1
+                    )
+                    lengths = np.diff(offsets).astype(np.uint64, copy=False)
+                    len_h.update(lengths.tobytes())
+                    data_buf = filled.buffers()[2]
+                    if data_buf is not None and offsets[-1] > offsets[0]:
+                        val_h.update(memoryview(data_buf)[int(offsets[0]) : int(offsets[-1])])
+                elif pa.types.is_boolean(t):
+                    vals = pc.fill_null(arr, False).to_numpy(zero_copy_only=False).astype(np.uint8, copy=False)
+                    val_h.update(np.ascontiguousarray(vals).tobytes())
+                elif pa.types.is_date32(t):
+                    vals = pc.fill_null(arr.cast(pa.int32()), 0).to_numpy(zero_copy_only=False)
+                    val_h.update(np.ascontiguousarray(vals).view(np.uint8).tobytes())
+                elif pa.types.is_date64(t):
+                    raw_ms = pc.fill_null(arr.cast(pa.int64()), 0).to_numpy(zero_copy_only=False)
+                    sec, rem = np.divmod(raw_ms, 1_000)
+                    sub_ns = (rem * 1_000_000).astype(np.int32)
+                    val_h.update(np.ascontiguousarray(sec, dtype=np.int64).view(np.uint8).tobytes())
+                    val_h.update(np.ascontiguousarray(sub_ns, dtype=np.int32).view(np.uint8).tobytes())
+                elif pa.types.is_timestamp(t):
+                    raw_i64 = pc.fill_null(arr.cast(pa.int64()), 0).to_numpy(zero_copy_only=False)
+                    if t.unit == "s":
+                        sec = raw_i64
+                        sub_ns = np.zeros(len(raw_i64), dtype=np.int32)
+                    elif t.unit == "ms":
+                        sec, rem = np.divmod(raw_i64, 1_000)
+                        sub_ns = (rem * 1_000_000).astype(np.int32)
+                    elif t.unit == "us":
+                        sec, rem = np.divmod(raw_i64, 1_000_000)
+                        sub_ns = (rem * 1_000).astype(np.int32)
+                    else:
+                        sec, rem = np.divmod(raw_i64, 1_000_000_000)
+                        sub_ns = rem.astype(np.int32)
+                    val_h.update(np.ascontiguousarray(sec, dtype=np.int64).view(np.uint8).tobytes())
+                    val_h.update(np.ascontiguousarray(sub_ns, dtype=np.int32).view(np.uint8).tobytes())
+                elif pa.types.is_integer(t) or pa.types.is_floating(t):
+                    vals = pc.fill_null(arr, 0).to_numpy(zero_copy_only=False)
+                    val_h.update(np.ascontiguousarray(vals).view(np.uint8).tobytes())
+                else:
+                    for item in arr.to_pylist():
+                        enc = repr(item).encode("utf-8")
+                        len_h.update(len(enc).to_bytes(8, "little"))
+                        val_h.update(enc)
+
+    def hexdigest(self, experiment_hash: str | None, grid_offsets: np.ndarray | None = None) -> str:
+        csr_hex = (
+            hashlib.sha256(np.ascontiguousarray(grid_offsets, dtype=np.int64).tobytes()).hexdigest()
+            if grid_offsets is not None
+            else None
+        )
+        payload = {
+            "v": 2,
+            "experiment_hash": experiment_hash,
+            "num_rows": self.num_rows,
+            "csr_sha256": csr_hex,
+            "columns": [
+                (name, self._cols[name][0].hexdigest(), self._cols[name][1].hexdigest(), self._cols[name][2].hexdigest())
+                for name in self.names
+            ],
+        }
+        return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def verify_parquet_shard(
+    path: Path,
+    expected_experiment_hash: str | None,
+    grid_offsets: np.ndarray,
+    n_pixels: int,
+    *,
+    pixel_start: int = 0,
+) -> None:
+    """Stream-verify every Parquet data page, row count, pixel_idx-to-CSR alignment, and content digest."""
+    with pq.ParquetFile(path, buffer_size=1 << 20) as pf:
+        num_rows = int(pf.metadata.num_rows)
+        validate_csr_offsets(grid_offsets, n_pixels, num_rows)
+        hasher = _ParquetContentHasher(pf.schema_arrow)
+        has_pixel_idx = "pixel_idx" in pf.schema_arrow.names
+        counts = np.zeros(n_pixels, dtype=np.int64)
+        prev_px = -1
+        for batch in pf.iter_batches(batch_size=65_536):
+            hasher.update(batch)
+            if has_pixel_idx and batch.num_rows > 0:
+                px = batch["pixel_idx"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False) - int(pixel_start)
+                if int(px[0]) < prev_px or (px.size > 1 and bool(np.any(px[1:] < px[:-1]))):
+                    raise ValueError(f"Parquet pixel_idx is not monotonic in '{path}'.")
+                if int(px[0]) < 0 or int(px[-1]) >= n_pixels:
+                    raise ValueError(f"Parquet pixel_idx out of shard bounds [0, {n_pixels}) in '{path}'.")
+                prev_px = int(px[-1])
+                np.add.at(counts, px, 1)
+        if hasher.num_rows != num_rows:
+            raise ValueError(f"Parquet decoded row count {hasher.num_rows} != metadata {num_rows}.")
+        if has_pixel_idx and not np.array_equal(counts, np.diff(grid_offsets)):
+            raise ValueError(f"Parquet CSR grid_offsets do not match decoded pixel_idx counts in '{path}'.")
+        file_meta = pf.metadata.metadata or {}
+        raw_digest = file_meta.get(b"marine_extremes_data_sha256")
+        if raw_digest is not None:
+            expected_digest = raw_digest.decode("ascii")
+            actual_digest = hasher.hexdigest(expected_experiment_hash, grid_offsets=grid_offsets)
+            if actual_digest != expected_digest:
+                raise ValueError(f"Parquet content digest mismatch in '{path}'.")
+
+
 class _TabularWriter:
     writes_grids: bool = False
 
@@ -89,6 +225,7 @@ class _TabularWriter:
         self._sink: pa.OSFile | None = None
         self._pq_buf: list[pa.Table] = []
         self._pq_buf_rows: int = 0
+        self._pq_hasher: _ParquetContentHasher | None = None
         self._base_meta = {
             "spatial_dims": list(spec.spatial_dims),
             "spatial_shape": list(spec.spatial_shape),
@@ -108,6 +245,9 @@ class _TabularWriter:
         self._pq_buf.clear()
         self._pq_buf_rows = 0
         t_meta = self._attach_schema_meta(combined)
+        if self._pq_hasher is None:
+            self._pq_hasher = _ParquetContentHasher(t_meta.schema)
+        self._pq_hasher.update(t_meta)
         if self._writer is None:
             self._writer = pq.ParquetWriter(self._tmp_path, t_meta.schema, **_parquet_writer_kwargs(t_meta.schema))
         self._writer.write_table(t_meta, row_group_size=_PARQUET_ROW_GROUP_ROWS)
@@ -156,11 +296,19 @@ class _TabularWriter:
             self._flush_parquet_buffer()
             if self._writer is None:
                 t_empty = self._attach_schema_meta(schema.empty_table())
+                if self._pq_hasher is None:
+                    self._pq_hasher = _ParquetContentHasher(t_empty.schema)
                 self._writer = pq.ParquetWriter(
                     self._tmp_path, t_empty.schema, **_parquet_writer_kwargs(t_empty.schema)
                 )
+            if self._pq_hasher is None:
+                self._pq_hasher = _ParquetContentHasher(schema)
             kv_meta: dict[bytes, bytes] = {
                 b"marine_extremes_meta": json.dumps(self._base_meta, default=str).encode("utf-8"),
+                b"marine_extremes_data_sha256": self._pq_hasher.hexdigest(
+                    self.spec.attrs.get("experiment_hash"),
+                    grid_offsets=grid_offsets,
+                ).encode("ascii"),
             }
             if grid_offsets is not None:
                 kv_meta[b"marine_extremes_csr"] = _encode_csr_counts(grid_offsets).encode("ascii")
@@ -298,7 +446,7 @@ class _ParquetAdapter:
     def _iter_columns(path: Path, columns: Sequence[str] | None, batch_size: int) -> Iterator[pa.Table]:
         if batch_size < 1:
             raise ValueError(f"chunk_rows must be >= 1, got {batch_size}")
-        with pq.ParquetFile(path) as pf:
+        with pq.ParquetFile(path, buffer_size=1 << 20) as pf:
             names = pf.schema_arrow.names
             cols = names if columns is None else [c for c in columns if c in names]
             if pf.metadata.num_rows == 0:

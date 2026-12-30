@@ -37,6 +37,7 @@ impl FixedPlan {
     #[allow(clippy::too_many_arguments)]
     fn run_clim_and_detect_pixel(
         &self,
+        params: &DetectParams,
         clim_row: &[f64],
         det_row: &[f64],
         pixel_id: i64,
@@ -79,7 +80,7 @@ impl FixedPlan {
             seas_t,
             th_h_t,
             th_l_t,
-            &self.detect_params,
+            params,
             pad_buf,
             outs.intensity,
             outs.intensity_high,
@@ -577,6 +578,7 @@ impl FixedPlan {
                         _ => unreachable!(),
                     };
                     self.run_clim_and_detect_pixel(
+                        &self.detect_params.for_tile(&d_mat),
                         c_row,
                         d_row,
                         active_idx[p],
@@ -688,6 +690,7 @@ impl FixedPlan {
                         tr.copy_from_slice(&coeffs);
                     }
                     self.run_clim_and_detect_pixel(
+                        &self.detect_params.for_tile(&f_mat),
                         &det_sc.out[c0..c1],
                         &det_sc.out[d0..d1],
                         active_idx[p],

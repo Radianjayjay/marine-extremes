@@ -53,11 +53,11 @@ _CF_TIME_UNITS_RE = re.compile(
     r"^\s*(?:seconds?|minutes?|hours?|days?|months?|years?)\s+since\s+", re.IGNORECASE
 )
 _DATE_RE = re.compile(
-    r"^\s*(?:(\d{4})(\d{2})(\d{2})|(\d{1,6})(?:[-/](\d{1,2})(?:[-/](\d{1,2}))?)?)"
+    r"^\s*(?:([+-]?\d{4})(\d{2})(\d{2})|([+-]?\d{1,6})(?:[-/](\d{1,2})(?:[-/](\d{1,2}))?)?)"
     r"(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?\s*$"
 )
 _ISO_FALLBACK_RE = re.compile(
-    r"^\s*(\d{1,6})[-/](\d{1,2})[-/](\d{1,2})"
+    r"^\s*([+-]?\d{1,6})[-/](\d{1,2})[-/](\d{1,2})"
     r"(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?\s*$"
 )
 _ISO_OFFSET_SUFFIX = re.compile(r"([+-]\d{2}(?::?\d{2})?)\s*$")
@@ -296,6 +296,10 @@ def _offset_minutes(offset: str) -> int:
     return (hours * 60 + minutes) * (1 if offset[0] == "+" else -1)
 
 
+def format_year(year: int) -> str:
+    return f"-{abs(year):04d}" if year < 0 else f"{year:04d}"
+
+
 def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
     """Parse date/datetime string arrays across both in-range ns and out-of-ns years."""
     # pandas can silently normalize invalid minutes into additional hours.
@@ -303,6 +307,9 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
         if ":" in s and (match := _ISO_OFFSET_SUFFIX.search(s)):
             _offset_minutes(match[1])
     try:
+        # pandas can drop the minus sign on a short year (legacy '-050').
+        if any(s.lstrip().startswith("-") for s in strs):
+            raise ValueError("signed year")
         try:
             idx = pd.to_datetime(strs, format="mixed")
         except (OverflowError, pd.errors.OutOfBoundsDatetime):
@@ -317,14 +324,14 @@ def _parse_iso_strings_to_dt64(strs: list[str]) -> np.ndarray:
             m_iso = _ISO_FALLBACK_RE.match(str(s))
             if m_iso:
                 yy, mo, dd, hh, mm, ss, tz = m_iso.groups()
-                dt_s = np.datetime64(f"{int(yy):04d}-{int(mo):02d}-{int(dd):02d}T{int(hh or 0):02d}:{int(mm or 0):02d}:{int(ss or 0):02d}", "s")
+                dt_s = np.datetime64(f"{format_year(int(yy))}-{int(mo):02d}-{int(dd):02d}T{int(hh or 0):02d}:{int(mm or 0):02d}:{int(ss or 0):02d}", "s")
                 if tz and tz != "Z":
                     dt_s -= np.timedelta64(_offset_minutes(tz), "m")
                 parsed.append(dt_s)
             else:
                 key = date_to_ymd_key(s)
                 y, m, d = key // 10000, (key % 10000) // 100, key % 100
-                parsed.append(np.datetime64(f"{y:04d}-{m:02d}-{d:02d}T00:00:00", "s"))
+                parsed.append(np.datetime64(f"{format_year(y)}-{m:02d}-{d:02d}T00:00:00", "s"))
         return np.array(parsed, dtype="datetime64[s]")
     if idx.isna().any():
         raise ValueError("time axis contains NaT values")
@@ -381,7 +388,10 @@ def encode_time_axis(
             _check_strictly_increasing(decoded, vectorized=False)
             years, months, days = _extract_ymd_from_objects(decoded, decoded.size)
             if not is_non_gregorian_calendar(eff_cal) and _years_in_ns_range(years):
-                iso = [f"{t.year:04d}-{t.month:02d}-{t.day:02d}T{t.hour:02d}:{t.minute:02d}:{t.second:02d}" for t in decoded]
+                iso = [
+                    f"{t.year:04d}-{t.month:02d}-{t.day:02d}T{t.hour:02d}:{t.minute:02d}:{t.second:02d}.{int(getattr(t, 'microsecond', 0)):06d}"
+                    for t in decoded
+                ]
                 raw = np.array(iso, dtype="datetime64[ns]")
             else:
                 raw = decoded
@@ -619,14 +629,28 @@ def coerce_time_for_zarr(det_time: np.ndarray) -> np.ndarray:
 
             # xarray's Zarr/CF encoder falls back to cftime.date2num for years outside 1..9999,
             # which rejects raw datetime64 ints unless given cftime objects directly.
+            unit_code = np.datetime_data(arr.dtype)[0]
+            has_subsec = unit_code not in ("Y", "M", "W", "D", "h", "m", "s") and not bool(
+                np.array_equal(arr, dt_s)
+            )
+            dt_src = arr.astype("datetime64[us]") if has_subsec else dt_s
             cft = []
-            for st in np.datetime_as_string(dt_s, unit="s"):
+            for st in np.datetime_as_string(dt_src, unit="us" if has_subsec else "s"):
                 date_p, time_p = str(st).split("T")
                 neg = date_p.startswith("-")
                 dp = date_p[1:] if neg else date_p
                 yp, mp, dp_day = dp.split("-")
-                hh, mm, ss = time_p.split(":")
-                cft.append(cftime.DatetimeProlepticGregorian(-int(yp) if neg else int(yp), int(mp), int(dp_day), int(hh), int(mm), int(ss)))
+                if "." in time_p:
+                    hms, frac = time_p.split(".", 1)
+                    us_val = int(frac.ljust(6, "0")[:6])
+                else:
+                    hms, us_val = time_p, 0
+                hh, mm, ss = hms.split(":")
+                cft.append(
+                    cftime.DatetimeProlepticGregorian(
+                        -int(yp) if neg else int(yp), int(mp), int(dp_day), int(hh), int(mm), int(ss), us_val
+                    )
+                )
             return np.asarray(cft, dtype=object)
     return arr
 
@@ -637,32 +661,54 @@ def format_date_column(raw_time: np.ndarray, indices: np.ndarray, is_cftime: boo
         if indices.size == 0:
             return pa.array([], type=pa.string())
         selected = raw_time[indices]
-        return pa.array([f"{t.year:04d}-{t.month:02d}-{t.day:02d}" for t in selected], type=pa.string())
+        return pa.array([f"{format_year(t.year)}-{t.month:02d}-{t.day:02d}" for t in selected], type=pa.string())
     target_dtype = f"datetime64[{res}]"
     if indices.size == 0:
         return np.array([], dtype=target_dtype)
     selected = raw_time[indices]
     if np.issubdtype(selected.dtype, np.datetime64):
         return selected.astype("datetime64[D]").astype(target_dtype, copy=False)
-    return np.array([f"{t.year:04d}-{t.month:02d}-{t.day:02d}" for t in selected], dtype=target_dtype)
+    return np.array([f"{format_year(t.year)}-{t.month:02d}-{t.day:02d}" for t in selected], dtype=target_dtype)
 
-def dates_to_yyyymmdd(arr: Any) -> np.ndarray:
-    """Convert Arrow/NumPy datetime, cftime, or ISO string date column to int32 YYYYMMDD."""
+def date_keys(arr: Any) -> np.ndarray:
+    """Chronological year * 10000 + MMDD keys, including within negative years."""
     if len(arr) == 0:
-        return np.array([], dtype=np.int32)
+        return np.array([], dtype=np.int64)
     np_arr = arr.to_numpy(zero_copy_only=False) if isinstance(arr, (pa.Array, pa.ChunkedArray)) else np.asarray(arr)
     if np.issubdtype(np_arr.dtype, np.datetime64):
-        try:
-            idx = pd.DatetimeIndex(np_arr.astype("datetime64[s]", copy=False))
-            return idx.year.to_numpy(dtype=np.int32) * 10000 + idx.month.to_numpy(dtype=np.int32) * 100 + idx.day.to_numpy(dtype=np.int32)
-        except (OverflowError, pd.errors.OutOfBoundsDatetime):
-            d_strs = np.datetime_as_string(np_arr, unit="D")
-            return np.fromiter((date_to_ymd_key(str(ds).lstrip("+")) for ds in d_strs), dtype=np.int32, count=len(d_strs))
-    return np.fromiter((date_to_ymd_key(s if hasattr(s, "year") else str(s)) for s in np_arr), dtype=np.int32, count=len(np_arr))
+        y, m, d = _ymd_from_datetime64(np_arr.astype("datetime64[s]", copy=False))
+        return y.astype(np.int64) * 10000 + m * 100 + d
+    return np.fromiter((date_to_ymd_key(s if hasattr(s, "year") else str(s)) for s in np_arr), dtype=np.int64, count=len(np_arr))
+
+
+def keys_to_yyyymmdd(keys: np.ndarray) -> np.ndarray:
+    """Sign the entire YYYYMMDD magnitude for storage, never for sorting."""
+    out = keys.copy()
+    neg = out < 0
+    out[neg] -= 2 * (out[neg] % 10000)
+    limits = np.iinfo(np.int32)
+    if np.any(out < limits.min) or np.any(out > limits.max):
+        raise OverflowError("Event date exceeds the int32 YYYYMMDD storage range")
+    return out.astype(np.int32)
+
+
+def dates_to_yyyymmdd(arr: Any) -> np.ndarray:
+    """Convert a date column to signed int32 YYYYMMDD for export."""
+    return keys_to_yyyymmdd(date_keys(arr))
+
+
+def yyyymmdd_key(value: int) -> int:
+    """Restore chronological order for signed entries, including legacy rows."""
+    return value + 2 * (-value % 10000) if value < 0 and -value % 10000 <= 1231 else value
 
 def yyyymmdd_to_dates(vals: np.ndarray, *, calendar: str | None = None, date_resolution: str | None = None) -> np.ndarray | pa.Array:
     """Convert int32 YYYYMMDD back to datetime64[ns]/datetime64[s] or ISO strings consistently."""
     vals = np.asarray(vals, dtype=np.int64)
+    # Legacy files stored negative keys directly: their absolute suffix is
+    # 8769..9899, disjoint from the 0101..1231 suffix of signed YYYYMMDD.
+    if np.any(vals < 0):
+        vals = vals.copy()
+        vals[vals < 0] = [yyyymmdd_key(int(v)) for v in vals[vals < 0]]
     use_str = is_non_gregorian_calendar(calendar) or date_resolution == "cftime"
     if vals.size == 0:
         if use_str:
@@ -671,7 +717,7 @@ def yyyymmdd_to_dates(vals: np.ndarray, *, calendar: str | None = None, date_res
     y = vals // 10000
     m = (vals % 10000) // 100
     d = vals % 100
-    iso = [f"{int(yi):04d}-{int(mi):02d}-{int(di):02d}" for yi, mi, di in zip(y, m, d, strict=False)]
+    iso = [f"{format_year(int(yi))}-{int(mi):02d}-{int(di):02d}" for yi, mi, di in zip(y, m, d, strict=False)]
     if use_str:
         return pa.array(iso, type=pa.string())
     target_dtype = "datetime64[s]" if (date_resolution == "s" or not _years_in_ns_range(y)) else "datetime64[ns]"
@@ -691,6 +737,11 @@ def parse_csv_date_series(series: pd.Series, *, calendar: str | None = None, dat
         return yyyymmdd_to_dates(series.to_numpy(dtype=np.int64), calendar=calendar, date_resolution=date_resolution)
     if use_str:
         return series.astype("string")
+    if series.astype(str).str.startswith("-").any():
+        try:
+            return _parse_iso_strings_to_dt64(series.astype(str).tolist())
+        except ValueError:
+            return series.astype("string")
     if date_resolution == "s":
         try:
             return np.array(series.astype(str).tolist(), dtype="datetime64[s]")
@@ -713,8 +764,17 @@ def parse_csv_date_series(series: pd.Series, *, calendar: str | None = None, dat
         except Exception:
             return series.astype("string")
 
+_CF_EPOCH_DT64_UNITS: dict[str, tuple[str, float]] = {
+    "seconds since 1970-01-01 00:00:00": ("s", 86_400.0),
+    "milliseconds since 1970-01-01 00:00:00": ("ms", 86_400_000.0),
+    "microseconds since 1970-01-01 00:00:00": ("us", 86_400_000_000.0),
+    "nanoseconds since 1970-01-01 00:00:00": ("ns", 86_400_000_000_000.0),
+}
+_F64_EXACT_INT_MAX = (1 << 53) - 1
+
+
 def time_to_cf_days(raw_time: np.ndarray) -> tuple[np.ndarray, str, str]:
-    """Encode a 1D time array into float64 numeric days for NetCDF/MAT/NPZ storage."""
+    """Encode a 1D time array into float64 numeric days."""
     if raw_time.size == 0:
         return np.array([], dtype=np.float64), CF_TIME_UNITS, "proleptic_gregorian"
     if np.issubdtype(raw_time.dtype, np.datetime64):
@@ -730,22 +790,93 @@ def time_to_cf_days(raw_time: np.ndarray) -> tuple[np.ndarray, str, str]:
     secs = np.asarray(raw_time, dtype="datetime64[s]").astype(np.int64)
     return (secs / 86_400.0).astype(np.float64), CF_TIME_UNITS, "proleptic_gregorian"
 
+
+def encode_cf_time_for_storage(raw_time: np.ndarray) -> tuple[np.ndarray, str, str]:
+    """Encode a 1D time coordinate for lossless NetCDF/MAT/NPZ round-tripping, preserving subseconds."""
+    if raw_time.size == 0:
+        return np.array([], dtype=np.float64), CF_TIME_UNITS, "proleptic_gregorian"
+    if np.issubdtype(raw_time.dtype, np.datetime64):
+        unit_code = np.datetime_data(raw_time.dtype)[0]
+        if unit_code in ("Y", "M", "W", "D", "h", "m", "s") or bool(np.array_equal(raw_time, raw_time.astype("datetime64[s]"))):
+            secs = raw_time.astype("datetime64[s]").astype(np.int64)
+            return (secs / 86_400.0).astype(np.float64), CF_TIME_UNITS, "proleptic_gregorian"
+        for dt_unit, cf_unit in (
+            ("ms", "milliseconds since 1970-01-01 00:00:00"),
+            ("us", "microseconds since 1970-01-01 00:00:00"),
+            ("ns", "nanoseconds since 1970-01-01 00:00:00"),
+        ):
+            casted = raw_time.astype(f"datetime64[{dt_unit}]")
+            if bool(np.array_equal(casted, raw_time)):
+                vals = casted.astype(np.int64)
+                if not bool(np.array_equal(vals.astype(f"datetime64[{dt_unit}]"), raw_time)):
+                    continue
+                return vals, cf_unit, "proleptic_gregorian"
+        raise ValueError(
+            "Subsecond time coordinate exceeds the exact representable range for CF storage."
+        )
+    first = raw_time[0]
+    if hasattr(first, "calendar"):
+        import cftime
+
+        cal = str(first.calendar)
+        micros = [int(getattr(x, "microsecond", 0)) for x in raw_time]
+        has_time_of_day = any(
+            int(getattr(x, "hour", 0)) or int(getattr(x, "minute", 0)) or int(getattr(x, "second", 0))
+            for x in raw_time
+        )
+        if any(micros):
+            unit = (
+                "milliseconds since 1970-01-01 00:00:00"
+                if all(m % 1000 == 0 for m in micros)
+                else "microseconds since 1970-01-01 00:00:00"
+            )
+            vals = np.asarray(cftime.date2num(raw_time, units=unit, calendar=cal))
+            if vals.dtype.kind == "i":
+                return vals.astype(np.int64), unit, cal
+            return np.asarray(vals, dtype=np.float64), unit, cal
+        if has_time_of_day:
+            unit = "seconds since 1970-01-01 00:00:00"
+            vals = np.asarray(cftime.date2num(raw_time, units=unit, calendar=cal))
+            if vals.dtype.kind == "i":
+                return vals.astype(np.int64), unit, cal
+            return np.asarray(vals, dtype=np.float64), unit, cal
+        days = cftime.date2num(raw_time, units=CF_TIME_UNITS, calendar=cal)
+        return np.asarray(days, dtype=np.float64), CF_TIME_UNITS, cal
+    return time_to_cf_days(raw_time)
+
+
 def cf_days_to_time(t_days: np.ndarray, t_units: str, t_cal: str) -> np.ndarray:
-    """Decode float64 CF days back to datetime64[ns]/[s] or cftime object array."""
-    t_days = np.asarray(t_days, dtype=np.float64).reshape(-1)
-    if t_days.size == 0:
+    """Decode CF numeric time values back to datetime64[ns]/[us]/[ms]/[s] or cftime object array."""
+    raw = np.asarray(t_days).reshape(-1)
+    if raw.size == 0:
         return np.array([], dtype="datetime64[ns]")
     cal_l = str(t_cal).lower()
+    if t_units in _CF_EPOCH_DT64_UNITS:
+        dt_unit, per_day = _CF_EPOCH_DT64_UNITS[t_units]
+        min_days = float(np.min(raw.astype(np.float64))) / per_day
+        can_use_dt64 = cal_l == "proleptic_gregorian" or (cal_l in ("standard", "gregorian") and min_days >= -141427.0)
+        if can_use_dt64:
+            vals_i64 = raw.astype(np.int64, copy=False) if raw.dtype.kind in "iu" else np.round(raw.astype(np.float64)).astype(np.int64)
+            dt = vals_i64.astype(f"datetime64[{dt_unit}]")
+            if dt_unit == "ns":
+                return dt
+            yrs = dt.astype("datetime64[Y]").astype(np.int64) + 1970
+            return dt.astype("datetime64[ns]") if _years_in_ns_range(yrs) else dt
+        import cftime
+
+        return np.asarray(cftime.num2date(raw, units=t_units, calendar=t_cal), dtype=object)
+
+    t_days_f = np.asarray(raw, dtype=np.float64)
     # 1582-10-15 is -141427 days since 1970-01-01; earlier standard/gregorian dates follow Julian rules.
-    can_use_dt64 = t_units == CF_TIME_UNITS and (cal_l == "proleptic_gregorian" or (cal_l in ("standard", "gregorian") and float(np.min(t_days)) >= -141427.0))
+    can_use_dt64 = t_units == CF_TIME_UNITS and (cal_l == "proleptic_gregorian" or (cal_l in ("standard", "gregorian") and float(np.min(t_days_f)) >= -141427.0))
     if can_use_dt64:
-        secs = np.round(t_days * 86_400.0).astype(np.int64)
+        secs = np.round(t_days_f * 86_400.0).astype(np.int64)
         dt_s = secs.astype("datetime64[s]")
         yrs = dt_s.astype("datetime64[Y]").astype(np.int64) + 1970
         return dt_s.astype("datetime64[ns]") if _years_in_ns_range(yrs) else dt_s
     import cftime
 
-    return np.asarray(cftime.num2date(t_days, units=t_units, calendar=t_cal), dtype=object)
+    return np.asarray(cftime.num2date(t_days_f, units=t_units, calendar=t_cal), dtype=object)
 
 def effective_feb29_mode(cal: CalendarInfo, requested_mode: str) -> str:
     """Adapt feb29_mode for non-leap / 360-day / all-leap / monthly calendars."""

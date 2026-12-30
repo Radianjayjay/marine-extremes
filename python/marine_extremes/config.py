@@ -561,8 +561,9 @@ def plan_from_config(config_path: str | Path, *, shard=None, zarr_region=False, 
     return _run_config(config_path, shard=shard, zarr_region=True if zarr_region else None, dry_run=True, resume=resume)
 
 
-def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=False, resume=False):
-    cfg = _load_config(path)
+def _run_config(path, *, cfg=None, shard=None, zarr_region=None, init_count=None, dry_run=False, resume=False):
+    if cfg is None:
+        cfg = _load_config(path)
     if "data" not in cfg or cfg["data"] is None:
         raise ValueError("Config must specify 'data'.")
 
@@ -619,7 +620,7 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
                 or any(mask_cfg.get(k) is not None for k in ("exclude_value", "exclude_range", "valid_range"))
             )
             if needs_input_ds:
-                ds, _ = open_path_dataset(data)
+                ds, _ = open_path_dataset(data, time_dim=detect_kwargs.get("time_dim", "auto"))
                 closers.append(ds)
         mask = (
             _parse_mask(
@@ -655,7 +656,7 @@ def _run_config(path, *, shard=None, zarr_region=None, init_count=None, dry_run=
                 if fmt != "zarr":
                     raise ValueError("--init-zarr requires a .zarr output.")
                 out = align_out_suffix(Path(out), fmt, out_fmt)
-            for key in ("shard", "zarr_region", "progress", "memory_limit", "mat_layout", "clim_out", "io_strategy", "spool_dir", "cache_dir", "provenance"):
+            for key in ("shard", "zarr_region", "progress", "memory_limit", "mat_layout", "clim_out", "io_strategy", "spool_dir", "cache_dir"):
                 detect_kwargs.pop(key, None)
             return init_zarr_output(
                 data, out, shard_count=init_count, var=var, baseline=baseline, mask=mask, **detect_kwargs

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import tempfile
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -23,7 +22,14 @@ from marine_extremes.baselines import (
 )
 from marine_extremes.calendar import effective_feb29_mode, encode_time_axis
 from marine_extremes.compat import _normalize_event_mode, _resolve_float_dtype, resolve_compat
-from marine_extremes.execution import _ASYNC_SAFE_SINK_FORMATS, _TileLayout, choose_io_strategy, prepare_output
+from marine_extremes.execution import (
+    _ASYNC_SAFE_SINK_FORMATS,
+    _is_severe_spool_fallback,
+    _TileLayout,
+    choose_io_strategy,
+    float32_spool_hint,
+    prepare_output,
+)
 from marine_extremes.io import GRID_CAPABLE_FORMATS, align_out_suffix, resolve_out_format
 from marine_extremes.masking import LazyMask, unwrap_lazy_mask_spec
 from marine_extremes.parameters import _detection_params
@@ -121,19 +127,7 @@ def _outputs(data, mask, base, out, out_format, mat_layout, clim_out, shard, zar
 
 
 def _scratch_path(spool_dir, out, size):
-    """Approximate resolve_spool_root without gettempdir's write-and-unlink probe."""
-    if spool_dir is not None:
-        return Path(spool_dir)
-    names = (*runtime._SCHEDULER_SCRATCH_VARS, "TMPDIR", "TEMP", "TMP")
-    paths = [Path(os.environ[name]) for name in names if os.environ.get(name)]
-    if tempfile.tempdir is not None:
-        paths.append(Path(tempfile.tempdir))
-    paths.extend([Path("/tmp"), Path("/var/tmp"), Path("/usr/tmp"), Path.cwd()])
-    if out is not None:
-        paths.append(out.parent)
-    available = [p for p in paths if p.is_dir() and runtime._safe_spool_space_ok(p, size)]
-    return next((p for p in available if not runtime.is_network_filesystem(p)[0]),
-                available[0] if available else paths[0])
+    return runtime._select_spool_root(spool_dir, out, size)[0]
 
 
 def _tiles(prepared, spec, budget):
@@ -168,6 +162,7 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
     flat_bounds = ctx.shard_bounds.flat_filter if ctx.shard_bounds else None
     read_tile, _, _ = streaming._bounding_rows_tile(opened, flat_bounds)
     size = read_tile.n_pixels * nt * dtype.itemsize
+    budget -= prepared.schedule_bytes
     tiles = _tiles(prepared, spec, budget)
     selected = tiles.stop - tiles.start
     feasible = True
@@ -206,13 +201,24 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
         if network:
             warnings.append(f"Spool path {root} is on a network filesystem ({fs}).")
             recommendations.append("Use node-local scratch for spool_dir.")
-        if spool and not runtime._safe_spool_space_ok(root, spool):
-            warnings.append(f"Spool needs {math.ceil(1.15 * spool)} free bytes in a writable directory at {root}.")
-            recommendations.append("Choose a writable spool directory with more free space.")
-            if requested == "auto" and cache_dir is None:
-                strategy, reason, spool = "tile", "spool directory inaccessible or insufficient disk space", 0
-            else:
-                feasible = False
+        if spool:
+            try:
+                ok_space, required, free = runtime.check_spool_disk_space(root, spool)
+            except OSError:
+                ok_space, required, free = False, math.ceil(1.15 * spool), 0
+            reason += f" [spool_root='{root}', free={free / 2**20:.1f} MiB, req={required / 2**20:.1f} MiB]"
+            if not (ok_space and runtime._safe_spool_space_ok(root, spool)):
+                severe = _is_severe_spool_fallback(spool, len(tiles), opened.source_file_count)
+                warnings.append(
+                    f"Spool needs ~{required / 2**20:.1f} MiB free in a writable directory at '{root}' "
+                    f"(available {free / 2**20:.1f} MiB; checked on this host — if planning on a login node, "
+                    "run --dry-run on a compute node or pass spool_dir=...)."
+                )
+                recommendations.append("Choose a writable spool directory with more free space or use io_strategy='tile'.")
+                if requested == "auto" and cache_dir is None and not severe:
+                    strategy, reason, spool = "tile", "spool directory inaccessible or insufficient disk space", 0
+                else:
+                    feasible = False
 
     workers = 1
     if preread or spool:
@@ -255,7 +261,7 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
     if opened.mask is not None or pixel_mask:
         mask_bytes += spec.total_pixels if pixel_mask else math.prod(opened.mask.shape)
     extra_pixel = 8 * prepared.extra_curves_count * nd
-    baseline_mask = int(mask_bytes + largest * extra_pixel)
+    baseline_mask = int(mask_bytes + largest * extra_pixel + prepared.schedule_bytes)
     # A raw external reference and the target are separate reads. Include its active
     # buffer in the baseline column, leaving the total unchanged.
     reference = 0
@@ -278,12 +284,12 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
         tile_item = dtype.itemsize
         frame = read_tile.n_pixels * (max(raw_item, tile_item) + tile_item + 4)
         batch_budget = min(2 * 1024**3, max(8 * 1024**2, budget // 4))
-        peak = max(peak, mask_bytes + max(frame, min(2 * size, batch_budget)))
+        peak = max(peak, mask_bytes + prepared.schedule_bytes + max(frame, min(2 * size, batch_budget)))
     cap = host.get("hard_cap_bytes")
     available = host.get("avail_bytes")
     limit = min(v for v in (cap, available) if v is not None)
-    if cap is not None and budget > cap:
-        warnings.append(f"Explicit tile budget {budget} bytes exceeds hard quota {cap} bytes.")
+    if cap is not None and budget + prepared.schedule_bytes > cap:
+        warnings.append(f"Explicit tile budget {budget + prepared.schedule_bytes} bytes exceeds hard quota {cap} bytes.")
         recommendations.append("Use memory_limit='auto' or request a larger allocation.")
         feasible = False
     minimum = work_pixel + extra_pixel
@@ -301,6 +307,9 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
         feasible = False
     if selected and minimum > budget:
         warnings.append(f"The minimum tile estimate ({minimum} bytes) exceeds the tile budget.")
+    if spool >= 8 * 1024**3 or preread >= 8 * 1024**3 or not feasible:
+        if hint := float32_spool_hint(opened, dtype):
+            recommendations.append(hint)
     if primary is not None or side is not None:
         warnings.append("Output bytes are uncompressed grid payloads only. Event rows, coordinates and headers are excluded.")
     threads = runtime._parse_leading_positive_int(os.getenv("RAYON_NUM_THREADS")) or host.get("cpu_quota") or os.cpu_count() or 1
@@ -322,7 +331,7 @@ def _estimate(prepared, spec, *, data, region, shard, budget, host, fmt, primary
 @streaming.metadata_only()
 def plan(
     data, *, var=None, baseline=None, event="high", freq="daily", region=None, mask=None, shard=None,
-    out=None, clim_out=None, out_format=None, memory_limit="auto", io_strategy="auto", working_dtype="float64",
+    out=None, clim_out=None, out_format=None, memory_limit="auto", io_strategy="auto", working_dtype="float32",
     spool_dir=None, cache_dir=None, return_clim=None, return_intensity=None, return_daily_category=None,
     return_event_category=None, return_diagnostics=False, return_valid_count=False, zarr_region=False,
     time=None, time_dim="auto", squeeze_singleton=False, detect_period=None, compat="standard", calendar=None,
@@ -411,13 +420,19 @@ def plan(
             eff_return_n_valid=return_valid_count and (grids or side is not None), has_clim_out=side is not None,
             shard_outer_slice=outer, full_spatial_shape=bounds.full_spatial_shape if bounds else opened.spatial_shape,
             shard_bounds=bounds, planning_warnings=warnings,
+            memory_limit=budget,
         )
         from marine_extremes.io.layout import output_parts
 
         parts = output_parts(output_layout, lat_chunk_size, primary, fmt, shard, ctx, [side] if side else [])
         if parts:
-            warnings.append(f"{len(parts)} NetCDF files: {parts[0].path} ... {parts[-1].path}. "
-                            "Disk estimate excludes the temporary full result and repeated climatologies.")
+            temporal = parts[0].dim == opened.time_dim
+            extra = f" plus {len(parts)} copies of climatology/trend grids" if temporal else ""
+            warnings.append(
+                f"{len(parts)} NetCDF files: {parts[0].path} ... {parts[-1].path}. "
+                f"Before atomic publish, the temporary combined file and all split files coexist on disk{extra}; "
+                "disk estimate excludes that temporary staging footprint."
+            )
         # Construct calendar schedules only. Do not inherit/materialize a mask on an external spool.
         aligned_mask, opened.mask = opened.mask, None
         prepared = prepare_baseline(base, ctx)

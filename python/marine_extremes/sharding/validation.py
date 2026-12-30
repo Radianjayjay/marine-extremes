@@ -320,6 +320,22 @@ def verify_clim(
             ds.close()
 
 
+def _resolve_recorded_clim_path(recorded: Any, shard_path: Path) -> Path | None:
+    if not recorded:
+        return None
+    p = Path(str(recorded))
+    if p.is_absolute():
+        return p.resolve()
+    if p.parent != Path(".") and p.exists():
+        return p.resolve()
+    sibling = shard_path.parent / p.name
+    if sibling.exists():
+        return sibling.resolve()
+    if p.exists():
+        return p.resolve()
+    return sibling.resolve()
+
+
 def open_verified_shard(
     out_path: Path,
     bounds: Any,
@@ -361,6 +377,30 @@ def open_verified_shard(
                 _verify_arrays(out_path, {n: (sh, dt) for n, _, sh, dt, _ in spec.grid_var_specs()}, opens_result=True)
             result = DetectResult.open(out_path)
             verify_shard_identity(result.metadata, spec.attrs)
+            if fmt == "parquet":
+                import math
+
+                from marine_extremes.io.tabular import verify_parquet_shard
+
+                if result.events is None:
+                    raise ValueError("Shard events are missing.")
+                n_pixels = int(math.prod(result.events.spatial_shape)) if result.events.spatial_shape else 1
+                pixel_start = (
+                    int(result.metadata.get("shard_flat_start", 0))
+                    if result.metadata.get("shard_outer_start") is not None
+                    else 0
+                )
+                verify_parquet_shard(
+                    out_path,
+                    spec.attrs.get("experiment_hash"),
+                    result.events.grid_offsets,
+                    n_pixels,
+                    pixel_start=pixel_start,
+                )
+        if clim_out is not None:
+            recorded_clim = _resolve_recorded_clim_path(result.metadata.get("clim_out"), out_path)
+            if recorded_clim is None or recorded_clim != clim_out.resolve():
+                raise ValueError("Shard companion clim_out path mismatch.")
         if result.events is None:
             raise ValueError("Shard events are missing.")
         result.metadata["resumed"] = True

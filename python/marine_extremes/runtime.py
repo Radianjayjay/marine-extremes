@@ -424,11 +424,6 @@ def _cgroup_memory_limits() -> tuple[int | None, int | None]:
     return (min(caps) if caps else None), (min(avails) if avails else None)
 
 
-def _cgroup_memory_cap_bytes() -> int | None:
-    cap, _ = _cgroup_memory_limits()
-    return cap
-
-
 def _nofile_limits() -> tuple[int | None, int | None]:
     try:
         import resource
@@ -598,6 +593,17 @@ def _spool_lock_held(path: Path) -> bool:
     return False
 
 
+def _tree_is_stale(path: Path, cutoff: float) -> bool:
+    """Stop on the first recent entry. Propagate scan errors so callers keep the tree."""
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                return False
+            if entry.is_dir(follow_symlinks=False) and not _tree_is_stale(Path(entry.path), cutoff):
+                return False
+    return True
+
+
 def sweep_stale_spools(spool_root: Path, *, max_age_seconds: float = 86400.0) -> int:
     """Best-effort cleanup of abandoned temporary .mx_spool_* directories older than max_age_seconds."""
     import shutil
@@ -619,19 +625,7 @@ def sweep_stale_spools(spool_root: Path, *, max_age_seconds: float = 86400.0) ->
             st = entry.stat()
             if (now - st.st_mtime) < max_age_seconds or _spool_lock_held(entry / ".mx.lock"):
                 continue
-            fresh = False
-            for cur_root, dirnames, filenames in os.walk(entry):
-                for name in (*dirnames, *filenames):
-                    try:
-                        if now - os.lstat(os.path.join(cur_root, name)).st_mtime < max_age_seconds:
-                            fresh = True
-                            break
-                    except OSError:
-                        fresh = True
-                        break
-                if fresh:
-                    break
-            if fresh:
+            if not _tree_is_stale(entry, now - max_age_seconds):
                 continue
             shutil.rmtree(entry, ignore_errors=True)
             if not entry.exists():
@@ -646,10 +640,16 @@ def resolve_spool_root(
     out_path: Path | None,
     expected_bytes: int,
 ) -> tuple[Path, bool, str | None]:
+    selected = _select_spool_root(spool_dir, out_path, expected_bytes)
+    if spool_dir is not None:
+        sweep_stale_spools(selected[0])
+    return selected
+
+
+def _select_spool_root(spool_dir, out_path, expected_bytes):
     """Choose the fastest spool directory with sufficient space, preferring HPC local scratch then local temp."""
     if spool_dir is not None:
         p = Path(spool_dir)
-        sweep_stale_spools(p)
         is_net, fs = is_network_filesystem(p)
         return p, is_net, fs
 
@@ -671,7 +671,12 @@ def resolve_spool_root(
 
     tmp: Path | None
     try:
-        tmp = Path(tempfile.gettempdir())
+        if tempfile.tempdir is not None:
+            tmp = Path(tempfile.gettempdir())
+        else:
+            # Avoid gettempdir's write probe and its last-resort current directory.
+            candidates = map(Path, tempfile._candidate_tempdir_list()[:-1])
+            tmp = next((p.absolute() for p in candidates if p.is_dir() and os.access(p, os.W_OK)), None)
     except OSError:
         tmp = None
 

@@ -223,17 +223,32 @@ def _detection_params(
     }
 
 
-def _experiment_metadata(params, base, input_hash, cal_det, tile_dtype) -> dict[str, Any]:
+def _experiment_metadata(
+    params,
+    base,
+    input_hash,
+    cal_det,
+    tile_dtype,
+    *,
+    var: str | None = None,
+    time_dim: str | None = "auto",
+    include_zarr_chunks: bool = True,
+) -> dict[str, Any]:
     from marine_extremes import __version__
 
     fields = {
-        **params, "marine_extremes_version": __version__, "provenance_schema": 2,
+        **params, "marine_extremes_version": __version__, "provenance_schema": 3,
         "working_dtype": str(tile_dtype), "compute_dtype": "float64", "calendar": cal_det.calendar,
         "detect_period": [str(cal_det.raw_time[0]), str(cal_det.raw_time[-1])],
         "det_time_len": len(cal_det.raw_time),
     }
     if input_hash is not None:
-        fields.update(input_hash=input_hash, baseline_hash=baseline_identity(base, cal_det))
+        fields.update(
+            input_hash=input_hash,
+            baseline_hash=baseline_identity(
+                base, cal_det, var=var, time_dim=time_dim, include_zarr_chunks=include_zarr_chunks
+            ),
+        )
         fields["experiment_hash"] = compute_shard_config_hash(fields)
     return fields
 

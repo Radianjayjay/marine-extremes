@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::compat::Feb29Mode;
 
@@ -138,79 +139,97 @@ pub fn build_window_plan(
             }
         }
         Feb29Mode::HeatwaveRSeries => {
-            // Replicates heatwaveR::ts2clm:
-            // Expand continuous time series so non-leap years have synthetic Feb 29 = 0.5*(Feb28+Mar1),
-            // then slide a non-wrapping +/- W window along the expanded series (clamped at ends),
-            // and interpolate DOY 60 from 59 & 61.
-            let mut expanded_refs: Vec<SampleRef> = Vec::with_capacity(n + n / 365 + 2);
-            let mut expanded_doys: Vec<u16> = Vec::with_capacity(n + n / 365 + 2);
-            let mut expanded_in_period: Vec<u8> = Vec::with_capacity(n + n / 365 + 2);
+            let refs = heatwaver_axis(clim_years, clim_doys);
+            heatwaver_window(&refs, clim_doys, clim_in_period, window_half_width)
+        }
+    }
+}
 
-            for t in 0..n {
-                expanded_refs.push(SampleRef::Direct(t as u32));
-                expanded_doys.push(clim_doys[t]);
-                expanded_in_period.push(clim_in_period[t]);
+pub(super) fn heatwaver_axis_len(years: &[i32], doys: &[u16]) -> usize {
+    doys.len() + synthetic_days(years, doys).count()
+}
 
-                // If this step is Feb 28 (DOY 59) and the next step is Mar 1 (DOY 61) of the SAME year,
-                // insert synthetic Feb 29 (DOY 60).
-                if clim_doys[t] == 59
-                    && t + 1 < n
-                    && clim_doys[t + 1] == 61
-                    && clim_years[t] == clim_years[t + 1]
-                {
-                    expanded_refs.push(SampleRef::Avg(t as u32, (t + 1) as u32));
-                    expanded_doys.push(60);
-                    expanded_in_period.push(clim_in_period[t] & clim_in_period[t + 1]);
-                }
-            }
+fn synthetic_days<'a>(years: &'a [i32], doys: &'a [u16]) -> impl Iterator<Item = usize> + 'a {
+    doys.windows(2)
+        .enumerate()
+        .filter_map(move |(t, pair)| (pair == [59, 61] && years[t] == years[t + 1]).then_some(t))
+}
 
-            let m = expanded_refs.len();
-            let mut positions = vec![Vec::new(); 366];
-            for pos in 0..m {
-                let d = expanded_doys[pos] as usize;
-                if expanded_in_period[pos] != 0 && (1..=366).contains(&d) {
-                    positions[d - 1].push(pos);
-                }
-            }
-            let mut runs = vec![Vec::new(); 366];
-            let mut expected = vec![0usize; 366];
-            for d_zero in 0..366 {
-                if d_zero == 59 {
-                    continue;
-                }
-                let mut total = 0usize;
-                let mut merged: Option<(usize, usize)> = None;
-                let mut emit = |start: usize, end: usize, list: &mut Vec<(u32, u32)>| {
-                    total += end - start;
-                    list.push((start as u32, (end - start) as u32));
-                };
-                for &pos in &positions[d_zero] {
-                    let lo = pos.saturating_sub(window_half_width);
-                    let hi = pos.saturating_add(window_half_width).min(m - 1) + 1;
-                    match &mut merged {
-                        Some((_, end)) if lo <= *end => *end = (*end).max(hi),
-                        Some(_) => {
-                            let (start, end) = merged.replace((lo, hi)).unwrap();
-                            emit(start, end, &mut runs[d_zero]);
-                        }
-                        None => merged = Some((lo, hi)),
-                    }
-                }
-                if let Some((start, end)) = merged {
+/// Synthetic Feb 29 values depend only on the calendar, never on the moving period.
+pub(super) fn heatwaver_axis(clim_years: &[i32], clim_doys: &[u16]) -> Arc<Vec<SampleRef>> {
+    let n = clim_doys.len();
+    let mut expanded_refs = Vec::with_capacity(heatwaver_axis_len(clim_years, clim_doys));
+    let mut synthetic = synthetic_days(clim_years, clim_doys).peekable();
+
+    for t in 0..n {
+        expanded_refs.push(SampleRef::Direct(t as u32));
+
+        // If this step is Feb 28 (DOY 59) and the next step is Mar 1 (DOY 61) of the SAME year,
+        // insert synthetic Feb 29 (DOY 60).
+        if synthetic.next_if_eq(&t).is_some() {
+            expanded_refs.push(SampleRef::Avg(t as u32, (t + 1) as u32));
+        }
+    }
+    Arc::new(expanded_refs)
+}
+
+pub(super) fn heatwaver_window(
+    expanded_refs: &Arc<Vec<SampleRef>>,
+    clim_doys: &[u16],
+    clim_in_period: &[u8],
+    window_half_width: usize,
+) -> WindowPlan {
+    let m = expanded_refs.len();
+    let mut positions = vec![Vec::new(); 366];
+    for (pos, &sample) in expanded_refs.iter().enumerate() {
+        // DOY 60 is interpolated after sampling. Synthetic values still
+        // participate in the non-wrapping windows around other days.
+        let SampleRef::Direct(index) = sample else {
+            continue;
+        };
+        let t = index as usize;
+        let d = clim_doys[t] as usize;
+        if clim_in_period[t] != 0 && (1..=366).contains(&d) {
+            positions[d - 1].push(pos);
+        }
+    }
+    let mut runs = vec![Vec::new(); 366];
+    let mut expected = vec![0usize; 366];
+    for d_zero in 0..366 {
+        if d_zero == 59 {
+            continue;
+        }
+        let mut total = 0usize;
+        let mut merged: Option<(usize, usize)> = None;
+        let mut emit = |start: usize, end: usize, list: &mut Vec<(u32, u32)>| {
+            total += end - start;
+            list.push((start as u32, (end - start) as u32));
+        };
+        for &pos in &positions[d_zero] {
+            let lo = pos.saturating_sub(window_half_width);
+            let hi = pos.saturating_add(window_half_width).min(m - 1) + 1;
+            match &mut merged {
+                Some((_, end)) if lo <= *end => *end = (*end).max(hi),
+                Some(_) => {
+                    let (start, end) = merged.replace((lo, hi)).unwrap();
                     emit(start, end, &mut runs[d_zero]);
                 }
-                expected[d_zero] = total;
-            }
-            WindowPlan {
-                year_len: 366,
-                samples: WindowSamples::HeatwaveRSeries {
-                    refs: expanded_refs,
-                    runs,
-                    expected,
-                },
-                interp_feb29_after: true,
+                None => merged = Some((lo, hi)),
             }
         }
+        if let Some((start, end)) = merged {
+            emit(start, end, &mut runs[d_zero]);
+        }
+        expected[d_zero] = total;
+    }
+    WindowPlan {
+        year_len: 366,
+        samples: WindowSamples::HeatwaveRSeries {
+            refs: Arc::clone(expanded_refs),
+            runs,
+            expected,
+        },
+        interp_feb29_after: true,
     }
 }
 

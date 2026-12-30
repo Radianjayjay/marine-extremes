@@ -12,7 +12,7 @@ import pyarrow as pa
 import xarray as xr
 
 from marine_extremes import geography
-from marine_extremes.calendar import time_to_cf_days
+from marine_extremes.calendar import encode_cf_time_for_storage
 from marine_extremes.catalog import (
     DATE_EVENT_COLS,
     DiskEventStore,
@@ -138,11 +138,11 @@ class _NetCDFWriter:
 
             if spec.has_ts:
                 ds.createDimension(spec.time_dim, int(spec.det_time.shape[0]))
-                t_days, t_units, t_cal = time_to_cf_days(spec.det_time)
-                v_t = ds.createVariable(spec.time_dim, "f8", (spec.time_dim,))
+                t_vals, t_units, t_cal = encode_cf_time_for_storage(spec.det_time)
+                v_t = ds.createVariable(spec.time_dim, "i8" if t_vals.dtype == np.int64 else "f8", (spec.time_dim,))
                 v_t.units = t_units
                 v_t.calendar = t_cal
-                v_t[:] = t_days
+                v_t[:] = t_vals
 
             units_str = str(spec.attrs.get("units", "")).strip()
             for name, dims, shape, dt, fill in spec.grid_var_specs():

@@ -225,17 +225,8 @@ def _hash_nc_variable(ncvar: Any, decoded_dtype: np.dtype[Any], *, max_chunk_byt
         return h.hexdigest()
     bytes_per_elem = 16 if dtype.kind == "c" else 8 if numeric else max(1, dtype.itemsize)
     max_elems = max(1, max_chunk_bytes // max(1, bytes_per_elem))
-    first = True
     for sl in _iter_bounded_slices(shape, max_elems):
-        chunk = _normalize_chunk(ncvar[sl])
-        if numeric or np.ma.isMaskedArray(chunk):
-            _hash_values_chunk(h, chunk)
-        else:
-            if not first:
-                h.update(b"|")
-            arr = np.asarray(chunk)
-            h.update(b"|".join(_attr_str(x).encode("utf-8") for x in arr.reshape(-1)))
-        first = False
+        _hash_values_chunk(h, _normalize_chunk(ncvar[sl]))
     return h.hexdigest()
 
 def _var_meta_for_xarray(var: xr.Variable, mask_and_scale: bool) -> _VarMeta:
@@ -261,6 +252,32 @@ def _var_meta_for_xarray(var: xr.Variable, mask_and_scale: bool) -> _VarMeta:
     compact = dtype in _COMPACT_DTYPES or np.dtype(var.encoding.get("dtype", dtype)) in _COMPACT_DTYPES
     return _VarMeta(dtype, read_mode, compact, normalized_units(var.attrs.get("units")))
 
+def _hash_one_string_elem(hasher: Any, elem: Any) -> None:
+    if elem is None or (isinstance(elem, (float, np.floating)) and np.isnan(elem)):
+        hasher.update(b"\x01")
+    elif isinstance(elem, (bytes, bytearray, np.bytes_)):
+        raw_b = bytes(elem)
+        hasher.update(b"\x02" + len(raw_b).to_bytes(8, "little") + raw_b)
+    else:
+        enc = _attr_str(elem).encode("utf-8")
+        hasher.update(b"\x00" + len(enc).to_bytes(8, "little") + enc)
+
+
+def _hash_string_elements(hasher: Any, values: Any) -> None:
+    if np.ma.isMaskedArray(values):
+        raw = np.asarray(np.ma.getdata(values)).reshape(-1)
+        mask = np.asarray(np.ma.getmaskarray(values)).reshape(-1)
+        for elem, is_masked in zip(raw, mask, strict=True):
+            if is_masked:
+                hasher.update(b"\x01")
+            else:
+                _hash_one_string_elem(hasher, elem)
+        return
+    arr = np.asarray(values).reshape(-1)
+    for elem in arr:
+        _hash_one_string_elem(hasher, elem)
+
+
 def _hash_values_chunk(hasher: Any, values: Any) -> None:
     arr = np.asarray(values)
     if np.ma.isMaskedArray(values):
@@ -276,8 +293,7 @@ def _hash_values_chunk(hasher: Any, values: Any) -> None:
             f = np.where(mask, np.nan, f)
             hasher.update(np.ascontiguousarray(f).tobytes())
         else:
-            payload = b"|".join(_attr_str(x).encode("utf-8") for x in np.asarray(data).reshape(-1))
-            hasher.update(payload)
+            _hash_string_elements(hasher, values)
     elif arr.dtype.kind in "iu":
         exact = arr.astype(np.int64 if arr.dtype.kind == "i" else np.uint64)
         hasher.update(np.ascontiguousarray(exact).tobytes())
@@ -287,8 +303,7 @@ def _hash_values_chunk(hasher: Any, values: Any) -> None:
         f = arr.astype(np.float64 if arr.dtype.kind == "f" else np.complex128)
         hasher.update(np.ascontiguousarray(f).tobytes())
     else:
-        payload = b"|".join(_attr_str(x).encode("utf-8") for x in arr.reshape(-1))
-        hasher.update(payload)
+        _hash_string_elements(hasher, arr)
 
 def _iter_bounded_slices(shape: tuple[int, ...], max_elems: int) -> Iterator[tuple[slice, ...]]:
     """Yield N-D slice tuples covering `shape` where each tile has at most `max_elems` elements."""
@@ -333,17 +348,9 @@ def _hash_variable(var: xr.Variable, *, max_chunk_bytes: int = 1024 * 1024) -> s
         return h.hexdigest()
     bytes_per_elem = 16 if dtype.kind == "c" else 8 if numeric else max(1, dtype.itemsize)
     max_elems = max(1, max_chunk_bytes // max(1, bytes_per_elem))
-    first = True
     for sl in _iter_bounded_slices(shape, max_elems):
         chunk = var.isel({dim: s for dim, s in zip(var.dims, sl, strict=True)}).values
-        if numeric or np.ma.isMaskedArray(chunk):
-            _hash_values_chunk(h, chunk)
-        else:
-            if not first:
-                h.update(b"|")
-            arr = np.asarray(chunk)
-            h.update(b"|".join(_attr_str(x).encode("utf-8") for x in arr.reshape(-1)))
-        first = False
+        _hash_values_chunk(h, chunk)
     return h.hexdigest()
 
 def _probe_cache_key(
@@ -456,12 +463,12 @@ def _probe_file_xarray(
                     schema_ok = False
             else:
                 schema_ok = False
-            static_hashes: dict[str, str] = {}
-            for vname, shape in hash_specs.items():
-                if vname not in ds.variables or ds.variables[vname].shape != shape:
-                    schema_ok = False
-                if vname in ds.coords or schema_ok:
-                    static_hashes[vname] = _hash_variable(ds.variables[vname])
+            # A mismatched schema is checked by the fallback on its own dimensions.
+            # A template's static coordinate may even vary with time in this file.
+            schema_ok = schema_ok and all(
+                name in ds.variables and ds.variables[name].shape == shape for name, shape in hash_specs.items()
+            )
+            static_hashes = {name: _hash_variable(ds.variables[name]) for name in hash_specs} if schema_ok else {}
             return _FileProbe(
                 path=path_str,
                 time_days=time_days,

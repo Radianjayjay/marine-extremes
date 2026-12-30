@@ -14,7 +14,8 @@ import numpy as np
 import xarray as xr
 
 from marine_extremes import _core, geography
-from marine_extremes.cf import resolve_time_dim
+from marine_extremes.calendar import _CF_TIME_UNITS_RE, format_year
+from marine_extremes.cf import _COMMON_TIME_DIM_NAMES, resolve_time_dim
 from marine_extremes.runtime import configure_runtime_threads, parse_memory_limit
 from marine_extremes.streaming import (
     _REGION_ALIAS_GROUPS,
@@ -47,6 +48,8 @@ def _check_bool_array(obj: Any, name: str) -> xr.DataArray | np.ndarray:
             f"{name} must have boolean dtype (True=keep, False=exclude), got dtype={arr.dtype!r}. "
             "Use mx.build_mask(...) to convert numeric values or auxiliary variables into a boolean mask."
         )
+    if np.ma.isMaskedArray(arr):
+        return np.asarray(np.ma.getdata(arr), dtype=bool) & ~np.asarray(np.ma.getmaskarray(arr), dtype=bool)
     return arr
 
 def _unwrap_0d_ndarray(val: Any) -> Any:
@@ -437,8 +440,6 @@ def _normalize_mask_rules(
 # Operand alignment helpers
 # ============================================================================
 
-_TIME_LIKE_DIMS = frozenset({"time", "valid_time", "time_counter", "ocean_time", "t"})
-
 def _is_file_backed_non_dask(obj: Any) -> bool:
     return isinstance(obj, xr.DataArray) and (not obj._in_memory) and (obj.chunks is None)
 
@@ -454,7 +455,7 @@ def _coord_preview(val: Any) -> str:
         hr = getattr(val, "hour", 0)
         mn = getattr(val, "minute", 0)
         sc = getattr(val, "second", 0)
-        return f"{val.year:04d}-{val.month:02d}-{val.day:02d}T{hr:02d}:{mn:02d}:{sc:02d}"
+        return f"{format_year(val.year)}-{val.month:02d}-{val.day:02d}T{hr:02d}:{mn:02d}:{sc:02d}"
     return repr(val)
 
 def _ymd_and_tod(val: Any) -> tuple[tuple[int, int, int], tuple[int, int, int]] | None:
@@ -463,10 +464,10 @@ def _ymd_and_tod(val: Any) -> tuple[tuple[int, int, int], tuple[int, int, int]] 
             if np.isnat(val):
                 return None
             s = str(np.datetime_as_string(val, unit="s"))
-            # Format: YYYY-MM-DDTHH:MM:SS
-            if len(s) >= 19 and s[4] == "-" and s[7] == "-" and s[10] == "T":
-                return (int(s[0:4]), int(s[5:7]), int(s[8:10])), (int(s[11:13]), int(s[14:16]), int(s[17:19]))
-            return None
+            date, clock = s.split("T")
+            y, m, d = date.rsplit("-", 2)
+            h, minute, second = clock.split(":")
+            return (int(y), int(m), int(d)), (int(h), int(minute), int(second))
         if hasattr(val, "year") and hasattr(val, "month") and hasattr(val, "day"):
             y, m, d = val.year, val.month, val.day
             if not (isinstance(y, (int, np.integer)) and isinstance(m, (int, np.integer)) and isinstance(d, (int, np.integer))):
@@ -482,8 +483,8 @@ def _ymd_and_tod(val: Any) -> tuple[tuple[int, int, int], tuple[int, int, int]] 
     return None
 
 def _dim_mismatch_hint(unknown: Sequence[str], allowed: Sequence[str]) -> str:
-    unk_time = [d for d in unknown if d.lower() in _TIME_LIKE_DIMS]
-    all_time = [d for d in allowed if d.lower() in _TIME_LIKE_DIMS]
+    unk_time = [d for d in unknown if d.lower() in _COMMON_TIME_DIM_NAMES]
+    all_time = [d for d in allowed if d.lower() in _COMMON_TIME_DIM_NAMES]
     if unk_time and all_time:
         return (
             f" Time dimension names differ ({unk_time[0]!r} vs {all_time[0]!r}); "
@@ -522,12 +523,34 @@ def _validate_align_time(align_time: str) -> Literal["exact", "date"]:
         raise ValueError(f"align_time must be one of {sorted(_ALIGN_TIME_MODES)}, got {align_time!r}.")
     return align_time  # type: ignore[return-value]
 
+def _is_time_axis_dim(da: xr.DataArray, dim: str) -> bool:
+    if str(dim).lower() in _COMMON_TIME_DIM_NAMES:
+        return True
+    if dim not in da.coords:
+        return False
+    coord = da.coords[dim]
+    if np.issubdtype(coord.dtype, np.datetime64):
+        return True
+    if str(coord.attrs.get("axis", "")).strip().upper() == "T":
+        return True
+    if str(coord.attrs.get("standard_name", "")).strip().lower() == "time":
+        return True
+    units = coord.attrs.get("units", coord.encoding.get("units"))
+    if isinstance(units, str) and _CF_TIME_UNITS_RE.match(units.strip()):
+        return True
+    if coord.dtype == object and coord.size > 0:
+        first = coord.values.flat[0]
+        if hasattr(first, "calendar") or _ymd_and_tod(first) is not None:
+            return True
+    return False
+
+
 def _maybe_rename_time_dim(da: xr.DataArray, allowed: Sequence[str], align_time: Literal["exact", "date"]) -> xr.DataArray:
     if align_time != "date":
         return da
     allowed_set = set(allowed)
-    unknown_time = [str(d) for d in da.dims if d not in allowed_set and str(d).lower() in _TIME_LIKE_DIMS]
-    target_time = [str(d) for d in allowed if str(d).lower() in _TIME_LIKE_DIMS and d not in da.dims]
+    unknown_time = [str(d) for d in da.dims if d not in allowed_set and str(d).lower() in _COMMON_TIME_DIM_NAMES]
+    target_time = [str(d) for d in allowed if str(d).lower() in _COMMON_TIME_DIM_NAMES and d not in da.dims]
     if len(unknown_time) == 1 and len(target_time) == 1:
         return da.rename({unknown_time[0]: target_time[0]})
     return da
@@ -608,7 +631,7 @@ def _align_da(
             both_dt64 = np.issubdtype(rv.dtype, np.datetime64) and np.issubdtype(dv.dtype, np.datetime64)
             is_time_cand = (
                 both_dt64
-                or str(d).lower() in _TIME_LIKE_DIMS
+                or str(d).lower() in _COMMON_TIME_DIM_NAMES
                 or (rv.dtype == object and _ymd_and_tod(rv[0]) is not None)
                 or (dv.dtype == object and _ymd_and_tod(dv[0]) is not None)
             )
@@ -1885,6 +1908,26 @@ def build_mask(
         for cand in (m_arr, aux):
             if isinstance(cand, xr.DataArray) and (ref_da is None or len(cand.dims) > len(ref_da.dims)):
                 ref_da = cand
+        if isinstance(m_arr, xr.DataArray) and isinstance(aux, xr.DataArray):
+            assert ref_da is not None
+            other = aux if ref_da is m_arr else m_arr
+            other = _maybe_rename_time_dim(other, list(ref_da.dims), eff_align)
+            extra = [d for d in other.dims if d not in ref_da.dims]
+            if extra:
+                ref_time_dims = [str(d) for d in ref_da.dims if _is_time_axis_dim(ref_da, str(d))]
+                extra_time_dims = [str(d) for d in extra if _is_time_axis_dim(other, str(d))]
+                if ref_time_dims and extra_time_dims:
+                    raise ValueError(
+                        f"Mask conditions use different time dimension names ({ref_time_dims} vs {extra_time_dims}) "
+                        "under align_time='exact'; rename the time dimension to match or pass align_time='date'."
+                    )
+                # Use a zero-stride scalar view: expanding a backend array here
+                # would load the observations before the lazy path is selected.
+                dims = (*ref_da.dims, *extra)
+                shape = (*ref_da.shape, *(other.sizes[d] for d in extra))
+                coords = dict(ref_da.coords)
+                coords.update({d: other.coords[d].variable for d in extra if d in other.coords})
+                ref_da = xr.DataArray(np.broadcast_to(False, shape), dims=dims, coords=coords)
 
     active_inputs = [x for x in (m_arr, aux, data if rules.needs_data else None) if x is not None]
     has_file_backed = any(_is_file_backed_non_dask(x) for x in active_inputs)

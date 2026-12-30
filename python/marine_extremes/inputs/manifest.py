@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,12 +23,96 @@ from marine_extremes.inputs.probe import (
     _FileProbe,
     _hash_variable,
     _is_optional_cf_time_aux,
+    _iter_bounded_slices,
     _probe_paths,
     _required_grid_dims,
     _template_time_days,
     _var_meta_for_xarray,
     _VarMeta,
 )
+
+_COORD_FLOAT_ATOL = 1e-4
+
+
+def _check_units(known, name, units):
+    if units and known.setdefault(name, units) != units:
+        raise ValueError(f"Incompatible units for variable '{name}' across files: {sorted([known[name], units])}")
+
+
+def _grid_conflict(name, first, other):
+    return xr.MergeError(
+        f"Spatial grid for {name!r} differs across files '{first}' and '{other}'. "
+        "Assemble spatial and depth tiles on one common grid before combining files along time."
+    )
+
+
+def _static_conflict(name, first, other):
+    return xr.MergeError(
+        f"Static non-time variable {name!r} differs across files '{first}' and '{other}'. "
+        "Make its values and missing cells identical before combining files."
+    )
+
+
+def _time_overlap(axis, first, other, start):
+    return xr.MergeError(
+        f"Overlapping or duplicate timestamps between '{first}' and '{other}' "
+        f"on {axis!r} starting at {start}. Remove the overlap or assemble spatial and depth tiles "
+        "on one grid before combining files along time."
+    )
+
+
+def _record_coord(groups, digest, start, path):
+    first, count = groups.get(digest, ((start, path), 0))
+    groups[digest] = (min(first, (start, path)), count + 1)
+
+
+def _compare_static_versions(name, groups, open_source, *, coord, tolerate_rounding):
+    """Compare one representative per hash to the earliest source in bounded blocks."""
+    conflict = _grid_conflict if coord else _static_conflict
+    (_, ref_path), _ = min(groups.values())
+    max_diff, atol, affected = 0., _COORD_FLOAT_ATOL, 0
+    with open_source(ref_path) as source:
+        ref = source.variables[name]
+        for (_, path), count in groups.values():
+            if path == ref_path:
+                continue
+            affected += count
+            with open_source(path) as other:
+                cand = other.variables[name]
+                if ref.shape != cand.shape:
+                    raise conflict(name, ref_path, path)
+                previous = None
+                for key in _iter_bounded_slices(ref.shape, 131072):
+                    if not tolerate_rounding:
+                        # Hashes distinguish signed zeros, NaN payloads and numeric kinds.
+                        # Preserve integer precision when comparing different numeric kinds.
+                        left, right = ref[key], cand[key]
+                        if left.dtype.kind != right.dtype.kind and {left.dtype.kind, right.dtype.kind} & {"i", "u"}:
+                            left, right = left.astype(object), right.astype(object)
+                        if not left.equals(right):
+                            raise conflict(name, ref_path, path)
+                        continue
+                    a = np.asarray(ref[key].values, dtype=np.float64)
+                    b = np.asarray(cand[key].values, dtype=np.float64)
+                    valid = ~np.isnan(a)
+                    if not np.array_equal(valid, ~np.isnan(b)):
+                        raise _grid_conflict(name, ref_path, path)
+                    a, b = a[valid], b[valid]
+                    if not a.size:
+                        continue
+                    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+                        raise _grid_conflict(name, ref_path, path)
+                    max_diff = max(max_diff, float(np.max(np.abs(a - b))))
+                    if ref.ndim == 1:
+                        # Include the spacing across block boundaries and missing values.
+                        diffs = np.abs(np.diff(a, prepend=a[0] if previous is None else previous))
+                        previous = a[-1]
+                        positive = diffs[diffs > 0]
+                        if positive.size:
+                            atol = min(atol, 0.1 * float(positive.min()))
+                    if max_diff > atol:
+                        raise _grid_conflict(name, ref_path, path)
+    return max_diff, atol, affected, ref_path
 
 
 @dataclass(frozen=True)
@@ -68,12 +153,23 @@ def _ensure_strictly_increasing_time(values: np.ndarray, time_dim: str, paths: S
             f"{[str(p) for p in paths]}; refusing to return duplicate or out-of-order timestamps."
         )
 
-def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Dataset | None:
+def _check_time_overlap(ordered: Sequence[_FileProbe], time_dim: str) -> None:
+    for prev, curr in zip(ordered, ordered[1:], strict=False):
+        if prev.time_days[-1] >= curr.time_days[0]:
+            start = curr.time_days[0]
+            if curr.is_cf:
+                start = _cf_days_to_time_precise(curr.time_days[:1], CF_TIME_UNITS, curr.calendar)[0]
+            raise _time_overlap(time_dim, prev.path, curr.path, start)
+
+
+def _open_time_concatenated(
+    paths: list[Path], *, mask_and_scale: bool, time_dim: str | None = "auto"
+) -> xr.Dataset | None:
     template_path = paths[0]
     template_ds = _open_netcdf(template_path, mask_and_scale)
     try:
         try:
-            time_dim = str(resolve_time_dim(template_ds))
+            time_dim = str(resolve_time_dim(template_ds, time_dim))
         except ValueError:
             return None
         if time_dim not in template_ds.variables:
@@ -95,7 +191,6 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
         hash_specs: dict[str, tuple[int, ...]] = {}
         template_hashes: dict[str, str] = {}
         coord_names = {str(k) for k in template_ds.coords}
-        data_var_names = {str(k) for k in template_ds.data_vars}
         for name, var in template_ds.variables.items():
             sname = str(name)
             if sname == time_dim or time_dim in var.dims:
@@ -187,41 +282,36 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
                 f"Incompatible CF calendars across files for time dimension '{time_dim}': {calendars}. "
                 "Mixing calendars (e.g. standard vs proleptic_gregorian or non-Gregorian) can mis-order dates."
             )
-        for name in time_vars:
-            units = {p.var_meta[name].units for p in probes if name in p.var_meta} - {""}
-            if len(units) > 1:
-                raise ValueError(f"Incompatible units for variable '{name}' across files: {sorted(units)}")
-        # Equal-sized spatial tiles may legitimately cover the same dates.
-        spatial_keys = sorted(coord_names & template_hashes.keys())
-        by_grid: dict[Any, list[_FileProbe]] = {}
-        for p in probes:
-            if p.time_days is not None:
-                coords = tuple((k, p.static_hashes[k]) for k in spatial_keys if k in p.static_hashes)
-                by_grid.setdefault(coords or p.grid_sig, []).append(p)
-        for group in by_grid.values():
-            ordered_group = sorted(group, key=lambda p: (p.time_days[0], p.time_days[-1]))
-            for prev, curr in zip(ordered_group, ordered_group[1:], strict=False):
-                if prev.time_days[-1] >= curr.time_days[0]:
-                    raise ValueError(
-                        f"Overlapping or duplicate timestamps between '{prev.path}' and '{curr.path}' "
-                        f"for time dimension '{time_dim}'; refusing to silently drop files."
-                    )
-        if len(by_grid) > 1 or any(not p.schema_ok for p in probes):
-            return None
-        if any(p.grid_sig != template_grid for p in probes):
-            return None
-        for name, expected_hash in template_hashes.items():
-            mismatched = [p.path for p in probes if p.static_hashes.get(name) != expected_hash]
-            if not mismatched:
+        known_units = {}
+        for name in expected_schema:
+            if name == time_dim:
                 continue
-            if name in data_var_names:
-                raise ValueError(
-                    f"Static non-time variable '{name}' differs across files (e.g. '{mismatched[0]}'); "
-                    "refusing to silently override it with the first file."
-                )
-            if name in coord_names:
-                return None
+            for probe in probes:
+                if name in probe.var_meta:
+                    _check_units(known_units, name, probe.var_meta[name].units)
+        if any(not p.schema_ok or p.grid_sig != template_grid for p in probes):
+            return None
         ordered = sorted(probes, key=lambda p: (p.time_days[0], p.time_days[-1]))
+        _check_time_overlap(ordered, time_dim)
+
+        def open_source(path):
+            return _open_netcdf(path, mask_and_scale)
+
+        tolerated_coords: dict[str, tuple[float, float, int]] = {}
+        for name, expected_hash in template_hashes.items():
+            if all(p.static_hashes[name] == expected_hash for p in ordered):
+                continue
+            coord = name in coord_names
+            tolerant = coord and all(
+                p.var_meta[name].dtype.kind == "f" and p.var_meta[name].units == template_var_meta[name].units
+                for p in ordered
+            )
+            groups = {}
+            for probe in ordered:
+                _record_coord(groups, probe.static_hashes[name], probe.time_days[0], Path(probe.path))
+            drift = _compare_static_versions(name, groups, open_source, coord=coord, tolerate_rounding=tolerant)
+            if drift[0]:
+                tolerated_coords[name] = drift[:3]
         lengths = [int(p.time_days.size) for p in ordered]
         cum = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64))).astype(np.int64)
         all_days = np.concatenate([np.asarray(p.time_days, dtype=np.longdouble) for p in ordered])
@@ -306,6 +396,9 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
             if sname == time_dim:
                 new_var = xr.Variable(time_dims, combined_time, attrs=time_attrs, encoding=time_enc)
             elif is_dim_coord and eager is not None:
+                if sname in tolerated_coords and ordered_paths[0] != template_path:
+                    with _open_netcdf(ordered_paths[0], mask_and_scale) as ref:
+                        eager = ref.variables[sname].values
                 new_var = xr.Variable(dims, eager, attrs=attrs, encoding=encoding)
             else:
                 time_axis = dims.index(time_dim) if time_dim in dims else None
@@ -339,6 +432,14 @@ def _open_time_concatenated(paths: list[Path], *, mask_and_scale: bool) -> xr.Da
                 coords[sname] = new_var
             else:
                 data_vars[sname] = new_var
+        for cname, (max_diff, eff_atol, n_affected) in tolerated_coords.items():
+            warnings.warn(
+                f"Coordinate '{cname}' differs across {n_affected} of {len(probes)} files "
+                f"(max abs diff {max_diff:.3e} <= {eff_atol:.1e}); using values from earliest file "
+                f"'{ordered_paths[0].name}'.",
+                UserWarning,
+                stacklevel=3,
+            )
         out = _LazyMultiFileDataset(data_vars=data_vars, coords=coords, attrs=template_attrs)
         out.encoding.update(template_encoding)
         out._mx_multifile_manifest = MultiFileManifest(

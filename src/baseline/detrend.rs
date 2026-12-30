@@ -2,6 +2,8 @@
 
 use crate::compat::DetrendOrder;
 
+const SCALE_THRESHOLD: f64 = 1e150;
+
 /// Parameters of the actual subtraction, including the normalized quadratic
 /// coefficients before rounding to per-step units. Raw OLS and FWL evaluate
 /// the same centered polynomial in different floating-point orders.
@@ -118,6 +120,67 @@ pub fn detrend_pixel(
     (scratch.out, coeffs)
 }
 
+// Keep the common fit allocation-free. Only extreme rows need a second pass.
+#[cold]
+fn detrend_scaled(
+    values: &[f64],
+    fit_mask: &[u8],
+    order: DetrendOrder,
+    doys: Option<&[u16]>,
+    year_len: usize,
+    scratch: &mut DetrendScratch,
+) -> [f64; 3] {
+    let y_scale = values
+        .iter()
+        .zip(fit_mask)
+        .filter(|(v, m)| **m != 0 && v.is_finite())
+        .map(|(v, _)| v.abs())
+        .fold(0.0, f64::max);
+    let scaled: Vec<_> = values.iter().map(|v| v / y_scale).collect();
+    let coeffs = detrend_pixel_into(&scaled, fit_mask, order, doys, year_len, true, scratch)
+        .map(|v| v * y_scale);
+    let c = &mut scratch.center;
+    if c.n_fit < 2 {
+        return coeffs;
+    }
+    // A normalized coefficient can exceed f64 even when the per-step fit is finite.
+    while (c.a1.abs().max(c.a2.abs()) * y_scale).is_infinite() {
+        c.scale *= 0.5;
+        c.a1 *= 0.5;
+        c.a2 *= 0.25;
+        c.u2_mean *= 4.0;
+    }
+    c.a1 *= y_scale;
+    c.a2 *= y_scale;
+    c.fit_mean *= y_scale;
+    c.raw_quadratic &= coeffs[0].is_finite();
+
+    for (t, (&v, out)) in values.iter().zip(&mut scratch.out).enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if c.a1 == 0.0 && c.a2 == 0.0 {
+            *out = v;
+            continue;
+        }
+        let u = (t as f64 - c.t_mean) / c.scale;
+        let removed = |unit: f64| {
+            let (a1, a2) = (c.a1 / unit, c.a2 / unit);
+            if c.raw_quadratic {
+                (coeffs[0] / unit + a1 * u + a2 * u * u) - c.fit_mean / unit
+            } else {
+                a1 * u + a2 * (u * u - c.u2_mean)
+            }
+        };
+        *out = v - removed(1.0);
+        if !out.is_finite() {
+            let unit = 2.0_f64.powi(256);
+            *out = (v / unit - removed(unit)) * unit;
+        }
+    }
+    coeffs
+}
+
 /// Fit linear OLS trend on valid `fit_mask` points (optionally FWL-deseasonalized) and subtract centered slope.
 fn detrend_linear_into(
     values: &[f64],
@@ -131,10 +194,22 @@ fn detrend_linear_into(
     let mut sum_t = 0.0f64;
     let mut sum_y = 0.0f64;
     for t in 0..n {
-        if fit_mask[t] != 0 && values[t].is_finite() {
+        if fit_mask[t] == 0 {
+            continue;
+        }
+        if values[t].abs() <= SCALE_THRESHOLD {
             count += 1;
             sum_t += t as f64;
             sum_y += values[t];
+        } else if values[t].is_finite() {
+            return detrend_scaled(
+                values,
+                fit_mask,
+                DetrendOrder::Linear,
+                doys,
+                year_len,
+                scratch,
+            );
         }
     }
     scratch.center.n_fit = count;
@@ -228,7 +303,10 @@ fn detrend_quadratic_into(
     let mut t_min = f64::INFINITY;
     let mut t_max = f64::NEG_INFINITY;
     for t in 0..n {
-        if fit_mask[t] != 0 && values[t].is_finite() {
+        if fit_mask[t] == 0 {
+            continue;
+        }
+        if values[t].abs() <= SCALE_THRESHOLD {
             let tf = t as f64;
             count += 1;
             sum_t += tf;
@@ -239,6 +317,15 @@ fn detrend_quadratic_into(
             if tf > t_max {
                 t_max = tf;
             }
+        } else if values[t].is_finite() {
+            return detrend_scaled(
+                values,
+                fit_mask,
+                DetrendOrder::Quadratic,
+                doys,
+                year_len,
+                scratch,
+            );
         }
     }
     if count < 3 {
@@ -428,6 +515,77 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_fits_match_unit_series_and_reuse_scratch_for_sst() {
+        let doys = [1, 2, 3, 4].repeat(12);
+        let mask = [1; 48];
+        let mut sc = DetrendScratch::new(48, 4);
+        for order in [DetrendOrder::Linear, DetrendOrder::Quadratic] {
+            for seasonal in [Some(doys.as_slice()), None] {
+                for (scale, unit) in [
+                    (1e307, vec![1.0; 48]),
+                    (1e308, [-1.0, 1.0].repeat(24)),
+                    (
+                        1e308,
+                        (0..48).map(|t| (t as f64 / 48.0).powi(2) - 0.25).collect(),
+                    ),
+                ] {
+                    let values: Vec<_> = unit.iter().map(|v| v * scale).collect();
+                    let (out, coeffs) = detrend_pixel(&unit, &mask, order, seasonal, 4);
+                    let fit = detrend_pixel_into(&values, &mask, order, seasonal, 4, true, &mut sc);
+                    for (v, expected) in sc.out.iter().chain(&fit).zip(out.iter().chain(&coeffs)) {
+                        assert!((v / scale - expected).abs() < 1e-13);
+                    }
+                    assert_eq!(
+                        sc.center.raw_quadratic,
+                        order == DetrendOrder::Quadratic && seasonal.is_none()
+                    );
+                    assert!(
+                        sc.center.fit_mean.is_finite()
+                            && sc.center.a1.is_finite()
+                            && sc.center.a2.is_finite()
+                    );
+                }
+                let sst: Vec<_> = (0..48).map(|t| 15.0 + t as f64 / 16.0).collect();
+                let fit = detrend_pixel_into(&sst, &mask, order, seasonal, 4, true, &mut sc);
+                let raw = order == DetrendOrder::Quadratic && seasonal.is_none();
+                assert_eq!(fit[0], if raw { 16.468749999999996 } else { 16.46875 });
+                assert!(sc.out.iter().all(|&v| (v - 16.46875).abs() < 2e-14));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_extreme_trend_preserves_small_values_outside_fit() {
+        let mut values = [1e308; 36];
+        let mut mask = [1; 36];
+        values[24..].fill(1e-280);
+        mask[24..].fill(0);
+        for order in [DetrendOrder::Linear, DetrendOrder::Quadratic] {
+            let (out, _) = detrend_pixel(&values, &mask, order, None, 0);
+            assert_eq!(out, values);
+        }
+    }
+
+    #[test]
+    fn unrepresentable_slope_still_has_a_finite_centered_fit() {
+        let mut sc = DetrendScratch::new(2, 0);
+        for amp in [1e307, 1e308] {
+            let fit = detrend_pixel_into(
+                &[-amp, amp],
+                &[1, 1],
+                DetrendOrder::Quadratic,
+                None,
+                0,
+                true,
+                &mut sc,
+            );
+            assert_eq!(fit[1], 2.0 * amp);
+            assert_eq!(sc.center.a1 * (0.5 / sc.center.scale), amp);
+            assert_eq!(sc.out, [0.0, 0.0]);
+        }
+    }
 
     #[test]
     fn test_linear_detrend_removes_slope_and_preserves_mean() {

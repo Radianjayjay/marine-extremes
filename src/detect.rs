@@ -44,8 +44,24 @@ pub struct DetectParams {
     pub max_gap: usize,
     pub max_pad_length: usize,
     pub lower_bound: Option<f64>,
+    pub input_f32: bool,
     pub bound_policy: BoundPolicy,
     pub compat: CompatConfig,
+}
+
+impl DetectParams {
+    fn sample_bound(&self) -> Option<f64> {
+        let lb = self.lower_bound?;
+        if self.bound_policy != BoundPolicy::Mask {
+            return Some(lb);
+        }
+        let tolerance = if self.input_f32 {
+            1e-9_f64.max(4.0 * f32::EPSILON as f64 * lb.abs())
+        } else {
+            1e-9
+        };
+        Some(lb + tolerance)
+    }
 }
 
 /// Diagnostic counters emitted during detection.
@@ -106,7 +122,7 @@ fn resolve_day_sample(
     if let Some(lb) = lb_opt {
         match bound_policy {
             BoundPolicy::Mask => {
-                if s <= lb + 1e-9 || th <= lb + 1e-9 {
+                if s <= lb || th <= lb {
                     return None;
                 }
             }
@@ -177,25 +193,116 @@ fn day_exceeds(v: f64, th: f64, is_high: bool, strict: bool, other_th: f64) -> b
     }
 }
 
+// Binary scaling leaves room to square even the largest finite input difference.
+const UNIT: f64 = f64::from_bits((1023 + 600) << 52);
+
 /// Observed anomalies exclude padded values. Exceedance and event bits follow the actual detector.
 fn observed_anomalies(raw: &[f64], season: &[f64], fields: &mut [f64], bits: &mut [i8]) {
     let (anomaly, standardized) = fields.split_at_mut(raw.len());
-    let (mut count, mut mean, mut m2) = (0.0, 0.0, 0.0);
+    let mut count = 0usize;
+    let mut origin = f64::NAN;
+    let mut all_finite = true;
     for t in 0..raw.len() {
-        let value = raw[t] - season[t];
-        if value.is_finite() {
+        if raw[t].is_finite() && season[t].is_finite() {
             bits[t] = 1;
+            let value = raw[t] - season[t];
             anomaly[t] = value;
-            count += 1.0;
-            let delta = value - mean;
-            mean += delta / count;
-            m2 += delta * (value - mean);
+            if count == 0 {
+                origin = value;
+            }
+            if !value.is_finite() || !(value - origin).is_finite() {
+                all_finite = false;
+            }
+            count += 1;
         }
     }
-    if m2 > 0.0 {
-        let std = (m2 / count).sqrt();
-        for (out, &value) in standardized.iter_mut().zip(anomaly.iter()) {
-            *out = (value - mean) / std;
+    if count == 0 {
+        return;
+    }
+    let n = count as f64;
+    if all_finite {
+        let d_mean = anomaly
+            .iter()
+            .zip(bits.iter())
+            .filter(|&(_, &b)| b != 0)
+            .map(|(&v, _)| v - origin)
+            .sum::<f64>()
+            / n;
+        let m2: f64 = anomaly
+            .iter()
+            .zip(bits.iter())
+            .filter(|&(_, &b)| b != 0)
+            .map(|(&v, _)| ((v - origin) - d_mean).powi(2))
+            .sum();
+        if m2 == 0.0
+            && anomaly
+                .iter()
+                .zip(bits.iter())
+                .all(|(&v, &b)| b == 0 || (v - origin) == d_mean)
+        {
+            return;
+        }
+        if m2.is_finite() && m2 / n >= f64::MIN_POSITIVE {
+            let std = (m2 / n).sqrt();
+            for ((out, &value), &b) in standardized.iter_mut().zip(anomaly.iter()).zip(bits.iter())
+            {
+                if b != 0 {
+                    *out = ((value - origin) - d_mean) / std;
+                }
+            }
+            return;
+        }
+        let scale = anomaly
+            .iter()
+            .zip(bits.iter())
+            .filter(|&(_, &b)| b != 0)
+            .map(|(&v, _)| (v - origin).abs())
+            .fold(0.0, f64::max);
+        if scale > 0.0 && scale.is_finite() {
+            let d_mean_s = anomaly
+                .iter()
+                .zip(bits.iter())
+                .filter(|&(_, &b)| b != 0)
+                .map(|(&v, _)| (v - origin) / scale)
+                .sum::<f64>()
+                / n;
+            let m2_s: f64 = anomaly
+                .iter()
+                .zip(bits.iter())
+                .filter(|&(_, &b)| b != 0)
+                .map(|(&v, _)| ((v - origin) / scale - d_mean_s).powi(2))
+                .sum();
+            if m2_s > 0.0 {
+                let std_s = (m2_s / n).sqrt();
+                for ((out, &value), &b) in
+                    standardized.iter_mut().zip(anomaly.iter()).zip(bits.iter())
+                {
+                    if b != 0 {
+                        *out = ((value - origin) / scale - d_mean_s) / std_s;
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let scaled_val = |t: usize| raw[t] / UNIT - season[t] / UNIT;
+    let first_t = bits.iter().position(|&b| b != 0).unwrap();
+    let origin_s = scaled_val(first_t);
+    let d_mean_s = (0..raw.len())
+        .filter(|&t| bits[t] != 0)
+        .map(|t| scaled_val(t) - origin_s)
+        .sum::<f64>()
+        / n;
+    let m2_s: f64 = (0..raw.len())
+        .filter(|&t| bits[t] != 0)
+        .map(|t| ((scaled_val(t) - origin_s) - d_mean_s).powi(2))
+        .sum();
+    if m2_s > 0.0 {
+        let std_s = (m2_s / n).sqrt();
+        for t in 0..raw.len() {
+            if bits[t] != 0 {
+                standardized[t] = ((scaled_val(t) - origin_s) - d_mean_s) / std_s;
+            }
         }
     }
 }
@@ -221,13 +328,10 @@ pub fn detect_pixel_with_curves(
     let n = raw_values.len();
     pad_short_gaps(raw_values, params.max_pad_length, pad_buf);
 
-    let low_is_masked = |t: usize| -> bool {
-        if params.bound_policy == BoundPolicy::Mask {
-            if let Some(lb) = params.lower_bound {
-                return seas_t[t] <= lb + 1e-9 || thresh_low_t[t] <= lb + 1e-9;
-            }
-        }
-        false
+    let bound = params.sample_bound();
+    let low_is_masked = |t: usize| {
+        params.bound_policy == BoundPolicy::Mask
+            && bound.is_some_and(|lb| seas_t[t] <= lb || thresh_low_t[t] <= lb)
     };
     let day_is_active = |t: usize| -> bool {
         pad_buf[t].is_finite()
@@ -238,7 +342,7 @@ pub fn detect_pixel_with_curves(
     if params.event_mode == EventMode::Both {
         if let Some(d) = diag {
             for t in 0..n {
-                if pad_buf[t].is_finite() && seas_t[t].is_finite() && !low_is_masked(t) {
+                if pad_buf[t].is_finite() && seas_t[t].is_finite() {
                     let hi = floor_val(thresh_high_t[t], params.lower_bound, params.bound_policy);
                     let lo = floor_val(thresh_low_t[t], params.lower_bound, params.bound_policy);
                     if hi.is_finite() && lo.is_finite() {
@@ -378,7 +482,7 @@ fn detect_direction(
     let strict = params.compat.strict_inequality;
     let bound_policy = params.bound_policy;
     let lb_opt = if !is_high || bound_policy == BoundPolicy::Floor {
-        params.lower_bound
+        params.sample_bound()
     } else {
         None
     };
@@ -386,15 +490,6 @@ fn detect_direction(
         let Some(ot) = other_thresh_t else {
             return f64::NAN;
         };
-        if is_high {
-            if let Some(lb) = params.lower_bound {
-                if bound_policy == BoundPolicy::Mask
-                    && (seas_t[t] <= lb + 1e-9 || ot[t] <= lb + 1e-9)
-                {
-                    return f64::NAN;
-                }
-            }
-        }
         floor_val(ot[t], params.lower_bound, bound_policy)
     };
 
@@ -512,14 +607,22 @@ fn detect_direction(
             }
 
             let mag = sign * anom;
-            if mag > best_mag {
+            // Compare overflowing ties before restoring the original units.
+            if valid_n == 0
+                || mag > best_mag
+                || (mag.is_infinite() && mag == best_mag && {
+                    let pv = floor_val(values[peak_idx], lb_opt, bound_policy);
+                    let ps = floor_val(seas_t[peak_idx], lb_opt, bound_policy);
+                    sign * (v / UNIT - s / UNIT) > sign * (pv / UNIT - ps / UNIT)
+                })
+            {
                 best_mag = mag;
                 peak_idx = t;
                 int_max = anom;
             }
 
             let rel_mag = sign * rel;
-            if rel_mag > best_rel_mag {
+            if valid_n == 0 || rel_mag > best_rel_mag {
                 best_rel_mag = rel_mag;
                 int_max_rel = rel;
             }
@@ -532,7 +635,11 @@ fn detect_direction(
 
             // Hobday (2018) category = floor((v - seas) / (thresh - seas)); guard zero/sign-flipped delta.
             let ratio = if sign * delta > 1e-12 {
-                anom / delta
+                if anom.is_finite() && delta.is_finite() {
+                    anom / delta
+                } else {
+                    (v / UNIT - s / UNIT) / (th / UNIT - s / UNIT)
+                }
             } else if exceed_here || mag >= 0.0 {
                 1.0
             } else {
@@ -579,32 +686,72 @@ fn detect_direction(
             }
         }
 
-        let int_mean = if valid_n > 0 {
-            sum_anom / (valid_n as f64)
-        } else {
-            f64::NAN
+        let samples = || {
+            (ev_start..=ev_end).filter_map(|t| {
+                resolve_day_sample(values[t], seas_t[t], thresh_t[t], lb_opt, bound_policy)
+            })
         };
-        let int_mean_rel = if valid_n > 0 {
-            sum_rel / (valid_n as f64)
-        } else {
-            f64::NAN
-        };
-
-        // Second pass for numerically stable variance / std (exact same valid day filter as pass 1).
-        let (int_var, int_std) = if valid_n > ddof {
-            let mut ss = 0.0f64;
-            for t in ev_start..=ev_end {
-                if let Some((v, s, _)) =
-                    resolve_day_sample(values[t], seas_t[t], thresh_t[t], lb_opt, bound_policy)
-                {
-                    let diff = (v - s) - int_mean;
-                    ss += diff * diff;
-                }
+        let total_mean = |sum: f64, relative: bool| {
+            if sum.is_finite() {
+                return (sum, sum / valid_n as f64);
             }
-            let var = ss / ((valid_n - ddof) as f64);
-            (var, var.sqrt())
-        } else if valid_n == 1 && ddof == 0 {
-            (0.0, 0.0)
+            let scaled: f64 = samples()
+                .map(|(v, s, th)| v / UNIT - (if relative { th } else { s }) / UNIT)
+                .sum();
+            (scaled * UNIT, scaled / valid_n as f64 * UNIT)
+        };
+        let (sum_anom, int_mean) = total_mean(sum_anom, false);
+        let (sum_rel, int_mean_rel) = total_mean(sum_rel, true);
+        let (int_var, int_std) = if valid_n > ddof {
+            let denom = (valid_n - ddof) as f64;
+            let (first_v, first_s, _) = samples().next().unwrap();
+            let origin = first_v - first_s;
+            let all_diff_finite = origin.is_finite()
+                && samples().all(|(v, s, _)| {
+                    let a = v - s;
+                    a.is_finite() && (a - origin).is_finite()
+                });
+            if all_diff_finite {
+                let d_mean =
+                    samples().map(|(v, s, _)| (v - s) - origin).sum::<f64>() / valid_n as f64;
+                let ss: f64 = samples()
+                    .map(|(v, s, _)| (((v - s) - origin) - d_mean).powi(2))
+                    .sum();
+                let var = ss / denom;
+                if ss == 0.0 && samples().all(|(v, s, _)| (v - s) - origin == d_mean) {
+                    (0.0, 0.0)
+                } else if var.is_normal() {
+                    (var, var.sqrt())
+                } else {
+                    let scale = samples()
+                        .map(|(v, s, _)| ((v - s) - origin).abs())
+                        .fold(0.0, f64::max);
+                    if scale > 0.0 && scale.is_finite() {
+                        let d_mean_s = samples()
+                            .map(|(v, s, _)| ((v - s) - origin) / scale)
+                            .sum::<f64>()
+                            / valid_n as f64;
+                        let ss_s: f64 = samples()
+                            .map(|(v, s, _)| (((v - s) - origin) / scale - d_mean_s).powi(2))
+                            .sum();
+                        let std = (ss_s / denom).sqrt() * scale;
+                        (std * std, std)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
+            } else {
+                let origin_s = first_v / UNIT - first_s / UNIT;
+                let d_mean_s = samples()
+                    .map(|(v, s, _)| (v / UNIT - s / UNIT) - origin_s)
+                    .sum::<f64>()
+                    / valid_n as f64;
+                let ss_s: f64 = samples()
+                    .map(|(v, s, _)| (((v / UNIT - s / UNIT) - origin_s) - d_mean_s).powi(2))
+                    .sum();
+                let std = (ss_s / denom).sqrt() * UNIT;
+                (std * std, std)
+            }
         } else {
             (f64::NAN, f64::NAN)
         };
@@ -613,78 +760,32 @@ fn detect_direction(
         // magnitudes in units/step, applying Mask/Floor policies consistently when enabled.
         // Abrupt time-varying thresholds can lower the anomaly while an event persists,
         // so negative rates are valid and must not be clamped or rejected.
-        let a_peak = floor_val(values[peak_idx], lb_opt, bound_policy)
-            - floor_val(seas_t[peak_idx], lb_opt, bound_policy);
-        let a_ev_start = floor_val(values[ev_start], lb_opt, bound_policy)
-            - floor_val(seas_t[ev_start], lb_opt, bound_policy);
-        let (a_start, dt_onset) = if ev_start > 0 {
-            if let Some((v_prev, s_prev, _)) = resolve_day_sample(
-                values[ev_start - 1],
-                seas_t[ev_start - 1],
-                thresh_t[ev_start - 1],
-                lb_opt,
-                bound_policy,
-            ) {
-                let a_prev = v_prev - s_prev;
-                (
-                    0.5 * (a_ev_start + a_prev),
-                    (peak_idx - ev_start) as f64 + 0.5,
-                )
-            } else {
-                let dt = if peak_idx == ev_start {
-                    1.0
-                } else {
-                    (peak_idx - ev_start) as f64
+        let rate = |edge: usize, neighbor: Option<usize>| {
+            let adjacent = neighbor.and_then(|t| {
+                resolve_day_sample(values[t], seas_t[t], thresh_t[t], lb_opt, bound_policy)
+            });
+            let delta = |scale| {
+                let anomaly = |t: usize| {
+                    floor_val(values[t], lb_opt, bound_policy) / scale
+                        - floor_val(seas_t[t], lb_opt, bound_policy) / scale
                 };
-                (a_ev_start, dt)
-            }
-        } else {
-            let dt = if peak_idx == ev_start {
-                1.0
-            } else {
-                (peak_idx - ev_start) as f64
-            };
-            (a_ev_start, dt)
-        };
-        let rate_onset = if a_peak.is_finite() && a_start.is_finite() {
-            sign * (a_peak - a_start) / dt_onset
-        } else {
-            f64::NAN
-        };
-
-        let a_ev_end = floor_val(values[ev_end], lb_opt, bound_policy)
-            - floor_val(seas_t[ev_end], lb_opt, bound_policy);
-        let (a_end, dt_decline) = if ev_end + 1 < n {
-            if let Some((v_next, s_next, _)) = resolve_day_sample(
-                values[ev_end + 1],
-                seas_t[ev_end + 1],
-                thresh_t[ev_end + 1],
-                lb_opt,
-                bound_policy,
-            ) {
-                let a_next = v_next - s_next;
-                (0.5 * (a_ev_end + a_next), (ev_end - peak_idx) as f64 + 0.5)
-            } else {
-                let dt = if peak_idx == ev_end {
-                    1.0
-                } else {
-                    (ev_end - peak_idx) as f64
+                let start: f64 = anomaly(edge);
+                let distance = peak_idx.abs_diff(edge) as f64;
+                let (base, dt) = match adjacent {
+                    Some((v, s, _)) => (start.midpoint(v / scale - s / scale), distance + 0.5),
+                    None => (start, distance.max(1.0)),
                 };
-                (a_ev_end, dt)
-            }
-        } else {
-            let dt = if peak_idx == ev_end {
-                1.0
-            } else {
-                (ev_end - peak_idx) as f64
+                sign * (anomaly(peak_idx) - base) / dt
             };
-            (a_ev_end, dt)
+            let raw: f64 = delta(1.0);
+            if raw.is_finite() {
+                raw
+            } else {
+                delta(UNIT) * UNIT
+            }
         };
-        let rate_decline = if a_peak.is_finite() && a_end.is_finite() {
-            sign * (a_peak - a_end) / dt_decline
-        } else {
-            f64::NAN
-        };
+        let rate_onset = rate(ev_start, ev_start.checked_sub(1));
+        let rate_decline = rate(ev_end, (ev_end + 1 < n).then_some(ev_end + 1));
 
         let dur_f = dur as f64;
         out_events.push(EventRecord {
@@ -719,6 +820,64 @@ fn detect_direction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standardized_anomalies_at_extreme_scales() {
+        for amp in [1.4e308, 1e-200] {
+            let mut fields = [f64::NAN; 4];
+            observed_anomalies(&[-amp, amp], &[0.; 2], &mut fields, &mut [0; 2]);
+            assert_eq!(fields, [-amp, amp, -1., 1.]);
+        }
+    }
+
+    #[test]
+    fn overflowing_anomaly_preserves_order_and_relative_metrics() {
+        let params = DetectParams {
+            event_mode: EventMode::High,
+            min_duration: 5,
+            max_gap: 2,
+            max_pad_length: 0,
+            lower_bound: None,
+            input_f32: false,
+            bound_policy: BoundPolicy::Flag,
+            compat: CompatConfig::default(),
+        };
+        for (values, season) in [
+            ([1.2e308, 1.4e308].repeat(3), -1e308),
+            (vec![1e-200; 6], -1.4e308),
+        ] {
+            let mut fields = [f64::NAN; 12];
+            let mut bits = [0; 6];
+            let events = detect_pixel_with_curves(
+                0,
+                &values,
+                &[season; 6],
+                &[0.; 6],
+                &[],
+                &params,
+                &mut Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some((&mut fields, &mut bits)),
+                None,
+            );
+            let e = &events[0];
+            assert!(bits.iter().all(|b| b & 1 == 1));
+            if season == -1e308 {
+                assert_eq!((e.index_peak, e.category_max), (1, 2));
+                for (i, z) in fields[6..].iter().enumerate() {
+                    assert!((z - [-1., 1.][i % 2]).abs() < 1e-12);
+                }
+                assert!((e.rate_onset / 2e307 - 1.).abs() < 1e-12);
+            } else {
+                assert!((e.int_mean_rel_thresh / 1e-200 - 1.).abs() < 1e-12);
+                assert!((e.int_cum_rel_thresh / 6e-200 - 1.).abs() < 1e-12);
+            }
+        }
+    }
 
     #[test]
     fn pad_extreme_finite_endpoints() {
@@ -772,6 +931,7 @@ mod tests {
             max_gap: 2,
             max_pad_length: 0,
             lower_bound: None,
+            input_f32: false,
             bound_policy: BoundPolicy::Flag,
             compat: CompatConfig::default(),
         };
@@ -832,6 +992,7 @@ mod tests {
             max_gap: 2,
             max_pad_length: 0,
             lower_bound: Some(-1.8),
+            input_f32: false,
             bound_policy: BoundPolicy::Flag,
             compat: CompatConfig::default(),
         };
@@ -869,6 +1030,7 @@ mod tests {
             max_gap: 2,
             max_pad_length: 0,
             lower_bound: None,
+            input_f32: false,
             bound_policy: BoundPolicy::Flag,
             compat,
         };
@@ -898,6 +1060,26 @@ mod tests {
     }
 
     #[test]
+    fn mask_respects_input_precision() {
+        let mut params = DetectParams {
+            event_mode: EventMode::Low,
+            min_duration: 5,
+            max_gap: 0,
+            max_pad_length: 0,
+            lower_bound: Some(-1.8),
+            input_f32: false,
+            bound_policy: BoundPolicy::Mask,
+            compat: CompatConfig::default(),
+        };
+        let rounded = -1.8_f32 as f64;
+        assert!(params.sample_bound().unwrap() < rounded);
+        params.input_f32 = true;
+        assert!(params.sample_bound().unwrap() >= rounded);
+        params.lower_bound = Some(0.0);
+        assert_eq!(params.sample_bound(), Some(1e-9));
+    }
+
+    #[test]
     fn test_split_high_low_intensity_both_and_mask() {
         let mut vals = vec![0.0; 25];
         for t in 2..8 {
@@ -918,6 +1100,7 @@ mod tests {
             max_gap: 2,
             max_pad_length: 0,
             lower_bound: Some(-1.8),
+            input_f32: false,
             bound_policy: BoundPolicy::Mask,
             compat: CompatConfig::default(),
         };
@@ -948,5 +1131,74 @@ mod tests {
         assert!((its_lo[14] + 2.5).abs() < 1e-12);
         assert_eq!(its_hi[20], 0.0);
         assert!(its_lo[20].is_nan());
+    }
+
+    #[test]
+    fn test_high_offset_low_dispersion_precision() {
+        let seas = vec![0.0; 8];
+        let th_h = vec![0.01; 8];
+        let th_l = vec![f64::NAN; 8];
+        let params = DetectParams {
+            event_mode: EventMode::High,
+            min_duration: 5,
+            max_gap: 2,
+            max_pad_length: 0,
+            lower_bound: None,
+            input_f32: false,
+            bound_policy: BoundPolicy::Flag,
+            compat: CompatConfig::default(),
+        };
+
+        // High offset [1e16, 1e16 + 2] * 4
+        let vals = [1e16, 1e16 + 2.0].repeat(4);
+        let mut buf = Vec::new();
+        let mut diag_f = vec![f64::NAN; 16];
+        let mut diag_b = vec![0i8; 40];
+        let evs = detect_pixel_with_curves(
+            0,
+            &vals,
+            &seas,
+            &th_h,
+            &th_l,
+            &params,
+            &mut buf,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some((&mut diag_f, &mut diag_b)),
+            None,
+        );
+        assert_eq!(evs.len(), 1);
+        assert!((evs[0].int_std - (8.0_f64 / 7.0).sqrt()).abs() < 1e-12);
+        for t in 0..8 {
+            let expected = if t % 2 == 0 { -1.0 } else { 1.0 };
+            assert!((diag_f[8 + t] - expected).abs() < 1e-12);
+        }
+
+        // Constant event at 1e15 + 0.25 must yield exact 0 std/var
+        let const_vals = vec![1e15 + 0.25; 8];
+        let mut diag_f2 = vec![f64::NAN; 16];
+        let mut diag_b2 = vec![0i8; 40];
+        let evs2 = detect_pixel_with_curves(
+            0,
+            &const_vals,
+            &seas,
+            &th_h,
+            &th_l,
+            &params,
+            &mut buf,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some((&mut diag_f2, &mut diag_b2)),
+            None,
+        );
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].int_var, 0.0);
+        assert_eq!(evs2[0].int_std, 0.0);
     }
 }

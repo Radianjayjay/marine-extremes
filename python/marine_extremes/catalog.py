@@ -13,7 +13,7 @@ import pyarrow as pa
 import xarray as xr
 
 from marine_extremes import geography
-from marine_extremes.calendar import dates_to_yyyymmdd
+from marine_extremes.calendar import date_keys
 from marine_extremes.catalog_store import (  # noqa: F401
     _CSR_BLOCK_PIXELS,
     AGGREGATE_EVENT_COLS,
@@ -124,7 +124,7 @@ def _filter_events_df(
     if min_category is not None:
         mask &= df["category_max"].to_numpy() >= min_category
     if start_key is not None or end_key is not None:
-        keys = dates_to_yyyymmdd(df["date_start"])
+        keys = date_keys(df["date_start"])
         if start_key is not None:
             mask &= keys >= start_key
         if end_key is not None:
@@ -730,7 +730,7 @@ class EventCatalog:
                 continue
             values = frame[["event_type", "duration"]].copy()
             if by != "all":
-                dates = dates_to_yyyymmdd(frame["date_start"])
+                dates = date_keys(frame["date_start"])
                 if by == "year":
                     values["year"] = dates // 10000
                 else:

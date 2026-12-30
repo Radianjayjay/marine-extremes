@@ -16,7 +16,7 @@ from marine_extremes.calendar import (
     CF_TIME_UNITS,
     cf_days_to_time,
     dates_to_yyyymmdd,
-    time_to_cf_days,
+    encode_cf_time_for_storage,
     yyyymmdd_to_dates,
 )
 from marine_extremes.catalog import (
@@ -235,8 +235,8 @@ class _MatV73Writer:
             t_units = CF_TIME_UNITS
             t_cal = str(spec.attrs.get("calendar", "proleptic_gregorian"))
             if spec.has_ts:
-                t_days, t_units, t_cal = time_to_cf_days(spec.det_time)
-                _write_vec(spec.time_dim, t_days)
+                t_vals, t_units, t_cal = encode_cf_time_for_storage(spec.det_time)
+                _write_vec(spec.time_dim, t_vals)
                 _write_vec(f"{spec.time_dim}_yyyymmdd", dates_to_yyyymmdd(spec.det_time))
 
             for name, _, shape, dt, fill in spec.grid_var_specs():
@@ -632,8 +632,8 @@ class _MatDetectcWriter(_BufferedGridWriter):
         t_units = CF_TIME_UNITS
         t_cal = str(spec.attrs.get("calendar", "proleptic_gregorian"))
         if spec.det_time.size > 0 and any(k in self._grids for k in TS_VAR_NAMES):
-            t_days, t_units, t_cal = time_to_cf_days(spec.det_time)
-            payload[spec.time_dim] = t_days
+            t_vals, t_units, t_cal = encode_cf_time_for_storage(spec.det_time)
+            payload[spec.time_dim] = t_vals
             payload[f"{spec.time_dim}_yyyymmdd"] = dates_to_yyyymmdd(spec.det_time)
 
         rename = {

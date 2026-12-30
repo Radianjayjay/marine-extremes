@@ -234,7 +234,7 @@ class _ShardStore:
         for path in self.paths:
             if remaining <= 0:
                 break
-            with pq.ParquetFile(path) as pf:
+            with pq.ParquetFile(path, buffer_size=1 << 20) as pf:
                 cols = None if proj is None else [c for c in proj if c in pf.schema_arrow.names]
                 for batch in pf.iter_batches(batch_size=min(chunk_rows, remaining), columns=cols):
                     tbl = pa.Table.from_batches([batch]).replace_schema_metadata(None)

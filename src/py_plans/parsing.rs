@@ -193,6 +193,7 @@ pub(super) fn parse_compat_and_detect(
         max_gap,
         max_pad_length,
         lower_bound,
+        input_f32: false,
         bound_policy: bp,
         compat,
     };

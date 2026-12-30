@@ -43,6 +43,7 @@ fn detect(
         max_gap,
         max_pad_length: 0,
         lower_bound: None,
+        input_f32: false,
         bound_policy: BoundPolicy::Flag,
         compat,
     };
@@ -536,6 +537,7 @@ fn gap_merged_membership_can_overlap() {
         max_gap: 1,
         max_pad_length: 0,
         lower_bound: None,
+        input_f32: false,
         bound_policy: BoundPolicy::Flag,
         compat: CompatConfig::default(),
     };

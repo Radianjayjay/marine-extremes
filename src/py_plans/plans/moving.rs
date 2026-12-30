@@ -16,6 +16,8 @@ pub(crate) struct MovingPlan {
     detect_params: DetectParams,
     det_doys: Vec<u16>,
     det_years: Vec<i32>,
+    #[pyo3(get)]
+    schedule_bytes: usize,
 }
 
 #[pymethods]
@@ -27,7 +29,7 @@ impl MovingPlan {
         quantile_method, feb29_mode, smooth_nan_policy, *, det_doys=None,
         event_mode="high", min_duration=5, max_gap=2, max_pad_length=0,
         lower_bound=None, bound_policy="flag", strict_inequality=true, var_ddof=1,
-        threshold_method="percentile", min_valid_count=0
+        threshold_method="percentile", min_valid_count=0, memory_limit=536870912
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -58,6 +60,7 @@ impl MovingPlan {
         var_ddof: usize,
         threshold_method: &str,
         min_valid_count: usize,
+        memory_limit: usize,
     ) -> PyResult<Self> {
         let c_years = clim_years
             .as_slice()
@@ -108,20 +111,33 @@ impl MovingPlan {
             smooth_width,
             compat.feb29_mode,
         )?;
-        let sched = py.detach(|| {
-            build_moving_schedule(
-                c_years,
-                c_doys,
-                d_years,
-                year_len,
-                window_years,
-                center,
-                bnd,
-                window_half_width,
-                compat.feb29_mode,
-            )
-        });
+        let calendar_bytes =
+            std::mem::size_of_val(d_years).saturating_add(std::mem::size_of_val(d_doys));
+        if calendar_bytes >= memory_limit {
+            return Err(pyo3::exceptions::PyMemoryError::new_err(
+                "moving schedule exceeds memory_limit",
+            ));
+        }
+        let sched = py
+            .detach(|| {
+                try_build_moving_schedule(
+                    c_years,
+                    c_doys,
+                    d_years,
+                    year_len,
+                    window_years,
+                    center,
+                    bnd,
+                    window_half_width,
+                    compat.feb29_mode,
+                    memory_limit.saturating_sub(calendar_bytes),
+                )
+            })
+            .ok_or_else(|| {
+                pyo3::exceptions::PyMemoryError::new_err("moving schedule exceeds memory_limit")
+            })?;
         Ok(Self {
+            schedule_bytes: sched.schedule_bytes + calendar_bytes,
             sched,
             n_clim,
             year_len,
@@ -389,7 +405,9 @@ impl MovingPlan {
                         st,
                         ht,
                         lt,
-                        &self.detect_params,
+                        &self
+                            .detect_params
+                            .for_tile(d_mat_opt.as_ref().unwrap_or(&c_mat)),
                         pad,
                         outs.intensity,
                         outs.intensity_high,

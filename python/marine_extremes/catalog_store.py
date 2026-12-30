@@ -14,8 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from marine_extremes import geography
-from marine_extremes.calendar import CalendarInfo, dates_to_yyyymmdd, format_date_column, yyyymmdd_to_dates
-from marine_extremes.cf import LAT_DIM_NAMES, LON_DIM_NAMES
+from marine_extremes.calendar import CalendarInfo, date_keys, format_date_column, keys_to_yyyymmdd, yyyymmdd_to_dates
 
 # ---------------------------------------------------------------------------
 # Single authoritative event schema & column codecs
@@ -99,17 +98,20 @@ def spatial_event_columns(spatial_dims: Sequence[str]) -> dict[str, tuple[str, s
     canonical meaning; a colliding spatial name is reversibly renamed to ``coord_<dim>`` /
     ``coord_<dim>_idx`` and the mapping is exposed on the catalog.
     """
+    dim_names = {str(d) for d in spatial_dims}
     used = set(RESERVED_EVENT_COLUMNS)
     mapping: dict[str, tuple[str, str]] = {}
     for dim in spatial_dims:
         name = str(dim)
+        forbidden_coord = used | (dim_names - {name})
         coord_col, attempt = name, 0
-        while coord_col in used:
+        while coord_col in forbidden_coord:
             coord_col = f"coord_{name}" if attempt == 0 else f"coord_{name}_{attempt}"
             attempt += 1
         used.add(coord_col)
+        forbidden_idx = used | dim_names
         idx_col, attempt = f"{name}_idx", 0
-        while idx_col in used:
+        while idx_col in forbidden_idx:
             idx_col = f"coord_{name}_idx" if attempt == 0 else f"coord_{name}_idx_{attempt}"
             attempt += 1
         used.add(idx_col)
@@ -150,7 +152,7 @@ def _parquet_chunks_for_runs(
     """
     import pyarrow.parquet as pq
 
-    with pq.ParquetFile(path) as pf:
+    with pq.ParquetFile(path, buffer_size=1 << 20) as pf:
         names = list(pf.schema_arrow.names)
         cols = list(names) if columns is None else [c for c in columns if c in names]
         spans: list[tuple[int, int, int]] = []
@@ -336,16 +338,16 @@ def format_event_entries(
         col = coord_col[dim]
         return col in df.columns and pd.api.types.is_numeric_dtype(df[col].dtype)
 
-    lat_dim = next((d for d in spatial_dims if d.lower() in LAT_DIM_NAMES and _numeric_coord(d)), None)
-    lon_dim = next((d for d in spatial_dims if d.lower() in LON_DIM_NAMES and _numeric_coord(d)), None)
+    lat_dim = next((d for d in spatial_dims if geography.is_latitude_name(d) and _numeric_coord(d)), None)
+    lon_dim = next((d for d in spatial_dims if geography.is_longitude_name(d) and _numeric_coord(d)), None)
     has_loc = lat_dim is not None or lon_dim is not None
 
     n = len(df)
     has_peak = "date_peak" in df.columns
     if n > 0:
-        d_start = dates_to_yyyymmdd(df["date_start"]).astype(np.int64)
-        d_end = dates_to_yyyymmdd(df["date_end"]).astype(np.int64)
-        d_peak = dates_to_yyyymmdd(df["date_peak"]).astype(np.int64) if has_peak else None
+        d_start = date_keys(df["date_start"])
+        d_end = date_keys(df["date_end"])
+        d_peak = date_keys(df["date_peak"]) if has_peak else None
         if sort_by == "time":
             pix = df["pixel_idx"].to_numpy(dtype=np.int64) if "pixel_idx" in df.columns else np.arange(n, dtype=np.int64)
             order = np.lexsort((pix, d_end, d_start))
@@ -353,7 +355,14 @@ def format_event_entries(
             d_start, d_end = d_start[order], d_end[order]
             if d_peak is not None:
                 d_peak = d_peak[order]
-        periods = [f"{s:08d}-{e:08d}" for s, e in zip(d_start.tolist(), d_end.tolist(), strict=False)]
+        d_start = keys_to_yyyymmdd(d_start).astype(np.int64)
+        d_end = keys_to_yyyymmdd(d_end).astype(np.int64)
+        if d_peak is not None:
+            d_peak = keys_to_yyyymmdd(d_peak).astype(np.int64)
+        periods = [
+            f"{s:09d}/{e:09d}" if e < 0 else f"{s:09d}/{e:08d}" if s < 0 else f"{s:08d}-{e:08d}"
+            for s, e in zip(d_start.tolist(), d_end.tolist(), strict=False)
+        ]
     else:
         d_start = np.array([], dtype=np.int64)
         d_end = np.array([], dtype=np.int64)
@@ -582,7 +591,7 @@ class EventSummaryAccumulator:
         if pa.types.is_timestamp(dcol.type) or pa.types.is_date(dcol.type):
             yrs = pc.year(dcol).to_numpy(zero_copy_only=False)
         else:
-            yrs = dates_to_yyyymmdd(dcol.to_pandas()) // 10000
+            yrs = date_keys(dcol.to_pandas()) // 10000
         y_vals, y_cnts = np.unique(yrs, return_counts=True)
         self.by_year.update({int(k): int(v) for k, v in zip(y_vals.tolist(), y_cnts.tolist(), strict=False)})
 

@@ -1,15 +1,17 @@
 """Partition a completed NetCDF detection without restarting events at file boundaries."""
 
+import os
 from dataclasses import dataclass, replace
 from itertools import product
 from pathlib import Path
 
 import numpy as np
 
-from marine_extremes import geography
+from marine_extremes import geography, runtime
 from marine_extremes.catalog_store import spatial_event_columns
 from marine_extremes.io.common import _offsets_from_pixel_idx, validate_save_target
 from marine_extremes.io.netcdf import _nc_events_group, _NetCDFWriter
+from marine_extremes.io.staging import _ProtectedPaths
 from marine_extremes.parameters import validate_int_param
 
 
@@ -30,6 +32,7 @@ def output_parts(layout, rows, path, fmt, shard, ctx, protected):
         raise ValueError("output_layout must be single, yearly, monthly, input or latitude")
     if path is None or fmt != "netcdf" or shard is not None:
         raise ValueError("Split output_layout requires a NetCDF out without shard")
+    _batch_limit()
     opened = ctx.opened
     cal = ctx.cal_det
     dim = opened.time_dim
@@ -58,6 +61,7 @@ def output_parts(layout, rows, path, fmt, shard, ctx, protected):
         for a, b in zip(starts, np.r_[starts[1:], len(keys)], strict=True):
             label = f"{cal.years[a]:04d}" + (f"_{cal.months[a]:02d}" if layout == "monthly" else "")
             spans.append((label, int(a), int(b)))
+    protected = _ProtectedPaths(protected)
     parts = []
     for label, a, b in spans:
         target = path.with_name(f"{path.stem}_{label}{path.suffix}")
@@ -78,58 +82,118 @@ def _copy_grids(source, dest, spec, part):
             dst[key] = src[read]
 
 
-def _copy_events(src, dst, spec, part):
-    temporal = part.dim == spec.time_dim
-    col = "index_start" if temporal else spatial_event_columns(spec.spatial_dims)[part.dim][1]
-    cursor = 0
-    for start in range(0, len(src.dimensions["event"]), 65536):
-        sl = slice(start, start + 65536)
-        values = src[col][sl]
-        keep = (values >= part.start) & (values < part.stop)
-        count = int(keep.sum())
-        if not count:
-            continue
-        pixels = None
-        for name, var in dst.variables.items():
-            data = src[name][sl][keep]
-            if not temporal:
-                if name == col:
-                    data -= part.start
-                elif name == "pixel_idx":
-                    coords = list(np.unravel_index(data, spec.spatial_shape))
-                    axis = spec.spatial_dims.index(part.dim)
-                    coords[axis] -= part.start
-                    shape = list(spec.spatial_shape)
-                    shape[axis] = part.stop - part.start
-                    data = np.ravel_multi_index(coords, shape)
-            var[cursor:cursor + count] = data
-            if name == "pixel_idx":
-                pixels = data
-        cursor += count
-        assert pixels is not None
-        yield pixels
-
-
-def write_part(source, stage, spec, schema, part, layout, cal):
+def _part_spec(spec, part, layout, cal):
     attrs = dict(spec.attrs, output_layout=layout, output_slice=[part.start, part.stop], output_dimension=part.dim)
     section = slice(part.start, part.stop)
     if part.dim == spec.time_dim:
         attrs["output_period"] = [str(cal.raw_time[part.start]), str(cal.raw_time[part.stop - 1])]
-        sub = replace(spec, attrs=attrs, det_time=spec.det_time[section])
-    else:
-        coords = dict(spec.spatial_coords)
-        coords[part.dim] = coords[part.dim][section]
-        shape = tuple(len(coords[d]) for d in spec.spatial_dims)
-        if "_geography" in attrs:
-            geo = geography.unpack(attrs.pop("_geography"), spec.spatial_dims, spec.spatial_shape)
-            attrs.update(geography.pack({k: v.isel({part.dim: section}, missing_dims="ignore") for k, v in geo.items()}, spec.spatial_dims))
-        sub = replace(spec, attrs=attrs, spatial_coords=coords, spatial_shape=shape)
-    writer = _NetCDFWriter(stage, sub)
+        return replace(spec, attrs=attrs, det_time=spec.det_time[section])
+    coords = dict(spec.spatial_coords)
+    coords[part.dim] = coords[part.dim][section]
+    shape = tuple(len(coords[d]) for d in spec.spatial_dims)
+    if "_geography" in attrs:
+        geo = geography.unpack(attrs.pop("_geography"), spec.spatial_dims, spec.spatial_shape)
+        attrs.update(geography.pack({k: v.isel({part.dim: section}, missing_dims="ignore") for k, v in geo.items()}, spec.spatial_dims))
+    return replace(spec, attrs=attrs, spatial_coords=coords, spatial_shape=shape)
+
+
+def _batch_limit() -> int:
+    soft, _ = runtime._nofile_limits()
+    if soft is None:
+        return 16
     try:
-        _copy_grids(source, writer._ds, sub, part)
-        writer._init_events_group(schema)
-        writer._ev_grp.set_auto_chartostring(False)
-        batches = _copy_events(_nc_events_group(source), writer._ev_grp, spec, part)
-        writer.finalize(schema, _offsets_from_pixel_idx(batches, sub.total_pixels))
-    finally:
-        writer.close()
+        used = len(os.listdir("/proc/self/fd"))
+    except (FileNotFoundError, PermissionError):
+        used = 0
+    # Each writer holds a file and a staging lock. Reserve space for the source,
+    # companion, publication locks and stale-stage inspection.
+    limit = (soft - used - 8) // 2
+    if limit < 1:
+        raise OSError(f"Split NetCDF export needs at least 10 free file descriptors (RLIMIT_NOFILE={soft}).")
+    return min(16, limit)
+
+
+def _iter_pixel_idx(ev_grp):
+    n = len(ev_grp.dimensions["event"])
+    var = ev_grp.variables["pixel_idx"]
+    for start in range(0, n, 65536):
+        yield np.asarray(var[start:start + 65536])
+
+
+def _fanout_events(src, writers, spec):
+    part0 = writers[0][2]
+    temporal = part0.dim == spec.time_dim
+    col = "index_start" if temporal else spatial_event_columns(spec.spatial_dims)[part0.dim][1]
+    starts = np.array([w[2].start for w in writers], dtype=np.int64)
+    stops = np.array([w[2].stop for w in writers], dtype=np.int64)
+    batch_lo, batch_hi = int(starts[0]), int(stops[-1])
+    cursors = [0] * len(writers)
+    var_names = list(writers[0][0]._ev_grp.variables.keys())
+    axis = None if temporal else spec.spatial_dims.index(part0.dim)
+    n_events = len(src.dimensions["event"])
+    for start in range(0, n_events, 65536):
+        sl = slice(start, start + 65536)
+        values = np.asarray(src[col][sl])
+        in_batch = (values >= batch_lo) & (values < batch_hi)
+        if not in_batch.any():
+            continue
+        idx = np.searchsorted(stops, values, side="right")
+        valid = in_batch & (idx < len(writers))
+        if valid.any():
+            valid &= values >= starts[np.minimum(idx, len(writers) - 1)]
+        if not valid.any():
+            continue
+        hit_parts = []
+        for i in np.unique(idx[valid]):
+            p_idx = int(i)
+            mask = valid & (idx == p_idx)
+            cnt = int(mask.sum())
+            if cnt:
+                hit_parts.append((p_idx, mask, cnt))
+        if not hit_parts:
+            continue
+        for name in var_names:
+            chunk = values if name == col else np.asarray(src[name][sl])
+            for p_idx, mask, cnt in hit_parts:
+                writer, _, part = writers[p_idx]
+                data = chunk[mask]
+                if not temporal:
+                    if name == col:
+                        data = data.copy()
+                        data -= part.start
+                    elif name == "pixel_idx":
+                        coords = list(np.unravel_index(data, spec.spatial_shape))
+                        coords[axis] = coords[axis] - part.start
+                        shape = list(spec.spatial_shape)
+                        shape[axis] = part.stop - part.start
+                        data = np.ravel_multi_index(coords, shape)
+                c = cursors[p_idx]
+                dst_var = writer._ev_grp.variables[name]
+                if dst_var.ndim == 2:
+                    dst_var[c:c + cnt, :] = data
+                else:
+                    dst_var[c:c + cnt] = data
+        for p_idx, _, cnt in hit_parts:
+            cursors[p_idx] += cnt
+
+
+def export_parts(source, staged_parts, spec, schema, layout, cal):
+    """Export split NetCDF parts in bounded batches, scanning events once per batch."""
+    batch_size = _batch_limit()
+    for offset in range(0, len(staged_parts), batch_size):
+        batch = staged_parts[offset:offset + batch_size]
+        writers = []
+        try:
+            for stage, part in batch:
+                sub = _part_spec(spec, part, layout, cal)
+                writer = _NetCDFWriter(stage, sub)
+                writers.append((writer, sub, part))
+                writer._init_events_group(schema)
+                writer._ev_grp.set_auto_chartostring(False)
+            _fanout_events(_nc_events_group(source), writers, spec)
+            for writer, sub, part in writers:
+                _copy_grids(source, writer._ds, sub, part)
+                writer.finalize(schema, _offsets_from_pixel_idx(_iter_pixel_idx(writer._ev_grp), sub.total_pixels))
+        finally:
+            for writer, _, _ in writers:
+                writer.close()

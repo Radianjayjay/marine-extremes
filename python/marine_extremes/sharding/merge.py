@@ -91,11 +91,13 @@ def _select_netcdf_staging_path(out_path: Path, paths: list[Path]) -> Path:
     return _staging_path(tmpdir / out_path.name, object())
 
 def _resolve_clim_shard_path(inf: _ShardInfo) -> Path | None:
-    """Resolve companion clim_out path, preferring the shard's own directory for relative paths."""
+    """Resolve companion clim_out path, preferring explicit relative subpaths and otherwise the shard's own directory."""
     if not inf.clim_out:
         return None
     p = Path(inf.clim_out)
     if p.is_absolute():
+        return p
+    if p.parent != Path(".") and p.exists():
         return p
     sibling = inf.path.parent / p.name
     if sibling.exists():

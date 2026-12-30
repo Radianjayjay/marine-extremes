@@ -12,7 +12,7 @@ pub(crate) struct CurvesPlan {
 #[pymethods]
 impl CurvesPlan {
     #[new]
-    #[pyo3(signature = (event_mode, min_duration, max_gap, max_pad_length, lower_bound, bound_policy, strict_inequality, var_ddof, *, det_doys=None, year_len=None, det_years=None))]
+    #[pyo3(signature = (event_mode, min_duration, max_gap, max_pad_length, lower_bound, bound_policy, strict_inequality, var_ddof, *, det_doys=None, year_len=None, det_years=None, replay_f32=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         event_mode: &str,
@@ -26,8 +26,9 @@ impl CurvesPlan {
         det_doys: Option<PyReadonlyArray1<'_, u16>>,
         year_len: Option<usize>,
         det_years: Option<PyReadonlyArray1<'_, i32>>,
+        replay_f32: bool,
     ) -> PyResult<Self> {
-        let (_, params) = parse_compat_and_detect(
+        let (_, mut params) = parse_compat_and_detect(
             "type7",
             "interp_59_61",
             "omit",
@@ -40,6 +41,7 @@ impl CurvesPlan {
             lower_bound,
             bound_policy,
         )?;
+        params.input_f32 = replay_f32;
         let yl = if det_doys.is_some() {
             year_len.ok_or_else(|| PyValueError::new_err("year_len required with det_doys"))?
         } else {
@@ -131,7 +133,7 @@ impl CurvesPlan {
                         &s_slice[sl.clone()],
                         &h_slice[sl.clone()],
                         &l_slice[sl],
-                        &self.params,
+                        &self.params.for_tile(&d_mat),
                         pad,
                         outs.intensity,
                         outs.intensity_high,
@@ -242,7 +244,7 @@ impl CurvesPlan {
                         st,
                         ht,
                         lt,
-                        &self.params,
+                        &self.params.for_tile(&d_mat),
                         pad,
                         outs.intensity,
                         outs.intensity_high,

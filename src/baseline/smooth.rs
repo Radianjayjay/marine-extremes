@@ -2,6 +2,13 @@
 
 use crate::compat::SmoothNanPolicy;
 
+#[cold]
+pub(super) fn scaled_mean(values: &[f64], count: usize) -> f64 {
+    let finite = values.iter().copied().filter(|v| v.is_finite());
+    let scale = finite.clone().map(f64::abs).fold(0.0, f64::max);
+    finite.map(|v| v / scale).sum::<f64>() / count as f64 * scale
+}
+
 /// Circular moving average smoothing across a periodic DOY array into a reusable output buffer.
 /// Pre-pads wrapped ends once so the inner window sum runs over contiguous slices without `rem_euclid`.
 pub fn circular_smooth_into(
@@ -43,21 +50,12 @@ pub fn circular_smooth_into(
                 has_nan = true;
             }
         }
-        out[i] = match policy {
-            SmoothNanPolicy::OmitNan => {
-                if count > 0 {
-                    base + sum / (count as f64)
-                } else {
-                    f64::NAN
-                }
-            }
-            SmoothNanPolicy::PropagateNan => {
-                if !has_nan && count > 0 {
-                    base + sum / (count as f64)
-                } else {
-                    f64::NAN
-                }
-            }
+        out[i] = if count == 0 || (has_nan && matches!(policy, SmoothNanPolicy::PropagateNan)) {
+            f64::NAN
+        } else if !sum.is_finite() {
+            scaled_mean(&pad_buf[i..i + width], count)
+        } else {
+            base + sum / count as f64
         };
     }
 }

@@ -39,6 +39,7 @@ from marine_extremes.execution import (
     _TileLayout,
     available_spool_root,
     choose_io_strategy,
+    float32_spool_hint,
     prepare_output,
     run_tiles,
     warn_if_network_spool,
@@ -54,6 +55,7 @@ from marine_extremes.io import (
 from marine_extremes.io.common import (
     _cleanup_path,
     _output_lock,
+    _StageLock,
     _staging_path,
     publish_staged_outputs,
     validate_save_target,
@@ -234,7 +236,7 @@ def open_spool(
     data: Any, *, var: str | None = None, time: Any | None = None, time_dim: str | None = "auto",
     squeeze_singleton: bool | str | Sequence[str] = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
     align_time: Literal["exact", "date"] = "exact", region: dict[str, list[float]] | None = None,
-    working_dtype: Literal["auto", "float32", "float64"] = "float64", memory_limit: str | int = "auto",
+    working_dtype: Literal["auto", "float32", "float64"] = "float32", memory_limit: str | int = "auto",
     spool_dir: str | Path | None = None, cache_dir: str | Path | None = None, progress: bool = False,
     shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> SpoolHandle:
@@ -255,7 +257,7 @@ def open_spool(
     )
     spool: TileSpoolStore | None = None
     try:
-        input_hash = input_identity(opened, data, mask, align_time, region)
+        input_hash = input_identity(opened, data, mask, align_time, region, working_dtype="auto")
         if region is not None:
             squeeze_singleton = _region_squeeze(opened, region, squeeze_singleton)
             mask = _apply_region(opened, region, mask, squeeze_singleton)
@@ -337,6 +339,7 @@ def open_spool(
             forced_float32=tile_dtype == np.float32 and resolve_working_dtype(opened.da, "auto") != np.float32,
             shard_bounds=shard_bounds,
             full_spatial_coords=full_spatial_coords, spatial_selection=opened.spatial_selection(),
+            original_grid=opened.original_grid,
             region_axes=opened.region_axes, region_squeeze=opened.region_squeeze,
             squeezed_coords=opened.squeezed_coords,
         )
@@ -353,7 +356,7 @@ def _open_and_prepare_input(
     data: Any, *, var: str | None, time: Any, time_dim: str | None, squeeze_singleton: bool | str | Sequence[str],
     mask: Any, align_time: Literal["exact", "date"], working_dtype: Literal["auto", "float32", "float64"],
     mem_bytes: int, shard_spec: ShardSpec | None, region: dict[str, list[float]] | None = None,
-    compute_hash: bool = False, lower_bound: float | None = None, warn_units: bool = False,
+    compute_hash: bool = False, include_zarr_chunks: bool = True, lower_bound: float | None = None, warn_units: bool = False,
 ) -> tuple[OpenedInput, str | None, ShardBounds | None, np.dtype, dict[str, np.ndarray]]:
     opened = open_data_input(
         data, var=var, time=time, time_dim=time_dim,
@@ -361,7 +364,8 @@ def _open_and_prepare_input(
     )
     try:
         input_hash = (
-            input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype)
+            input_identity(opened, data, mask, align_time, region, working_dtype=working_dtype,
+                           include_zarr_chunks=include_zarr_chunks)
             if compute_hash
             else None
         )
@@ -406,7 +410,7 @@ def compute_climatology(
     region: dict[str, list[float]] | None = None,
     return_valid_count: bool = False, mask: xr.DataArray | np.ndarray | LazyMask | None = None,
     align_time: Literal["exact", "date"] = "exact", compat: str | CompatProfile = "standard",
-    calendar: str | None = None, working_dtype: Literal["auto", "float32", "float64"] = "float64",
+    calendar: str | None = None, working_dtype: Literal["auto", "float32", "float64"] = "float32",
     memory_limit: str | int = "auto", shard: str | tuple[int, int] | ShardSpec | None = None,
 ) -> xr.Dataset:
     """Compute seasonal climatology and upper/lower thresholds without running event detection."""
@@ -464,6 +468,7 @@ def compute_climatology(
              "decode_policy": opened.decode_policy,
              "window_half_width": w_half, "smooth_width": sm_w, "min_valid_fraction": float(min_valid_fraction),
              "min_valid_count": int(min_valid_count)}, base, input_hash, cal, tile_dtype,
+            var=var, time_dim=time_dim,
         )
         ds_out.attrs.update(science, decoded_dtype=opened.decoded_dtype, clim_dtype="float64")
         ds_out.attrs["input_period"] = json.dumps(ds_out.attrs.pop("detect_period"))
@@ -496,7 +501,7 @@ def detect(
     calendar: str | None = None, return_clim: bool = True, return_valid_count: bool = False,
     return_intensity_ts: bool = True, return_daily_category_ts: bool = True,
     return_event_category_ts: bool = False, return_diagnostics: bool = False,
-    working_dtype: Literal["auto", "float32", "float64"] = "float64",
+    working_dtype: Literal["auto", "float32", "float64"] = "float32",
     clim_dtype: Literal["float64", "float32"] = "float64", intensity_dtype: Literal["float64", "float32"] = "float64",
     events_dtype: Literal["float64", "float32"] = "float64", memory_limit: str | int = "auto",
     out: str | Path | None = None, out_format: OutFormat | str | None = None, mat_layout: MatLayout | str = "v73",
@@ -586,6 +591,7 @@ def detect(
     opened, input_hash, shard_bounds, tile_dtype, full_spatial_coords = _open_and_prepare_input(
         data, var=var, time=time, time_dim=time_dim, squeeze_singleton=squeeze_singleton, mask=mask,
         align_time=align_time, region=region, working_dtype=working_dtype, mem_bytes=mem_bytes, shard_spec=shard_spec,
+        include_zarr_chunks=provenance == "full",
         compute_hash=provenance == "full" or (provenance == "minimal" and shard_spec is not None),
         lower_bound=lower_bound, warn_units=True,
     )
@@ -630,6 +636,7 @@ def detect(
             eff_return_n_valid=eff_return_n_valid, has_clim_out=clim_out_path is not None,
             full_spatial_coords=full_spatial_coords, auto_dtype=working_dtype == "auto",
             shard_outer_slice=shard_outer_slice, full_spatial_shape=full_spatial_shape, shard_bounds=shard_bounds,
+            memory_limit=mem_bytes,
         )
         from marine_extremes.io.layout import output_parts
 
@@ -637,6 +644,7 @@ def detect(
                              input_paths + ([clim_out_path] if clim_out_path else []))
         # 1. Compile baseline execution plan once for all spatial tiles.
         prepared = prepare_baseline(base, ctx)
+        mem_bytes -= prepared.schedule_bytes
         # Region manifests fingerprint the target dtype and the reference separately.
         # Workers must use that same identity, then report and budget the joint precision.
         identity_dtype = tile_dtype if zarr_region else prepared.ctx.tile_dtype
@@ -646,7 +654,10 @@ def detect(
                 working_dtype=working_dtype, effective_dtype=identity_dtype,
             )
         tile_dtype = prepared.ctx.tile_dtype
-        science = _experiment_metadata(params, base, input_hash, cal_det, identity_dtype)
+        science = _experiment_metadata(
+            params, base, input_hash, cal_det, identity_dtype,
+            var=var, time_dim=time_dim, include_zarr_chunks=provenance == "full",
+        )
         science.update(
             working_dtype=str(tile_dtype),
             decode_policy=opened.decode_policy,
@@ -802,7 +813,13 @@ def detect(
             tiles = _build_tiles(max_tile)
         elif strategy == "transpose_spool":
             spool_root = Path(cache_dir) if cache_dir is not None else available_spool_root(
-                spool_dir, out_path, spool_bytes, io_strategy == "auto", len(tiles)
+                spool_dir,
+                out_path,
+                spool_bytes,
+                io_strategy == "auto",
+                len(tiles),
+                source_file_count=opened.source_file_count,
+                f32_hint=float32_spool_hint(opened, tile_dtype),
             )
             if spool_root is None:
                 reason = "spool directory inaccessible or insufficient disk space"
@@ -901,17 +918,17 @@ def detect(
             if parts:
                 import netCDF4
 
-                from marine_extremes.io.layout import write_part
+                from marine_extremes.io.layout import export_parts
 
+                scratch_guard.callback(_StageLock(combined).release)
                 export_start = time_mod.perf_counter()
                 schema = sink._resolve_empty_schema(cal_det)
+                batch_pairs = [(_staging_path(part.path, sink), part) for part in parts]
+                staged_pairs.extend((stage, part.path) for stage, part in batch_pairs)
                 with netCDF4.Dataset(combined) as source:
                     source.set_auto_maskandscale(False)
                     source.set_auto_chartostring(False)
-                    for part in parts:
-                        stage = _staging_path(part.path, sink)
-                        staged_pairs.append((stage, part.path))
-                        write_part(source, stage, spec, schema, part, output_layout, cal_det)
+                    export_parts(source, batch_pairs, spec, schema, output_layout, cal_det)
                 for stage, _ in staged_pairs:
                     DetectResult.open(stage).close()
                 publish_staged_outputs(staged_pairs, exclusive=(part.path for part in parts))

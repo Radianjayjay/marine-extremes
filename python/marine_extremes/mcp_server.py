@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
+import atexit
 import datetime as dt
 import functools
+import glob
 import math
+import multiprocessing as mp
+import os
 import threading
 import warnings
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -15,10 +22,11 @@ import pandas as pd
 import xarray as xr
 
 import marine_extremes as mx
-from marine_extremes.calendar import CalendarInfo, _is_cftime_obj, date_to_ymd_key, encode_time_axis
+from marine_extremes.calendar import CalendarInfo, _is_cftime_obj, date_to_ymd_key, encode_time_axis, format_year
 from marine_extremes.catalog import _filter_events_df
 from marine_extremes.cf import cf_auxiliary_vars, is_kelvin_units, resolve_time_dim, select_dataset_var
 from marine_extremes.compat import _normalize_event_mode
+from marine_extremes.inputs.paths import output_check
 from marine_extremes.streaming import open_path_dataset
 
 try:
@@ -32,6 +40,63 @@ except ImportError:  # pragma: no cover
 # MCP SDK v2 dispatches sync tools on anyio worker threads; serialize file I/O and warnings.catch_warnings.
 _MCP_IO_LOCK = threading.RLock()
 _MCP_READ_WORKER = threading.Lock()
+_READ_POOL: ProcessPoolExecutor | None = None
+
+
+@atexit.register
+def _close_read_pool() -> None:
+    global _READ_POOL
+    if _READ_POOL is not None:
+        _READ_POOL.shutdown(wait=False, cancel_futures=True)
+        _READ_POOL = None
+
+
+def _read_in_worker(fn, *args, **kwargs):
+    global _READ_POOL
+    with _MCP_READ_WORKER:
+        for attempt in range(2):
+            if _READ_POOL is None:
+                _READ_POOL = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
+            try:
+                return _READ_POOL.submit(fn, *args, **kwargs).result()
+            except BrokenProcessPool:
+                _close_read_pool()
+                if attempt:
+                    raise
+
+
+def _check_paths(*values) -> tuple:
+    """Pass the same expanded paths to the allowlist and the reader."""
+    roots = [Path(r).expanduser().resolve() for r in os.getenv("MX_MCP_ALLOWED_ROOTS", "").split(os.pathsep) if r]
+
+    def check(path):
+        resolved = Path(path).expanduser().resolve()
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise PermissionError(f"Path outside allowed MCP roots: {path}")
+
+    def checked(item):
+        if isinstance(item, (list, tuple)):
+            return type(item)(checked(v) for v in item)
+        if not isinstance(item, (str, Path)):
+            return item
+        if str(item).startswith("~"):
+            item = str(Path(item).expanduser())
+        if not roots:
+            return item
+        path = Path(item)
+        check(path.absolute())
+        if glob.has_magic(str(item)) and not path.exists():
+            prefix = Path.cwd()
+            for part in path.parts:
+                if glob.has_magic(part):
+                    break
+                prefix /= part
+            check(prefix)
+            for match in glob.iglob(str(item)):
+                check(Path(match).absolute())
+        return item
+
+    return tuple(checked(value) for value in values)
 
 
 def _to_jsonable(val: Any) -> Any:
@@ -55,7 +120,7 @@ def _to_jsonable(val: Any) -> Any:
     if isinstance(val, np.datetime64):
         return None if np.isnat(val) else str(np.datetime_as_string(val, unit="D"))
     if isinstance(val, (dt.date, dt.datetime)) or _is_cftime_obj(val):
-        return f"{val.year:04d}-{val.month:02d}-{val.day:02d}"
+        return f"{format_year(val.year)}-{val.month:02d}-{val.day:02d}"
     if isinstance(val, dict):
         return {str(k): _to_jsonable(v) for k, v in val.items()}
     if isinstance(val, (list, tuple)):
@@ -97,7 +162,8 @@ def inspect_dataset(
     timestamps. A null recommendation needs review. A glob can open many files.
     """
     with _MCP_IO_LOCK:
-        ds, input_paths = open_path_dataset(path)
+        (path,) = _check_paths(path)
+        ds, input_paths = open_path_dataset(path, time_dim=time_dim)
         try:
             aux = cf_auxiliary_vars(ds)
             data_vars = [
@@ -282,7 +348,7 @@ def detect_extremes(
     bound_policy: Annotated[Literal["flag", "mask", "floor"], _Field(description="Handling when values reach `lower_bound`: 'flag', 'mask', or 'floor'.")] = "flag",
     compat: Annotated[Literal["standard", "m_mhw", "m_mhw_python", "oliver", "heatwaveR"], _Field(description="Cross-tool numerical convention preset.")] = "standard",
     memory_limit: Annotated[str, _Field(description="Memory budget ('auto' = 80% of available RAM, cgroup/Slurm/PBS-aware; or e.g. '4GB', '8GB'; '10GB' enables single-pass pre-read on ~4 GB inputs).")] = "auto",
-    working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Input buffers default to float64. Use float32 to save memory or auto for input-dependent precision.")] = "float64",
+    working_dtype: Annotated[Literal["auto", "float32", "float64"], _Field(description="Input buffers default to float32 (halves buffer and spool footprint). Use float64 for lossless double precision or auto for input-dependent precision.")] = "float32",
     clim_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for clim/thresh grids ('float32' halves 4D MovingBaseline size; prefer .zarr for fastest 4D writes).")] = "float64",
     intensity_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for Hobday intensity anomaly grids (intensity_ts, intensity_high_ts, intensity_low_ts).")] = "float64",
     events_dtype: Annotated[Literal["float32", "float64"], _Field(description="Storage dtype for floating-point event metric columns (int_max, int_mean, int_cum, rates, p_*).")] = "float64",
@@ -304,6 +370,7 @@ def detect_extremes(
     """Detect high and low marine extremes (temperature MHW/MCS, salinity, pH, O2, pCO2/CO2, and other ocean scalars), write the requested output or spatial shard, and return a compact summary. Use ``run_config`` for masks (including ``align_time='date'``) or ExternalClimatology."""
     if int(sample_limit) < 0:
         raise ValueError(f"sample_limit must be >= 0, got {sample_limit}")
+    path, out, clim_out, spool_dir, cache_dir = _check_paths(path, out, clim_out, spool_dir, cache_dir)
     base = _build_baseline(
         baseline_type, baseline_start, baseline_end, moving_window_years,
         moving_center, moving_boundary, threshold_high, threshold_low, threshold_climatology,
@@ -311,7 +378,7 @@ def detect_extremes(
     )
     det_period = (detect_start, detect_end) if (detect_start is not None or detect_end is not None) else None
 
-    with _MCP_IO_LOCK:
+    with _MCP_IO_LOCK, output_check(_check_paths):
         res: mx.DetectResult | None = None
         try:
             with warnings.catch_warnings(record=True) as caught:
@@ -352,10 +419,24 @@ def run_config(
     """
     if int(sample_limit) < 0:
         raise ValueError(f"sample_limit must be >= 0, got {sample_limit}")
-    with _MCP_IO_LOCK:
+    with _MCP_IO_LOCK, output_check(_check_paths):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", UserWarning)
-            res = mx.run_from_config(config_path, shard=shard, zarr_region=zarr_region)
+            from marine_extremes.config import _load_config, _run_config
+
+            (config_path,) = _check_paths(config_path)
+            cfg = _load_config(config_path)
+            for section, keys in (
+                (cfg, ("data", "out", "clim_out", "spool_dir", "cache_dir")),
+                (cfg.get("mask"), ("file", "aux_file")),
+                (cfg.get("baseline"), ("clim_data", "seas", "thresh_high", "thresh_low",
+                                       "threshold_high", "threshold_low", "climatology")),
+            ):
+                if isinstance(section, dict):
+                    for key in keys:
+                        if key in section:
+                            (section[key],) = _check_paths(section[key])
+            res = _run_config(config_path, cfg=cfg, shard=shard, zarr_region=zarr_region)
         try:
             return _detection_response(res, caught, sample_limit)
         finally:
@@ -371,6 +452,7 @@ _ResultPath = Annotated[
 
 def _open_result(result_path: str | list[str]) -> mx.DetectResult:
     """Use the same filtering and summary paths for files and validated shard sets."""
+    (result_path,) = _check_paths(result_path)
     if isinstance(result_path, str):
         if not result_path.strip():
             raise ValueError("result_path must not be empty")
@@ -379,7 +461,8 @@ def _open_result(result_path: str | list[str]) -> mx.DetectResult:
             try:
                 return mx.open(result_path)
             except IsADirectoryError:
-                pass
+                if os.getenv("MX_MCP_ALLOWED_ROOTS"):
+                    _check_paths(*Path(result_path).glob("*.shard_*_of_*.*"))
     return mx.DetectResult(events=mx.open_shards(result_path), metadata={"source": "parquet_shards"})
 
 
@@ -524,13 +607,7 @@ def _wrap_tool(fn: Any, err_cls: type[Exception] | None) -> Any:
                     _MCP_IO_LOCK.release()
 
             # Keep netCDF/HDF5 and warning state isolated from a running detection.
-            import multiprocessing
-            from concurrent.futures import ProcessPoolExecutor
-
-            with _MCP_READ_WORKER, ProcessPoolExecutor(
-                max_workers=1, mp_context=multiprocessing.get_context("spawn")
-            ) as worker:
-                return worker.submit(fn, *args, **kwargs).result()
+            return _read_in_worker(fn, *args, **kwargs)
         except (LookupError, ValueError, TypeError, OSError, ImportError, NotImplementedError, MemoryError) as exc:
             if err_cls is None:
                 raise
@@ -599,6 +676,18 @@ def create_mcp_server() -> Any:
 
 def main() -> None:
     """Entry point for the ``marine-extremes-mcp`` stdio server."""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("--allow-root", action="append", type=Path,
+                        help="Allow paths under this directory (repeatable, adds to MX_MCP_ALLOWED_ROOTS).")
+    args = parser.parse_args()
+    if args.allow_root:
+        roots = os.getenv("MX_MCP_ALLOWED_ROOTS", "").split(os.pathsep)
+        for root in args.allow_root:
+            root = root.expanduser().resolve()
+            if os.pathsep in str(root):
+                parser.error("Allowed roots cannot contain the path separator.")
+            roots.append(str(root))
+        os.environ["MX_MCP_ALLOWED_ROOTS"] = os.pathsep.join(roots)
     create_mcp_server().run()
 
 

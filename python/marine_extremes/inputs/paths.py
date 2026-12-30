@@ -4,9 +4,28 @@ from __future__ import annotations
 
 import glob as glob_mod
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+
+_OUTPUT_CHECK: ContextVar[Callable | None] = ContextVar("output_check", default=None)
+
+
+@contextmanager
+def output_check(check):
+    """Apply a caller's path policy after suffix, shard and layout expansion."""
+    token = _OUTPUT_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _OUTPUT_CHECK.reset(token)
+
+
+def check_output_scope(path: Path) -> None:
+    if check := _OUTPUT_CHECK.get():
+        check(path, path.parent)  # Staging files and locks are siblings.
 
 
 def _paths_overlap(a: Path, b: Path) -> bool:
@@ -19,6 +38,7 @@ def validate_output_path(out: str | Path, input_paths: Sequence[Path]) -> None:
     if not out_str.strip():
         raise ValueError("Output path must be a non-empty string.")
     out_p = Path(out_str)
+    check_output_scope(out_p)
     for in_p in input_paths:
         if _paths_overlap(out_p, in_p) or (out_p.exists() and in_p.exists() and out_p.samefile(in_p)):
             raise ValueError(

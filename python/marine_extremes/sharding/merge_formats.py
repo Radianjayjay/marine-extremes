@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 import xarray as xr
 
 from marine_extremes import geography, runtime
+from marine_extremes.calendar import yyyymmdd_key
 from marine_extremes.catalog import is_str_dtype, to_str_list
 from marine_extremes.io.common import (
     ALL_GRID_VAR_NAMES,
@@ -356,15 +357,15 @@ def _merge_parquet_shards(
 
         for inf in ordered:
             _verify_shard_identities(identities, [inf.path])
-            pf = pq.ParquetFile(inf.path)
-            for rg_i in range(pf.num_row_groups):
-                rg_tbl = pf.read_row_group(rg_i)
-                if rg_tbl.num_rows == 0:
-                    continue
-                buf.append(rg_tbl.replace_schema_metadata(target_schema.metadata))
-                buf_rows += rg_tbl.num_rows
-                if buf_rows >= _PARQUET_ROW_GROUP_ROWS:
-                    _flush()
+            with pq.ParquetFile(inf.path, buffer_size=1 << 20) as pf:
+                for rg_i in range(pf.num_row_groups):
+                    rg_tbl = pf.read_row_group(rg_i)
+                    if rg_tbl.num_rows == 0:
+                        continue
+                    buf.append(rg_tbl.replace_schema_metadata(target_schema.metadata))
+                    buf_rows += rg_tbl.num_rows
+                    if buf_rows >= _PARQUET_ROW_GROUP_ROWS:
+                        _flush()
             _verify_shard_identities(identities, [inf.path])
 
         _flush()
@@ -706,7 +707,7 @@ def _kway_merge_csv_entries(
         with open(dst_path, "w", encoding="utf-8", newline="") as dst:
             w = csv.writer(dst, lineterminator=lt)
             w.writerow(hdr_row)
-            for row in heapq.merge(*readers, key=lambda r: (int(r[i_s]), int(r[i_e]))):
+            for row in heapq.merge(*readers, key=lambda r: (yyyymmdd_key(int(r[i_s])), yyyymmdd_key(int(r[i_e])))):
                 w.writerow(row)
 
 def _merge_csv_shards(paths: list[Path], out_path: Path) -> tuple[list[Path], Path]:

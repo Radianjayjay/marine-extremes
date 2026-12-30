@@ -36,6 +36,7 @@ from marine_extremes.calendar import (
     effective_feb29_mode,
     encode_reference_axis,
     encode_time_axis,
+    format_year,
     validate_calendar,
 )
 from marine_extremes.cf import cf_auxiliary_vars, check_temperature_units, resolve_time_dim
@@ -47,6 +48,7 @@ from marine_extremes.streaming import (
     SpatialTile,
     _apply_region,
     _mask_decoded_range,
+    _materialize_masked_array,
     _squeeze_singleton_dims,
     iter_shard_tiles,
     iter_spatial_tiles,
@@ -99,7 +101,7 @@ class ClimSideWriter(_ClimSideWriter):
 
 def _trend_metadata(base: DetrendedBaseline, cal: CalendarInfo, fit_mask: np.ndarray, dtype: np.dtype) -> dict[str, Any]:
     def date(i):
-        return f"{cal.years[i]:04d}-{cal.months[i]:02d}-{cal.days[i]:02d}"
+        return f"{format_year(cal.years[i])}-{cal.months[i]:02d}-{cal.days[i]:02d}"
 
     fit = np.flatnonzero(fit_mask)
     return {
@@ -124,7 +126,7 @@ def _trend_steps(model: xr.Dataset, cal: CalendarInfo) -> np.ndarray:
     if attrs["trend_time_unit"] != cal.freq or CALENDAR_FAMILIES[calendar] != CALENDAR_FAMILIES[cal.calendar]:
         raise ValueError("Detrended replay requires the original frequency and calendar.")
     try:
-        year, month, day = map(int, attrs["trend_time_origin"].split("-"))
+        year, month, day = map(int, attrs["trend_time_origin"].rsplit("-", 2))
         first = (int(cal.years[0]), int(cal.months[0]), int(cal.days[0]))
         if CALENDAR_FAMILIES[calendar] == "gregorian" and not cal.is_cftime:
             origin = np.datetime64(attrs["trend_time_origin"], "D")
@@ -150,9 +152,29 @@ def _replay_trend(values, steps, params):
         raise ValueError("Invalid trend_raw_quadratic in detrended climatology.")
     fitted = counts >= 2
     for key, column in params.items():
-        if not np.isfinite(column[fitted]).all():
-            raise ValueError(f"Invalid {key} in detrended climatology.")
+        invalid = fitted & ~np.isfinite(column)
+        if not invalid.any():
+            continue
+        if key in _TREND_COEFFICIENTS:
+            # A reported coefficient can overflow even with a finite replay polynomial.
+            if key == "trend_intercept" and params["trend_raw_quadratic"][invalid].any():
+                raise ValueError("Invalid trend_intercept in detrended climatology.")
+            a1, a2 = params["trend_a1"][invalid], params["trend_a2"][invalid]
+            scale = params["trend_scale"][invalid]
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                expected = (params["trend_fit_mean"][invalid] - a2 * params["trend_u2_mean"][invalid],
+                            a1 / scale, a2 / (scale * scale))
+            if np.array_equal(column[invalid], expected[_TREND_COEFFICIENTS.index(key)]):
+                continue
+        raise ValueError(f"Invalid {key} in detrended climatology.")
     corrected = values.astype(np.float64, copy=False)
+
+    def removed(i, x, unit):
+        a1, a2 = params["trend_a1"][i] / unit, params["trend_a2"][i] / unit
+        if params["trend_raw_quadratic"][i]:
+            return (params["trend_intercept"][i] / unit + a1 * x + a2 * x * x) - params["trend_fit_mean"][i] / unit
+        return a1 * x + a2 * (x * x - params["trend_u2_mean"][i])
+
     for i, row in enumerate(corrected):
         if not fitted[i]:
             row.fill(np.nan)
@@ -162,12 +184,17 @@ def _replay_trend(values, steps, params):
             raise ValueError("Invalid trend_scale in detrended climatology.")
         u = (steps - params["trend_t_mean"][i]) / scale
         a1, a2 = params["trend_a1"][i], params["trend_a2"][i]
-        if params["trend_raw_quadratic"][i]:
-            removed = (params["trend_intercept"][i] + a1 * u + a2 * u * u) - params["trend_fit_mean"][i]
-        else:
-            removed = a1 * u + a2 * (u * u - params["trend_u2_mean"][i])
         row[~np.isfinite(row)] = np.nan
-        row -= removed
+        if a1 == a2 == 0:
+            continue
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = row - removed(i, u, 1.)
+            retry = ~np.isfinite(result) & np.isfinite(row)
+            if retry.any():
+                unit = 2.0**256
+                result[retry] = (row[retry] / unit - removed(i, u[retry], unit)) * unit
+            row[:] = result
     return corrected
 
 
@@ -219,6 +246,7 @@ class RunContext:
     full_spatial_shape: tuple[int, ...] | None = None
     shard_bounds: Any = None
     planning_warnings: list[str] | None = None
+    memory_limit: int = 512 * 2**20
 
 def _validate_percentiles(
     ev_mode: str,
@@ -262,6 +290,16 @@ def _prepare_baseline_array(obj: Any, ctx: RunContext, *, slice_region_first: bo
     """Select labeled axes and verify their values before positional sharding."""
     outer_dim, outer_sl = ctx.shard_outer_slice or (None, None)
     expected_outer_len = ctx.full_spatial_shape[0] if ctx.full_spatial_shape else None
+    grid = ctx.opened.original_grid
+    if np.ma.isMaskedArray(obj):
+        obj = _materialize_masked_array(obj)
+    elif isinstance(obj, (list, tuple)):
+        obj = np.asarray(obj)
+    positional = isinstance(obj, np.ndarray) and grid and obj.shape[:len(grid)] == tuple(v.size for v in grid.values())
+    if positional:
+        # Keep trailing time/DOY axes positional for ExternalClimatology layout inference.
+        extra = tuple(f"_curve_{i}" for i in range(obj.ndim - len(grid)))
+        obj = xr.DataArray(obj, dims=(*grid, *extra), coords=grid)
     if isinstance(obj, xr.DataArray):
         obj = _mask_decoded_range(obj)
         axes, squeeze = _baseline_region(obj, ctx, ctx.opened.time_dim)
@@ -280,7 +318,9 @@ def _prepare_baseline_array(obj: Any, ctx: RunContext, *, slice_region_first: bo
         _check_selected_coords(ctx.opened, obj, "Baseline")
         squeeze.update(ctx.opened.squeezed_coords)
         obj = _squeeze_singleton_dims(obj, ctx.opened.time_dim, tuple(squeeze))
-        return obj.isel({outer_dim: outer_sl}) if outer_dim in obj.dims else obj
+        if outer_dim in obj.dims:
+            obj = obj.isel({outer_dim: outer_sl})
+        return obj.values if positional else obj
     if outer_sl is None or obj is None or np.ndim(obj) == 0:
         return obj
     arr = np.asarray(obj)
@@ -439,6 +479,11 @@ def _open_and_validate_clim_source(
         squeeze_singleton=False if ctx.opened.region_axes is not None else (ctx.squeeze_singleton or tuple(ctx.opened.squeezed_coords)),
     )
     try:
+        grid = ctx.opened.original_grid
+        if isinstance(clim_data, np.ndarray) and grid and ext.spatial_shape == tuple(v.size for v in grid.values()):
+            ext.da = ext.da.rename(dict(zip(ext.spatial_dims, grid, strict=True))).assign_coords(grid)
+            ext.spatial_dims = tuple(grid)
+            ext.spatial_coords = {d: v.values for d, v in grid.items()}
         if ctx.opened.region_axes is not None and ext.spool is None:
             present, squeeze = _baseline_region(ext.da, ctx, ext.time_dim)
             requested = ctx.opened.region_squeeze or ctx.squeeze_singleton
@@ -519,7 +564,7 @@ def _validate_and_broadcast_spatial(
         shape_with_ones = tuple(tile.tile_shape[i] if d in present else 1 for i, d in enumerate(spatial_dims))
         tile_arr = np.broadcast_to(arr.reshape(shape_with_ones), tile.tile_shape).reshape(tile.n_pixels, 1)
         return np.ascontiguousarray(np.broadcast_to(tile_arr, (tile.n_pixels, n_det)), dtype=np.float64)
-    arr = np.asarray(val)
+    arr = _materialize_masked_array(val)
     if not spatial_dims:
         return np.full((tile.n_pixels, n_det), float(arr.reshape(())), dtype=np.float64)
     sub_arr = arr[tuple(tile.isel_dict[d] for d in spatial_dims)].reshape(tile.n_pixels, 1)
@@ -577,7 +622,7 @@ def _extract_external_clim_tile(
         tiled = np.broadcast_to(arr.reshape(shape_with_ones), (*tile.tile_shape, *extra_shape))
         return np.ascontiguousarray(tiled.reshape(tile.n_pixels, *extra_shape), dtype=np.float64)
 
-    arr = np.asarray(obj)
+    arr = _materialize_masked_array(obj)
     if not spatial_dims:
         if time_slice is not None and n_full_time is not None and arr.shape == (n_full_time,) and arr.shape != extra_shape:
             arr = arr[time_slice]
@@ -694,6 +739,7 @@ class PreparedBaseline:
     produces_clim: bool = False
     produces_trend: bool = False
     extra_curves_count: int = 0
+    schedule_bytes: int = 0
     _trend: dict[str, xr.DataArray] | None = None
     moving_years: np.ndarray | None = None
     n_clim_eff: int = 0
@@ -802,10 +848,6 @@ class PreparedBaseline:
         }
 
     def _curve_values(self, array: np.ndarray) -> np.ndarray:
-        # The Rust curves interface accepts f64. Honor explicitly requested
-        # input rounding before widening, while preserving fitted replay curves.
-        if not self.ctx.auto_dtype and self.ctx.tile_dtype == np.float32 and self._trend is None:
-            array = array.astype(np.float32)
         return np.ascontiguousarray(array, dtype=np.float64)
 
     def _run_curves(
@@ -1058,8 +1100,10 @@ class _PreparedMoving(PreparedBaseline):
                 base.center,
                 base.boundary,
                 *_fixed_plan_args(ctx),
+                memory_limit=ctx.memory_limit,
                 **plan_kw,
             )
+            self.schedule_bytes = self._plan.schedule_bytes
             self.moving_years = self._plan.unique_years
         except BaseException:
             self.close()
@@ -1166,7 +1210,7 @@ def _validate_external_clim_spec(
                     )
                 raise ValueError(f"ExternalClimatology dims {extra_dims} dim '{d}' has length {actual}, expected {exp_len}.")
         return
-    arr = np.asarray(obj)
+    arr = _materialize_masked_array(obj)
     if not spatial_dims:
         valid_shapes = {extra_shape}
         if time_dim is not None and n_full_time is not None:
@@ -1225,23 +1269,23 @@ class _PreparedFixedThreshold(PreparedBaseline):
             raise ValueError(f"FixedThreshold requires threshold_high when event='{ctx.event_raw}'.")
         if ctx.ev_mode in ("low", "both") and base.threshold_low is None:
             raise ValueError(f"FixedThreshold requires threshold_low when event='{ctx.event_raw}'.")
-        if (
-            ctx.ev_mode == "both"
-            and np.ndim(base.threshold_high) == 0
-            and np.ndim(base.threshold_low) == 0
-        ):
-            if ctx.planning_warnings is not None and any(
-                getattr(v, "chunks", None) is not None for v in (base.threshold_high, base.threshold_low)
-            ):
-                ctx.planning_warnings.append("Lazy scalar threshold ordering will be checked during detection.")
-            elif float(base.threshold_high) < float(base.threshold_low):
-                raise ValueError(
-                    f"FixedThreshold with event='both' requires threshold_high >= threshold_low "
-                    f"(got {base.threshold_high} < {base.threshold_low})."
-                )
         clim_val = _prepare_baseline_array(base.climatology, ctx, slice_region_first=True)
         hi_val = _prepare_baseline_array(base.threshold_high, ctx, slice_region_first=True)
         lo_val = _prepare_baseline_array(base.threshold_low, ctx, slice_region_first=True)
+        if (
+            ctx.ev_mode == "both"
+            and np.ndim(hi_val) == 0
+            and np.ndim(lo_val) == 0
+        ):
+            if ctx.planning_warnings is not None and any(
+                getattr(v, "chunks", None) is not None for v in (hi_val, lo_val)
+            ):
+                ctx.planning_warnings.append("Lazy scalar threshold ordering will be checked during detection.")
+            elif float(hi_val) < float(lo_val):
+                raise ValueError(
+                    f"FixedThreshold with event='both' requires threshold_high >= threshold_low "
+                    f"(got {hi_val} < {lo_val})."
+                )
         ctx = self._reference_context(clim_val, hi_val, lo_val)
         for spec_val in (clim_val, hi_val, lo_val):
             _validate_fixed_threshold_spec(spec_val, ctx.opened.spatial_dims, ctx.opened.spatial_shape)
@@ -1315,22 +1359,22 @@ class _PreparedExternalClimatology(PreparedBaseline):
                     if k.startswith(("trend_", "detrend_")) or k == "experiment_hash"
                 ):
                     raise ValueError("Detrended thresholds require their matching seasonal model and experiment.")
-                self._other_models.append({k: _prepare_baseline_array(other[k], ctx) for k in other})
+                self._other_models.append({k: _prepare_baseline_array(other[k], ctx, slice_region_first=True) for k in other})
             self._trend = None
             if model is not None:
                 if ctx.opened.da.attrs.get("trend_applied_to_data") or ctx.opened.da.attrs.get("detrended"):
                     raise ValueError("Detrended replay requires raw data to avoid subtracting the trend twice.")
                 self._steps = _trend_steps(model, ctx.cal_det)
-                self._trend = {k: _prepare_baseline_array(model[k], ctx) for k in model}
+                self._trend = {k: _prepare_baseline_array(model[k], ctx, slice_region_first=True) for k in model}
                 _check_grid_coordinates(ctx.opened, *self._trend.values())
             _check_reference_calendar(ctx.cal_full, base._calendar)
             ctx = self._reference_context(self._seas, self._hi, self._lo)
             eff_dtype = _apply_replay_working_dtype(ctx.tile_dtype, model, ctx.auto_dtype)
             if eff_dtype != ctx.tile_dtype:
                 self.ctx = ctx = replace(ctx, tile_dtype=eff_dtype)
-            self._seas = _prepare_baseline_array(self._seas, ctx)
-            self._hi = _prepare_baseline_array(self._hi, ctx)
-            self._lo = _prepare_baseline_array(self._lo, ctx)
+            self._seas = _prepare_baseline_array(self._seas, ctx, slice_region_first=True)
+            self._hi = _prepare_baseline_array(self._hi, ctx, slice_region_first=True)
+            self._lo = _prepare_baseline_array(self._lo, ctx, slice_region_first=True)
             _check_grid_coordinates(ctx.opened, self._seas, self._hi, self._lo)
             ref = self._seas if self._seas is not None else (self._hi if self._hi is not None else self._lo)
             self._doy_idx: np.ndarray | None = None
@@ -1392,14 +1436,12 @@ class _PreparedExternalClimatology(PreparedBaseline):
                 slots = 2 * yl * max(ny for _, ny in self._yd_maps.values()) + 4 * n_det
             else:
                 slots = 4 * (yl if self._mode == "doy" else n_det)
-            if not ctx.auto_dtype and ctx.tile_dtype == np.float32 and self._trend is None:
-                # All three rounded curves coexist with their original f64 buffers.
-                slots += 3 * (yl if self._mode == "doy" else n_det)
             if self._trend is not None:
                 slots += n_det + len(self._trend) + 2
             self.extra_curves_count = math.ceil(slots / n_det)
             self._plan = _curves_plan(
                 ctx,
+                replay_f32=self._trend is not None and ctx.tile_dtype == np.float32,
                 det_doys=ctx.cal_det.doys if self._mode == "doy" else None,
                 year_len=yl if self._mode == "doy" else None,
                 det_years=ctx.cal_det.years,
@@ -1651,10 +1693,12 @@ def run_climatology_only(
             prof.quantile_method,
             feb29,
             prof.smooth_nan_policy,
+            memory_limit=max(0, remaining),
             var_ddof=prof.var_ddof,
             threshold_method=threshold_method,
             min_valid_count=int(min_valid_count),
         )
+        remaining -= plan.schedule_bytes
         uy = plan.unique_years
         max_tile = tile_capacity(cal.years.size)
         shape = (total_pixels, uy.size, cal.year_len)
