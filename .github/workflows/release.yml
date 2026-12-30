@@ -161,7 +161,9 @@ jobs:
               raise SystemExit("Publish blocked: workflow_dispatch requires a non-empty release_tag to publish")
           PY
       - name: Run Rust unit tests
-        run: cargo test --lib --locked
+        run: |
+          python -m pip install --upgrade pip numpy
+          cargo test --lib --locked
       - name: Build wheel and run Python tests
         run: |
           python -m pip install --upgrade pip maturin
