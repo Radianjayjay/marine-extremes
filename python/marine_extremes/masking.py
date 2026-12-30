@@ -364,7 +364,7 @@ def _normalize_mask_rules(
 
     if data is not None:
         data = _as_numpy_or_da(data, "data")
-        if need_data and np.ma.isMaskedArray(data):
+        if need_data and np.ma.isMaskedArray(data) and data.dtype.kind not in "iu":
             data = _materialize_masked_array(data)
 
     m_arr: xr.DataArray | np.ndarray | None = None
@@ -380,7 +380,7 @@ def _normalize_mask_rules(
     aux_nan_valid_bool: bool | None = None
     if aux is not None:
         aux = _as_numpy_or_da(aux, "aux")
-        if np.ma.isMaskedArray(aux):
+        if np.ma.isMaskedArray(aux) and aux.dtype.kind not in "iu":
             aux = _materialize_masked_array(aux)
         if aux_max is None and aux_min is None and aux_exclude_value is None and aux_na_value is None:
             raise ValueError("aux requires at least one of aux_max, aux_min, aux_exclude_value, or aux_na_value.")
@@ -421,6 +421,25 @@ def _normalize_mask_rules(
             data_ex_range = _normalize_range(exclude_range, "exclude_range")
         if valid_range is not None:
             data_valid_range = _normalize_range(valid_range, "valid_range")
+
+    # Evaluate masked integers before NaN filling or xarray alignment can round 64-bit codes.
+    # Pass the resulting keep flags through the same range rules for eager and lazy masks.
+    if need_data and np.ma.isMaskedArray(data):
+        keep = _eval_data_keep(
+            np.ma.getdata(data), ex_vals=data_ex_vals, ex_range=data_ex_range, val_range=data_valid_range, tol=tol
+        )
+        data = np.where(np.ma.getmaskarray(data), True, keep)
+        data_ex_vals = data_ex_range = None
+        data_valid_range = (1.0, None)
+    if np.ma.isMaskedArray(aux):
+        assert aux_nan_valid_bool is not None
+        keep = _eval_aux_keep(
+            np.ma.getdata(aux), lo_a=lo_a, hi_a=hi_a, inc_lo=inc_lo, inc_hi=inc_hi,
+            na_vals=na_vals, ex_vals=ex_vals, aux_nan_as_valid=aux_nan_valid_bool, tol=tol,
+        )
+        aux = np.where(np.ma.getmaskarray(aux), aux_nan_valid_bool, keep)
+        na_vals = ex_vals = None
+        lo_a, hi_a, inc_lo = 1.0, None, True
 
     return _MaskRules(
         scope=scope,

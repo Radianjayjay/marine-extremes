@@ -105,7 +105,9 @@ with mx.open("outputs/oisst_mhw.nc") as res:
 with xr.open_dataset("outputs/oisst_mhw.nc") as ds:
     cat = ds["daily_category_ts"]
     ocean_cat = cat.where(cat != mx.CATEGORY_MISSING)  # 保留 0 与 ±1..±4
-    n_mhw_days = (cat > 0).sum("time").where(ocean_cat.notnull().any("time"))
+    # 达到 1 级及以上的逐日热浪天数（合并间隔内 daily_category_ts == 0）。
+    # 若需统计包含合并间隔日的完整事件成员天数，请开启 return_diagnostics=True 并累加 ds["event_high_ts"]。
+    n_cat_mhw_days = (cat > 0).sum("time").where(ocean_cat.notnull().any("time"))
 
 # 3. 直接按列读取 Parquet 事件表
 table = pq.read_table("outputs/oisst_mhw.parquet", columns=["event_type", "date_start", "duration", "int_max"])
@@ -118,8 +120,10 @@ table = pq.read_table("outputs/oisst_mhw.parquet", columns=["event_type", "date_
 clim = ncread('outputs/oisst_mhw.nc', 'clim');
 cat  = ncread('outputs/oisst_mhw.nc', 'daily_category_ts');  % int8
 valid_ocean = (cat ~= int8(-128));
-mhw_days = sum(cat > 0, 1);  % MATLAB 中 time 位于第 1 维
-mhw_days(~any(valid_ocean, 1)) = NaN;
+% 达到 1 级及以上的逐日热浪天数；若需包含合并间隔日的完整事件成员天数，
+% 请在检测时设置 return_diagnostics=True 并累加 ncread(..., 'event_high_ts')。
+cat_mhw_days = sum(cat > 0, 1);  % MATLAB 中 time 位于第 1 维
+cat_mhw_days(~any(valid_ocean, 1)) = NaN;
 
 % 2. 读取 NetCDF4 的 /events 组事件列
 ev_type = ncread('outputs/oisst_mhw.nc', '/events/event_type'); % +1 高值，-1 低值

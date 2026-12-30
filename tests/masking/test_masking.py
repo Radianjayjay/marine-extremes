@@ -311,6 +311,11 @@ def test_masked_boolean_inversion_and_lazy_operands(tmp_path):
             keep = mx.build_mask(source, valid_range=(0, 1), mask=mask, invert_mask=True,
                                  aux=aux, aux_max=1, aux_nan_as_valid=False)
             np.testing.assert_array_equal(keep.compute().values, [False, True, False, False])
+            code = 2**64 - 1
+            flags = np.ma.array([code - 1, code, code, 0], dtype=np.uint64, mask=[0, 0, 1, 0])
+            keep = mx.build_mask(source, valid_range=(0, 1), aux=flags, aux_exclude_value=code,
+                                 aux_nan_as_valid=True, atol=0)
+            np.testing.assert_array_equal(keep.compute().values, [True, False, True, True])
 
 
 def test_date_alignment_custom_time_names():

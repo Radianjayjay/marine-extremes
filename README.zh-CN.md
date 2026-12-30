@@ -214,7 +214,7 @@ maturin develop --release --extras io
 <details>
 <summary>升级现有安装</summary>
 
-运行前可用 `mx.plan()` 或 `--dry-run [--json]` 查看执行计划。近期改动包括惰性 `float64` CF 解包配默认 `float32` 输入缓冲（可选 `working_dtype="float64"`）、跨日界线区域选择、不同日历下的闰日处理、单位与参数校验、去趋势回放校验、`.mx_shards/` 分片完成核验、成对输出的原子回滚以及 `--locked` 构建。
+运行前可用 `mx.plan()` 或 `--dry-run [--json]` 查看执行计划。近期改动包括按需以 `float64` 解码 CF 打包数据、默认使用 `float32` 输入缓冲区（可选 `working_dtype="float64"`）、跨日界线区域选择、不同日历下的闰日处理、单位与参数校验、去趋势回放校验、`.mx_shards/` 分片完成核验、成对输出的原子回滚以及 `--locked` 构建。
 
 升级前请阅读[迁移与兼容指南](docs/reference.zh-CN.md#v02x--v100-迁移与兼容指南)与[更新日志](CHANGELOG.md)。[基准测试](benchmarks/README.md)
 

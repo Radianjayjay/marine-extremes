@@ -73,8 +73,8 @@
 | `event` | `"high"` | `"high"`（别名 `"mhw"`）检测高值事件，`"low"`（别名 `"mcs"`）检测低值事件。`"both"` 对同一变量同时检测两个方向，共用一套气候态。Python 的 `mx.detect()` 默认只检测高值。配置生成器的初始设置、示例 YAML 和 MCP 的 `detect_extremes` 均为 `"both"`。 |
 | `baseline` | `None` | 气候态基线定义：`None` 以全时段构建 `FixedBaseline()`；传入 `(start, end)` 二元组等价于 `FixedBaseline(start, end)`；或传入 `FixedBaseline`、`DetrendedBaseline`、`MovingBaseline`、`FixedThreshold`、`ExternalClimatology` 实例。 |
 | `threshold_method` | `"percentile"` | 气候态基线的阈值规则：`"percentile"`（Hobday 2016 / Jacox 2020 分位数）或 `"std"`（均值 ± k 倍标准差：`mean + std_high * std` / `mean - std_low * std`，使用 `compat.var_ddof`，默认 `1`）。 |
-| `pctile_high` | `0.90` | `threshold_method="percentile"` 且 `"high"`/`"both"` 模式使用的上百分位阈值，支持 `[0, 1]`（如 `0.90`）或 `(1, 100]`（如 `90`）；仅设 `event="low"` 时忽略。 |
-| `pctile_low` | `0.10` | `threshold_method="percentile"` 且 `"low"`/`"both"` 模式使用的下百分位阈值，支持 `[0, 1]` 或 `(1, 100]`；`event="both"` 时须满足 `pctile_low < pctile_high`。 |
+| `pctile_high` | `0.90` | `threshold_method="percentile"` 且 `"high"`/`"both"` 模式使用的上百分位阈值，支持 `[0, 1]`（如 `0.90`）或 `(1, 100]`（如 `90`）。若两项分位参数均非 `None`，会校验 `pctile_low < pctile_high`；因此在 `event="high"` 下设置 `pctile_high <= 0.10` 时请显式传 `pctile_low=None`。 |
+| `pctile_low` | `0.10` | `threshold_method="percentile"` 且 `"low"`/`"both"` 模式使用的下百分位阈值，支持 `[0, 1]` 或 `(1, 100]`。当两项均提供时须满足 `pctile_low < pctile_high`；在 `event="low"` 下设置 `pctile_low >= 0.90` 时请显式传 `pctile_high=None`。 |
 | `std_high` | `1.0` | `threshold_method="std"` 且 `"high"`/`"both"` 模式使用的上阈值标准差倍数（须 `> 0`）。 |
 | `std_low` | `1.0` | `threshold_method="std"` 且 `"low"`/`"both"` 模式使用的下阈值标准差倍数（须 `> 0`）。 |
 | `window_half_width` | `None` | 计算逐日/逐月气候态与分位阈值时，每个年积日前后取样的半窗宽（`+/- w`）。`None` 在 `"daily"` 下取 `5`（11 天窗），在 `"monthly"` 下取 `0`；须 `>= 0`。 |
@@ -255,7 +255,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `int_max`、`int_mean`、`int_cum` | `float64` | 事件期间距平（`value - clim`）的峰值、均值与累积值，包括合并间隔内的有效观测。峰值对高值事件取最大值，对低值事件取最小值。 |
 | `int_std`、`int_var` | `float64` | 事件有效步 `value - clim` 的非负标准差与方差（自由度 `ddof` 随 `compat` 设定）。 |
 | `int_max_rel_thresh`、`int_mean_rel_thresh`、`int_cum_rel_thresh` | `float64` | 观测值与阈值之差（`value - thresh`）的峰值、均值与累积值，同样计入合并间隔内的有效观测。 |
-| `rate_onset`、`rate_decline` | `float64` | `"high"` 与 `"low"` 事件均取正幅值（单位/步），分别表示起始到峰值、峰值到结束的强度变化速率（有相邻有效步时按 Hobday 半步外插边界计算）。 |
+| `rate_onset`、`rate_decline` | `float64` | `"high"` 与 `"low"` 事件均取非负幅值（单位/步），分别表示起始到峰值、峰值到结束的强度变化速率（有相邻有效步时按 Hobday 半步外插边界计算）。 |
 | `category_max` | `int8` | 事件最高 Hobday (2018) 严重程度等级（无符号 `1` 中度、`2` 强、`3` 严重、`4` 极端；格点 `daily_category_ts` 与 `event_category_ts` 对 `"high"` 记 `+1` 至 `+4`、对 `"low"` 记 `-1` 至 `-4`）。 |
 | `p_moderate`、`p_strong`、`p_severe`、`p_extreme` | `float64` | 1 至 4 级强度各自占该事件总步数的比例（`0.0` 到 `1.0`）。 |
 | `truncated_start`、`truncated_end` | `bool` | 事件是否触及 `detect_period` 的首步或末步。 |

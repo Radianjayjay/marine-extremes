@@ -7,6 +7,25 @@ import xarray as xr
 import marine_extremes as mx
 
 
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+@pytest.mark.parametrize("partial", [False, True])
+def test_masked_integer_sentinels_are_exact(dtype, partial):
+    code = np.iinfo(dtype).max
+    values = np.array([code - 1, code, 10, code], dtype=dtype)
+    masked = np.ma.array(values, mask=[False, False, True, True] if partial else False)
+    keep = mx.build_mask(masked, exclude_value=code, atol=0)
+    assert not np.ma.isMaskedArray(keep)
+    np.testing.assert_array_equal(keep, [True, False, True, partial])
+    np.testing.assert_array_equal(
+        mx.build_mask(aux=masked, aux_na_value=code, aux_nan_as_valid=False, atol=0),
+        [True, False, not partial, False],
+    )
+    np.testing.assert_array_equal(
+        mx.build_mask(aux=masked, aux_exclude_value=code, aux_nan_as_valid=True, atol=0),
+        [True, False, True, partial],
+    )
+
+
 def test_auxiliary_bounds_and_exact_missing_codes():
     # 4b. build_mask aux_inclusive, aux_exclude_value, & aux_na_value
     sic = np.array([0.0, 0.14, 0.15, 0.20, np.nan])

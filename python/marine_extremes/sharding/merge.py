@@ -271,8 +271,7 @@ def merge_shards(
         for p in sorted((*ordered_paths, *clim_shard_paths)):
             try:
                 with _output_lock(p, transient=True):
-                    if _shard_identity(p) != identities[p]:
-                        raise ValueError("shard changed during merge")
+                    _verify_shard_identities(identities, [p])
                     _cleanup_path(p)
             except (OSError, ValueError) as exc:
                 warnings.warn(f"Skipping deletion of '{p}': {exc}", UserWarning, stacklevel=2)

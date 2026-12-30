@@ -104,6 +104,18 @@ def test_calendar_selector_matches_backend() -> None:
     assert set(parser.select_options["calendar"]) - {""} == CALENDARS
 
 
+def test_numeric_looking_strings_remain_strings_in_yaml() -> None:
+    result = _run_builder(data="1_2", var="1_2.5", out="events.nc", time_dim="0xF_F")
+    assert not result["blocked"], result["warns"]
+    parsed = yaml.safe_load(result["yaml"])
+    assert (parsed["data"], parsed["var"], parsed["time_dim"]) == ("1_2", "1_2.5", "0xF_F")
+
+
+def test_missing_output_path_message() -> None:
+    result = _run_builder(data="data.nc")
+    assert "Enter the output path before downloading." in [en for _, en in result["warns"]]
+
+
 @pytest.mark.skipif(NODE is None, reason="Node.js is required")
 @pytest.mark.parametrize("baseline", ["fixed", "detrended", "moving", "threshold"])
 def test_generated_baselines_and_cyclic_region_validate_with_backend(

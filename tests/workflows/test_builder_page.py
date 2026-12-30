@@ -9,6 +9,8 @@ from tests.workflows.builder import (
     _synthetic_netcdf,
     _write_yaml,
 )
+from tests.workflows.test_web_handoff import browser as browser
+from tests.workflows.test_web_handoff import page as page
 
 pytestmark = pytest.mark.usefixtures("_builder_repo_cwd")
 
@@ -67,6 +69,52 @@ def test_builder_bilingual_science_and_resume_guidance(repo_root):
         assert cutoff.count(value) == 2
     assert "Parquet, NetCDF and Zarr" in html and "Parquet、NetCDF 和 Zarr" in html
     assert "Other formats are recomputed" in html and "其他格式会重新计算" in html
+    resume = next(line for line in html.splitlines() if 'id="resume"' in line)
+    assert resume.count(".mx_shards/") == 2
+    assert "identity and content integrity" in resume and "身份和内容完整性" in resume
+    assert "input-buffer memory and spool storage" in html and "输入缓冲区内存和临时文件占用" in html
+    agreement = next(line for line in html.splitlines() if "4,344,897" in line)
+    assert agreement.count('compat="m_mhw"') == 2
+
+
+def test_unfinished_duration_survives_cancelled_import_and_frequency_changes(page, repo_root):
+    page.goto((repo_root / "docs/config-builder.html").as_uri())
+    page.fill("#data", "observations.nc")
+    page.fill("#out", "events.nc")
+    assert page.is_enabled("#dl-btn")
+    duration = page.locator("#min_duration")
+    duration.evaluate("el => el.closest('details').open = true")
+    duration.press_sequentially("1e")
+
+    def assert_invalid():
+        assert duration.evaluate("el => el.value === '' && el.validity.badInput")
+        assert page.inner_text("#preview-state") == "Check settings"
+        for button in ("#dl-btn", "#copy-btn", "#copy-agent-btn"):
+            assert page.is_disabled(button)
+
+    assert_invalid()
+    page.get_by_text("Import YAML locally", exact=True).click()
+    page.set_input_files("#yaml-file", {
+        "name": "invalid.yaml", "mimeType": "text/yaml",
+        "buffer": b"data: replacement.nc\nout: new.nc\nmin_duration: 0\n",
+    })
+    page.locator("#import-status").filter(has_text="Import cancelled").wait_for()
+    assert page.input_value("#data") == "observations.nc"
+    assert_invalid()
+    for frequency in ("monthly", "daily"):
+        page.click(f'[data-freq-btn="{frequency}"]')
+        assert page.input_value("#freq") == frequency
+        assert_invalid()
+    duration.press("End")
+    duration.press("2")
+    assert yaml.safe_load(page.text_content("#yaml"))["min_duration"] == 100
+    assert page.is_enabled("#dl-btn")
+    duration.select_text()
+    duration.press_sequentially("1e")
+    assert_invalid()
+    page.evaluate(r'() => importYaml("data: replacement.nc\nout: new.nc\nfreq: monthly")')
+    assert yaml.safe_load(page.text_content("#yaml"))["min_duration"] == 1
+    assert page.is_enabled("#dl-btn")
 
 
 def test_builder_import_and_preview(run_page_script):
@@ -123,6 +171,18 @@ assert.deepEqual(exported().mask, {exclude_value: 99, atol: 0});
 const before = exported();
 assert.throws(() => load({exclude_value: 0, aux_min: 1}), /mask.aux_min/);
 assert.throws(() => load({aux: "ice", aux_min: 5, aux_max: 2, aux_nan_as_valid: true}), /aux_min/);
+for (const [key, value] of [
+  ["atol", -1], ["atol", "0.1"], ["atol", false], ["aux_min", "0"], ["aux_min", null],
+  ["aux_max", "5"], ["aux_max", true], ["align_time", "nearest"], ["time_dim", false],
+]) {
+  assert.throws(() => load({aux: "ice", aux_max: 5, aux_nan_as_valid: true, [key]: value}),
+    error => error.message.includes("mask." + key));
+}
+for (const key of ["atol", "aux_min", "aux_max"]) {
+  assert.throws(() => ctx.importYaml("data: in.nc\nout: out.nc\nmask: {aux: ice, aux_nan_as_valid: true, " + key + ": 1e999}"),
+    error => error.message.includes("mask." + key));
+}
+assert.deepEqual(exported(), before);
 // Simulate a serializer regression. Saved passthrough values must not conceal it.
 const emit = ctx.emitYaml;
 ctx.emitYaml = cfg => emit(cfg).replace(/^  time_dim: .*$/m, "");
@@ -152,6 +212,12 @@ for (const kind of ["detrended", "threshold", "external", "moving", "fixed"]) {
 }
 assert.throws(() => load("detrended"), /baseline.clim_data/);
 assert.equal(ctx.buildConfig().cfg.baseline.clim_data, "ref.nc");
+for (const [key, value] of [["clim_data", ["ok.nc", false]], ["clim_time", {}], ["clim_var", " "]]) {
+  assert.throws(() => ctx.importYaml(JSON.stringify({data: "in.nc", out: "out.nc",
+    baseline: {kind: "fixed", ...extra, [key]: value}})), error => error.message.includes("baseline." + key));
+}
+ctx.importYaml("data: in.nc\nout: out.nc\nbaseline: {kind: moving, clim_data: hist.nc, clim_time: null, clim_var: tos}");
+assert.equal(ctx.buildConfig().cfg.baseline.clim_time, null);
 """)
 
 

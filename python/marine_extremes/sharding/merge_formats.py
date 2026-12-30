@@ -1006,4 +1006,9 @@ def _verify_shard_identities(identities: dict[Path, tuple[tuple[int, ...], ...]]
         return
     for p in paths:
         if identities[p] != _shard_identity(p):
-            raise ValueError(f"Shard '{p}' changed during merge; refusing to publish merged output.")
+            raise ValueError(f"Shard '{p}' changed during merge.")
+        if p.is_dir():
+            import zarr
+
+            # Nested chunk removal leaves both the store directory and root metadata unchanged.
+            _verify_store_chunks(zarr.open_group(str(p), mode="r"), p)

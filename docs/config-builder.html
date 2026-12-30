@@ -2666,7 +2666,7 @@
             </div>
             <div class="field">
               <label class="f-label" for="resume"><span class="zh">校验并续跑分片</span><span class="en">Resume verified shards</span> <span class="f-key">resume</span></label>
-              <label class="switch"><input type="checkbox" id="resume" /><span class="switch-text"><span><span class="zh">需设置 shard。Parquet、NetCDF 和 Zarr 分片通过完成标记和配置哈希校验后可跳过，其他格式会重新计算。</span><span class="en">Requires shard. Parquet, NetCDF and Zarr shards are skipped after marker and config-hash verification. Other formats are recomputed.</span></span></span></label>
+              <label class="switch"><input type="checkbox" id="resume" /><span class="switch-text"><span><span class="zh">需设置 shard。仅共享 Zarr 存储的区域写入使用 .mx_shards/ 下的完成标记。独立的 Parquet、NetCDF 和 Zarr 分片通过身份和内容完整性校验后可跳过，其他格式会重新计算。</span><span class="en">Requires shard. Only shared Zarr region stores use .mx_shards/ completion markers. Standalone Parquet, NetCDF and Zarr shards are skipped after identity and content integrity checks. Other formats are recomputed.</span></span></span></label>
               <p class="f-help"><span class="zh">生成命令会附加 --resume。</span><span class="en">Adds --resume to the generated run command.</span></p>
             </div>
           </div>
@@ -3250,8 +3250,8 @@
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">min_valid_count</span></div><div class="param-meta"><span class="param-name"><span class="en">Min valid count</span><span class="zh">最低有效样本数</span></span><button type="button" class="ref-jump" data-focus-field="min_valid_count"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">0</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Minimum finite sample count per day-of-year pool (integer &gt;= 0; 0 disables). Enforced alongside min_valid_fraction; useful near sea ice or with short moving windows.</span><span class="zh">每个年积日样本池的最少有效样本个数（非负整数，0 为不限），与 min_valid_fraction 同时生效。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="working_dtype">
-                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">working_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Input buffer precision</span><span class="zh">输入缓冲精度</span></span><button type="button" class="ref-jump" data-focus-field="working_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">float32</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Halves working memory and spool disk size while kernel math and outputs remain float64.</span><span class="zh">默认单精度缓冲，可将内存与临时盘占用减半，计算核与落盘结果仍为双精度。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">float64</span></td><td><span class="en">Keep decoded values in double precision. On global OISST, marine-extremes and MATLAB m_mhw detectc_cpu each found 4,344,899 heatwaves. Grid cells and dates matched for 4,344,897 events. One start and one end differed by a day. All events matched in a separate 500-cell sample predecoded to float32.</span><span class="zh">解码后保留双精度。全球 OISST 检测中，本工具与 MATLAB m_mhw detectc_cpu 均检出 4,344,899 次热浪，其中 4,344,897 次的格点和起止日期完全一致。另有一次开始日期相差一天、一次结束日期相差一天。另一项核对将 500 个格点的数据预先解码为单精度，事件匹配率为 100%。</span></td></tr>
+                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">working_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Input buffer precision</span><span class="zh">输入缓冲精度</span></span><button type="button" class="ref-jump" data-focus-field="working_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">float32</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Halves input-buffer memory and spool storage compared with float64. Peak memory also depends on other allocations.</span><span class="zh">与双精度相比，输入缓冲区内存和临时文件占用减半。峰值内存还取决于其他内存分配。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">float64</span></td><td><span class="en">Keep decoded values in double precision. On global OISST, marine-extremes with <code>compat="m_mhw"</code> and MATLAB m_mhw detectc_cpu each found 4,344,899 heatwaves. Grid cells and dates matched for 4,344,897 events. One start and one end differed by a day. All events matched in a separate 500-cell sample predecoded to float32.</span><span class="zh">解码后保留双精度。全球 OISST 检测中，本工具（<code>compat="m_mhw"</code>）与 MATLAB m_mhw detectc_cpu 均检出 4,344,899 次热浪，其中 4,344,897 次的格点和起止日期完全一致。另有一次开始日期相差一天、一次结束日期相差一天。另一项核对将 500 个格点的数据预先解码为单精度，事件匹配率为 100%。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">auto</span></td><td><span class="en">Select buffer precision by input type. Packed int16 data use float32 buffers.</span><span class="zh">根据输入类型选择缓冲精度。打包的 int16 数据使用单精度缓冲。</span></td></tr>
                   </tbody>
                 </table>
@@ -3447,32 +3447,37 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-function inputDefault(el) {
+function inputDefault(el, freq = $("freq").value) {
   if (!el.defaultValue || el.type === "checkbox") return "";
-  if ($("freq").value === "monthly") {
+  if (freq === "monthly") {
     if (el.id === "min_duration") return "1";
     if (el.id === "max_gap") return "0";
   }
   return el.defaultValue;
 }
-const val = (id) => {
-  const el = $(id);
-  if (el.validity?.badInput) return "NaN";
-  return String(el.value).trim() || inputDefault(el);
-};
-const num = (id) => {
-  const v = val(id);
-  if (v === "") return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : NaN;
-};
-const checked = (id) => $(id).checked;
+function formValues(get) {
+  const val = (id) => {
+    const el = get(id);
+    if (el.validity?.badInput) return "NaN";
+    return String(el.value).trim() || inputDefault(el, get("freq").value);
+  };
+  const num = (id) => {
+    const v = val(id);
+    if (v === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const checked = (id) => get(id).checked;
+  return { val, num, checked };
+}
+const liveForm = formValues($);
+const { val, num, checked } = liveForm;
 
 function yq(s) { return '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'; }
 function isDateish(s) { return /^\d{4}(-\d{2}(-\d{2})?)?$/.test(s); }
 function yScalar(s) {
   if (isDateish(s)) return yq(s);
-  if (/^[A-Za-z0-9_\/][A-Za-z0-9_.\/\-]*$/.test(s) && !/^(true|false|null|yes|no|on|off|~)$/i.test(s) && isNaN(Number(s))) return s;
+  if (/^[A-Za-z0-9_\/][A-Za-z0-9_.\/\-]*$/.test(s) && !/^(true|false|null|yes|no|on|off|~)$/i.test(s) && isNaN(Number(s.replaceAll("_", "")))) return s;
   return yq(s);
 }
 function pathBase(p) { return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1); }
@@ -3494,7 +3499,8 @@ function dateKey(value, end, calendar) {
 }
 
 let importedPassthrough = null;
-function buildConfig({ quietPaths = false } = {}) {
+function buildConfig({ quietPaths = false, form = liveForm, passthrough = importedPassthrough } = {}) {
+  const { val, num, checked } = form;
   const cfg = {};
   const warns = [];
   const errors = [];
@@ -3526,7 +3532,7 @@ function buildConfig({ quietPaths = false } = {}) {
     }
   }
   const isMat = outFmt === "mat";
-  $("fld-mat_layout").classList.toggle("hidden", !isMat || monthly);
+  if (form === liveForm) $("fld-mat_layout").classList.toggle("hidden", !isMat || monthly);
   if (isMat && !monthly && val("mat_layout") !== "v73") cfg.mat_layout = val("mat_layout");
 
   cfg.event = val("event");
@@ -3578,8 +3584,8 @@ function buildConfig({ quietPaths = false } = {}) {
     if (wantLow && !b.thresh_low)
       stop("b-xlo", "低值检测需要下阈值文件 thresh_low。", "Low events require a thresh_low file.");
   }
-  if (kind === "fixed" || kind === "moving") Object.assign(b, importedPassthrough?.baseline);
-  else if (Object.keys(importedPassthrough?.baseline ?? {}).length) {
+  if (kind === "fixed" || kind === "moving") Object.assign(b, passthrough?.baseline);
+  else if (Object.keys(passthrough?.baseline ?? {}).length) {
     warns.push(["仅 fixed 和 moving 基线支持 clim_data、clim_time 和 clim_var。当前导出将忽略这些导入项。",
       "Imported clim_data, clim_time and clim_var are omitted. Only fixed and moving baselines support them."]);
   }
@@ -3647,7 +3653,7 @@ function buildConfig({ quietPaths = false } = {}) {
   };
 
   const mm = val("mask-mode");
-  const {aux_min, ...maskExtras} = importedPassthrough?.mask ?? {};
+  const {aux_min, ...maskExtras} = passthrough?.mask ?? {};
   if (mm === "aux") {
     const auxVar = val("m-aux-var");
     if (!auxVar) {
@@ -3828,7 +3834,7 @@ function buildConfig({ quietPaths = false } = {}) {
   if (val("working_dtype")) cfg.working_dtype = val("working_dtype");
 
   if (!cfg.data && !quietPaths) stop("data", "请填写输入数据路径（data）。", "Enter the data input path before downloading.");
-  if (!cfg.out && !quietPaths) stop("out", "请填写输出文件路径（out）。", "Enter the out output path before downloading.");
+  if (!cfg.out && !quietPaths) stop("out", "请填写输出文件路径（out）。", "Enter the output path before downloading.");
   const sources = [cfg.data, cfg.mask?.file, cfg.mask?.aux_file, b.clim_data, b.seas, b.thresh_high, b.thresh_low].flat().filter(Boolean);
   for (const key of ["out", "clim_out"]) {
     if (cfg[key] && (sources.includes(cfg[key]) || (key === "clim_out" && cfg[key] === cfg.out))) {
@@ -4200,18 +4206,13 @@ function pythonReader(cfg) {
 // Only import fields that survive a form → config round trip.
 const controls = Array.from(document.querySelectorAll(".form-col :is(input,select)[id]"))
   .filter(el => !el.closest("#setup"));
-const snapshot = () => controls.map(el => [el, el.value, el.checked]);
-const restore = state => state.forEach(([el,value,checked]) => {
-  el.value = value;
-  if (el.type === "checkbox") el.checked = checked;
-});
 // Keep defaults separate from edits and explicitly imported YAML values.
 for (const el of controls) {
   if (!inputDefault(el)) continue;
   el.placeholder = inputDefault(el);
   if (el.value === el.defaultValue) el.value = "";
 }
-const initialForm = snapshot();
+const initialForm = controls.map(el => [el, el.value, el.checked]);
 // Keep days and months separate, including explicit settings from an imported file.
 let activeFrequency = "daily";
 const frequencySettings = new Map();
@@ -4224,13 +4225,16 @@ function importYaml(text) {
     if (Object.hasOwn(cfg, key) && (!cfg[key] || typeof cfg[key] !== "object" || !Object.keys(cfg[key]).length))
       throw Error(key);
   }
-  const before = snapshot();
-  const previousPassthrough = importedPassthrough;
+  // A number input's unfinished text (e.g. 1e) cannot be restored from its empty value.
+  const fields = new Map(initialForm.map(([el, value, checked]) => {
+    const field = el.cloneNode?.(true) ?? {...el};
+    field.value = value;
+    if (el.type === "checkbox") field.checked = checked;
+    return [el.id, field];
+  }));
   const importedIds = new Set();
-  let trackImport = false;
-  try {
-    restore(initialForm);
-    const fields = new Map(controls.map(el => [el.id,el]));
+  function validateImport() {
+    let trackImport = false;
     const put = (id,v) => {
       const el = fields.get(id);
       if (!el || v == null || typeof v === "object" || /[\r\n\0]/.test(String(v))) throw Error(id);
@@ -4263,13 +4267,22 @@ function importYaml(text) {
     const baseline = {kind:"bkind",start:detrend?"b-dstart":"b-start",end:detrend?"b-dend":"b-end",
       method:"b-method",deseasonalize:"b-deseas",window_years:"b-window",center:"b-center",boundary:"b-boundary",
       threshold_high:"b-thi",threshold_low:"b-tlo",climatology:"b-tclim",seas:"b-seas",thresh_high:"b-xhi",thresh_low:"b-xlo"};
-    const baselinePassthrough = new Set(["clim_data","clim_time","clim_var"]);
+    const nonempty = v => typeof v === "string" && v.trim() && !/[\r\n\0]/.test(v);
+    const baselinePassthrough = {
+      clim_data: v => v === null || nonempty(v) || (Array.isArray(v) && v.length && v.every(nonempty)),
+      clim_time: v => v === null || nonempty(v) || (Array.isArray(v) && v.length && v.every(t => nonempty(t) || Number.isFinite(t))),
+      clim_var: v => v === null || nonempty(v),
+    };
     const mask = {aux:"m-aux-var",aux_file:"m-aux-file",aux_max:"m-aux-max",aux_inclusive:"m-aux-inc",
       aux_na_value:"m-aux-naval",aux_exclude_value:"m-aux-exval",aux_nan_as_valid:"m-aux-nan",scope:"m-scope",
       max_excluded_fraction:"m-maxex",exclude_value:"m-exval",data_var:"m-datavar",file:"m-file-path",var:"m-file-var",invert_mask:"m-invert"};
-    const maskPassthrough = new Set(["aux_min","atol","time_dim","align_time"]);
+    const maskPassthrough = {
+      aux_min: Number.isFinite,
+      atol: v => Number.isFinite(v) && v >= 0,
+      time_dim: v => v === null || Number.isInteger(v) || nonempty(v),
+      align_time: v => v === "exact" || v === "date",
+    };
     const passthrough = {baseline:{}, mask:{}};
-    importedPassthrough = null;
     for (const [k,v] of Object.entries(cfg)) {
       if (k === "baseline" || k === "mask") {
         if (k === "mask") put("mask-mode",v.aux ? "aux" : v.file ? "file" : "values");
@@ -4280,9 +4293,11 @@ function importYaml(text) {
             const ids = k === "mask" ? mask : baseline;
             const extra = k === "mask" ? maskPassthrough : baselinePassthrough;
             if (!Object.hasOwn(ids,key)) {
-              if (extra.has(key)) { passthrough[k][key] = item; continue; }
-              throw Error(k+"."+key);
+              if (!Object.hasOwn(extra,key) || !extra[key](item)) throw Error(k+"."+key);
+              passthrough[k][key] = item;
+              continue;
             }
+            if (k === "mask" && key === "aux_max" && !Number.isFinite(item)) throw Error("mask.aux_max");
             if (Array.isArray(item) && item.some(x => typeof x !== "number")) throw Error(key);
             put(ids[key],Array.isArray(item) ? item.join(",") : item);
           }
@@ -4298,8 +4313,8 @@ function importYaml(text) {
         continue;
       } else put(k,v);
     }
-    importedPassthrough = passthrough;
-    const result = buildConfig();
+    const form = formValues(id => fields.get(id));
+    const result = buildConfig({ form, passthrough });
     function check(input,output,path,depth) {
       if (depth > 3 || (Array.isArray(input) && input.some(x => x !== null && typeof x === "object"))) throw Error(path);
       if (input && typeof input === "object" && !Array.isArray(input)) {
@@ -4322,15 +4337,16 @@ function importYaml(text) {
     if (monthly) effective.max_gap = 0;
     if (!["threshold","external"].includes(effective.baseline.kind)) effective.threshold_method ??= "percentile";
     // Accept a filename without an extension when importing the same form values.
-    if (pathBase(cfg.out).lastIndexOf(".") <= 0 && cfg.out === val("out")) effective.out = cfg.out;
+    if (pathBase(cfg.out).lastIndexOf(".") <= 0 && cfg.out === form.val("out")) effective.out = cfg.out;
     check(cfg,effective,"config",0);
     if (result.blocked) throw Error(result.warns.map(w => w[document.documentElement.lang==="en"?1:0]).join(" "));
-  } catch (error) {
-    importedPassthrough = previousPassthrough;
-    restore(before);
-    syncVisibility();
-    render();
-    throw error;
+    return passthrough;
+  }
+  importedPassthrough = validateImport();
+  for (const el of controls) {
+    const field = fields.get(el.id);
+    if (el.type === "checkbox") el.checked = field.checked;
+    else el.value = field.value;
   }
   $("preset").value = "custom";
   frequencySettings.clear();
@@ -4513,13 +4529,16 @@ function syncVisibility() {
 function onFreqChange() {
   const next = val("freq");
   if (next === activeFrequency) return;
+  const duration = $("min_duration");
+  // Leave unfinished numbers in the native editor until the user fixes them.
+  const unfinished = duration.validity?.badInput;
   frequencySettings.set(activeFrequency, {
-    duration: $("min_duration").value,
+    duration: unfinished ? frequencySettings.get(activeFrequency)?.duration : duration.value,
     rule: val("threshold_method"),
   });
   activeFrequency = next;
   const saved = frequencySettings.get(next);
-  $("min_duration").value = saved?.duration ?? "";
+  if (!unfinished) duration.value = saved?.duration ?? "";
   $("threshold_method").value = saved?.rule ?? (next === "monthly" ? "std" : "percentile");
   updateExamples();
 }

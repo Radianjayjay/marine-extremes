@@ -106,7 +106,9 @@ with mx.open("outputs/oisst_mhw.nc") as res:
 with xr.open_dataset("outputs/oisst_mhw.nc") as ds:
     cat = ds["daily_category_ts"]
     ocean_cat = cat.where(cat != mx.CATEGORY_MISSING)  # keeps 0 and +-1..+-4
-    n_mhw_days = (cat > 0).sum("time").where(ocean_cat.notnull().any("time"))
+    # Categorized heatwave days (>= Moderate); merged gap days have daily_category_ts == 0.
+    # For full merged event membership (including gap days), enable return_diagnostics=True and sum ds["event_high_ts"].
+    n_cat_mhw_days = (cat > 0).sum("time").where(ocean_cat.notnull().any("time"))
 
 # 3. Direct Parquet read (event catalog only)
 table = pq.read_table("outputs/oisst_mhw.parquet", columns=["event_type", "date_start", "duration", "int_max"])
@@ -119,8 +121,10 @@ table = pq.read_table("outputs/oisst_mhw.parquet", columns=["event_type", "date_
 clim = ncread('outputs/oisst_mhw.nc', 'clim');
 cat  = ncread('outputs/oisst_mhw.nc', 'daily_category_ts');  % int8
 valid_ocean = (cat ~= int8(-128));
-mhw_days = sum(cat > 0, 1);  % time is the first dimension in MATLAB
-mhw_days(~any(valid_ocean, 1)) = NaN;
+% Categorized heatwave days (>= Moderate); for full merged event days including gaps,
+% write with return_diagnostics=True and sum ncread(..., 'event_high_ts') instead.
+cat_mhw_days = sum(cat > 0, 1);  % time is the first dimension in MATLAB
+cat_mhw_days(~any(valid_ocean, 1)) = NaN;
 
 % 2. Read event columns from NetCDF4 /events group
 ev_type = ncread('outputs/oisst_mhw.nc', '/events/event_type'); % +1 high, -1 low

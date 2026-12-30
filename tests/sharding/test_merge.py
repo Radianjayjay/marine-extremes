@@ -11,6 +11,8 @@ import zarr
 
 import marine_extremes as mx
 from marine_extremes.sharding import (
+    merge,
+    merge_formats,
     merge_shards,
 )
 from tests.support.shards import OPTIONS, _make_test_grid
@@ -313,6 +315,49 @@ def test_zarr_inventory_protects_open_merge_and_delete(tmp_path, variable):
     with pytest.raises(ValueError, match="chunk"):
         mx.merge_shards(paths, target, delete_shards=True)
     assert not target.exists() and all(p.exists() for p in paths)
+
+
+@pytest.mark.parametrize("companion", [False, True])
+def test_zarr_chunk_loss_after_preflight_rolls_back_merge(tmp_path, monkeypatch, companion):
+    data = _make_test_grid(n_lat=4, n_lon=2)
+    paths, clims = [], []
+    for rank in range(2):
+        with mx.detect(data, out=tmp_path / "s.zarr", clim_out=tmp_path / "c.zarr", shard=(rank, 2)) as result:
+            paths.append(result.out_path)
+            clims.append(Path(result.metadata["clim_out"]))
+
+    store, variable = (clims[1], "lat") if companion else (paths[1], "intensity_ts")
+    chunk = next(p for p in (store / variable / "c").rglob("*") if p.is_file())
+    scan = merge_formats._scan_grid_shards
+
+    def lose_chunk(inputs, *args, **kwargs):
+        result = scan(inputs, *args, **kwargs)
+        if store in inputs:
+            chunk.unlink()
+        return result
+
+    monkeypatch.setattr(merge_formats, "_scan_grid_shards", lose_chunk)
+    out, clim_out = tmp_path / "merged.zarr", tmp_path / "merged_clim.zarr"
+    with pytest.raises(ValueError, match="chunk"):
+        mx.merge_shards(paths, out, clim_out=clim_out, delete_shards=True)
+    assert not out.exists() and not clim_out.exists()
+    assert all(p.exists() for p in paths + clims)
+
+
+def test_zarr_delete_rechecks_chunks_under_lock(tmp_path, monkeypatch):
+    data = _make_test_grid(n_lat=2, n_lon=2, end="2000-01-20")
+    with mx.detect(data, baseline=mx.FixedThreshold(0), out=tmp_path / "s.zarr", shard=(0, 1)) as result:
+        path = result.out_path
+    publish = merge.publish_staged_outputs
+
+    def lose_chunk_after_publish(pairs):
+        publish(pairs)
+        next(p for p in (path / "intensity_ts" / "c").rglob("*") if p.is_file()).unlink()
+
+    monkeypatch.setattr(merge, "publish_staged_outputs", lose_chunk_after_publish)
+    with pytest.warns(UserWarning, match="chunk"):
+        mx.merge_shards([path], tmp_path / "merged.zarr", delete_shards=True)
+    assert path.exists()
 
 
 @pytest.mark.parametrize("ext", ["nc", "zarr"])
