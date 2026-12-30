@@ -6,7 +6,7 @@ Reference for `mx.detect()`, `mx.compute_climatology()`, `mx.open_spool()`, `mx.
 
 Each detection targets one scalar variable. For example, use `var="so", event="both"` for high and low salinity or `var="o2", event="low"` for low dissolved oxygen. Check the actual variable names and units in your file. A low percentile is relative to the baseline. For a specific hypoxia criterion, use `FixedThreshold` with a lower limit in the same units as the observations.
 
-**1.0.0rc2** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup). `1.0.0rc2` is a local wheel/source release candidate; the PyPI command in the README applies once the formal `1.0.0` release is published.
+**1.0.0rc3** — Use the [builder](config-builder.html) and [Skill](../skills/marine-extremes/SKILL.md) from this checkout. See the README for [assistant prompts](../README.md#prompts) and [MCP setup](../README.md#agent-setup). `1.0.0rc2` is a local wheel/source release candidate; the PyPI command in the README applies once the formal `1.0.0` release is published.
 
 - [Supported inputs](#supported-inputs)
 - [Detection parameters](#detection-parameters)
@@ -26,7 +26,7 @@ Each detection targets one scalar variable. For example, use `var="so", event="b
 | Input form | Example | How it is opened |
 | --- | --- | --- |
 | Single NetCDF file (`.nc`, `.nc4`, `.cdf`) | `"data/OISST_1982_2025.nc"` | Opened lazily with `xr.open_dataset`; reads CF metadata, packed `int16`/`float32` scaling, and `cftime` calendars without loading all tiles into memory. |
-| Multi-file glob or sequence of paths | `"data/sst.*.nc"` or `["2020.nc", "2021.nc"]` | Opened lazily with the single-pass streaming reader; a single-tile job may read files in parallel. Falls back to `xr.open_mfdataset(..., combine="by_coords")` for non-standard encodings. |
+| Multi-file glob or sequence of paths | `"data/sst.*.nc"` or `["2020.nc", "2021.nc"]` | The streaming reader opens files lazily in time order on one grid. A single-tile job may read files in parallel. |
 | Zarr store or Zarr glob/list | `"data/oisst.zarr"` | Opened lazily with `xr.open_zarr(..., consolidated=False)` (or `open_mfdataset` with `engine="zarr"`). |
 | `xarray.DataArray` | `ds["sst"]` | Uses the array directly (in-memory NumPy or Dask-backed chunks) with existing dimension names and attributes. |
 | `xarray.Dataset` | `xr.open_dataset(...)` | Picks `var`, or selects the single remaining science variable after excluding CF auxiliary variables (`bounds`, `climatology`, `ancillary_variables`, `coordinates`, `grid_mapping`, `cell_measures`). |
@@ -34,6 +34,12 @@ Each detection targets one scalar variable. For example, use `var="so", event="b
 | `numpy.ndarray` (1D to N-D) | `arr` with `time=dates` | Requires explicit 1D `time=...`. Multi-dimensional arrays auto-match `len(time)` to axis `0` (Python/CF order) or axis `-1` (MATLAB `m_mhw` order). |
 
 Time coordinates accept `numpy.datetime64` (`[D]`, `[s]`, `[ms]`, `[us]`, `[ns]`), timezone-aware `pandas.DatetimeIndex` or `datetime` objects (normalized to naive UTC), `xarray.CFTimeIndex`, `cftime.datetime`, undecoded numeric CF coordinates with `<unit> since ...` metadata, 8-digit `YYYYMMDD` integers, ISO date strings, and Python `datetime.date` or `datetime.datetime`. Timestamps must be strictly increasing with no duplicates or `NaT`, and `freq="daily"` rejects multiple timestamps falling on the same calendar day (resample sub-daily inputs to daily first).
+
+**NetCDF and Zarr globs and path lists join files only along time.** Each file must cover the same spatial grid and depth levels, even for different dates. Assemble spatial or depth tiles before passing them in. You can supply the assembled data as a single file, an `xarray.Dataset` or an `xarray.DataArray`. The reader sorts files by time. If time ranges overlap, the error identifies both files and the start of the overlap. Remove the duplicate period or select one data version before retrying.
+
+For small rounding differences in floating-point grid coordinates, the reader warns and uses the earliest available coordinates. The absolute tolerance is `1e-4`, capped at one tenth of the smallest nonzero spacing for 1D axes. This also covers 2D ORAS5 coordinates.
+
+Repeated static fields such as masks and bathymetry must have the same values and missing cells. Reconcile differences before loading. A cell missing in both copies stays missing. Optional time metadata such as time bounds may be absent from a file. `mx.plan()` can defer static field checks until execution.
 
 ### Operational notes
 
@@ -85,11 +91,13 @@ For `"low"` (`"mcs"`, low pH, low oxygen, low salinity) events, intensity column
 | `min_valid_fraction` | `0.0` | Minimum finite sample fraction (`0.0` to `1.0`) required in a DOY pool to compute climatology and thresholds (for example `0.5` near seasonal sea ice). Sparse DOYs become `NaN` without leaking into neighbors during circular smoothing. |
 | `min_valid_count` | `0` | Minimum finite sample count per DOY pool (integer `>= 0`; `0` disables), enforced alongside `min_valid_fraction`. Pass `return_valid_count=True` to `detect(...)` or `compute_climatology(...)` to inspect pre-filter `n_valid` counts for QC. |
 | `lower_bound` | `None` | Physical lower limit in the units of `data` (such as `-1.8` for Celsius seawater freezing point, `271.35` for Kelvin SST, or `0.0` for non-negative salinity, `pCO2`, dissolved oxygen, or chlorophyll). Warns if units look Kelvin while `lower_bound` looks Celsius. |
-| `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where `clim <= lb + 1e-9` or `thresh <= lb + 1e-9`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
+| `bound_policy` | `"flag"` | Rule when `lower_bound` is set: `"flag"` runs normal detection and marks events within `0.05` (or `abs(thresh - clim) <= 1e-6`) with `near_lower_bound=True`; `"mask"` skips steps where the low-tail climatology or threshold is at or below `lb + tol`. For float64, `tol = 1e-9`. For float32, `tol = max(1e-9, 4 * eps32 * abs(lb))`; `"floor"` clamps observations, `clim`, and thresholds up to `lower_bound`. |
 | `mask` | `None` | Optional boolean mask (`numpy.ndarray`, `xr.DataArray`, or `mx.LazyMask`, `True=keep`, `False=exclude`), also accepted by `compute_climatology(...)`. Default `None` applies no extra masking (only all-`NaN` land pixels are skipped automatically); static spatial masks drop `False` pixels in `0 ms`, and time-varying `LazyMask` or Dask masks evaluate lazily within `memory_limit`. |
 | `region` | `None` | Optional spatial subset mapping dim -> `[min, max]` (`lon` uses `[west, east]`, e.g. `{"lat": [-35, -25], "lon": [145, 160]}`); auto-matches `lat`/`latitude`, `lon`/`longitude`, and `depth`/`lev`, converts `0-360°`/`-180-180°`, and wraps across `180°`/`0°` (e.g. `lon: [170, -170]`). One-dimensional axes and matching masks are cropped before tiling. On unstructured and curvilinear grids with paired auxiliary latitude and longitude, detection preserves the grid shape and masks invalid and out-of-region cells. Catalog filters apply the same bounds. If dimension indexes are named `lat` or `lon`, the physical coordinates take precedence in geographic queries and appear as `aux_lat` or `aux_lon` on output to preserve the indexes. |
 
 ### Optional explicit masking (`mx.build_mask`)
+
+Without `data`, a labeled `mask` and `aux` broadcast over the union of their named dimensions. For example, a `(lat, lon)` mask and a `(time,)` quality flag produce one mask per date and grid cell. Shared coordinates must align. File-backed inputs stay lazy.
 
 With `mask=None`, `marine-extremes` leaves finite ocean observations untouched and skips only all-`NaN` land cells. To mask out sea ice, quality flags, or a region of interest, build a lazy boolean mask with `mx.build_mask(...)` before calling `mx.detect(..., mask=...)`. Plain file-backed NetCDF/Zarr inputs (without `chunks=`/Dask) return a zero-copy `mx.LazyMask` evaluated tile-by-tile (call `.to_dataarray()` / `.compute()` if you need an explicit `DataArray`); value/range rules on the primary input reuse the already-loaded tile in RAM instead of reading disk twice, and single-file unscaled integer `aux_file` inputs in `config.yaml` stay compact integer while auto-registering CF `_FillValue` as `aux_na_value`:
 
@@ -119,7 +127,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `return_daily_category_ts` | `True` | Include signed `int8` Hobday (2018) category grid `daily_category_ts` (`+1` to `+4` for high, `-1` to `-4` for low, `0` non-event, `-128` land/missing). |
 | `return_event_category_ts` | `False` | Include signed `int8` grid `event_category_ts` filling every step of each event with that event's peak category. |
 | `return_diagnostics` | `False` | Include observed anomaly, standardized anomaly, validity, exceedance, and merged event arrays. Standardized anomalies use finite observations in the detection period and population standard deviation (`ddof=0`), computed before padding and physical-bound handling. Requires in-memory or gridded output (`.nc`, `.zarr`, `.npz`, or MATLAB v7.3); tabular and MATLAB `detectc` output are unsupported. |
-| `working_dtype` | `"float64"` | Input buffers default to double precision. `marine-extremes` applies CF scale and offset in float64 before any downcast. Set `"float32"` for smaller buffers or `"auto"` to choose based on input type. Rounding can change which days meet a threshold. Passing an already rounded array cannot recover the original values. |
+| `working_dtype` | `"float32"` | Input buffers default to single precision, halving working RAM and `transpose_spool` disk size while kernel arithmetic and outputs stay `float64`. `marine-extremes` always applies CF scale and offset in `float64` before any downcast (`cf-packed-float64-v2`). Pass `"float64"` for lossless double-precision input buffers (matching MATLAB `m_mhw` on packed datasets) or `"auto"` to match the input dtype. Passing an already rounded `float32` array cannot recover original `float64` values. |
 | `clim_dtype` | `"float64"` | Storage dtype for `clim`, `thresh_high`, and `thresh_low`: `"float64"` or `"float32"` (`"float32"` halves climatology disk size and write time, useful for 4D `MovingBaseline` cubes). |
 | `intensity_dtype` | `"float64"` | Storage dtype for `intensity_ts`, `intensity_high_ts`, and `intensity_low_ts`: `"float64"` or `"float32"` (halves intensity array RAM and file size). |
 | `events_dtype` | `"float64"` | Storage dtype for floating-point event metric columns (`int_max`, `int_mean`, `int_cum`, rates, `p_*`): `"float64"` or `"float32"` (~40–50% smaller Parquet and faster downstream scans). |
@@ -162,6 +170,8 @@ Pass a preset name below to `compat=...`, or construct a custom `mx.CompatProfil
 
 ## Output formats
 
+When a batch is publishing files in the same directory, a writer with different targets retries for up to 30 seconds. A confirmed conflict on the same target fails immediately.
+
 The default is `output_layout: single`. For NetCDF without `shard`, choose a layout in the builder, YAML, `mx.detect()` or `mx.plan()`. With `out: events.nc`, dry-run reports the count and first and last names. Existing part files block the run.
 
 | Value | Example | File boundaries |
@@ -190,7 +200,11 @@ By default, setting `out="path"` (or calling `res.save("path")`, `res.to_mat("pa
 | `.csv` (`"csv"`) | Plain RFC-4180 CSV event table without gridded arrays or CSR `grid_offsets`; useful for spreadsheets and quick tabular inspection. | Streaming write | Excel, R, Pandas, Polars |
 | `.csv` (`"csv_entries"` / `"entries"`) | Chronologically sorted human-readable event entries with `period` (`YYYYMMDD-YYYYMMDD`) and `location` (`5°N, 170°W`) columns; also available in Python via `res.events.to_entries()`. | Buffered (checked against `memory_limit`) | Excel, R, Pandas, Polars |
 
+Use signed ISO strings such as `"-0050-01-02"` for negative dates in `detect_period`. If an event includes a negative year, `to_entries()` and `csv_entries` use `/` between dates, e.g. `-00500101/-00500114`. See [date encoding](data-types.md#4-event-catalog-cross-format-encoding) for numeric storage.
+
 ### Gridded variables and `DetectResult` fields
+
+For the full precision pipeline, missing-value semantics (`NaN` / `-128` / `0`), unfinished sharded Zarr caveats, cross-format event encodings and Python/MATLAB reading examples, see [Data Types, Missing Values and Storage Conventions](data-types.md).
 
 Grid-capable outputs (`.nc`, `.mat`, `.zarr`, `.npz`) write the enabled variables below under the root group with CF `long_name`, `units`, and `description` attributes, matching `res = mx.detect(...)`, `mx.open(...)`, and `res.summary()` / `res.events.summary()`. On a 3D surface input `(time, lat, lon)`, `clim`, `thresh_high`, and `thresh_low` are 3D `(lat, lon, doy)` under `FixedBaseline` or `DetrendedBaseline`, and 4D `(lat, lon, year, doy)` under `MovingBaseline` because each year gets its own window; step-by-step grids stay 3D `(lat, lon, time)` (1D for a time series at a single point, 4D for grids with a depth dimension).
 
@@ -246,7 +260,7 @@ Each `marine-extremes` process parallelizes across cores on one node with Rayon 
 
 ### Reuse input strips and query shards directly
 
-Temporary strips are deleted on close. With `cache_dir`, reopening checks file identity, size and timestamps, variable, coordinates, region, mask and auxiliary inputs, shard, precision and strip sizes. Changing the baseline or threshold can reuse the same input. File checks do not scan every byte. For local Zarr inputs, cache and provenance checks now read file metadata for every chunk. On shared storage this can increase startup time. Use a trusted, dedicated directory and remove caches only after all readers finish. Pass the original path if a lazy source cannot be identified. Missing or truncated strips raise an error. Move the damaged directory aside to rebuild. The cache identity has changed; strips made by earlier versions are not reused.
+Temporary strips are deleted on close. With `cache_dir`, reopening checks file identity, size and timestamps, variable, coordinates, region, mask and auxiliary inputs, shard, precision and strip sizes. Changing the baseline or threshold can reuse the same input. File checks do not scan every byte. For local Zarr inputs, cache checks and full provenance read file metadata for every chunk. On shared storage this can increase startup time. With `provenance="minimal"`, shard fingerprints check only Zarr metadata and array directories. They miss in-place chunk edits. Use the same setting for initialization and all shards. Use a trusted, dedicated directory and remove caches only after all readers finish. Pass the original path if a lazy source cannot be identified. Missing or truncated strips raise an error. Move the damaged directory aside to rebuild. The cache identity has changed; strips made by earlier versions are not reused.
 
 ```python
 import marine_extremes as mx
@@ -290,7 +304,9 @@ Setting `cache_dir` selects persistent strips even in `auto` mode. Pass it to `d
 
 Use the [marine-extremes](https://github.com/Radianjayjay/marine-extremes) Python package. Import it with `import marine_extremes as mx` or run configurations with `marine-extremes-run`. For MCP, install `marine-extremes[io,mcp]` and register `marine-extremes-mcp` as a stdio command.
 
-When the server is busy with file I/O or detection, it can run one read-only request at a time in a separate process. Query completed outputs only. Concurrent reads require extra memory for that process.
+To restrict file access, repeat `--allow-root /data` or set `MX_MCP_ALLOWED_ROOTS` using the OS path separator. The server combines both lists and checks paths inside configurations and glob matches. With neither set, normal account permissions apply.
+
+When busy, the server starts and reuses one process for read-only requests, handling them one at a time. Query completed outputs only. Concurrent reads require extra memory for that process.
 
 On request, `inspect_dataset` reads metadata and coordinates from the specified input. A glob can open many files. Review units and dimensions in `data_vars` alongside `recommended_var`, `time_range` and `notes`. With at least three timestamps, `recommended_freq` suggests `daily` or `monthly` if the coordinate passes the corresponding calendar checks. Otherwise it returns `null`. Sampling alone cannot establish whether values are averages or whether observations are missing within a variable.
 
@@ -309,6 +325,7 @@ Both `query_events` and `summarize_result` accept a single file, a Zarr store, a
 With defaults (`memory_limit="auto"`, `spool_dir=None`), `marine-extremes` adapts automatically to standalone workstations, containers, and HPC batch nodes:
 
 - **Memory budget (`memory_limit="auto"`):** Uses 80% of available RAM (floored at 512 MiB), taking the minimum of `/proc/meminfo` `MemAvailable`, Linux cgroup limits, Slurm (`$SLURM_MEM_PER_NODE`, `$SLURM_MEM_PER_CPU * cpus`), and PBS (`$PBS_RESC_MEM`).
+- **Daily `heatwaveR` moving baseline:** On a leap-aligned calendar, `plan()` includes the shared calendar and window indexes once in `baseline_and_mask_bytes`. The remaining budget determines tile size. If the schedule alone exhausts `memory_limit`, planning and execution raise `MemoryError`.
 - **Node-local spool scratch (`spool_dir=None`):** Prefers local node scratch (`$SLURM_TMPDIR`, `$PBS_JOBFS`, `$JOBFS`, `$LOCAL_SCRATCH`, `$LSCRATCH`) when on a local filesystem with `>= 1.15x` free space, then `$TMPDIR`/`/tmp`, and finally `out`'s parent directory (warning if it sits on NFS/Lustre/GPFS).
 - **Rayon CPU quota capping:** Automatically caps the global Rayon thread pool to `$SLURM_CPUS_PER_TASK`, `$PBS_NP`, `$NCPUS`, or Linux CPU affinity (`sched_getaffinity`) so tasks never oversubscribe shared nodes; set `RAYON_NUM_THREADS=<N>` to override explicitly.
 

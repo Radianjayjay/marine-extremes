@@ -10,14 +10,14 @@ Both configurations used eight pinned physical cores, a 12 GB budget, `compat="m
 
 | Input buffers | Median wall time [range] (s) | Median peak PSS (GiB) | Events | Exact matches with m_mhw detectc_cpu |
 | :-- | --: | --: | --: | --: |
-| float64 (default) | 14.93 [14.92–15.03] | 8.88 | 4,344,899 | 4,344,897 |
-| float32 | 13.49 [13.45–13.50] | 5.07 | 4,344,043 | 4,336,896 |
+| float32 (default) | 13.49 [13.45–13.50] | 5.07 | 4,344,043 | 4,336,896 |
+| float64 (optional) | 14.93 [14.92–15.03] | 8.88 | 4,344,899 | 4,344,897 |
 
 Wall time spans startup through exit. Peak PSS is sampled across the process tree every 0.1 s. The global match counts come from separate event-level checks. Each match requires the same grid cell and both dates. Comparing float32 with float64 directly, 6,105 cells had different event lists and 1,532 had different counts. The archived cluster runs below used different hardware and should be compared separately.
 
 ## Archived global performance
 
-These archived runs used float32 input buffers for marine-extremes. New runs decode packed temperatures and buffer them in float64 by default.
+These archived runs used float32 input buffers for marine-extremes (the current default). Pass `working_dtype="float64"` when you need lossless double-precision input buffers after CF decoding.
 
 The input was daily NOAA OISST on a global 1° grid from 1982 through 2025 (16,071 days), with a fixed 1982–2011 baseline. Each workflow had eight physical cores on an exclusive compute node. Only one workflow ran on a node at a time. CPU affinity covered the full process tree. The MATLAB `m_mhw` function `detectc` had no explicit thread count.
 
@@ -57,20 +57,20 @@ All 51,533 sample events matched `m_mhw detectc_cpu` on location, dates, duratio
 
 The chart reads `agreement_vs_m_mhw` in [agreement.json](agreement.json). The file also retains the earlier standard-mode comparisons and temperature strata for reference.
 
-## Global agreement with the new default
+## Global agreement with optional float64 input buffers
 
-A separate, untimed run read the original packed file directly with `compat="m_mhw"` and `io_strategy="preread"`, leaving all precision options unset. The preread budget was 12 GB. Both marine-extremes and `m_mhw detectc_cpu` returned 4,344,899 events. Grid cell, start date and end date matched for 4,344,897 events. One start and one end differed by a day. This check uses the saved MATLAB event list and is separate from the 500-cell sample and historical performance measurements.
+A separate, untimed run read the original packed file directly with `compat="m_mhw"`, `io_strategy="preread"`, and `working_dtype="float64"`. The preread budget was 12 GB. Both marine-extremes and `m_mhw detectc_cpu` returned 4,344,899 events. Grid cell, start date and end date matched for 4,344,897 events. One start and one end differed by a day. This check uses the saved MATLAB event list and is separate from the 500-cell sample and historical performance measurements.
 
-## Why the earlier global totals differed by 856
+## Why single and double input buffers differed by 856
 
-The timed workflows read packed int16 temperatures directly. The Python workflow decoded them to float32. MATLAB `ncread` applied the stored scale factor in double precision. Rounding can move a value across the inclusive 90th-percentile threshold, changing run lengths and whether neighboring runs merge.
+The timed workflows read packed int16 temperatures directly. With the default `working_dtype="float32"`, temperatures are rounded to float32 before detection. MATLAB `ncread` applied the stored scale factor in double precision. Rounding can move a value across the inclusive 90th-percentile threshold, changing run lengths and whether neighboring runs merge.
 
 A separate local check with MATLAB R2025b and the benchmark's `m_mhw detectc_cpu` source reproduced both global totals. The table below compares events by grid cell and both dates against the 4,344,899 MATLAB events. These checks do not change the timings above.
 
 | marine-extremes input | Events | Exact matches | Only in marine-extremes | Only in m_mhw |
 | :-- | --: | --: | --: | --: |
-| Original file, previous default (float32) | 4,344,043 | 4,336,896 | 7,147 | 8,003 |
-| Decoded in float64 | 4,344,899 | 4,344,897 | 2 | 2 |
+| Original file, default (`working_dtype="float32"`) | 4,344,043 | 4,336,896 | 7,147 | 8,003 |
+| Decoded and buffered in `float64` (`working_dtype="float64"`) | 4,344,899 | 4,344,897 | 2 | 2 |
 | Same values rounded to float32, then promoted to float64 | 4,344,043 | 4,336,896 | 7,147 | 8,003 |
 
 For the last two rows, we masked the fill code before scaling, used the file's stored scale factor and held the detector and float64 working precision fixed. Rounding the input reproduced every original marine-extremes event. Promoting already rounded temperatures to float64 cannot recover the lost precision.

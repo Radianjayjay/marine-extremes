@@ -1787,17 +1787,17 @@
     <div class="wrap">
       <div class="sec-head">
         <h2 id="bench-h"><span class="en">Global OISST benchmarks</span><span class="zh" aria-hidden="true">全球 OISST 性能实测</span></h2>
-        <p class="bench-stat"><strong>14.93</strong> <span class="en">s</span><span class="zh">秒</span></p>
-        <p class="bench-summary"><span class="en">At default double precision, marine-extremes detected 4,344,899 heatwaves in 44 years of daily data.</span><span class="zh">默认双精度下，从 44 年逐日海温数据中检出 <span class="keep-together">4,344,899 次海洋热浪</span>。</span></p>
+        <p class="bench-stat"><strong>13.49</strong> <span class="en">s</span><span class="zh">秒</span></p>
+        <p class="bench-summary"><span class="en">At default single precision (5.07 GiB), marine-extremes detected 4,344,043 heatwaves in 44 years of daily data. Optional double precision runs in 14.93 s (8.88 GiB) with 4,344,899 events.</span><span class="zh">默认单精度（5.07 GiB）下，从 44 年逐日海温中检出 <span class="keep-together">4,344,043 次海洋热浪</span>；可选双精度耗时 14.93 秒（8.88 GiB），检出 <span class="keep-together">4,344,899 次</span>。</span></p>
       </div>
       <figure class="bench-time">
         <picture class="en">
           <source media="(max-width: 680px)" srcset="docs/figures/oisst-en-mobile.svg">
-          <img src="docs/figures/oisst-en.svg" alt="marine-extremes, double (default) vs single precision. Wall time 14.93 vs 13.49 s, peak PSS 8.88 vs 5.07 GiB, heatwaves 4,344,899 vs 4,344,043." width="100%">
+          <img src="docs/figures/oisst-en.svg" alt="marine-extremes, single (default) vs double precision. Wall time 13.49 vs 14.93 s, peak PSS 5.07 vs 8.88 GiB, heatwaves 4,344,043 vs 4,344,899." width="100%">
         </picture>
         <picture class="zh">
           <source media="(max-width: 680px)" srcset="docs/figures/oisst-zh-mobile.svg">
-          <img src="docs/figures/oisst-zh.svg" alt="marine-extremes 双精度（默认）和单精度分别耗时 14.93 秒和 13.49 秒，峰值 PSS 分别为 8.88 和 5.07 GiB，检出 4,344,899 和 4,344,043 次热浪。" width="100%">
+          <img src="docs/figures/oisst-zh.svg" alt="marine-extremes 单精度（默认）和双精度分别耗时 13.49 秒和 14.93 秒，峰值 PSS 分别为 5.07 和 8.88 GiB，检出 4,344,043 和 4,344,899 次热浪。" width="100%">
         </picture>
       </figure>
     </div>

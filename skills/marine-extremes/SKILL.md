@@ -50,6 +50,8 @@ Use `docs/config-builder.html` from the same checkout for development builds. If
 
 ### MCP tools quick map (local stdio server `marine-extremes-mcp`)
 
+When the server uses `--allow-root` or `MX_MCP_ALLOWED_ROOTS`, keep inputs, configurations, outputs and explicit cache or spool paths within those roots.
+
 - `inspect_dataset(path)` — read-only metadata, variable candidates, units, calendar and coverage.
 - `detect_extremes(...)` — direct detection with explicit arguments (supports `return_diagnostics`).
 - `run_config(config_path)` — execute a reviewed `config.yaml` (prefer `--dry-run` / `mx.plan` first for large grids).
@@ -69,7 +71,7 @@ If the user prefers chat or cannot open the page, ask short multiple-choice ques
 - State duration and gap settings in days or months. Monthly defaults are `min_duration=1`, `max_gap=0`, `window_half_width=0` and `smooth_width=1`. Avoid transferring daily conventions to monthly studies.
 - Use physical thresholds and bounds in the input unit. For example, −1.8 °C corresponds to 271.35 K. A warning does not convert a Kelvin series. All-missing land cells are skipped. Sea ice, quality flags and other exclusions need an explicit mask such as `mx.build_mask(...)`.
 - `region` crops one-dimensional axes and handles wrapped longitude. On paired auxiliary latitude/longitude grids it masks outside cells in place. Check grid size and memory before treating such a region as a cheap trial.
-- Use `compat` for a requested reference implementation. Record precision choices, thresholds, masks and period. Keep defaults unless the study or resource constraints call for changes.
+- Use `compat` for a requested reference implementation. Record precision choices, thresholds, masks and period. Input buffers default to `working_dtype="float32"` (halving buffer and spool size while kernel math and outputs stay `float64`); pass `working_dtype="float64"` when lossless double-precision threshold parity is required. See `docs/data-types.md` / `docs/data-types.zh-CN.md` for missing-value codes (`NaN`, `-128`, `0`) and cross-format encodings.
 
 ## Baselines & Compatibility Presets
 

@@ -4,9 +4,24 @@ All notable changes to `marine-extremes` are documented in this file.
 
 ## Unreleased
 
-- Default to float64 input buffers across detection, climatology, planning, spooling, sharding and MCP. Apply CF scale and offset in float64 before any optional downcast. Explicit `auto` and `float32` remain available. Rebuild older spool caches and check memory budgets for prereads. Results near thresholds can change.
+- NetCDF and Zarr globs and path lists now concatenate only non-overlapping time ranges on one grid. Assemble spatial and depth tiles first. Small coordinate rounding differences still trigger a warning and use the earliest available coordinates.
+- Repeated static fields must agree in both values and missing cells. Resolve conflicts before loading. The reader no longer fills missing cells from another file.
 
-- Added NetCDF output layouts by input time span, year, month or latitude rows. Detection preserves cross-period events and dry-run previews the output count and filenames.
+## [1.0.0rc3] - 2026-12-29
+
+- Preserved observations across heterogeneous NetCDF and Zarr files, checked units on explicitly named time axes and bounded coordinate reads for time-series mosaics.
+- Aligned list and array thresholds on wrapped longitude grids and made regional shard validation consistent for external climatologies.
+- Reused the publication cleanup pass for split outputs and refreshed target lists when reusing a directory lock.
+- Updated the spool cache format to version 5. Rebuild older caches. Full directory fingerprints now reject nested directory symlinks to avoid stale cache hits.
+- Fixed lower-bound masking for single-precision inputs and retained crossed and tied threshold checks in both directions.
+- Added optional MCP path restrictions (`--allow-root`, `MX_MCP_ALLOWED_ROOTS`) and reuse of one read-only worker. Minimal shard provenance skips Zarr chunk scans. Full provenance and persistent cache validation still check chunks.
+
+- Kept lazy `float64` CF unpacking (`cf-packed-float64-v2`) while defaulting `working_dtype` to `"float32"` across detection, climatology, planning, spooling, sharding and MCP to halve buffer and spool footprint (`clim_dtype`, `intensity_dtype`, `events_dtype` and kernel `compute_dtype` remain `float64`). Explicit `"float64"` provides lossless double-precision input buffers and `"auto"` retains input-dependent precision.
+- Added tolerance-based merging (`1e-4`, bounded by `0.1 * min_step` on 1D axes) for multi-file floating-point coordinate rounding drift (e.g. ORAS5 curvilinear grids across 1974), keeping static `data_vars` strict and verifying global timestamp ordering.
+- Prevented silent fallback from `transpose_spool` to slow `tile` mode on severe spool disk shortages (raising `OSError` and reporting `feasible=False` with `spool_root` details in `mx.plan()`), and aligned `planning._scratch_path` with `runtime.resolve_spool_root`.
+- Added NetCDF output layouts by input time span, year, month or latitude rows with bounded-batch single-pass event fan-out (`K <= 16`), preserving cross-period events and previewing counts, filenames and staging footprint in dry-run.
+- Added bounded 1 MiB sequential read buffering (`buffer_size=1 << 20`, `pre_buffer=False`) for streaming Parquet event reads.
+- Added bilingual data-type, missing-value and cross-format storage guides (`docs/data-types.md`, `docs/data-types.zh-CN.md`).
 
 ## [1.0.0rc2] - 2026-12-27
 

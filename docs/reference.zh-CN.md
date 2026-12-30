@@ -8,7 +8,7 @@
 
 可以在[配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html?ref=params)中查阅参数、下载配置或复制含 YAML 的 AI 提示词，也可以直接编辑带双语注释的 [config.yaml](../config.yaml)。
 
-**1.0.0rc2**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。`1.0.0rc2` 为本地 wheel/源码候选版本；README 中的 PyPI 安装命令适用于 `1.0.0` 正式发布之后。
+**1.0.0rc3**　使用同一份源码中的 [配置网页](config-builder.html) 和 [Skill](../skills/marine-extremes/SKILL.md)。README 提供[新手提示词](../README.zh-CN.md#prompts)和 [MCP 设置](../README.zh-CN.md#agent-setup)。`1.0.0rc2` 为本地 wheel/源码候选版本；README 中的 PyPI 安装命令适用于 `1.0.0` 正式发布之后。
 
 - [支持的输入类型](#支持的输入类型)
 - [检测参数说明](#检测参数说明)
@@ -28,7 +28,7 @@
 | 输入形式 | 示例 | 打开与解析方式 |
 | --- | --- | --- |
 | 单个 NetCDF 文件（`.nc`、`.nc4`、`.cdf`） | `"data/OISST_1982_2025.nc"` | 用 `xr.open_dataset` 懒加载，自动解析 CF 元数据、打包整型缩放和 `cftime` 日历，不会一次性把整张网格读进内存。 |
-| 多文件通配符或路径列表 | `"data/sst.*.nc"` 或 `["2020.nc", "2021.nc"]` | 默认使用单遍流式读取器惰性打开；单分块任务可并行读取多个文件。非标准编码回退到 `xr.open_mfdataset(..., combine="by_coords")`。 |
+| 多文件通配符或路径列表 | `"data/sst.*.nc"` 或 `["2020.nc", "2021.nc"]` | 流式读取器按时间顺序惰性打开同一网格上的文件。单分块任务可并行读取多个文件。 |
 | Zarr 存储目录（或 Zarr 列表/通配符） | `"data/oisst.zarr"` | 用 `xr.open_zarr(..., consolidated=False)` 懒加载（多个存储传 `engine="zarr"` 给 `open_mfdataset`）。 |
 | `xarray.DataArray` | `ds["sst"]` | 直接使用内存或 Dask 分块数组，沿用已有维度名与属性。 |
 | `xarray.Dataset` | `xr.open_dataset(...)` | 按 `var` 取变量；如果去掉 CF 辅助变量（`bounds`、`climatology`、`ancillary_variables`、`coordinates`、`grid_mapping`、`cell_measures`）后只剩一个科学变量，不传 `var` 也能自动识别。 |
@@ -36,6 +36,12 @@
 | `numpy.ndarray`（1D 至 N-D） | `arr` 配合 `time=dates` | 必须显式传入一维 `time=...`。多维数组会按 `len(time)` 自动匹配第 `0` 轴（Python/CF 排列）或第 `-1` 轴（MATLAB `m_mhw` 排列）。 |
 
 时间戳支持 `numpy.datetime64`（`[D]`、`[s]`、`[ms]`、`[us]`、`[ns]`）、带时区的 `pandas.DatetimeIndex` 或 Python `datetime`（自动换算成无时区 UTC）、`xarray.CFTimeIndex`、`cftime.datetime`、带 `<unit> since ...` 属性的未解码 CF 数值坐标、8 位整数 `YYYYMMDD`、ISO 日期字符串以及 Python `datetime.date` / `datetime.datetime`。时间戳必须严格递增且不能有 `NaT`；`freq="daily"` 要求每天最多一条记录。若一天内有多次观测，请先按日汇总。
+
+**用通配符或路径列表传入多个 NetCDF 文件或 Zarr 存储时，程序只沿时间轴拼接。** 即使日期不同，各文件也须覆盖相同的空间网格和深度层。请先拼好空间或深度分块，再传入单个文件、`xarray.Dataset` 或 `xarray.DataArray`。程序会按时间排序。若时间范围重叠，报错会列出两个文件名和重叠起始时间。请先去除重复时段或选定一个数据版本。
+
+浮点网格坐标若仅有微小舍入差异，程序会发出警告，并采用最早提供该坐标的文件中的值。绝对容差为 `1e-4`，一维坐标轴的容差还受最小非零间距的十分之一限制。ORAS5 二维坐标也适用舍入容差。
+
+多个文件中的同名静态场（如掩膜、水深）必须数值一致、缺失位置相同。请在读取前统一这些字段。两处都缺失的格点仍为缺失，程序不会跨文件逐格补缺。个别文件可以缺少时间边界等可选辅助信息。`mx.plan()` 可能将静态场的数值检查留到执行时。
 
 ### 运行提示
 
@@ -87,11 +93,13 @@
 | `min_valid_fraction` | `0.0` | 某日序取样窗内要求的最少有效像元比例（`0.0` 至 `1.0`，海冰边缘常用如 `0.5`）。低于阈值时该日气候态与阈值记为 `NaN`，且循环平滑阶段不会向邻日扩散 `NaN`。 |
 | `min_valid_count` | `0` | 某日序取样窗内要求的最少有效样本个数（非负整数，`0` 表示不限），与 `min_valid_fraction` 同时生效。调用 `detect(..., return_valid_count=True)` 或 `compute_climatology(..., return_valid_count=True)` 可返回过滤前每 DOY 的 `n_valid` 供质控。 |
 | `lower_bound` | `None` | 与输入同单位的物理下限（如摄氏度海温冰点 `-1.8`、开尔文海温 `271.35`，或盐度、`pCO2`、溶解氧、叶绿素等非负物理量的 `0.0`）。若单位像开尔文、下界填得像摄氏度，会自动发 `UserWarning` 提醒。 |
-| `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 将 `clim <= lb + 1e-9` 或 `thresh <= lb + 1e-9` 的步长按缺测跳过；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
+| `bound_policy` | `"flag"` | 设定 `lower_bound` 后的处理方式：`"flag"` 正常检测，并对事件中观测或阈值进入下界 `0.05` 范围内（或 `abs(thresh - clim) <= 1e-6`）的记录标记 `near_lower_bound=True`；`"mask"` 在气候态或低阈值不高于 `lb + tol` 时跳过该步的低值检测。float64 取 `tol = 1e-9`，float32 取 `tol = max(1e-9, 4 * eps32 * abs(lb))`；`"floor"` 将观测、`clim` 与阈值统一截断到 `lower_bound` 以上。 |
 | `mask` | `None` | 可选布尔掩膜（`numpy.ndarray`、`xr.DataArray` 或 `mx.LazyMask`，`True=保留`、`False=排除`），同样支持传入 `compute_climatology(...)`。默认 `None` 不做额外剔除，只自动跳过全 `NaN` 陆地像元；静态空间掩膜会在 `0 ms` 内跳过 `False` 格点，时变 `LazyMask` 或 Dask 分块掩膜严格按 `memory_limit` 惰性计算。 |
 | `region` | `None` | 可选空间子区域，维度 -> `[最小值, 最大值]`（经度按 `[西界, 东界]`，如 `{"lat": [-35, -25], "lon": [145, 160]}`）；自动匹配 `lat`/`latitude`、`lon`/`longitude`、`depth`/`lev`，支持 `0–360°`/`-180–180°` 自动换算及跨 `180°`/`0°` 经线（如 `lon: [170, -170]`）。一维坐标轴和配套掩膜在分块前同步裁剪。非结构网格和曲线网格有成对辅助经纬度时，保留网格形状，屏蔽坐标无效或区域外的格点。事件目录按相同边界筛选。若维度索引已命名为 `lat` 或 `lon`，地理查询优先使用物理经纬度，输出中重名的物理坐标使用 `aux_lat` 或 `aux_lon`，保留原维度索引。 |
 
 ### 可选显式掩膜与海冰预处理（`mx.build_mask`）
+
+未传 `data` 时，带维度名的 `mask` 和 `aux` 按维度并集广播。例如，`(lat, lon)` 空间掩膜与 `(time,)` 质控标记组合后，每个日期、每个格点都有一个掩膜值。共享坐标必须能对齐，文件输入仍按需读取。
 
 默认 `mask=None` 时，所有有限海洋观测值原样保留，只自动跳过全 `NaN` 陆地像元。要剔除海冰、过滤质控标记或圈定 ROI，提前调用 `mx.build_mask(...)` 构造惰性布尔掩膜，再传给 `mx.detect(..., mask=...)`。普通单文件 NetCDF/Zarr（不传 `chunks=` / 无需 Dask）会返回零拷贝 `mx.LazyMask` 按分块惰性求值（需要显式数组时调用 `.to_dataarray()` / `.compute()`）；作用于主变量的数值/区间规则直接复用已读入内存的分块、不重复读盘，`config.yaml` 中的单文件未缩放整型 `aux_file` 会保留紧凑整型并自动将 CF `_FillValue` 归入 `aux_na_value`：
 
@@ -121,7 +129,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `return_daily_category_ts` | `True` | 是否输出/写入 `int8` 逐日 Hobday (2018) 等级格点 `daily_category_ts`（高值 `+1` 至 `+4`，低值 `-1` 至 `-4`，非事件 `0`，陆地/缺失 `-128`）。 |
 | `return_event_category_ts` | `False` | 是否输出/写入 `int8` 格点 `event_category_ts`，事件期间每个时间步都记录该事件的最高等级，正负号表示方向。 |
 | `return_diagnostics` | `False` | 在结果中加入观测距平、标准化距平、有效性、超阈值和合并事件数组。标准化距平使用检测时段内的有限观测值及总体标准差（`ddof=0`），计算先于检测补值和下界处理。要求内存或格点输出（`.nc`、`.zarr`、`.npz` 或 MATLAB v7.3）；不支持表格和 MATLAB `detectc` 输出。 |
-| `working_dtype` | `"float64"` | 默认使用双精度输入缓冲。`marine-extremes` 先用双精度应用 CF 缩放因子和偏移量。`"float32"` 可节省内存，`"auto"` 按输入类型选择缓冲精度。舍入可能改变临界日的判定。若传入的数组已按单精度舍入，转为双精度也无法恢复原值。 |
+| `working_dtype` | `"float32"` | 默认使用单精度输入缓冲，可将工作内存与 `transpose_spool` 临时盘占用减半，而 Rust 计算核与落盘输出仍默认 `float64`。`marine-extremes` 始终先以 `float64` 应用 CF 缩放因子与偏移量（`cf-packed-float64-v2`）；需要无损双精度输入缓冲（如与 MATLAB `m_mhw` 逐事件对齐）时显式传 `"float64"`，传 `"auto"` 则按输入类型自动选择。若传入的数组已按单精度舍入，转为双精度也无法恢复原值。 |
 | `clim_dtype` | `"float64"` | `clim`、`thresh_high` 与 `thresh_low` 的存储精度：`"float64"` 或 `"float32"`（设为 `"float32"` 可将气候态体积与写入耗时减半，搭配 4D `MovingBaseline` 尤为明显）。 |
 | `intensity_dtype` | `"float64"` | `intensity_ts`、`intensity_high_ts` 与 `intensity_low_ts` 的输出与存储精度：`"float64"` 或 `"float32"`（可将强度时间序列内存与文件体积减半）。 |
 | `events_dtype` | `"float64"` | 事件表浮点指标列（`int_max`、`int_mean`、`int_cum`、变化率、等级占比）的存储精度：`"float64"` 或 `"float32"`（Parquet 体积约降 40–50% 且加速下游扫表）。 |
@@ -164,6 +172,8 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 
 ## 输出格式
 
+同一目录正在批量发布文件时，写入其他目标的任务会等待并重试，最长 30 秒。确认目标同名冲突后立即报错。
+
 默认 `output_layout: single`。如需分文件，在配置生成器中选择输出文件组织方式，或在 YAML、`mx.detect()`、`mx.plan()` 中设置 `output_layout`。仅支持 NetCDF，不能与 `shard` 同用。以 `out: events.nc` 为例，预检会列出文件数量和首尾文件名，已有同名分文件时停止。
 
 | 取值 | 文件名示例 | 划分规则 |
@@ -192,7 +202,11 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 | `.csv`（`"csv"`） | 标准 RFC-4180 纯文本事件表，不含格点场与 `grid_offsets`，适合电子表格或轻量交换。 | 流式写入 | Excel、R、Pandas、Polars |
 | `.csv`（`"csv_entries"` / `"entries"`） | 按起止时间排序的事件条目表，带 `period`（`YYYYMMDD-YYYYMMDD`）和 `location`（`5°N, 170°W`）列；Python 中也可调用 `res.events.to_entries()`。 | 缓冲写入（受 `memory_limit` 校验） | Excel、R、Pandas、Polars |
 
+在 `detect_period` 中用带符号的 ISO 日期字符串指定负年份，例如 `"-0050-01-02"`。事件涉及负年份时，`to_entries()` 和 `csv_entries` 用 `/` 分隔起止日期，例如 `-00500101/-00500114`。整数存储规则见[日期编码](data-types.zh-CN.md#4-事件表跨格式编码对照表)。
+
 ### 格点变量与 `DetectResult` 字段
+
+关于完整精度链路、`NaN` / `-128` / `0` 缺测语义、未完成分片 Zarr 注意事项、事件表跨格式编码及 Python / MATLAB 读取示例，见 [数据类型、缺测编码与跨格式存储规范](data-types.zh-CN.md)。
 
 保存为 `.nc`、`.mat`、`.zarr` 或 `.npz` 时，程序将下表中已启用的变量写入根组，并附上 CF `long_name`、`units` 与 `description` 属性，和内存对象 `res = mx.detect(...)`、`mx.open(...)` 以及 `res.summary()` / `res.events.summary()` 一致。以 3D 海表数据 `(time, lat, lon)` 为例：`FixedBaseline` 和 `DetrendedBaseline` 下的 `clim`、`thresh_high`、`thresh_low` 都是 3D `(lat, lon, doy)`，`MovingBaseline` 为每年单独计算滑动窗口，因此多了 `year` 这一维，数组形状为 `(lat, lon, year, doy)`；逐时间步的结果仍为三维数组 `(lat, lon, time)`。单点时间序列的结果是一维数组，包含深度维度的网格数据则返回四维数组。
 
@@ -248,7 +262,7 @@ with xr.open_dataset("OISST_1982_2025.nc", chunks={"time": 2000}) as ds:
 
 ### 跨任务复用缓存与直接查询分片
 
-默认临时条带会在关闭时删除。指定 `cache_dir` 后，每次打开会校验来源文件的路径、大小和时间等信息，以及变量、坐标、区域、掩膜、辅助输入、分片、工作精度和条带大小。更换基线或阈值可以复用同一份输入。文件校验不逐字节扫描内容。对本地文件系统上的 Zarr 输入，缓存和来源校验会读取每个数据块的文件元数据，在共享存储上可能增加启动耗时。请使用可信的独立目录，等所有任务结束后再手动清理。来源无法可靠识别时请传原始文件路径。条带缺失或被截断时会报错，移走损坏目录后可重建。缓存身份规则已更新，旧版本生成的条带不会复用。
+默认临时条带会在关闭时删除。指定 `cache_dir` 后，每次打开会校验来源文件的路径、大小和时间等信息，以及变量、坐标、区域、掩膜、辅助输入、分片、工作精度和条带大小。更换基线或阈值可以复用同一份输入。文件校验不逐字节扫描内容。对本地文件系统上的 Zarr 输入，缓存校验和完整溯源会读取每个数据块的文件元数据，在共享存储上可能增加启动耗时。分片使用 `provenance="minimal"` 时，来源指纹只检查 Zarr 元数据和数组目录，无法发现原地改写的数据块。请在初始化和各分片使用相同设置。请使用可信的独立目录，等所有任务结束后再手动清理。来源无法可靠识别时请传原始文件路径。条带缺失或被截断时会报错，移走损坏目录后可重建。缓存身份规则已更新，旧版本生成的条带不会复用。
 
 ```python
 import marine_extremes as mx
@@ -292,7 +306,9 @@ slope = events.annual_count_trend(range(1991, 2021), event_type="high")
 
 使用 [marine-extremes](https://github.com/Radianjayjay/marine-extremes) Python 包。用 `import marine_extremes as mx` 导入，或通过 `marine-extremes-run` 运行配置。如需 MCP 服务，请安装 `marine-extremes[io,mcp]`，并将 `marine-extremes-mcp` 注册为 stdio 命令。
 
-MCP 服务读写文件或执行检测时，可另用一个进程处理只读请求，每次处理一个。请只查询已完成的输出，并为该进程预留内存。
+可重复传入 `--allow-root /data`，或用环境变量 `MX_MCP_ALLOWED_ROOTS` 指定允许访问的目录（按系统路径分隔符分隔）。两者合并生效，检查配置文件内的路径和通配符匹配项。未设置时沿用当前账户的访问权限。
+
+MCP 服务繁忙时会按需启动并复用一个进程，串行处理只读请求。请只查询已完成的输出，并为该进程预留内存。
 
 `inspect_dataset` 只读取指定输入的元数据和坐标。通配符可能打开多个文件。查看 `data_vars` 中的单位和维度，并结合 `recommended_var`、`time_range` 和 `notes` 判断是否需要补充信息。至少有 3 个时间点且通过相应日历连续性检查时，`recommended_freq` 返回 `daily` 或 `monthly`，否则为 `null`。这个判断只依据时间坐标，无法判断变量是否为日均值或月均值，也无法排除变量内部缺测。
 
@@ -311,6 +327,7 @@ MCP 服务读写文件或执行检测时，可另用一个进程处理只读请�
 保持默认配置（`memory_limit="auto"`、`spool_dir=None`）即可同时适配单机工作站、容器和 HPC 计算节点：
 
 - **内存预算（`memory_limit="auto"`）：** 取可用内存的 80%（保底 512 MiB），自动在 Linux `MemAvailable`、cgroup 限额、Slurm（`$SLURM_MEM_PER_NODE`、`$SLURM_MEM_PER_CPU * cpus`）和 PBS（`$PBS_RESC_MEM`）之间取最小值。
+- **逐日 `heatwaveR` 滑动基线：** 使用闰日对齐日历时，`plan()` 将共享日历和各年窗索引一次性计入 `baseline_and_mask_bytes`，再按剩余预算划分空间块。若仅窗口计划就耗尽 `memory_limit`，预估和执行都会抛出 `MemoryError`。
 - **节点本地高速暂存（`spool_dir=None`）：** 优先使用本地节点暂存盘（`$SLURM_TMPDIR`、`$PBS_JOBFS`、`$JOBFS`、`$LOCAL_SCRATCH`、`$LSCRATCH`，需本地文件系统且剩余空间 `>= 1.15x`），其次本地 `$TMPDIR`/`/tmp`，最后回退到 `out` 所在目录（若位于 NFS/Lustre/GPFS 会发出告警）。
 - **Rayon CPU 配额自动封顶：** 未显式设置 `RAYON_NUM_THREADS` 时，自动按 `$SLURM_CPUS_PER_TASK`、`$PBS_NP`、`$NCPUS` 或 Linux CPU 亲和度（`sched_getaffinity`）限制全局线程池大小，避免共享节点超配；如需手动覆盖，设置 `RAYON_NUM_THREADS=<N>` 即可。
 

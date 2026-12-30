@@ -15,7 +15,7 @@
 <text x="112.29" y="671" font-size="14" fill="#486078" text-anchor="middle">300</text>
 <text x="146.38" y="671" font-size="14" fill="#486078" text-anchor="middle">1,000</text>
 <text x="16" y="130" font-size="16" fill="#005dce" font-weight="700">marine-extremes</text>
-<text x="160" y="130" font-size="14" fill="#005dce">Single</text>
+<text x="160" y="130" font-size="14" fill="#005dce" font-weight="700">Single (default)</text>
 <text x="368" y="130" font-size="16" fill="#005dce" text-anchor="end">4,344,043</text>
 <path d="M16 153L166 153" stroke="#dce6ef" stroke-width="2"/>
 <path d="M16 153L24.4692 153" stroke="#8abfff" stroke-width="3"/>
@@ -26,7 +26,7 @@
 <text x="261" y="159" font-size="16" fill="#005dce" font-weight="700" text-anchor="end">13.49 s</text>
 <text x="368" y="159" font-size="16" fill="#007c78" font-weight="700" text-anchor="end">5.07 GiB</text>
 <text x="16" y="198" font-size="16" fill="#005dce" font-weight="700">marine-extremes</text>
-<text x="160" y="198" font-size="14" fill="#005dce" font-weight="700">Double (default)</text>
+<text x="160" y="198" font-size="14" fill="#005dce">Double</text>
 <text x="368" y="198" font-size="16" fill="#005dce" text-anchor="end">4,344,899</text>
 <path d="M16 221L166 221" stroke="#dce6ef" stroke-width="2"/>
 <path d="M16 221L27.3399 221" stroke="#8abfff" stroke-width="3"/>

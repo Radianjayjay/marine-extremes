@@ -384,10 +384,10 @@ compat: standard
 memory_limit: auto
 
 # Input buffer precision | 输入缓冲精度
-#   float64 default, decode packed values before rounding | 默认双精度解码和分块读取
-#   float32 smaller buffers, may change threshold ties | 减少内存占用，可能改变临界值判定
-#   auto    choose buffer precision from input | 根据输入选择缓冲精度
-# working_dtype: float64
+#   float32 default, halves buffer and spool size | 默认单精度缓冲，减半内存与临时盘占用
+#   float64 lossless double precision before rounding | 可选双精度，解码后无损保留临界值精度
+#   auto    choose buffer precision from input | 根据输入类型选择缓冲精度
+# working_dtype: float32
 
 # Climatology storage precision
 # 气候态存储精度

@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="docs/reference.zh-CN.md">参数手册</a> ·
+  <a href="docs/data-types.zh-CN.md">数据类型与缺测规范</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#prompts">AI 提示词</a> ·
   <a href="README.md">English</a>
@@ -28,11 +29,11 @@
 
 ## 全球 OISST 性能实测
 
-使用 8 个物理核和默认的双精度设置，marine-extremes **用 14.93 秒检出 4,344,899 次海洋热浪**。测试采用 `m_mhw` 兼容模式，预先将 44 年的全球 1° OISST 逐日海温数据读入内存，结果也保存在内存中。
+使用 8 个物理核和默认的单精度输入缓冲（`working_dtype="float32"`），marine-extremes **用 13.49 秒检出 4,344,043 次海洋热浪**，峰值 PSS 为 **5.07 GiB**；切换为可选的双精度（`working_dtype="float64"`）后，**用 14.93 秒检出 4,344,899 次热浪**（峰值 PSS 8.88 GiB），与 MATLAB `m_mhw` 保持一致。测试均采用 `m_mhw` 兼容模式，预先将 44 年的全球 1° OISST 逐日海温数据读入内存，结果也保存在内存中。
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/figures/oisst-zh-mobile.svg">
-  <img src="docs/figures/oisst-zh.svg" alt="marine-extremes 双精度（默认）和单精度分别耗时 14.93 秒和 13.49 秒，峰值 PSS 分别为 8.88 和 5.07 GiB，检出 4,344,899 和 4,344,043 次热浪。" width="100%">
+  <img src="docs/figures/oisst-zh.svg" alt="marine-extremes 单精度（默认）和双精度分别耗时 13.49 秒和 14.93 秒，峰值 PSS 分别为 5.07 和 8.88 GiB，检出 4,344,043 和 4,344,899 次热浪。" width="100%">
 </picture>
 
 [查看测试方法、6 次精度对照和 48 次归档运行记录](https://github.com/Radianjayjay/marine-extremes/blob/main/benchmarks/oisst-8core/README.md)
@@ -169,6 +170,8 @@ python -m pip install -e ".[io,mcp]"
 { "mcpServers": { "marine-extremes": { "command": "marine-extremes-mcp" } } }
 ```
 
+如需限制 MCP 访问目录，见 [`--allow-root` 和 `MX_MCP_ALLOWED_ROOTS`](docs/reference.zh-CN.md#mcp-数据检查与运行)。
+
 [Skill 手册与 SSH 工作流](skills/marine-extremes/SKILL.md) · [MCP 使用说明](docs/reference.zh-CN.md#mcp-数据检查与运行)
 
 </details>
@@ -180,7 +183,7 @@ python -m pip install -e ".[io,mcp]"
 
 1. **引导填写配置。** 初次使用时，先发给用户[配置页链接](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html)，再带用户选择变量、检测方向和基线。根据指定文件的元数据核对单位、日历、时间范围和长度为 1 的维度（如 `zlev`）。请用户发回页面生成的 AI 提示词或 `config.yaml`。
 2. **核对单位和时间。** 海温单位为 K 时，不能直接使用摄氏温标下的 `lower_bound=-1.8`。主数据和掩膜日期一致、仅时刻不同时，可用 `align_time="date"`。默认最短持续时间为 5 天（逐日数据）或 1 个月（逐月数据）。
-3. **按确认的范围运行。** 试算可选。若用户选择试算，用独立配置和新输出路径，试算后再确认是否执行原配置。大网格也建议保留默认双精度，将事件表保存为 Parquet，另用 `clim_out` 保存气候态。比较多种基线时可启用 `cache_dir`，集群作业数组可用 `--shard auto`。
+3. **按确认的范围运行。** 试算可选。若用户选择试算，用独立配置和新输出路径，试算后再确认是否执行原配置。大网格默认使用 `working_dtype="float32"` 可将缓冲和临时盘占用减半（需要无损双精度临界值对齐时再改 `"float64"`）；将事件表保存为 Parquet，另用 `clim_out` 保存气候态。比较多种基线时可启用 `cache_dir`，集群作业数组可用 `--shard auto`。
 4. **项目 Skill 手册。** 完整的参数、MCP 与集群流程见 [`skills/marine-extremes/SKILL.md`](skills/marine-extremes/SKILL.md)。
 
 </details>
@@ -209,7 +212,7 @@ maturin develop --release --extras io
 <details>
 <summary>升级现有安装</summary>
 
-运行前可用 `mx.plan()` 或 `--dry-run [--json]` 查看执行计划。近期改动包括默认 `float64` 输入缓冲、跨日界线区域选择、不同日历下的闰日处理、单位与参数校验、去趋势回放校验、`.mx_shards/` 分片完成核验、成对输出的原子回滚以及 `--locked` 构建。
+运行前可用 `mx.plan()` 或 `--dry-run [--json]` 查看执行计划。近期改动包括惰性 `float64` CF 解包配默认 `float32` 输入缓冲（可选 `working_dtype="float64"`）、跨日界线区域选择、不同日历下的闰日处理、单位与参数校验、去趋势回放校验、`.mx_shards/` 分片完成核验、成对输出的原子回滚以及 `--locked` 构建。
 
 升级前请阅读[迁移与兼容指南](docs/reference.zh-CN.md#v02x--v100-迁移与兼容指南)与[更新日志](CHANGELOG.md)。[基准测试](benchmarks/README.md)
 
@@ -291,7 +294,7 @@ with mx.detect(
     baseline=mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
     lower_bound=-1.8,
     bound_policy="flag",
-    working_dtype="float64",
+    working_dtype="float32",  # 默认单精度；需要无损双精度时改 "float64"
     memory_limit="8GB",
     progress=True,
     out="outputs/oisst_mhw.parquet",
@@ -350,7 +353,7 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 </details>
 
-**文档导航**：[官网](https://radianjayjay.github.io/marine-extremes/) · [配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [完整参数手册](docs/reference.zh-CN.md) · [配置示例 YAML](config.yaml) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/Radianjayjay/marine-extremes/issues) · [参与贡献](CONTRIBUTING.md)
+**文档导航**：[官网](https://radianjayjay.github.io/marine-extremes/) · [配置生成器](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [完整参数手册](docs/reference.zh-CN.md) · [数据类型与缺测规范](docs/data-types.zh-CN.md) · [配置示例 YAML](config.yaml) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/Radianjayjay/marine-extremes/issues) · [参与贡献](CONTRIBUTING.md)
 
 ---
 

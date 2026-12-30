@@ -2758,8 +2758,8 @@
                 <div>
                   <label class="f-label" for="working_dtype"><span class="zh">输入缓冲精度</span><span class="en">Input buffer precision</span> <span class="f-key">working_dtype</span><button type="button" class="f-q" data-open-ref="sec-5" data-ref-item="working_dtype" aria-label="Help: working_dtype">?</button></label>
                   <select id="working_dtype">
+                    <option value="float32" data-en="Single (float32, default)" data-zh="单精度（float32，默认）">Single (float32, default)</option>
                     <option value="float64" data-en="Double (float64)" data-zh="双精度（float64）">Double (float64)</option>
-                    <option value="float32" data-en="Single (float32)" data-zh="单精度（float32）">Single (float32)</option>
                     <option value="auto" data-en="Match input type" data-zh="根据输入自动选择">Match input type</option>
                   </select>
                 </div>
@@ -2858,7 +2858,7 @@
                   </thead>
                   <tbody data-ref-param="data">
                     <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">data</span><span class="ref-tag is-req"><span class="en">required</span><span class="zh">必填</span></span></div><div class="param-meta"><span class="param-name"><span class="en">Input path</span><span class="zh">输入路径</span></span><button type="button" class="ref-jump" data-focus-field="data"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">.nc / .nc4 / .cdf</span></td><td><span class="en">Path to a NetCDF file on the machine running the job. Read in tiles rather than all at once.</span><span class="zh">单个 NetCDF 文件路径。程序会按块读取，不会一次性将整份数据读入内存。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">sst_*.nc</span></td><td><span class="en">Wildcard pattern for yearly or split files, combined along shared coordinates.</span><span class="zh">多文件通配符，常用于按年拆分的数据，程序按坐标自动拼接。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">sst_*.nc</span></td><td><span class="en">A wildcard selects files on one grid with non-overlapping time ranges.</span><span class="zh">通配符匹配的文件须使用同一网格，时间范围不能重叠。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">.zarr</span></td><td><span class="en">Zarr directory store, read chunk by chunk.</span><span class="zh">Zarr 目录，按分块读取。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="var">
@@ -2897,7 +2897,7 @@
                     </thead>
                     <tbody>
                       <tr><td class="col-val"><span class="opt-val">data/oisst.nc</span></td><td><span class="en">Opens lazily with <code>xr.open_dataset</code>, reading CF attributes, packed <code>int16</code> scale factors, and <code>cftime</code> calendars directly.</span><span class="zh">用 <code>xr.open_dataset</code> 惰性打开，CF 元数据、打包 <code>int16</code> 缩放因子和 <code>cftime</code> 日历都能直接识别。</span></td></tr>
-                      <tr><td class="col-val"><span class="opt-val">data/sst_*.nc</span></td><td><span class="en">Stitches yearly or split files along coordinates with <code>xr.open_mfdataset</code>.</span><span class="zh">用 <code>xr.open_mfdataset</code> 按坐标拼接按年拆分的 NetCDF 文件。</span></td></tr>
+                      <tr><td class="col-val"><span class="opt-val">data/sst_*.nc</span></td><td><span class="en">Files join only along time. Assemble spatial and depth tiles and reconcile static fields first.</span><span class="zh">只沿时间轴拼接。请先拼好空间和深度分块，统一静态场的数值和缺失位置。</span></td></tr>
                       <tr><td class="col-val"><span class="opt-val">data/oisst.zarr</span></td><td><span class="en">Reads chunk by chunk with <code>xr.open_zarr</code> (works for one store or a glob).</span><span class="zh">用 <code>xr.open_zarr</code> 按块读取单个或多个 Zarr 目录。</span></td></tr>
                     </tbody>
                   </table>
@@ -3248,8 +3248,8 @@
                     <tr><td class="col-param"><div class="param-head"><span class="param-key">min_valid_count</span></div><div class="param-meta"><span class="param-name"><span class="en">Min valid count</span><span class="zh">最低有效样本数</span></span><button type="button" class="ref-jump" data-focus-field="min_valid_count"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">0</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Minimum finite sample count per day-of-year pool (integer &gt;= 0; 0 disables). Enforced alongside min_valid_fraction; useful near sea ice or with short moving windows.</span><span class="zh">每个年积日样本池的最少有效样本个数（非负整数，0 为不限），与 min_valid_fraction 同时生效。</span></td></tr>
                   </tbody>
                   <tbody data-ref-param="working_dtype">
-                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">working_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Input buffer precision</span><span class="zh">输入缓冲精度</span></span><button type="button" class="ref-jump" data-focus-field="working_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">float64</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Decode packed values and keep input tiles in double precision.</span><span class="zh">用双精度解码打包数据，分块读取时保留双精度。</span></td></tr>
-                    <tr><td class="col-val"><span class="opt-val">float32</span></td><td><span class="en">Save memory by rounding tiles to single precision. This can affect days near a threshold.</span><span class="zh">用单精度缓冲节省内存，舍入可能改变临界日的判定。</span></td></tr>
+                    <tr><td class="col-param" rowspan="3"><div class="param-head"><span class="param-key">working_dtype</span></div><div class="param-meta"><span class="param-name"><span class="en">Input buffer precision</span><span class="zh">输入缓冲精度</span></span><button type="button" class="ref-jump" data-focus-field="working_dtype"><span class="en">Locate</span><span class="zh">定位</span></button></div></td><td class="col-val"><span class="opt-val">float32</span><span class="ref-tag is-def"><span class="en">default</span><span class="zh">默认</span></span></td><td><span class="en">Halves working memory and spool disk size while kernel math and outputs remain float64.</span><span class="zh">默认单精度缓冲，可将内存与临时盘占用减半，计算核与落盘结果仍为双精度。</span></td></tr>
+                    <tr><td class="col-val"><span class="opt-val">float64</span></td><td><span class="en">Keep decoded packed values in lossless double precision to preserve threshold ties (matches MATLAB m_mhw).</span><span class="zh">双精度解包后无损保留输入分块，避免临界日舍入差异（与 MATLAB m_mhw 对齐）。</span></td></tr>
                     <tr><td class="col-val"><span class="opt-val">auto</span></td><td><span class="en">Select buffer precision by input type. Packed int16 data use float32 buffers.</span><span class="zh">根据输入类型选择缓冲精度。打包的 int16 数据使用单精度缓冲。</span></td></tr>
                   </tbody>
                 </table>
@@ -3754,9 +3754,11 @@ function buildConfig({ quietPaths = false } = {}) {
   }
   if (checked("zarr_region")) {
     cfg.zarr_region = true;
-    const hasGridOutput = checked("return_clim") || checked("return_intensity_ts") ||
-      checked("return_daily_category_ts") || checked("return_event_category_ts") ||
-      checked("return_diagnostics") || val("bkind") === "detrended";
+    const bkindVal = val("bkind");
+    const producesClim = bkindVal !== "threshold" && bkindVal !== "external";
+    const hasGridOutput = (producesClim && (checked("return_clim") || checked("return_valid_count"))) ||
+      checked("return_intensity_ts") || checked("return_daily_category_ts") ||
+      checked("return_event_category_ts") || checked("return_diagnostics") || bkindVal === "detrended";
     if (!hasGridOutput) {
       stop("zarr_region", "zarr_region 需要至少一个格点输出变量。", "zarr_region requires at least one grid output variable.");
     }
@@ -4270,7 +4272,7 @@ function importYaml(text) {
     const effective = {output_layout:"single",progress:false, return_clim:true, return_intensity_ts:true, return_daily_category_ts:true,
       return_event_category_ts:false, return_diagnostics:false, return_valid_count:false, zarr_region:false,
       min_valid_fraction:0, min_valid_count:0, squeeze_singleton:false, align_time:"exact", time_dim:"auto",
-      io_strategy:"auto", working_dtype:"float64", clim_dtype:"float64", intensity_dtype:"float64", events_dtype:"float64", ...result.cfg};
+      io_strategy:"auto", working_dtype:"float32", clim_dtype:"float64", intensity_dtype:"float64", events_dtype:"float64", ...result.cfg};
     const eb = { ...result.cfg.baseline, ...passthrough.baseline };
     if (eb.kind === "moving") { eb.center ??= true; eb.boundary ??= "clamp"; }
     if (eb.kind === "detrended") { eb.deseasonalize ??= true; }

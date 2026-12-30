@@ -39,8 +39,11 @@ pre-commit run --all-files
 ## Running Tests & Smoke Checks
 
 ```bash
-# Full Python test suite
-pytest -q
+# Quick checks across local domains
+python -m pytest -q -m l1
+
+# Full Python suite with reasons for skipped external data checks
+python -m pytest -q -rs
 
 # Standalone quickstart smoke test
 python examples/quickstart.py
@@ -50,6 +53,6 @@ python examples/quickstart.py
 
 1. Fork the repository and create a focused branch from `main`.
 2. Keep public APIs (`mx.detect`, `mx.compute_climatology`, `mx.open_spool`, `mx.build_mask`, `mx.open`, `marine-extremes-run`, `marine-extremes-mcp`) backward compatible unless explicitly discussed in an issue.
-3. Add or update domain tests under `tests/` (`test_detect.py`, `test_baselines.py`, `test_io_grid.py`, etc.) covering bug fixes and edge cases.
+3. Add or update domain tests under `tests/` (for example, `tests/detection/`, `tests/baselines/`, or `tests/output/`) covering bug fixes and edge cases.
 4. Keep numerical parity with existing compatibility presets (`m_mhw`, `oliver`, `heatwaveR`, `standard`).
 5. Update documentation (`README.md`, `README.zh-CN.md`, `docs/reference*.md`) when adding or changing user-facing options.

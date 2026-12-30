@@ -100,8 +100,8 @@ class Chart:
 def performance(zh, small):
     rows = timings()
     variants = {
-        "float64": "双精度（默认）" if zh else "Double (default)",
-        "float32": "单精度" if zh else "Single",
+        "float32": "单精度（默认）" if zh else "Single (default)",
+        "float64": "双精度" if zh else "Double",
     }
     start, step = (108, 68) if small else (100, 52)
     base = start + step * len(rows)
@@ -133,7 +133,7 @@ def performance(zh, small):
         if mx:
             chart.text(left, y if small else y - 10, "marine-extremes", 16, color, bold=True)
             chart.text(160 if small else left, y if small else y + 10, variants[label], 14, color,
-                       bold=label == "float64")
+                       bold=label == "float32")
         else:
             chart.text(left, y, label, 16, color)
         chart.text(right, y, f"{events:,}", 16, color, end=True)

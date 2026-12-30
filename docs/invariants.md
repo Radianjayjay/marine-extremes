@@ -61,7 +61,7 @@ The scheduler uses saturating `i64` arithmetic. Even half of `i64::MAX` exceeds 
 
 **Verification boundary.** The property test enumerates actual reference years using signed distances in `i128`. It checks direct sample indices at zero day half-width, detection assignments and bitwise curve agreement against the resulting mask. Generated cases include gapped years, both directions and boundaries, odd and even widths through `usize::MAX`, repeated detections and both `i32` extremes. The curve comparison shares the climatology kernel. Separate tests check the union of overlapping day windows and monthly percentile and standard-deviation results. Year selection applies to nominal window centers, so a nonzero day half-width can still include neighboring buffer samples.
 
-*References:* `src/baseline/moving.rs::build_moving_schedule`, `src/proptests.rs::{moving_schedule_matches_naive_year_masks, merged_window_runs_match_boolean_inclusion, long_window_run_splits_without_losing_samples}`, `tests/test_detect.py`.
+*References:* `src/baseline/moving.rs::build_moving_schedule`, `src/proptests.rs::{moving_schedule_matches_naive_year_masks, merged_window_runs_match_boolean_inclusion, long_window_run_splits_without_losing_samples}`, `tests/baselines/test_moving_baseline.py`.
 
 ### INV-C03 — Centered linear detrending matches naive OLS (PROVEN)
 
@@ -88,7 +88,7 @@ For quadratic fits, `scale = max(1, (max(F) - min(F))/2)` and `u2_mean = mean_F(
 
 `FixedPlan.run_detrended_tile` returns these arrays in active-row order. `FixedPlan.compute_detrended_climatology(..., replay_out=d)` populates dictionary `d` in input-row order and preserves the five-item return tuple. The Rust and binding tests cover missing samples, partial fit masks, later steps, seasonal adjustment and fallbacks. They check the per-step polynomial within `1e-12` on the test series and exact replay with normalized coefficients. File metadata and calendar alignment are caller responsibilities.
 
-*References:* `src/baseline/detrend.rs::tests`, `tests/test_detect.py::test_replay_masked_subset_on_later_steps`.
+*References:* `src/baseline/detrend.rs::tests`, `tests/baselines/test_external_replay.py::test_replay_masked_subset_on_later_steps`.
 
 ## 2. Event state machine
 
@@ -139,7 +139,7 @@ Decline is the analogous right-boundary formula. `src/proptests.rs::negative_ons
 
 If `thresh_high[t] < thresh_low[t] - 1e-12`, `event="both"` suppresses exceedance in both directions on that day. The diagnostic `crossed_threshold_steps` counts these days. Daily high and low exceedance flags are mutually exclusive. Gap merging can still put the same day in both event spans. For values `[2, -2, 2]`, thresholds `±1`, `min_duration=1`, and `max_gap=1`, the middle day exceeds only the low threshold and belongs to both the one-day low event and the three-day high event.
 
-*References:* `src/detect.rs`; `src/proptests.rs::crossed_thresholds_suppress_both_directions`; `tests/property/test_prop_csr_and_invariants_f2.py::test_f3_crossed_external_curves_suppress_both_on_every_day`.
+*References:* `src/detect.rs`; `src/proptests.rs::crossed_thresholds_suppress_both_directions`; `tests/detection/test_threshold_properties.py::test_f3_crossed_external_curves_suppress_both_on_every_day`.
 
 ## 3. CSR, partition, and storage invariants
 
@@ -155,7 +155,7 @@ offsets[-1] = n_events.
 
 Every untrusted in-memory or persisted input must pass validation before indexing. Nonzero starts, negative/decreasing entries, terminal mismatches, float/bool/timedelta dtypes, and `uint64` values outside signed indexing range raise `ValueError`. The validator is intentionally a trust boundary, not a repair operation. Randomized valid local/global arrays receive single-point corruptions, including pre-rebasing corruption inside and outside a requested slice; both `EventCatalog` and `_extract_shard_csr_slice` reject every case.
 
-*References:* `python/marine_extremes/catalog.py::{EventCatalog, _validate_csr_offsets_structure}`; `python/marine_extremes/sharding/validation.py::_extract_shard_csr_slice`; `tests/property/test_prop_csr_and_invariants_f2.py::{test_f2_every_malformed_csr_is_rejected_at_both_boundaries, test_f2_global_shard_offsets_reject_corruption_masked_by_rebasing, test_f2_parquet_csr_validation_uses_o1_metadata_without_reading_rows}`; `src/proptests.rs::csr_event_packing_matches_naive_events_bit_for_bit`.
+*References:* `python/marine_extremes/catalog.py::{EventCatalog, _validate_csr_offsets_structure}`; `python/marine_extremes/sharding/validation.py::_extract_shard_csr_slice`; `tests/output/test_csr_properties.py::{test_f2_every_malformed_csr_is_rejected_at_both_boundaries, test_f2_parquet_csr_validation_uses_o1_metadata_without_reading_rows}`, `tests/sharding/test_partition_properties.py::test_f2_global_shard_offsets_reject_corruption_masked_by_rebasing`; `src/proptests.rs::csr_event_packing_matches_naive_events_bit_for_bit`.
 
 ### INV-P01 — `divmod` shards are disjoint and exhaustive (PROVEN)
 
@@ -167,31 +167,31 @@ For `q,r = divmod(n_pixels,n_shards)`, shard `i` owns
 
 Adjacent endpoints coincide, intervals are pairwise disjoint, and their union is exactly `[0,n_pixels)`. This remains true when `n_shards > n_pixels`, producing empty shards without overlap.
 
-*Reference:* `tests/property/test_prop_csr_and_invariants_f2.py::test_divmod_partitions_are_disjoint_exact_and_allow_empty_shards`.
+*Reference:* `tests/sharding/test_partition_properties.py::test_divmod_partitions_are_disjoint_exact_and_allow_empty_shards`.
 
 ### INV-Z01 — Zarr shards share no outer chunk (PROVEN)
 
 The selected outer chunk width divides the GCD of all shard widths. Consequently every shard touches a set of outer chunks disjoint from every other shard's set.
 
-*References:* `python/marine_extremes/sharding/region.py::_shard_aligned_zarr_chunks`; `tests/property/test_prop_csr_and_invariants_f2.py::test_zarr_outer_chunks_divide_every_shard_width`.
+*References:* `python/marine_extremes/sharding/region.py::_shard_aligned_zarr_chunks`; `tests/sharding/test_partition_properties.py::test_zarr_outer_chunks_divide_every_shard_width`.
 
 ### INV-T01 — Calendar ordinals and buffered masks round-trip (PROVEN)
 
 For `standard`, `noleap`, `360_day`, and monthly calendars, CF-day encoding/decoding preserves the canonical `(year,month,day)` keys. For a selected half-open period `[first,last)`, the `±5` buffer slice is clipped to the series and its mask is one exactly on the selected period and zero elsewhere.
 
-*References:* `python/marine_extremes/calendar.py::{encode_time_axis, time_to_cf_days, cf_days_to_time, CalendarInfo.slice_with_window_buffer}`; `tests/property/test_prop_csr_and_invariants_f2.py::{test_daily_calendar_ordinals_and_five_day_buffer_round_trip, test_monthly_calendar_ordinal_and_buffer_round_trip}`.
+*References:* `python/marine_extremes/calendar.py::{encode_time_axis, time_to_cf_days, cf_days_to_time, CalendarInfo.slice_with_window_buffer}`; `tests/calendars/test_ordinal_properties.py::{test_daily_calendar_ordinals_and_five_day_buffer_round_trip, test_monthly_calendar_ordinal_and_buffer_round_trip}`.
 
 ### INV-S01 — Spool transpose round-trip is bit exact (PROVEN)
 
 For `float32` and `float64`, randomized time×pixel batches, strip boundaries, and batch sizes preserve every IEEE bit pattern, including NaNs. Scientific spool/direct comparisons cast the direct array to the same working dtype first.
 
-*References:* `src/spool_io.rs`; `src/proptests.rs::spool_writer_reader_preserves_ieee_bits`; `tests/property/test_prop_spool_me11_me12.py::{test_multiprocess_direct_spool_matches_fallback_raw_bits, test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly}`.
+*References:* `src/spool_io.rs`; `src/proptests.rs::spool_writer_reader_preserves_ieee_bits`; `tests/cache/test_spool_properties.py::{test_multiprocess_direct_spool_matches_fallback_raw_bits, test_spool_files_chunks_regions_and_masks_match_direct_bit_exactly}`.
 
 ### F4 — Cross-`working_dtype` bit equality is false (COUNTEREXAMPLE)
 
 `float32` and `float64` are different numerical experiments. Strict high detection can therefore produce an event in f64 and none in f32 near a rounding boundary. The required invariant is parity with a direct array cast to the requested dtype, not parity between dtypes.
 
-*Reference:* `tests/property/test_prop_spool_me11_me12.py::test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal`.
+*Reference:* `tests/cache/test_spool_properties.py::test_f4_cross_dtype_rounding_boundary_is_explicit_not_assumed_equal`.
 
 ## 4. I/O equivalence invariants and v0.2.5 bug map
 
@@ -217,11 +217,11 @@ python -m pip install ".[io,dev]"
 cargo fmt --check
 cargo clippy --lib -- -D warnings
 cargo test --lib --locked
-ruff check tests/property
-pytest tests/property -m property -v --strict-markers
+ruff check tests
+python -m pytest tests -m property -v --strict-markers
 ```
 
-Hypothesis properties use per-example temporary directories and explicitly close datasets/results. Every test under `tests/property/` receives the `property` marker automatically. Tests use small shapes and bounded example counts to keep the complete Python property suite below the 45-second target while preserving shrinking.
+Hypothesis properties use per-example temporary directories and explicitly close datasets/results. Each domain keeps its Hypothesis tests in modules marked with `pytest.mark.property`. Tests use small shapes and bounded example counts to keep the complete Python property suite below the 45-second target while preserving shrinking.
 
 ## 6. v1.0 guarantees
 

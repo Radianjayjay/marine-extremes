@@ -125,6 +125,10 @@ jobs:
           if init_match is None:
               raise SystemExit("Could not find __version__ in python/marine_extremes/__init__.py")
           init_ver = init_match.group(1)
+          citation = Path("CITATION.cff").read_text(encoding="utf-8")
+          versions = re.findall(r"^version:[ \t]*(.+)$", citation, re.M)
+          if versions not in ([expected_py], [f'"{expected_py}"'], [f"'{expected_py}'"]):
+              raise SystemExit(f"CITATION.cff version must equal {expected_py!r}, got {versions!r}")
           if py_ver != expected_py or rs_ver != expected_cargo or init_ver != expected_py:
               raise SystemExit(
                   "Exact version mapping failed for "

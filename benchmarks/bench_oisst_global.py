@@ -75,6 +75,7 @@ def _run_one(data: str, out: str, kw: dict) -> None:
 
 
 def run_workloads(data: str) -> None:
+    failures = 0
     with tempfile.TemporaryDirectory() as td:
         for name, kw, reference in WORKLOADS:
             kw = dict(kw)
@@ -84,6 +85,7 @@ def run_workloads(data: str) -> None:
                 capture_output=True, text=True, check=False,
             )
             if proc.returncode != 0:
+                failures += 1
                 print(f"{name}\n  FAILED:\n{proc.stderr.strip()[-2000:]}")
                 continue
             stats = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -97,6 +99,8 @@ def run_workloads(data: str) -> None:
                 shutil.rmtree(out, ignore_errors=True)
             else:
                 out.unlink(missing_ok=True)
+    if failures:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

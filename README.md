@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md">API docs</a> ·
+  <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/docs/data-types.md">Data types</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#prompts">AI prompts</a> ·
   <a href="https://github.com/Radianjayjay/marine-extremes/blob/main/README.zh-CN.md">简体中文</a>
@@ -28,11 +29,11 @@
 
 ## Global OISST benchmarks
 
-Running on eight physical cores with double precision (the default), marine-extremes detected **4,344,899 heatwaves in 14.93 seconds**. We used `m_mhw` compatibility mode, preloaded 44 years of daily global 1° OISST data and kept the results in memory.
+Running on eight physical cores with single-precision input buffers (the default, `working_dtype="float32"`), marine-extremes detected **4,344,043 heatwaves in 13.49 seconds** using **5.07 GiB** peak PSS. With optional double precision (`working_dtype="float64"`), it detected **4,344,899 heatwaves in 14.93 seconds** (8.88 GiB peak PSS), matching MATLAB `m_mhw`. Both runs used `m_mhw` compatibility mode, preloaded 44 years of daily global 1° OISST data and kept the results in memory.
 
 <picture>
   <source media="(max-width: 680px)" srcset="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/oisst-en-mobile.svg">
-  <img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/oisst-en.svg" alt="marine-extremes, double (default) vs single precision. Wall time 14.93 vs 13.49 s, peak PSS 8.88 vs 5.07 GiB, heatwaves 4,344,899 vs 4,344,043." width="100%">
+  <img src="https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/docs/figures/oisst-en.svg" alt="marine-extremes, single (default) vs double precision. Wall time 13.49 vs 14.93 s, peak PSS 5.07 vs 8.88 GiB, heatwaves 4,344,043 vs 4,344,899." width="100%">
 </picture>
 
 [Methods, 6 precision runs and 48 archived runs](https://github.com/Radianjayjay/marine-extremes/blob/main/benchmarks/oisst-8core/README.md)
@@ -173,6 +174,8 @@ python -m pip install -e ".[io,mcp]"
 { "mcpServers": { "marine-extremes": { "command": "marine-extremes-mcp" } } }
 ```
 
+To limit MCP access to specific directories, see [`--allow-root` and `MX_MCP_ALLOWED_ROOTS`](docs/reference.md#mcp-inspection-and-execution).
+
 [Skill and SSH guide](https://github.com/Radianjayjay/marine-extremes/blob/main/skills/marine-extremes/SKILL.md) · [MCP reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#mcp-inspection-and-execution)
 
 </details>
@@ -184,7 +187,7 @@ Use the [marine-extremes](https://github.com/Radianjayjay/marine-extremes) Pytho
 
 1. **Guide the first run.** Start with a [Config Builder link](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html). Help the user choose the variable, event direction and baseline. Check units, calendar, date coverage and singleton dimensions such as `zlev` against the specified file’s metadata. Ask for the generated AI prompt or `config.yaml`.
 2. **Check units and timestamps.** Warn the user if the data are in kelvin and `lower_bound=-1.8` is in degrees Celsius. Use `align_time="date"` if the data and mask share the same dates but differ in time of day. The defaults are `min_duration=5` for daily data and `min_duration=1` for `freq="monthly"`.
-3. **Respect the approved scope.** Trials are optional. For a requested trial use a separate configuration and new output path, then ask before running the original configuration. Keep the default `working_dtype="float64"` and use `out="*.parquet"` (with optional `clim_out="*.nc"`), `cache_dir` for repeated baselines, and `--shard auto` on Slurm/PBS.
+3. **Respect the approved scope.** Trials are optional. For a requested trial use a separate configuration and new output path, then ask before running the original configuration. Keep the default `working_dtype="float32"` for half the buffer/spool footprint (or pass `working_dtype="float64"` when lossless double-precision threshold parity is needed), and use `out="*.parquet"` (with optional `clim_out="*.nc"`), `cache_dir` for repeated baselines, and `--shard auto` on Slurm/PBS.
 4. **Project Skill.** Read [`skills/marine-extremes/SKILL.md`](https://raw.githubusercontent.com/Radianjayjay/marine-extremes/main/skills/marine-extremes/SKILL.md) for the complete parameter, MCP, and HPC workflow.
 
 </details>
@@ -213,7 +216,7 @@ maturin develop --release --extras io
 <details>
 <summary>Upgrading an existing installation</summary>
 
-Use `mx.plan()` or `--dry-run [--json]` to check a run before starting. Recent changes include default `float64` input buffers, leap-day handling across calendars, longitude ranges that cross the dateline, unit and parameter validation, detrended replay checks, `.mx_shards/` shard verification, atomic rollback for paired outputs, and `--locked` builds. Read the [Migration Guide](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#v02x--v100-migration--compatibility-guide) and [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) before upgrading. [Benchmarks](https://github.com/Radianjayjay/marine-extremes/blob/main/benchmarks/README.md)
+Use `mx.plan()` or `--dry-run [--json]` to check a run before starting. Recent changes include lazy `float64` CF unpacking with default `float32` input buffers (and optional `working_dtype="float64"`), leap-day handling across calendars, longitude ranges that cross the dateline, unit and parameter validation, detrended replay checks, `.mx_shards/` shard verification, atomic rollback for paired outputs, and `--locked` builds. Read the [Migration Guide](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md#v02x--v100-migration--compatibility-guide) and [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) before upgrading. [Benchmarks](https://github.com/Radianjayjay/marine-extremes/blob/main/benchmarks/README.md)
 
 </details>
 
@@ -293,7 +296,7 @@ with mx.detect(
     baseline=mx.MovingBaseline(window_years=31, center=True, boundary="clamp"),
     lower_bound=-1.8,
     bound_policy="flag",
-    working_dtype="float64",
+    working_dtype="float32",  # default; pass "float64" for lossless double-precision buffers
     memory_limit="8GB",
     progress=True,
     out="outputs/oisst_mhw.parquet",
@@ -352,7 +355,7 @@ marine-extremes-merge "outputs/oisst.shard_*_of_0016.parquet" -o outputs/oisst.p
 
 </details>
 
-**Documentation**: [Official Portal](https://radianjayjay.github.io/marine-extremes/) · [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [Full Reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md) · [Example YAML](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) · [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) · [Issues](https://github.com/Radianjayjay/marine-extremes/issues) · [Contributing](https://github.com/Radianjayjay/marine-extremes/blob/main/CONTRIBUTING.md)
+**Documentation**: [Official Portal](https://radianjayjay.github.io/marine-extremes/) · [Config Builder](https://radianjayjay.github.io/marine-extremes/docs/config-builder.html) · [Full Reference](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/reference.md) · [Data Types &amp; Missing Values](https://github.com/Radianjayjay/marine-extremes/blob/main/docs/data-types.md) · [Example YAML](https://github.com/Radianjayjay/marine-extremes/blob/main/config.yaml) · [Changelog](https://github.com/Radianjayjay/marine-extremes/blob/main/CHANGELOG.md) · [Issues](https://github.com/Radianjayjay/marine-extremes/issues) · [Contributing](https://github.com/Radianjayjay/marine-extremes/blob/main/CONTRIBUTING.md)
 
 ---
 
